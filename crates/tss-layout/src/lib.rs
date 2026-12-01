@@ -60,9 +60,12 @@ impl Rect {
         }
     }
     /// Rounds each edge, not each size, so neighbours always meet exactly.
-    fn from_f(f: FRect) -> Rect {
+    /// With `rows` the top and bottom edges land on whole cells (even
+    /// subcells), for styles that draw box lines around tiles.
+    fn snapped(f: FRect, rows: bool) -> Rect {
         let r = |v: f64| (v + 0.5).floor() as i32;
-        let (x0, y0, x1, y1) = (r(f.x0), r(f.y0), r(f.x1), r(f.y1));
+        let ry = |v: f64| if rows { 2 * (v / 2.0 + 0.5).floor() as i32 } else { r(v) };
+        let (x0, y0, x1, y1) = (r(f.x0), ry(f.y0), r(f.x1), ry(f.y1));
         Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 }
@@ -123,6 +126,15 @@ pub struct Params {
     /// Merge a folder holding one folder (plus less than this share of other
     /// data) into one tile titled `a / b`.
     pub chain_share: f64,
+    /// Tile edges on whole cells only.
+    pub snap_rows: bool,
+    /// Room kept inside an open folder for a frame: columns on each side and
+    /// subcells at the bottom.
+    pub inset_x: i32,
+    pub inset_bottom: i32,
+    /// Children arrive in a fixed order (not by size): small ones are still
+    /// gathered at the end, but the big ones keep their order.
+    pub stable: bool,
 }
 
 impl Default for Params {
@@ -139,6 +151,10 @@ impl Default for Params {
             open_min_w: 20,
             open_min_h: 12,
             chain_share: 0.03,
+            snap_rows: false,
+            inset_x: 0,
+            inset_bottom: 0,
+            stable: false,
         }
     }
 }
@@ -263,7 +279,16 @@ impl<S: Source> Layouter<'_, S> {
         } else {
             let hy = rect.y + (rect.y & 1);
             let header = Rect::new(rect.x, hy, rect.w, 2);
-            (Some(header), Rect::new(rect.x, hy + 2, rect.w, rect.bottom() - hy - 2))
+            let (ix, ib) = (self.p.inset_x, self.p.inset_bottom);
+            (
+                Some(header),
+                Rect::new(
+                    rect.x + ix,
+                    hy + 2,
+                    (rect.w - 2 * ix).max(0),
+                    (rect.bottom() - hy - 2 - ib).max(0),
+                ),
+            )
         };
         self.tiles.push(Tile {
             key,
@@ -310,6 +335,11 @@ impl<S: Source> Layouter<'_, S> {
         let total: u64 = kids.iter().map(|c| c.weight).sum();
         let area = content.w as f64 * content.h as f64;
         let min_area = (self.p.min_w * self.p.min_h) as f64;
+        if self.p.stable {
+            // Big enough ones first, in their own order; the small ones after.
+            let big = |c: &Child<S::Key>| area * c.weight as f64 / total.max(1) as f64 >= min_area;
+            kids.sort_by_key(|c| !big(c));
+        }
         let mut shown = kids
             .iter()
             .take_while(|c| area * c.weight as f64 / total as f64 >= min_area)
@@ -334,9 +364,9 @@ impl<S: Source> Layouter<'_, S> {
         let placed: Vec<(Child<S::Key>, Rect)> = kids[..shown]
             .iter()
             .zip(frects.iter())
-            .map(|(c, f)| (*c, Rect::from_f(*f)))
+            .map(|(c, f)| (*c, Rect::snapped(*f, self.p.snap_rows)))
             .collect();
-        let rest_rect = (rest_count > 0).then(|| Rect::from_f(frects[shown]));
+        let rest_rect = (rest_count > 0).then(|| Rect::snapped(frects[shown], self.p.snap_rows));
         self.frects = frects;
         self.kids = kids;
         for (c, r) in placed {
