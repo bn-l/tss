@@ -1,0 +1,14 @@
+[package]
+name = "tss-demo"
+description = "Generated in-memory data and simulated activity for tss's demo mode. Reads no files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tss-model.workspace = true
+
+[lints]
+workspace = true
