@@ -224,26 +224,27 @@ pub fn ansi(buf: &Buffer) -> String {
     s.push_str("\x1b[?25l\x1b[H");
     for y in 0..buf.area.height {
         let _ = write!(s, "\x1b[{};1H", y + 1);
-        let mut last: Option<(Color, Color, bool, bool)> = None;
+        let mut last: Option<(Color, Color, Modifier)> = None;
         for x in 0..buf.area.width {
             let c = &buf[(x, y)];
             let sym = c.symbol();
             if sym.is_empty() {
                 continue;
             }
-            let style = (
-                c.fg,
-                c.bg,
-                c.modifier.contains(Modifier::BOLD),
-                c.modifier.contains(Modifier::UNDERLINED),
-            );
+            let style = (c.fg, c.bg, c.modifier);
             if last != Some(style) {
                 s.push_str("\x1b[0");
-                if style.2 {
-                    s.push_str(";1");
-                }
-                if style.3 {
-                    s.push_str(";4");
+                // Every attribute the interface uses, so recordings match the terminal.
+                for (m, code) in [
+                    (Modifier::BOLD, ";1"),
+                    (Modifier::DIM, ";2"),
+                    (Modifier::ITALIC, ";3"),
+                    (Modifier::UNDERLINED, ";4"),
+                    (Modifier::REVERSED, ";7"),
+                ] {
+                    if style.2.contains(m) {
+                        s.push_str(code);
+                    }
                 }
                 sgr(&mut s, style.0, true);
                 sgr(&mut s, style.1, false);
