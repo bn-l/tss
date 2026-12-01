@@ -36,6 +36,18 @@ big *ARGS:
 tab NAME *ARGS:
     cargo run --release -p tss -- --demo --tab {{NAME}} {{ARGS}}
 
+# Open the look studies; optionally a page, or a page and letter: just studies looks-1:B
+studies PAGE="":
+    cargo run --release -p tss -- --studies {{PAGE}}
+
+# Open the demo in one complete look: current, workshop, mosaic, cushion, dusk, neon, daylight, quiet
+look NAME *ARGS:
+    cargo run --release -p tss -- --demo --look {{NAME}} {{ARGS}}
+
+# Render study pages to target/studies/PAGE.png (every page when none are given)
+study-shots *PAGES:
+    scripts/study-shots.sh {{PAGES}}
+
 # Render a still to target/shots/NAME.png, e.g. just shot tree "wait:6 key:Down"
 shot NAME SCRIPT="wait:6" *ARGS:
     scripts/shot.sh {{NAME}} --still --script "{{SCRIPT}}" {{ARGS}}
