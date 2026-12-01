@@ -8,10 +8,16 @@ use crossterm::execute;
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 
 use crate::app::{App, Options};
-use crate::views;
+use crate::screen::Screen;
 
 /// Runs the UI until the user quits.
 pub fn run(opts: Options) -> io::Result<()> {
+    let mut app = App::new(opts);
+    run_screen(&mut app)
+}
+
+/// Runs any screen in the terminal until it asks to quit.
+pub fn run_screen(app: &mut dyn Screen) -> io::Result<()> {
     let mut terminal = ratatui::init();
     execute!(stdout(), EnableMouseCapture)?;
     let prev = std::panic::take_hook();
@@ -23,7 +29,6 @@ pub fn run(opts: Options) -> io::Result<()> {
     let size = terminal.size()?;
     tracing::info!(width = size.width, height = size.height, "terminal opened");
     let start = Instant::now();
-    let mut app = App::new(opts);
     let result = (|| -> io::Result<()> {
         loop {
             let now = start.elapsed().as_secs_f64();
@@ -32,7 +37,7 @@ pub fn run(opts: Options) -> io::Result<()> {
                 execute!(stdout(), BeginSynchronizedUpdate)?;
                 terminal.draw(|f| {
                     let area = f.area();
-                    views::render(&mut app, f.buffer_mut(), area);
+                    app.draw(f.buffer_mut(), area);
                 })?;
                 execute!(stdout(), EndSynchronizedUpdate)?;
             }
@@ -43,13 +48,13 @@ pub fn run(opts: Options) -> io::Result<()> {
                     app.handle(event::read()?);
                 }
             }
-            if app.quit {
+            if app.should_quit() {
                 return Ok(());
             }
         }
     })();
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
-    tracing::info!(frames = app.frames, "terminal closed");
+    tracing::info!(frames = app.frames(), "terminal closed");
     result
 }

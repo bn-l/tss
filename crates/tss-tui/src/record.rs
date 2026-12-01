@@ -13,7 +13,7 @@ use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 
 use crate::app::{App, Options};
-use crate::views;
+use crate::screen::Screen;
 
 /// One step of a recording script.
 #[derive(Clone, Debug, PartialEq)]
@@ -103,37 +103,45 @@ fn parse_key(s: &str) -> Option<KeyEvent> {
 
 /// Runs the script and writes the cast. Returns the number of frames written.
 pub fn record(opts: Options, spec: &RecordSpec) -> io::Result<usize> {
-    let mut term = Terminal::new(TestBackend::new(spec.width, spec.height)).unwrap_or_else(|e| match e {});
     let mut app = App::new(opts);
+    record_screen(&mut app, spec)
+}
+
+/// Runs the script against any screen and writes the cast.
+pub fn record_screen(app: &mut dyn Screen, spec: &RecordSpec) -> io::Result<usize> {
+    let mut term = Terminal::new(TestBackend::new(spec.width, spec.height)).unwrap_or_else(|e| match e {});
     let dt = 1.0 / spec.fps.max(1.0);
     let mut t = 0.0;
     let mut frames: Vec<(f64, String)> = Vec::new();
     let mut shots = 0usize;
-    let draw =
-        |app: &mut App, term: &mut Terminal<TestBackend>, t: f64, frames: &mut Vec<(f64, String)>| -> io::Result<()> {
-            app.tick(t);
-            term.draw(|f| {
-                let area = f.area();
-                views::render(app, f.buffer_mut(), area);
-            })
-            .unwrap_or_else(|e| match e {});
-            frames.push((t, ansi(term.backend().buffer())));
-            Ok(())
-        };
-    draw(&mut app, &mut term, t, &mut frames)?;
+    let draw = |app: &mut dyn Screen,
+                term: &mut Terminal<TestBackend>,
+                t: f64,
+                frames: &mut Vec<(f64, String)>|
+     -> io::Result<()> {
+        app.tick(t);
+        term.draw(|f| {
+            let area = f.area();
+            app.draw(f.buffer_mut(), area);
+        })
+        .unwrap_or_else(|e| match e {});
+        frames.push((t, ansi(term.backend().buffer())));
+        Ok(())
+    };
+    draw(app, &mut term, t, &mut frames)?;
     for step in &spec.script {
         match step {
             Step::Wait(secs) => {
                 let end = t + secs;
                 while t + dt <= end + 1e-9 {
                     t += dt;
-                    draw(&mut app, &mut term, t, &mut frames)?;
+                    draw(app, &mut term, t, &mut frames)?;
                 }
             }
             Step::Key(k) => {
                 app.handle(Event::Key(*k));
                 t += dt;
-                draw(&mut app, &mut term, t, &mut frames)?;
+                draw(app, &mut term, t, &mut frames)?;
             }
             Step::Click(x, y) | Step::DoubleClick(x, y) => {
                 let clicks = if matches!(step, Step::DoubleClick(..)) { 2 } else { 1 };
@@ -141,12 +149,12 @@ pub fn record(opts: Options, spec: &RecordSpec) -> io::Result<usize> {
                     app.handle(Event::Mouse(mouse(MouseEventKind::Down(MouseButton::Left), *x, *y)));
                 }
                 t += dt;
-                draw(&mut app, &mut term, t, &mut frames)?;
+                draw(app, &mut term, t, &mut frames)?;
             }
             Step::Hover(x, y) => {
                 app.handle(Event::Mouse(mouse(MouseEventKind::Moved, *x, *y)));
                 t += dt;
-                draw(&mut app, &mut term, t, &mut frames)?;
+                draw(app, &mut term, t, &mut frames)?;
             }
             Step::Shot => {
                 shots += 1;

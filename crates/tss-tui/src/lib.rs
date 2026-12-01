@@ -7,6 +7,7 @@ pub mod app;
 pub mod color;
 pub mod record;
 pub mod run;
+pub mod screen;
 pub mod text;
 pub mod theme;
 pub mod treemap;
