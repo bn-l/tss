@@ -282,6 +282,22 @@ impl App {
         }
     }
 
+    /// Starts the demo again: a fresh tree and a new simulated scan. Display
+    /// settings changed since opening (theme, detail, colours) are kept.
+    pub fn restart(&mut self) {
+        let now = self.now;
+        let theme = self.theme.clone();
+        let (tab, split) = (self.tab, self.split);
+        let mut opts = self.opts.clone();
+        opts.tab = tab;
+        tracing::info!("demo restarted");
+        *self = App::new(opts);
+        self.theme = theme;
+        self.split = split;
+        self.now = now;
+        self.say("rescanning · demo: the simulated scan starts again");
+    }
+
     // ----- navigation -----
 
     pub fn set_cwd(&mut self, dir: NodeId, select: Option<NodeId>) {
@@ -618,7 +634,7 @@ impl App {
                     self.confirm_delete(vec![s]);
                 }
             }
-            KeyCode::Char('r') => self.say("rescan: not in demo mode"),
+            KeyCode::Char('r') => self.restart(),
             KeyCode::Char('o') => self.say("open in Finder: not in demo mode"),
             _ => {}
         }

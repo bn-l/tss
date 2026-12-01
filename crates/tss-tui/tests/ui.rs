@@ -249,3 +249,22 @@ fn during_a_scan_the_map_animates_and_after_it_settles() {
     );
     assert!(!a.map.animating(a.now + 1.0), "nothing should move once settled");
 }
+
+#[test]
+fn r_after_the_scan_starts_the_demo_scan_again() {
+    // Arrange
+    let mut a = app(40_000.0);
+    run_for(&mut a, 1.0, 160, 44);
+    assert!(!a.scanning(), "the scan should have finished");
+    key(&mut a, KeyCode::Char('c'));
+
+    // Act
+    key(&mut a, KeyCode::Char('r'));
+    let buf = run_for(&mut a, 0.05, 160, 44);
+
+    // Assert: scanning from the start, settings kept, still on the Tree tab.
+    assert!(a.scanning(), "r should restart the scan");
+    assert!(a.demo.tree.progress() < 0.5, "progress {}", a.demo.tree.progress());
+    assert_eq!(a.opts.color_by, tss_tui::treemap::ColorBy::Age);
+    assert!(screen_text(&buf).contains("scanning"));
+}
