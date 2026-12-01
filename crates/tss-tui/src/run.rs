@@ -1,0 +1,55 @@
+//! The interactive loop: real clock, real terminal.
+
+use std::io::{self, stdout};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture};
+use crossterm::execute;
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+
+use crate::app::{App, Options};
+use crate::views;
+
+/// Runs the UI until the user quits.
+pub fn run(opts: Options) -> io::Result<()> {
+    let mut terminal = ratatui::init();
+    execute!(stdout(), EnableMouseCapture)?;
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(stdout(), DisableMouseCapture);
+        tracing::error!(%info, "panic");
+        prev(info);
+    }));
+    let size = terminal.size()?;
+    tracing::info!(width = size.width, height = size.height, "terminal opened");
+    let start = Instant::now();
+    let mut app = App::new(opts);
+    let result = (|| -> io::Result<()> {
+        loop {
+            let now = start.elapsed().as_secs_f64();
+            app.tick(now);
+            if app.wants_draw() {
+                execute!(stdout(), BeginSynchronizedUpdate)?;
+                terminal.draw(|f| {
+                    let area = f.area();
+                    views::render(&mut app, f.buffer_mut(), area);
+                })?;
+                execute!(stdout(), EndSynchronizedUpdate)?;
+            }
+            let wait = app.next_wake_in().clamp(0.0, 1.0);
+            if event::poll(Duration::from_secs_f64(wait))? {
+                app.handle(event::read()?);
+                while event::poll(Duration::ZERO)? {
+                    app.handle(event::read()?);
+                }
+            }
+            if app.quit {
+                return Ok(());
+            }
+        }
+    })();
+    let _ = execute!(stdout(), DisableMouseCapture);
+    ratatui::restore();
+    tracing::info!(frames = app.frames, "terminal closed");
+    result
+}
