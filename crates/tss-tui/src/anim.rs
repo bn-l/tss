@@ -125,6 +125,8 @@ pub enum Motion {
     /// Flashes stay; moves become short cross-fades.
     Reduced,
     None,
+    /// A morph of this many milliseconds, for comparing speeds.
+    Millis(u16),
 }
 
 impl Motion {
@@ -134,6 +136,7 @@ impl Motion {
             Motion::Full => 0.26,
             Motion::Reduced => 0.08,
             Motion::None => 0.0,
+            Motion::Millis(ms) => ms as f64 / 1000.0,
         }
     }
 }

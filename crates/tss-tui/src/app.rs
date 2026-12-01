@@ -48,6 +48,10 @@ pub struct Options {
     pub map: MapSettings,
     pub color_by: ColorBy,
     pub fps: u32,
+    /// A theme that replaces `theme`: a named look, or a study's variant.
+    pub custom: Option<Theme>,
+    /// Draw only the tab's content, without tab bar, breadcrumb and status bar.
+    pub bare: bool,
 }
 
 impl Default for Options {
@@ -61,6 +65,8 @@ impl Default for Options {
             map: MapSettings::default(),
             color_by: ColorBy::Type,
             fps: 60,
+            custom: None,
+            bare: false,
         }
     }
 }
@@ -176,7 +182,7 @@ impl App {
         let root = demo.tree.root();
         tracing::info!(entries = demo.tree.len(), seed = opts.demo.seed, "demo tree generated");
         let mut app = App {
-            theme: Theme::new(opts.theme),
+            theme: opts.custom.clone().unwrap_or_else(|| Theme::new(opts.theme)),
             tab: opts.tab,
             split: opts.split,
             split_fits: false,

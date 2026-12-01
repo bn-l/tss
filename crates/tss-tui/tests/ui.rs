@@ -268,3 +268,41 @@ fn r_after_the_scan_starts_the_demo_scan_again() {
     assert_eq!(a.opts.color_by, tss_tui::treemap::ColorBy::Age);
     assert!(screen_text(&buf).contains("scanning"));
 }
+
+#[test]
+fn the_ascii_map_style_prints_only_ascii() {
+    // Arrange: the map alone, through a scan with odd names and live changes.
+    let mut theme = tss_tui::theme::Theme::picks();
+    theme.style.glyphs = tss_tui::theme::Glyphs::Ascii;
+    let opts = Options {
+        demo: DemoConfig {
+            seed: 3,
+            entries: 8_000,
+            rate: 5_000.0,
+            live_changes: true,
+        },
+        custom: Some(theme),
+        bare: true,
+        ..Options::default()
+    };
+    let mut a = App::new(opts);
+
+    // Act
+    let mut seen = Vec::new();
+    for _ in 0..90 {
+        let t = a.now + 1.0 / 30.0;
+        a.tick(t);
+        let buf = draw(&mut a, 140, 40);
+        seen.extend(
+            buf.content()
+                .iter()
+                .map(|c| c.symbol().to_string())
+                .filter(|s| !s.is_ascii()),
+        );
+    }
+
+    // Assert
+    seen.sort();
+    seen.dedup();
+    assert!(seen.is_empty(), "non-ASCII characters on the map: {seen:?}");
+}

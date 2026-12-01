@@ -650,6 +650,10 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
             Ink::new(th.faint, th.panel),
         );
     }
+    if app.theme.style.dupes != crate::theme::DupesView::List {
+        crate::views_dupes::draw(app, buf, Rect::new(r.x, r.y + 3, r.width, r.height.saturating_sub(3)));
+        return;
+    }
     let rows = dupe_rows(app);
     let body = Rect::new(r.x, r.y + 3, r.width, r.height.saturating_sub(3));
     let h = body.height as usize;
@@ -754,6 +758,9 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
 }
 
 pub fn dupes_key(app: &mut App, k: KeyEvent) {
+    if crate::views_dupes::key(app, k) {
+        return;
+    }
     let rows = dupe_rows(app);
     let cur = app.dupes.cursor.min(rows.len().saturating_sub(1));
     match k.code {

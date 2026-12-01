@@ -11,7 +11,8 @@ use tss_model::SizeMode;
 use tss_tui::anim::Motion;
 use tss_tui::app::{Options, Tab};
 use tss_tui::record::{self, RecordSpec};
-use tss_tui::theme::ThemeName;
+use tss_tui::studies::Studies;
+use tss_tui::theme::{Look, Theme, ThemeName};
 use tss_tui::treemap::{ColorBy, MapSettings};
 
 /// A fast disk-usage analyser with an animated treemap.
@@ -41,7 +42,7 @@ struct Cli {
     no_live: bool,
 
     /// Tab to open on
-    #[arg(long, value_enum, default_value_t = TabArg::Tree)]
+    #[arg(long, value_enum, default_value_t = TabArg::Ncdu)]
     tab: TabArg,
     /// Show Tree and ncdu together when the terminal is large enough
     #[arg(long, value_enum, default_value_t = OnOff::Off)]
@@ -67,6 +68,13 @@ struct Cli {
     /// Colour theme
     #[arg(long, value_enum, default_value_t = ThemeArg::Dark)]
     theme: ThemeArg,
+    /// A complete look from the studies (overrides --theme)
+    #[arg(long, value_enum)]
+    look: Option<LookArg>,
+    /// Open the look studies: pages of variants side by side. Optionally a
+    /// page to start on, and a letter to open full screen: looks-1:B
+    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "PAGE[:LETTER]")]
+    studies: Option<String>,
     /// A subcell's height divided by its width in pixels (cell height / 2 / cell width)
     #[arg(long, default_value_t = 1.05)]
     aspect: f64,
@@ -132,6 +140,18 @@ enum MotionArg {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
+enum LookArg {
+    Current,
+    Workshop,
+    Mosaic,
+    Cushion,
+    Dusk,
+    Neon,
+    Daylight,
+    Quiet,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum ThemeArg {
     Dark,
     Light,
@@ -141,6 +161,18 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let _log = init_logging(&cli)?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), ?cli, "starting");
+    if let Some(start) = &cli.studies {
+        let mut studies = Studies::new(Some(start)).map_err(|e| eyre::eyre!(e))?;
+        if let Some(path) = &cli.record {
+            let spec = record_spec(&cli, path)?;
+            let n = record::record_screen(&mut studies, &spec)
+                .wrap_err_with(|| format!("recording to {}", path.display()))?;
+            println!("{} frames → {}", n, path.display());
+            return Ok(());
+        }
+        tss_tui::run::run_screen(&mut studies).wrap_err("running the studies")?;
+        return Ok(());
+    }
     if !cli.demo {
         let what = cli
             .path
@@ -150,16 +182,7 @@ fn main() -> Result<()> {
     }
     let opts = options(&cli);
     if let Some(path) = &cli.record {
-        let (width, height) = parse_size(&cli.size)?;
-        let script = record::parse_script(&cli.script).map_err(|e| eyre::eyre!(e))?;
-        let spec = RecordSpec {
-            path: path.clone(),
-            width,
-            height,
-            fps: cli.record_fps,
-            script,
-            final_only: cli.still,
-        };
+        let spec = record_spec(&cli, path)?;
         let n = record::record(opts, &spec).wrap_err_with(|| format!("recording to {}", path.display()))?;
         tracing::info!(frames = n, path = %path.display(), "recorded");
         println!("{} frames → {}", n, path.display());
@@ -167,6 +190,19 @@ fn main() -> Result<()> {
     }
     tss_tui::run::run(opts).wrap_err("running the terminal UI")?;
     Ok(())
+}
+
+fn record_spec(cli: &Cli, path: &std::path::Path) -> Result<RecordSpec> {
+    let (width, height) = parse_size(&cli.size)?;
+    let script = record::parse_script(&cli.script).map_err(|e| eyre::eyre!(e))?;
+    Ok(RecordSpec {
+        path: path.to_path_buf(),
+        width,
+        height,
+        fps: cli.record_fps,
+        script,
+        final_only: cli.still,
+    })
 }
 
 fn options(cli: &Cli) -> Options {
@@ -205,6 +241,9 @@ fn options(cli: &Cli) -> Options {
                 SizeMode::Disk
             },
             aspect: cli.aspect.clamp(0.4, 3.0),
+            // Picked in the studies: zooming jumps straight to the new view.
+            zoom_anim: false,
+            ..MapSettings::default()
         },
         color_by: match cli.color_by {
             ColorArg::Type => ColorBy::Type,
@@ -214,6 +253,19 @@ fn options(cli: &Cli) -> Options {
             ColorArg::Dupes => ColorBy::Dupes,
         },
         fps: cli.fps.clamp(5, 240),
+        custom: cli.look.map(|l| {
+            Theme::look(match l {
+                LookArg::Current => Look::Current,
+                LookArg::Workshop => Look::Workshop,
+                LookArg::Mosaic => Look::Mosaic,
+                LookArg::Cushion => Look::Cushion,
+                LookArg::Dusk => Look::Dusk,
+                LookArg::Neon => Look::Neon,
+                LookArg::Daylight => Look::Daylight,
+                LookArg::Quiet => Look::Quiet,
+            })
+        }),
+        bare: false,
     }
 }
 

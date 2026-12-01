@@ -8,6 +8,10 @@ use ratatui::style::Color;
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
+    pub const fn hex(v: u32) -> Rgb {
+        Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    }
+
     pub fn to_color(self) -> Color {
         Color::Rgb(self.0, self.1, self.2)
     }
@@ -29,6 +33,12 @@ impl Rgb {
         let mut c = Lab::from_rgb(self);
         c.l = (c.l + dl).clamp(0.0, 1.0);
         c.to_rgb()
+    }
+
+    /// Straight blend in sRGB: cheap, for large areas such as a spotlight.
+    pub fn lerp(self, o: Rgb, t: f64) -> Rgb {
+        let f = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * t).round() as u8;
+        Rgb(f(self.0, o.0), f(self.1, o.1), f(self.2, o.2))
     }
 
     pub fn lightness(self) -> f64 {
@@ -55,6 +65,15 @@ pub struct Lch {
 impl Lch {
     pub const fn new(l: f64, c: f64, h: f64) -> Lch {
         Lch { l, c, h }
+    }
+
+    pub fn from_rgb(c: Rgb) -> Lch {
+        let lab = Lab::from_rgb(c);
+        Lch {
+            l: lab.l,
+            c: lab.a.hypot(lab.b),
+            h: lab.b.atan2(lab.a).to_degrees().rem_euclid(360.0),
+        }
     }
 
     pub fn to_lab(self) -> Lab {

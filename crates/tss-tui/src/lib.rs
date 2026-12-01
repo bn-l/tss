@@ -3,16 +3,19 @@
 //! Duplicates tabs. In phase 0 it draws demo data from `tss-demo`.
 
 pub mod anim;
+pub mod ansi;
 pub mod app;
 pub mod color;
 pub mod record;
 pub mod run;
 pub mod screen;
+pub mod studies;
 pub mod text;
 pub mod theme;
 pub mod treemap;
 pub mod ui;
 mod views;
+mod views_dupes;
 mod views_tabs;
 
 pub use app::{Options, Tab};

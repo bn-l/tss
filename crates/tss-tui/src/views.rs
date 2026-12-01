@@ -10,6 +10,7 @@ use tss_model::{FileClass, Flags, NodeId, TreeRead};
 
 use crate::app::{App, Graph, Overlay, Pane, SortBy, Tab};
 use crate::text;
+use crate::theme::{Badges, Bars, Theme};
 use crate::treemap::PaintCtx;
 use crate::ui::{self, Ink};
 
@@ -17,6 +18,13 @@ pub use crate::views_tabs::{dupes_key, smart_key, smart_preselect};
 
 /// Draws the whole screen.
 pub fn render(app: &mut App, buf: &mut Buffer, area: Rect) {
+    draw_screen(app, buf, area);
+    if app.theme.ansi_on() {
+        crate::ansi::quantise(buf, area, app.theme.ansi == crate::theme::Ansi16::Mono);
+    }
+}
+
+fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
     app.frames += 1;
     app.dirty = false;
     let th = app.theme.clone();
@@ -25,13 +33,28 @@ pub fn render(app: &mut App, buf: &mut Buffer, area: Rect) {
         ui::put(buf, 0, 0, "tss: window too small", area.width, Ink::new(th.text, th.bg));
         return;
     }
-    tab_bar(app, buf, Rect::new(area.x, area.y, area.width, 1));
-    breadcrumb(app, buf, Rect::new(area.x, area.y + 1, area.width, 1));
-    status_bar(app, buf, Rect::new(area.x, area.bottom() - 1, area.width, 1));
-    let mut body = Rect::new(area.x, area.y + 2, area.width, area.height - 3);
     app.regions.map = None;
     app.regions.list = None;
     app.regions.rows = None;
+    if app.opts.bare {
+        // Only the tab's own content, for studies that compare one part.
+        match app.tab {
+            Tab::Tree => draw_map(app, buf, area),
+            Tab::Ncdu => draw_list(app, buf, area),
+            Tab::Smart => crate::views_tabs::draw_smart(app, buf, area),
+            Tab::Dupes => crate::views_tabs::draw_dupes(app, buf, area),
+        }
+        return;
+    }
+    let below = app.theme.style.badges == Badges::Below;
+    let top = if below { 3 } else { 2 };
+    breadcrumb(app, buf, Rect::new(area.x, area.y + top - 1, area.width, 1));
+    tab_bar(app, buf, Rect::new(area.x, area.y, area.width, 1));
+    if below {
+        badge_row(app, buf, Rect::new(area.x, area.y + 1, area.width, 1));
+    }
+    status_bar(app, buf, Rect::new(area.x, area.bottom() - 1, area.width, 1));
+    let mut body = Rect::new(area.x, area.y + top, area.width, area.height.saturating_sub(top + 1));
     if app.info && body.width > 80 {
         let w = 44.min(body.width / 3);
         let panel = Rect::new(body.right() - w, body.y, w, body.height);
@@ -85,10 +108,19 @@ fn separator(app: &App, buf: &mut Buffer, r: Rect, vertical: bool) {
 }
 
 fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
+    use crate::theme::Tabs;
     let th = app.theme.clone();
-    ui::fill(buf, r, th.chrome);
+    let style = th.style.tabs;
+    let bar_bg = match style {
+        Tabs::Filled => th.chrome,
+        _ => th.bg,
+    };
+    ui::fill(buf, r, bar_bg);
     let mut x = r.x;
-    x = ui::put(buf, x, r.y, " ◆ tss ", 8, Ink::new(th.accent, th.chrome).bold());
+    x = match style {
+        Tabs::Slash => ui::put(buf, x, r.y, " tss ", 5, Ink::new(th.text, bar_bg).bold()),
+        _ => ui::put(buf, x, r.y, " ◆ tss ", 8, Ink::new(th.accent, bar_bg).bold()),
+    };
     app.regions.tabs.clear();
     let split = app.split && app.split_fits && matches!(app.tab, Tab::Tree | Tab::Ncdu);
     for (i, &tab) in Tab::ALL.iter().enumerate() {
@@ -98,25 +130,71 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
             Tab::Dupes => dupe_badge(app),
             _ => String::new(),
         };
-        let label = if badge.is_empty() {
-            format!(" {} {} ", i + 1, tab.label())
-        } else {
-            format!(" {} {}  {} ", i + 1, tab.label(), badge)
+        let name = match th.style.badges {
+            Badges::InTab if !badge.is_empty() => format!("{}  {}", tab.label(), badge),
+            // Every tab the same width, room kept for a size, so nothing moves.
+            Badges::Fixed if matches!(tab, Tab::Smart | Tab::Dupes) => format!("{:<10} {:>10}", tab.label(), badge),
+            Badges::Dot if !badge.is_empty() => format!("{} •", tab.label()),
+            Badges::DupesOnly if tab == Tab::Dupes && !badge.is_empty() => format!("{}  {}", tab.label(), badge),
+            _ => tab.label().to_string(),
         };
-        let (fg, bg) = if active {
-            (th.accent_text, th.accent)
-        } else {
-            (th.dim, th.chrome_hi)
-        };
+        let room = |x: u16| r.right().saturating_sub(x);
         let start = x + 1;
-        let end = ui::put(
-            buf,
-            start,
-            r.y,
-            &label,
-            r.right().saturating_sub(start),
-            Ink::new(fg, bg).bold(),
-        );
+        let end = match style {
+            Tabs::Filled => {
+                let (fg, bg) = if active {
+                    (th.accent_text, th.accent)
+                } else {
+                    (th.dim, th.chrome_hi)
+                };
+                let label = format!(" {} {} ", i + 1, name);
+                ui::put(buf, start, r.y, &label, room(start), Ink::new(fg, bg).bold())
+            }
+            Tabs::Slash => {
+                let (slash, ink) = if active {
+                    (th.accent, Ink::new(th.text, bar_bg).bold())
+                } else {
+                    (th.faint, Ink::new(th.dim, bar_bg))
+                };
+                let x = ui::put(buf, start + 1, r.y, "/ ", 2, Ink::new(slash, bar_bg));
+                let x = ui::put(buf, x, r.y, &format!("{} {}", i + 1, name), room(x), ink);
+                ui::put(buf, x, r.y, " /", 2, Ink::new(slash, bar_bg))
+            }
+            Tabs::Keycaps => {
+                let cap = if active { th.accent } else { th.chrome_hi };
+                let cap_ink = if active { th.accent_text } else { th.text };
+                let x = ui::put(
+                    buf,
+                    start + 1,
+                    r.y,
+                    &format!(" {} ", i + 1),
+                    3,
+                    Ink::new(cap_ink, cap).bold(),
+                );
+                let ink = if active {
+                    Ink::new(th.text, bar_bg).bold()
+                } else {
+                    Ink::new(th.dim, bar_bg)
+                };
+                ui::put(buf, x + 1, r.y, &name, room(x + 1), ink)
+            }
+            Tabs::Underline => {
+                let x = ui::put(
+                    buf,
+                    start + 1,
+                    r.y,
+                    &format!("{} ", i + 1),
+                    3,
+                    Ink::new(th.faint, bar_bg),
+                );
+                let ink = if active {
+                    Ink::new(th.accent, bar_bg).bold().underlined()
+                } else {
+                    Ink::new(th.dim, bar_bg)
+                };
+                ui::put(buf, x, r.y, &name, room(x), ink)
+            }
+        };
         app.regions.tabs.push((start, end, tab));
         x = end;
     }
@@ -130,8 +208,49 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
         app.opts.color_by.label(),
         if split { " · 1+2" } else { "" }
     );
-    if x as usize + text::width(&mode) + 2 < r.right() as usize {
-        ui::put_right(buf, r.right(), r.y, &mode, Ink::new(th.faint, th.chrome));
+    if th.style.badges == Badges::BarRight {
+        // The sizes at the right end of the bar, where they push nothing.
+        let mut rx = r.right().saturating_sub(1);
+        for (tab, badge) in [(Tab::Dupes, dupe_badge(app)), (Tab::Smart, smart_badge(app))] {
+            if badge.is_empty() {
+                continue;
+            }
+            let start = rx.saturating_sub(text::width(&badge) as u16);
+            if start <= x + 2 {
+                break;
+            }
+            ui::put(buf, start, r.y, &badge, 12, Ink::new(th.text, bar_bg).bold());
+            let label = format!("{} ", tab.label());
+            let ls = start.saturating_sub(text::width(&label) as u16);
+            ui::put(buf, ls, r.y, &label, 12, Ink::new(th.faint, bar_bg));
+            rx = ls.saturating_sub(3);
+        }
+    } else if x as usize + text::width(&mode) + 2 < r.right() as usize {
+        ui::put_right(buf, r.right(), r.y, &mode, Ink::new(th.faint, bar_bg));
+    }
+}
+
+/// The Smart and Duplicates sizes on their own row, each under its tab.
+fn badge_row(app: &App, buf: &mut Buffer, r: Rect) {
+    let th = &app.theme;
+    ui::fill(buf, r, th.bg);
+    for &(start, end, tab) in &app.regions.tabs {
+        let badge = match tab {
+            Tab::Smart => smart_badge(app),
+            Tab::Dupes => dupe_badge(app),
+            _ => continue,
+        };
+        if badge.is_empty() {
+            continue;
+        }
+        let w = text::width(&badge) as u16;
+        let x = start + (end.saturating_sub(start)).saturating_sub(w) / 2;
+        let ink = if tab == app.tab {
+            Ink::new(th.accent, th.bg).bold()
+        } else {
+            Ink::new(th.dim, th.bg)
+        };
+        ui::put(buf, x, r.y, &badge, w, ink);
     }
 }
 
@@ -217,6 +336,21 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
     if app.demo.hashing() {
         x = ui::put(buf, x, r.y, " · hashing duplicates", 22, Ink::new(th.dim, th.chrome));
     }
+    if th.style.badges == Badges::Status {
+        for (tab, badge) in [(Tab::Smart, smart_badge(app)), (Tab::Dupes, dupe_badge(app))] {
+            if !badge.is_empty() {
+                x = ui::put(
+                    buf,
+                    x,
+                    r.y,
+                    &format!(" · {} ", tab.label()),
+                    14,
+                    Ink::new(th.dim, th.chrome),
+                );
+                x = ui::put(buf, x, r.y, &badge, 12, Ink::new(th.text, th.chrome).bold());
+            }
+        }
+    }
     if t.flags(t.root()).contains(Flags::ERROR_BELOW) {
         x = ui::put(buf, x, r.y, "  ! 1 unreadable", 16, Ink::new(th.error, th.chrome));
     }
@@ -230,15 +364,52 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
             Ink::new(th.accent, th.chrome),
         );
     }
-    let hints = match (app.tab, app.active_pane()) {
-        (_, Some(Pane::Map)) => "↵ zoom  ⌫ up  ␣ expand  c colour  L layout  | split  ? help",
-        (_, Some(Pane::List)) => "↵ open  ← up  s/n/C/M sort  F largest  | split  ? help",
-        (Tab::Smart, _) => "␣ tick  S suggest  X untick  s levels  g goal  ↵ show  ? help",
-        (Tab::Dupes, _) => "↵ expand  R reference  ? help",
-        _ => "? help",
+    let hints: &[(&str, &str)] = match (app.tab, app.active_pane()) {
+        (_, Some(Pane::Map)) => &[
+            ("↵", "zoom"),
+            ("⌫", "up"),
+            ("␣", "expand"),
+            ("c", "colour"),
+            ("L", "layout"),
+            ("|", "split"),
+            ("?", "help"),
+        ],
+        (_, Some(Pane::List)) => &[
+            ("↵", "open"),
+            ("←", "up"),
+            ("s n C M", "sort"),
+            ("F", "largest"),
+            ("|", "split"),
+            ("?", "help"),
+        ],
+        (Tab::Smart, _) => &[
+            ("␣", "tick"),
+            ("S", "suggest"),
+            ("X", "untick"),
+            ("s", "levels"),
+            ("g", "goal"),
+            ("↵", "show"),
+            ("?", "help"),
+        ],
+        (Tab::Dupes, _) => &[("↵", "expand"), ("R", "reference"), ("?", "help")],
+        _ => &[("?", "help")],
     };
-    if x as usize + text::width(hints) + 4 < r.right() as usize {
-        ui::put_right(buf, r.right() - 1, r.y, hints, Ink::new(th.faint, th.chrome));
+    let chips = th.style.hints == crate::theme::Hints::Chips;
+    let width: usize = hints
+        .iter()
+        .map(|(k, v)| text::width(k) + text::width(v) + if chips { 4 } else { 3 })
+        .sum();
+    if x as usize + width + 4 < r.right() as usize {
+        let mut hx = r.right() - 1 - width as u16;
+        for (k, v) in hints {
+            if chips {
+                hx = ui::put(buf, hx, r.y, &format!(" {k} "), 9, Ink::new(th.text, th.chrome_hi));
+                hx = ui::put(buf, hx, r.y, &format!(" {v} "), 12, Ink::new(th.dim, th.chrome));
+            } else {
+                hx = ui::put(buf, hx, r.y, k, 9, Ink::new(th.dim, th.chrome));
+                hx = ui::put(buf, hx, r.y, &format!(" {v}  "), 12, Ink::new(th.faint, th.chrome));
+            }
+        }
     }
 }
 
@@ -251,11 +422,15 @@ fn draw_map(app: &mut App, buf: &mut Buffer, r: Rect) {
     let (smart, dupes) = app.colour_maps();
     let lit = HashSet::new();
     let focused = app.active_pane() == Some(Pane::Map);
+    let mut settings = app.opts.map;
+    settings.snap_rows = app.theme.style.snap_rows();
+    settings.framed = app.theme.style.framed();
+    settings.stable = app.theme.style.stable;
     app.map.update(
         &app.demo.tree,
         app.cwd,
         r,
-        app.opts.map,
+        settings,
         &forced,
         app.now,
         app.scanning(),
@@ -343,8 +518,11 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
     let scroll = app.list.scroll;
     let max = rows.first().map_or(1, |&n| t.size(n, mode)).max(1);
     let parent_total = t.size(app.cwd, mode).max(1);
-    let show_bar = app.list.graph != Graph::Percent;
-    let show_pct = app.list.graph != Graph::Bar;
+    let bars = th.style.bars;
+    // The row style draws its bar behind the whole row; the label style
+    // writes the percentage inside the bar.
+    let show_bar = app.list.graph != Graph::Percent && bars != Bars::Row;
+    let show_pct = app.list.graph != Graph::Bar && !(matches!(bars, Bars::Label | Bars::HashHtop) && show_bar);
     // Column header.
     let mut hx = r.x + 2;
     let head = Ink::new(th.faint, th.bg);
@@ -393,12 +571,18 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
             c => c,
         };
         let fill = th.class_lch(class).to_rgb();
+        let frac = size as f64 / max as f64;
+        let pct = 100.0 * size as f64 / parent_total as f64;
         if show_bar {
-            ui::bar(buf, x, y, 16, size as f64 / max as f64, fill, th.panel.mix(bg, 0.3));
+            let stack = if bars == Bars::Stack {
+                composition(t, n, mode)
+            } else {
+                Vec::new()
+            };
+            size_bar(&th, buf, x, y, frac, pct, fill, bg, &stack);
             x += 17;
         }
         if show_pct {
-            let pct = 100.0 * size as f64 / parent_total as f64;
             x = ui::put(buf, x, y, &format!("{pct:>5.1}%"), 6, Ink::new(th.dim, bg)) + 1;
         }
         if app.list.show_count {
@@ -443,12 +627,23 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
         } else {
             Ink::new(th.text, bg)
         };
+        if bars == Bars::Mono {
+            x = ui::put(buf, x, y, "● ", 2, Ink::new(fill, bg));
+        }
         let room = r.right().saturating_sub(x + 1);
         let name = text::truncate_middle(&name, room as usize);
         ui::put(buf, x, y, &name, room, ink);
         if f.contains(Flags::SCANNING) && t.is_dir(n) {
-            let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][((app.now * 12.0) as usize) % 10];
+            let spin = ["▖", "▘", "▝", "▗"][((app.now * 8.0) as usize) % 4];
             ui::put(buf, r.right() - 2, y, spin, 1, Ink::new(th.warn, bg));
+        }
+        if bars == Bars::Row && app.list.graph != Graph::Percent {
+            // The bar is the row: tint its background behind the text.
+            let tint = fill.mix(bg, 0.68).to_color();
+            let end = r.x + (frac * r.width as f64).round() as u16;
+            for cx in r.x..end.min(r.right()) {
+                buf[(cx, y)].set_bg(tint);
+            }
         }
     }
     // Footer, as in ncdu.
@@ -461,6 +656,257 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
         text::count(t.items(app.cwd))
     );
     ui::put(buf, r.x, fy, &foot, r.width, Ink::new(th.dim, th.panel));
+}
+
+/// How the bytes below `n` split by file type, largest first, from at most a
+/// few thousand entries. A file is all its own type.
+fn composition<T: TreeRead>(t: &T, n: NodeId, mode: tss_model::SizeMode) -> Vec<(FileClass, f64)> {
+    if !t.is_dir(n) {
+        return vec![(t.class(n), 1.0)];
+    }
+    let mut by = [0u64; 11];
+    let mut stack = vec![n];
+    let mut seen = 0usize;
+    'walk: while let Some(d) = stack.pop() {
+        for &c in t.children(d) {
+            seen += 1;
+            if seen > 4_000 {
+                break 'walk;
+            }
+            if t.is_dir(c) {
+                stack.push(c);
+            } else if let Some(slot) = by.get_mut(t.class(c) as usize) {
+                *slot += t.size(c, mode);
+            }
+        }
+    }
+    let total = by.iter().sum::<u64>().max(1) as f64;
+    let mut out: Vec<(FileClass, f64)> = FileClass::FILES
+        .iter()
+        .zip(by)
+        .filter(|(_, b)| *b > 0)
+        .map(|(&c, b)| (c, b as f64 / total))
+        .collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+/// Green through yellow and orange to red, in the terminal's colours.
+fn heat_rgb(t: f64) -> crate::color::Rgb {
+    use crate::theme::sonokai::*;
+    let stops = [GREEN, YELLOW, ORANGE, RED];
+    let x = t.clamp(0.0, 1.0) * (stops.len() - 1) as f64;
+    let i = (x.floor() as usize).min(stops.len() - 2);
+    stops[i].mix(stops[i + 1], x - i as f64)
+}
+
+/// The 16-cell size bar of one ncdu row, in the theme's bar style.
+#[allow(clippy::too_many_arguments)]
+fn size_bar(
+    th: &Theme,
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    frac: f64,
+    pct: f64,
+    fill: crate::color::Rgb,
+    bg: crate::color::Rgb,
+    stack: &[(FileClass, f64)],
+) {
+    const W: u16 = 16;
+    let frac = frac.clamp(0.0, 1.0);
+    let track = th.panel.mix(bg, 0.3);
+    let faint = th.faint.mix(bg, 0.3);
+    let cell = |buf: &mut Buffer, i: u16, sym: &str, fg: crate::color::Rgb, bg: crate::color::Rgb| {
+        buf[(x + i, y)]
+            .set_symbol(sym)
+            .set_fg(fg.to_color())
+            .set_bg(bg.to_color());
+    };
+    match th.style.bars {
+        Bars::Eighths => ui::bar(buf, x, y, W, frac, fill, track),
+        Bars::Mono => ui::bar(buf, x, y, W, frac, th.dim.mix(bg, 0.35), track),
+        Bars::Hash => {
+            let n = (frac * 14.0).round() as usize;
+            let s = format!("[{}{}]", "#".repeat(n), " ".repeat(14 - n));
+            ui::put(buf, x, y, &s, W, Ink::new(th.dim, bg));
+        }
+        Bars::Shade => {
+            let quarters = (frac * W as f64 * 4.0).round() as u32;
+            for i in 0..W {
+                let q = quarters.saturating_sub(i as u32 * 4).min(4) as usize;
+                cell(buf, i, [" ", "░", "▒", "▓", "█"][q], fill, bg);
+            }
+        }
+        Bars::Braille => {
+            let halves = (frac * W as f64 * 2.0).round() as u32;
+            for i in 0..W {
+                match halves.saturating_sub(i as u32 * 2).min(2) {
+                    2 => cell(buf, i, "⣿", fill, bg),
+                    1 => cell(buf, i, "⡇", fill, bg),
+                    _ => cell(buf, i, "⣀", faint, bg),
+                }
+            }
+        }
+        Bars::Line => {
+            let halves = (frac * W as f64 * 2.0).round() as u32;
+            for i in 0..W {
+                match halves.saturating_sub(i as u32 * 2).min(2) {
+                    2 => cell(buf, i, "━", fill, bg),
+                    1 => cell(buf, i, "╸", fill, bg),
+                    _ => cell(buf, i, "─", faint, bg),
+                }
+            }
+        }
+        Bars::Dots => {
+            let n = (frac * 8.0).round() as u16;
+            for i in 0..W {
+                let (sym, fg) = match (i % 2, i / 2 < n) {
+                    (1, _) => (" ", bg),
+                    (_, true) => ("●", fill),
+                    _ => ("·", faint),
+                };
+                cell(buf, i, sym, fg, bg);
+            }
+        }
+        Bars::Heat => {
+            const EIGHTHS: [&str; 9] = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
+            let total = (frac * W as f64 * 8.0).round() as u32;
+            for i in 0..W {
+                let e = total.saturating_sub(i as u32 * 8).min(8) as usize;
+                cell(buf, i, EIGHTHS[e], heat_rgb(i as f64 / (W - 1) as f64), track);
+            }
+        }
+        Bars::Row => {}
+        Bars::Stack => {
+            const EIGHTHS: [&str; 9] = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
+            let total = (frac * W as f64 * 8.0).round() as u32;
+            for i in 0..W {
+                let e = total.saturating_sub(i as u32 * 8).min(8) as usize;
+                // Which type covers the middle of this cell, along the filled part.
+                let at = ((i as f64 + 0.5) / W as f64 / frac.max(1e-9)).min(0.999);
+                let mut acc = 0.0;
+                let mut class = stack.first().map_or(FileClass::Other, |c| c.0);
+                for &(c, share) in stack {
+                    acc += share;
+                    if at < acc {
+                        class = c;
+                        break;
+                    }
+                }
+                cell(buf, i, EIGHTHS[e], th.class_lch(class).to_rgb(), track);
+            }
+        }
+        Bars::HashColour | Bars::HashFine | Bars::HashDots | Bars::HashArrow | Bars::HashHtop | Bars::HashThin => {
+            classic(th, buf, x, y, frac, pct, fill, bg);
+        }
+        Bars::Label => {
+            let filled = (frac * W as f64).round() as u16;
+            let label = format!(" {pct:.1}%");
+            let chars: Vec<char> = label.chars().collect();
+            for i in 0..W {
+                let ch = chars.get(i as usize).copied().unwrap_or(' ');
+                let mut tmp = [0u8; 4];
+                let sym = ch.encode_utf8(&mut tmp);
+                if i < filled {
+                    cell(buf, i, sym, th.text_on(fill), fill);
+                } else {
+                    cell(buf, i, sym, th.dim, track);
+                }
+            }
+        }
+        Bars::Thin => {
+            let filled = (frac * W as f64).round() as u16;
+            for i in 0..W {
+                if i < filled.max(1) {
+                    cell(buf, i, "▂", fill, bg);
+                } else {
+                    cell(buf, i, "▁", faint.mix(bg, 0.4), bg);
+                }
+            }
+        }
+    }
+}
+
+/// Variations on ncdu's `[#####     ]`.
+#[allow(clippy::too_many_arguments)]
+fn classic(
+    th: &Theme,
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    frac: f64,
+    pct: f64,
+    fill: crate::color::Rgb,
+    bg: crate::color::Rgb,
+) {
+    const INNER: usize = 14;
+    let edge = Ink::new(th.faint, bg);
+    let (open, close) = if th.style.bars == Bars::HashThin {
+        ("▕", "▏")
+    } else {
+        ("[", "]")
+    };
+    ui::put(buf, x, y, open, 1, edge);
+    ui::put(buf, x + INNER as u16 + 1, y, close, 1, edge);
+    let n = (frac * INNER as f64).round() as usize;
+    let cells: Vec<(String, Ink)> = match th.style.bars {
+        Bars::HashColour | Bars::HashThin => (0..INNER)
+            .map(|i| {
+                if i < n {
+                    ("#".into(), Ink::new(fill, bg))
+                } else {
+                    (" ".into(), edge)
+                }
+            })
+            .collect(),
+        Bars::HashFine => {
+            let halves = (frac * INNER as f64 * 2.0).round() as usize;
+            (0..INNER)
+                .map(|i| match halves.saturating_sub(i * 2).min(2) {
+                    2 => ("#".into(), Ink::new(th.dim, bg)),
+                    1 => (":".into(), Ink::new(th.dim, bg)),
+                    _ => (" ".into(), edge),
+                })
+                .collect()
+        }
+        Bars::HashDots => (0..INNER)
+            .map(|i| {
+                if i < n {
+                    ("#".into(), Ink::new(th.dim, bg))
+                } else {
+                    ("·".into(), Ink::new(th.faint.mix(bg, 0.4), bg))
+                }
+            })
+            .collect(),
+        Bars::HashArrow => (0..INNER)
+            .map(|i| match (i + 1).cmp(&n) {
+                std::cmp::Ordering::Less => ("=".into(), Ink::new(th.dim, bg)),
+                std::cmp::Ordering::Equal => (">".into(), Ink::new(th.text, bg).bold()),
+                std::cmp::Ordering::Greater => (" ".into(), edge),
+            })
+            .collect(),
+        Bars::HashHtop => {
+            // Bars in colour, the percentage at the right inside the brackets.
+            let label: Vec<char> = format!("{pct:.1}%").chars().collect();
+            let from = INNER - label.len();
+            (0..INNER)
+                .map(|i| {
+                    if i >= from {
+                        (label[i - from].to_string(), Ink::new(th.dim, bg))
+                    } else if i < n {
+                        ("|".into(), Ink::new(fill, bg).bold())
+                    } else {
+                        (" ".into(), edge)
+                    }
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    for (i, (sym, ink)) in cells.iter().enumerate() {
+        ui::put(buf, x + 1 + i as u16, y, sym, 1, *ink);
+    }
 }
 
 /// `a/b/c` from `top` down to `n`.
@@ -541,7 +987,7 @@ pub fn list_key(app: &mut App, k: KeyEvent) {
         }
         KeyCode::Char('e') => app.say("hidden files are always shown in the demo"),
         KeyCode::Char('b') => app.say("shell: not in demo mode"),
-        KeyCode::Char('r') => app.say("rescan: not in demo mode"),
+        KeyCode::Char('r') => app.restart(),
         _ => {}
     }
 }
@@ -697,6 +1143,7 @@ fn help(app: &App, buf: &mut Buffer, area: Rect) {
         ("i", "info panel"),
         ("a", "disk usage ↔ apparent size"),
         ("T", "light ↔ dark theme"),
+        ("r", "rescan (demo: the scan starts again)"),
         ("", ""),
         ("Tree", ""),
         ("arrows hjkl", "move to the next tile on screen"),

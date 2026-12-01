@@ -13,7 +13,7 @@ use tss_model::{FileClass, Flags, NodeId, SizeMode, TreeRead};
 use crate::anim::{Camera, Fr, Motion, ease_out_cubic};
 use crate::color::{Lch, Rgb};
 use crate::text;
-use crate::theme::Theme;
+use crate::theme::{Border, Glyphs, Grid, Header, Ink, Label, Mark, Select, Surface, Theme};
 
 pub type Key = TileKey<NodeId>;
 
@@ -57,6 +57,14 @@ pub struct MapSettings {
     pub detail: u16,
     pub size_mode: SizeMode,
     pub aspect: f64,
+    /// Tile edges on whole cells (set from the theme's style).
+    pub snap_rows: bool,
+    /// Keep room inside open folders for a frame (set from the theme's style).
+    pub framed: bool,
+    /// Animate zooming in and out; other changes still morph.
+    pub zoom_anim: bool,
+    /// Children in scan order, not by size (set from the theme's style).
+    pub stable: bool,
 }
 
 impl Default for MapSettings {
@@ -66,6 +74,10 @@ impl Default for MapSettings {
             detail: 3,
             size_mode: SizeMode::Disk,
             aspect: 1.05,
+            snap_rows: false,
+            framed: false,
+            stable: false,
+            zoom_anim: true,
         }
     }
 }
@@ -159,6 +171,7 @@ pub struct Treemap {
 
 /// Reads children for the layout.
 struct LayoutSource<'a, T: TreeRead> {
+    stable: bool,
     tree: &'a T,
     mode: SizeMode,
     forced: &'a HashSet<NodeId>,
@@ -178,7 +191,11 @@ impl<T: TreeRead> Source for LayoutSource<'_, T> {
                 });
             }
         }
-        out[start..].sort_by(|a, b| b.weight.cmp(&a.weight).then(a.key.cmp(&b.key)));
+        // Stable layouts keep the order the scan found things in, so blocks
+        // grow where they are instead of being re-sorted by size.
+        if !self.stable {
+            out[start..].sort_by(|a, b| b.weight.cmp(&a.weight).then(a.key.cmp(&b.key)));
+        }
     }
     fn force_open(&self, key: NodeId) -> bool {
         self.forced.contains(&key)
@@ -231,9 +248,14 @@ impl Treemap {
             algorithm: s.algorithm,
             detail: s.detail,
             aspect: s.aspect,
+            snap_rows: s.snap_rows,
+            stable: s.stable,
+            inset_x: if s.framed { 1 } else { 0 },
+            inset_bottom: if s.framed { 2 } else { 0 },
             ..Params::default()
         };
         let src = LayoutSource {
+            stable: s.stable,
             tree,
             mode: s.size_mode,
             forced,
@@ -257,8 +279,13 @@ impl Treemap {
         }
         self.weights = weights;
 
-        let dur = motion.morph_secs();
         let pending = self.pending.take();
+        let zooming = matches!(pending, Some(Pending::ZoomIn(_) | Pending::ZoomOut(_)));
+        let dur = if zooming && !s.zoom_anim {
+            0.0
+        } else {
+            motion.morph_secs()
+        };
         if !first && dur > 0.0 && !self.drawn.is_empty() {
             let (camera, depth_delta, dissolve) = match pending {
                 Some(Pending::ZoomIn(old)) => (Camera::between(old, Fr::from_rect(area)), -1, None),
@@ -495,6 +522,9 @@ impl Treemap {
             out.extend(fresh);
             return out;
         }
+        // In a stable layout every tile drifts a little as things grow; its
+        // labels stay, since nothing jumps far enough to smear.
+        let keep_labels = self.key.as_ref().is_some_and(|k| k.settings.stable);
         let from: HashMap<Key, &DrawTile> = m.from.iter().map(|d| (d.key, d)).collect();
         let keys: HashSet<Key> = self.tiles.iter().map(|t| t.key).collect();
         let mut out: Vec<DrawTile> = Vec::with_capacity(self.tiles.len() + m.from.len());
@@ -516,7 +546,7 @@ impl Treemap {
                         .max((f.rect.y0 - t.rect.y0).abs())
                         .max((f.rect.x1 - t.rect.x1).abs())
                         .max((f.rect.y1 - t.rect.y1).abs());
-                    t.labels = moved < 1.5 || e > 0.7;
+                    t.labels = keep_labels || moved < 1.5 || e > 0.7;
                     t.rect = f.rect.lerp(t.rect, e);
                     t.alpha = f.alpha + (1.0 - f.alpha) * e;
                 }
@@ -538,7 +568,8 @@ impl Treemap {
         if cells.width == 0 || cells.height == 0 {
             return;
         }
-        let (w, h) = (cells.width as i32, cells.height as i32 * 2);
+        // Two pixels across and two down per cell, drawn with quadrant blocks.
+        let (w, h) = (cells.width as i32 * QX, cells.height as i32 * 2);
         let draw = self.frame_tiles(ctx.now);
         let mut canvas = std::mem::take(&mut self.canvas);
         canvas.clear();
@@ -551,28 +582,79 @@ impl Treemap {
         let painter = Painter {
             w,
             h,
+            cols: cells.width as i32,
             tree,
             ctx,
             rects: &rects,
             flashes: &self.flashes,
             dominant: &self.dominant,
+            root_weight: draw.iter().find(|d| d.depth == 0).map_or(1, |d| d.weight),
         };
-        for d in &draw {
-            painter.paint_tile(&mut canvas, d);
+        let mut owner = vec![u32::MAX; canvas.len()];
+        let mut fills = vec![false; canvas.len()];
+        for (k, d) in draw.iter().enumerate() {
+            painter.paint_tile(&mut canvas, &mut owner, &mut fills, k as u32, d);
         }
-        if let Some(sel) = ctx.selected
-            && let Some(r) = rects.get(&sel)
-        {
-            painter.shadow(&mut canvas, r.to_rect());
+        let style = ctx.theme.style;
+        if matches!(style.border, Border::SeamSingle | Border::SeamMix | Border::SeamNeutral) {
+            painter.seams(&mut canvas, &owner, &fills);
         }
-        flush(buf, cells, &canvas, w);
-        if let Some(sel) = ctx.selected
-            && let Some(r) = rects.get(&sel)
-        {
-            outline(buf, cells, r.to_rect(), ctx.theme.accent, ctx.focused);
+        let text = style.glyphs != Glyphs::Blocks;
+        let sel = ctx
+            .selected
+            .and_then(|s| rects.get(&s))
+            .map(|r| painter.shown(r.to_rect(), 1));
+        // An open folder cannot take the accent fill; it gets an outline instead.
+        let sel_open = ctx.selected.is_some_and(|s| {
+            draw.iter()
+                .any(|d| d.key == TileKey::Node(s) && matches!(d.kind, TileKind::Dir { open: true, .. }))
+        });
+        if let Some(r) = sel {
+            match style.select {
+                Select::Outline => painter.shadow(&mut canvas, r),
+                Select::Spotlight if !text => painter.spotlight(&mut canvas, r),
+                Select::Spotlight => match style.mark {
+                    Mark::Spot => painter.spotlight(&mut canvas, r),
+                    // Light only up to the grid lines along the right and bottom.
+                    Mark::Inside | Mark::LinesInside => {
+                        painter.spotlight(&mut canvas, Rect::new(r.x, r.y, (r.w - 1).max(1), (r.h - 2).max(1)))
+                    }
+                    _ => {}
+                },
+                Select::Thick => painter.thick(&mut canvas, r),
+                Select::Brackets | Select::Invert => {}
+            }
+        }
+        flush(buf, cells, &canvas, w, !text);
+        for d in draw.iter().filter(|d| !d.dissolve && d.alpha >= 0.5) {
+            painter.lines(buf, cells, d);
+        }
+        if text {
+            painter.grid(buf, cells, &draw, sel);
+        }
+        if let Some(r) = sel {
+            let th = ctx.theme;
+            let accent = if ctx.focused {
+                th.accent
+            } else {
+                th.accent.mix(Rgb(128, 128, 128), 0.5)
+            };
+            match style.select {
+                Select::Outline => boxed(buf, cells, r, accent, &ROUNDED),
+                Select::Brackets => brackets(buf, cells, r, accent),
+                Select::Thick => thick_sides(buf, cells, r, accent),
+                Select::Invert if sel_open => boxed(buf, cells, r, accent, &ROUNDED),
+                Select::Spotlight | Select::Invert => {}
+            }
         }
         for d in draw.iter().filter(|d| d.labels && !d.dissolve) {
             painter.label(buf, cells, &canvas, d);
+        }
+        if text {
+            text_pass(buf, cells, ctx.theme);
+            if let Some(r) = sel {
+                text_mark(buf, cells, r, ctx.theme);
+            }
         }
         self.flashes.retain(|_, &mut t| ctx.now - t < FLASH_SECS);
         self.canvas = canvas;
@@ -596,16 +678,45 @@ fn tree_contains<T: TreeRead>(tree: &T, a: NodeId, b: NodeId) -> bool {
 const FLASH_SECS: f64 = 0.7;
 
 struct Painter<'a, T: TreeRead> {
+    /// Canvas size in pixels: `QX` across per column, two down per row.
     w: i32,
     h: i32,
+    /// Width in columns.
+    cols: i32,
     tree: &'a T,
     ctx: &'a PaintCtx<'a>,
     rects: &'a HashMap<NodeId, Fr>,
     flashes: &'a HashMap<NodeId, f64>,
     dominant: &'a HashMap<NodeId, FileClass>,
+    /// Size of the view's root, for colouring by share of it.
+    root_weight: u64,
 }
 
 impl<T: TreeRead> Painter<'_, T> {
+    /// The canvas in pixels.
+    fn bounds(&self) -> Rect {
+        Rect::new(0, 0, self.w, self.h)
+    }
+
+    /// The map in layout units: columns across, half rows down.
+    fn col_bounds(&self) -> Rect {
+        Rect::new(0, 0, self.cols, self.h)
+    }
+
+    /// The part of a tile's rectangle that is drawn: all of it, or all but a
+    /// gutter on the right and bottom.
+    fn shown(&self, r: Rect, depth: i32) -> Rect {
+        if self.ctx.theme.style.gutter && depth > 0 && r.w > 2 && r.h > 2 {
+            Rect::new(r.x, r.y, r.w - 1, r.h - 1)
+        } else {
+            r
+        }
+    }
+
+    fn boxed_surface(&self) -> bool {
+        self.ctx.theme.style.surface == Surface::Neon
+    }
+
     /// The tile's colour before shading.
     fn base(&self, d: &DrawTile) -> Lch {
         let th = self.ctx.theme;
@@ -618,11 +729,26 @@ impl<T: TreeRead> Painter<'_, T> {
             TileKey::Node(n) => n,
         };
         let open = matches!(d.kind, TileKind::Dir { open: true, .. });
+        if th.style.select == Select::Invert && self.ctx.selected == Some(n) && !open {
+            return Lch::from_rgb(th.accent);
+        }
         if open {
             return th.folder_body(d.depth.max(0) as u16);
         }
         if !self.ctx.lit.is_empty() && !self.ctx.lit.contains(&n) {
             return th.dimmed();
+        }
+        if th.style.surface == Surface::Thermal && self.ctx.color_by == ColorBy::Type {
+            let share = d.weight as f64 / self.root_weight.max(1) as f64;
+            return heat(((share.max(1e-6).log10() + 3.2) / 3.2).clamp(0.0, 1.0));
+        }
+        if th.style.by_kind && self.ctx.color_by == ColorBy::Type {
+            let base = if d.is_dir() {
+                th.closed_folder()
+            } else {
+                th.class_lch(self.tree.class(n))
+            };
+            return base.with_l(base.l - th.style.level_contrast * d.depth.max(1) as f64);
         }
         match self.ctx.color_by {
             ColorBy::Type if d.is_dir() => match self.dominant.get(&n) {
@@ -676,18 +802,21 @@ impl<T: TreeRead> Painter<'_, T> {
         }
     }
 
-    /// Lightness added for selection, hover, flashes and the scan shimmer.
+    /// Lightness added for selection and hover.
     fn glow(&self, d: &DrawTile) -> f64 {
         let Some(n) = d.key_node() else {
             return 0.0;
         };
-        let mut g = 0.0;
-        if self.ctx.selected == Some(n) {
-            g += 0.07;
-        } else if self.ctx.hover == Some(n) {
-            g += 0.045;
+        if matches!(self.ctx.theme.style.select, Select::Invert | Select::Spotlight) {
+            return if self.ctx.hover == Some(n) { 0.045 } else { 0.0 };
         }
-        g
+        if self.ctx.selected == Some(n) {
+            0.07
+        } else if self.ctx.hover == Some(n) {
+            0.045
+        } else {
+            0.0
+        }
     }
 
     /// The deepest folder being scanned that contains `n`, and its rectangle.
@@ -704,49 +833,91 @@ impl<T: TreeRead> Painter<'_, T> {
         None
     }
 
-    fn paint_tile(&self, canvas: &mut [Rgb], d: &DrawTile) {
-        let r = d.rect.to_rect().intersect(Rect::new(0, 0, self.w, self.h));
+    /// A folder's title as shown: its name, and the names of a merged chain.
+    fn title(&self, d: &DrawTile) -> String {
+        let TileKey::Node(n) = d.key else {
+            return String::new();
+        };
+        let mut name = text::sanitize(self.tree.name(n));
+        if let TileKind::Dir { chain, .. } = &d.kind {
+            for c in chain {
+                name.push_str(" / ");
+                name.push_str(&text::sanitize(self.tree.name(*c)));
+            }
+        }
+        name
+    }
+
+    /// Paints one tile, recording in `owner` which tile each pixel shows and
+    /// in `fills` whether it is a tile's body (not a title bar or folder ground).
+    fn paint_tile(&self, canvas: &mut [Rgb], owner: &mut [u32], fills: &mut [bool], k: u32, d: &DrawTile) {
+        let rc = self.shown(d.rect.to_rect(), d.depth).intersect(self.col_bounds());
+        let r = px(rc);
         if r.is_empty() || d.alpha <= 0.01 {
             return;
         }
         let th = self.ctx.theme;
+        let st = th.style;
         let base = self.base(d);
         let glow = self.glow(d);
-        let flash = match d.key_node() {
-            Some(n) => self.ctx_flash(n),
-            None => 0.0,
-        };
+        let flash = d.key_node().map_or(0.0, |n| self.ctx_flash(n));
         let shimmer_rect = match d.key {
             TileKey::Node(n) | TileKey::Rest(n) => self.scanning_rect(n),
         };
         let t = self.ctx.now;
         let dissolve_cut = if d.dissolve { 1.0 - d.alpha } else { -1.0 };
         let open_dir = matches!(d.kind, TileKind::Dir { open: true, .. });
-        let header_y = if let TileKind::Dir { header: Some(_), .. } = d.kind {
-            Some(r.y + (r.y & 1))
-        } else {
-            None
-        };
-        let header = match d.key_node() {
-            Some(_) if header_y.is_some() => {
-                let hc = th.folder_header(d.depth.max(0) as u16);
-                let hovered = self
-                    .ctx
-                    .hover
-                    .is_some_and(|h| d.key_node().is_some_and(|n| self.tree.is_within(h, n)));
-                Some(if hovered { hc.with_l(hc.l + 0.04) } else { hc })
-            }
+        let header_y = match d.kind {
+            TileKind::Dir { header: Some(_), .. } => Some(r.y + (r.y & 1)),
             _ => None,
         };
-        let cushioned = !open_dir;
+        // How much of the header row gets a band of its own colour.
+        let band_w = match (header_y, st.header) {
+            (Some(_), Header::Bar) => r.w,
+            (Some(_), Header::Tab) => (text::width(&self.title(d)) as i32 + 2).min(r.w),
+            _ => 0,
+        };
+        let header = (band_w > 0).then(|| {
+            let hc = th.folder_header(d.depth.max(0) as u16);
+            let hovered = self
+                .ctx
+                .hover
+                .is_some_and(|h| d.key_node().is_some_and(|n| self.tree.is_within(h, n)));
+            if hovered { hc.with_l(hc.l + 0.04) } else { hc }
+        });
+        // The colour the surface is shaded from.
+        let body = if open_dir {
+            match st.surface {
+                // Each level a step lighter than the one around it.
+                Surface::Terraces => base.with_l(th.folder_l + 0.035 * d.depth.max(0) as f64),
+                _ => base,
+            }
+        } else {
+            match st.surface {
+                Surface::Neon => Lch::new(if th.is_dark() { 0.17 } else { 0.92 }, base.c * 0.6, base.h),
+                Surface::Dither if th.ansi_on() => Lch::from_rgb(crate::theme::sonokai::BLACK),
+                Surface::Dither => base.with_l(base.l - st.dither).with_c(base.c * 0.7),
+                Surface::Dotted(_) => base.with_l(base.l - 0.16).with_c(base.c * 0.8),
+                Surface::Braille => Lch::new(th.bg.lightness() - 0.05, base.c * 0.25, base.h),
+                // With 16 colours a darker shade does not exist: black hatching on the colour.
+                Surface::Pattern if th.ansi_on() => base,
+                Surface::Pattern => base.with_l(base.l - 0.12).with_c(base.c * 0.85),
+                _ => base,
+            }
+        };
+        let rounded = st.round && rc.w >= 4 && rc.h >= 4;
+        let ragged = st.surface == Surface::Watercolour && rc.w >= 4 && rc.h >= 4;
+        let mut sweep: HashMap<(i32, i32), Rgb> = HashMap::new();
         let rw = d.rect.w().max(1.0);
         let rh = d.rect.h().max(1.0);
-        // Big tiles get a softer cushion, so their gradient does not band.
-        let strength = if r.w < 3 || r.h < 2 {
+        // Big tiles get a softer dome, so their gradient does not band.
+        let strength = if rc.w < 3 || rc.h < 2 {
             0.45
         } else {
-            (1.0 - (r.area() as f64 / 6000.0).min(0.4)).max(0.6)
+            (1.0 - (rc.area() as f64 / 6000.0).min(0.4)).max(0.6)
         };
+        let shadowed = st.surface == Surface::Shadow && d.depth > 0 && rc.w >= 3 && rc.h >= 3;
+        let shadow_dl = if th.is_dark() { -0.12 } else { -0.07 };
         // Lightness is quantised to 1/400 and each step converted to sRGB once
         // per tile. Quantising also keeps still tiles byte-identical between
         // frames, so the terminal is sent only what changed.
@@ -754,38 +925,158 @@ impl<T: TreeRead> Painter<'_, T> {
         let mut shade = |head: bool, l: f64| -> Rgb {
             let q = (l * 400.0).round() as i32;
             *lut.entry((head, q)).or_insert_with(|| {
-                let c = if head { header.unwrap_or(base) } else { base };
+                let c = if head { header.unwrap_or(body) } else { body };
                 c.with_l(q as f64 / 400.0).to_rgb()
             })
         };
+        let mut shadow_lut: HashMap<Rgb, Rgb> = HashMap::new();
         for y in r.y..r.bottom() {
             for x in r.x..r.right() {
                 if dissolve_cut >= 0.0 && hash01(x, y) < dissolve_cut {
                     continue;
                 }
-                let in_header = header.is_some() && header_y.is_some_and(|hy| y >= hy && y < hy + 2);
+                let i = (y * self.w + x) as usize;
+                // Distances to the tile's edges: across in pixels (`pl`, `pr`)
+                // and in columns (`fl`, `fr`), down in half rows.
+                let (pl, pr) = (x - r.x, r.right() - 1 - x);
+                let (fl, ft, fr, fb) = (pl / QX, y - r.y, pr / QX, r.bottom() - 1 - y);
+                let edge = fl.min(ft).min(fr).min(fb);
+                if !open_dir
+                    && ((rounded && (fl == 0 || fr == 0) && (ft == 0 || fb == 0))
+                        || (ragged && edge == 0 && hash01(x + 7, y + 3) < 0.45))
+                {
+                    continue;
+                }
+                if d.depth > 0 && !d.dissolve {
+                    let gap = pr == 0 || fb == 0;
+                    match st.border {
+                        Border::ThinGap if gap => continue,
+                        Border::RoundGap if gap || ((pl == 0 || pr == 1) && (ft == 0 || fb == 1)) => continue,
+                        Border::Grout if gap => {
+                            canvas[i] = th.chrome;
+                            continue;
+                        }
+                        Border::FineShadow if gap => {
+                            if !((pr == 0 && ft == 0) || (fb == 0 && pl == 0)) {
+                                let under = canvas[i];
+                                canvas[i] = *shadow_lut.entry(under).or_insert_with(|| under.lighten(shadow_dl));
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if shadowed && (fr == 0 || fb == 0) {
+                    // A hard shadow one subcell down and one column right; the
+                    // two corners it skips show what is underneath.
+                    if (fr == 0 && ft == 0) || (fb == 0 && fl == 0) {
+                        continue;
+                    }
+                    let under = canvas[i];
+                    canvas[i] = *shadow_lut.entry(under).or_insert_with(|| under.lighten(shadow_dl));
+                    continue;
+                }
+                let in_header =
+                    header.is_some() && header_y.is_some_and(|hy| y >= hy && y < hy + 2) && x < r.x + band_w;
                 let mut l = if in_header {
-                    header.map_or(base.l, |h| h.l)
+                    header.map_or(body.l, |h| h.l)
                 } else {
-                    base.l
+                    body.l
                 };
-                if !in_header && cushioned {
-                    let u = (x as f64 + 0.5 - d.rect.x0) / rw;
+                if !in_header && !open_dir {
+                    let u = ((x as f64 + 0.5) / QX as f64 - d.rect.x0) / rw;
                     let v = (y as f64 + 0.5 - d.rect.y0) / rh;
-                    let edge = bevel(x - r.x, y - r.y, r.right() - 1 - x, r.bottom() - 1 - y);
-                    l += strength * cushion(u, v) + edge;
+                    match st.surface {
+                        Surface::Flat => {}
+                        Surface::Bevel => l += strength * cushion(u, v) + bevel(fl, ft, fr, fb),
+                        Surface::Cushion => l += pillow(u, v),
+                        Surface::Shadow => {
+                            if ft == 0 {
+                                l += 0.035;
+                            }
+                        }
+                        Surface::Neon => {
+                            // Dark under the box line (one column, one cell row),
+                            // glowing just inside it.
+                            let dx = fl.min(fr) - 1;
+                            let dy = (ft.min(fb) - 2) / 2 * 2;
+                            if dx >= 0 && dy >= 0 {
+                                l += 0.22 * (-(dx.min(dy) as f64) / 1.3).exp();
+                            }
+                        }
+                        Surface::Dither
+                        | Surface::Braille
+                        | Surface::Pattern
+                        | Surface::Typeset
+                        | Surface::Dotted(_)
+                        | Surface::Texture => {}
+                        Surface::Scanline => {
+                            l += 0.4 * cushion(u, v);
+                            if y & 1 == 1 {
+                                l -= 0.16;
+                            }
+                        }
+                        Surface::Glass => {
+                            let vv = (y as f64 + 0.5 - r.y as f64) / r.h.max(1) as f64;
+                            l += if vv < 0.42 {
+                                0.17 * (1.0 - vv / 0.42).powi(2)
+                            } else {
+                                -0.07 * (vv - 0.42) / 0.58
+                            };
+                            if fb == 0 {
+                                l += 0.05;
+                            }
+                            if fl == 0 || fr == 0 {
+                                l -= 0.03;
+                            }
+                        }
+                        Surface::Watercolour => l += 0.07 * value_noise(x as f64 / QX as f64 * 0.21, y as f64 * 0.17),
+                        Surface::Terraces | Surface::Thermal => {
+                            l += strength * cushion(u, v) + bevel(fl, ft, fr, fb);
+                        }
+                        Surface::Gradient => {}
+                    }
+                    // Subtle edges where tiles meet.
+                    let rim = if th.is_dark() { 1.0 } else { 0.8 };
+                    match st.border {
+                        Border::Rim if edge == 0 => l -= 0.06 * rim,
+                        Border::RimStrong if edge == 0 => l -= 0.11 * rim,
+                        Border::Shade if fr == 0 || fb == 0 => l -= 0.08 * rim,
+                        Border::Seam if pr == 0 || fb == 0 => l -= 0.16 * rim,
+                        Border::FineRim if pl == 0 || pr == 0 || ft == 0 || fb == 0 => l -= 0.07 * rim,
+                        Border::FineBevel if pr == 0 || fb == 0 => l -= 0.09 * rim,
+                        Border::FineBevel if pl == 0 || ft == 0 => l += 0.05,
+                        Border::Highlight if pl == 0 || ft == 0 => l += 0.07,
+                        _ => {}
+                    }
                 }
                 l += glow + flash;
                 if let Some(sr) = shimmer_rect {
-                    l += shimmer(sr, x, y, t);
+                    l += shimmer(sr, x as f64 / QX as f64, y, t);
                 }
-                let rgb = shade(in_header, l.clamp(0.0, 1.0));
-                let i = (y * self.w + x) as usize;
+                let rgb = if st.surface == Surface::Gradient && !in_header && !open_dir {
+                    // A diagonal sweep into the next hue, darkening as it goes.
+                    let u = ((x as f64 + 0.5) / QX as f64 - d.rect.x0) / rw;
+                    let v = (y as f64 + 0.5 - d.rect.y0) / rh;
+                    let sw = st.sweep;
+                    let k = (((u + v) / 2.0).clamp(0.0, 1.0) * 32.0).round() as i32;
+                    let f = k as f64 / 32.0;
+                    let lift = sw.dark * 0.4;
+                    let q = ((l + lift - sw.dark * f).clamp(0.0, 1.0) * 200.0).round() as i32;
+                    *sweep.entry((k, q)).or_insert_with(|| {
+                        let c = Lch::new(q as f64 / 200.0, body.c * sw.chroma, body.h + sw.hue * f).to_rgb();
+                        if sw.fade > 0.0 { c.mix(th.bg, sw.fade * f) } else { c }
+                    })
+                } else {
+                    shade(in_header, l.clamp(0.0, 1.0))
+                };
                 canvas[i] = if d.alpha >= 0.999 {
                     rgb
                 } else {
                     canvas[i].mix(rgb, d.alpha)
                 };
+                owner[i] = k;
+                fills[i] = !in_header && !open_dir;
             }
         }
     }
@@ -800,17 +1091,19 @@ impl<T: TreeRead> Painter<'_, T> {
 
     /// Darkens the cells to the right of and below `r`.
     fn shadow(&self, canvas: &mut [Rgb], r: Rect) {
+        let r = px(r);
         let dark = |c: Rgb| c.lighten(-0.09);
         for y in (r.y + 1)..=(r.bottom()) {
-            let x = r.right();
-            if x < self.w && y < self.h && y >= 0 {
-                let i = (y * self.w + x) as usize;
-                canvas[i] = dark(canvas[i]);
+            for x in r.right()..r.right() + QX {
+                if x < self.w && y < self.h && y >= 0 {
+                    let i = (y * self.w + x) as usize;
+                    canvas[i] = dark(canvas[i]);
+                }
             }
         }
         let y = r.bottom();
         if y < self.h && y >= 0 {
-            for x in (r.x + 1)..r.right() {
+            for x in (r.x + QX)..r.right() {
                 if x >= 0 && x < self.w {
                     let i = (y * self.w + x) as usize;
                     canvas[i] = dark(canvas[i]);
@@ -819,65 +1112,313 @@ impl<T: TreeRead> Painter<'_, T> {
         }
     }
 
-    /// Writes the tile's text: header title and size, a file's name and size,
-    /// or the count of small items.
+    /// One quarter-cell seam per boundary between two tiles' bodies: on the
+    /// upper or left tile, so it is never doubled, and none where a tile meets
+    /// a title bar or a folder's ground, which already mark the edge.
+    fn seams(&self, canvas: &mut [Rgb], owner: &[u32], fills: &[bool]) {
+        let th = self.ctx.theme;
+        let dl = if th.is_dark() { -0.15 } else { -0.12 };
+        let (w, h) = (self.w as usize, self.h as usize);
+        let mut out = canvas.to_vec();
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if owner[i] == u32::MAX || !fills[i] {
+                    continue;
+                }
+                let right = x + 1 < w && owner[i + 1] != owner[i] && fills[i + 1];
+                let below = y + 1 < h && owner[i + w] != owner[i] && fills[i + w];
+                if !(right || below) {
+                    continue;
+                }
+                let other = if right { canvas[i + 1] } else { canvas[i + w] };
+                out[i] = match th.style.border {
+                    Border::SeamMix => canvas[i].mix(other, 0.5).lighten(dl),
+                    Border::SeamNeutral => canvas[i].lerp(th.chrome, 0.6),
+                    _ => canvas[i].lighten(dl),
+                };
+            }
+        }
+        canvas.copy_from_slice(&out);
+    }
+
+    /// Darkens everything outside `r`.
+    fn spotlight(&self, canvas: &mut [Rgb], r: Rect) {
+        let r = px(r);
+        let bg = self.ctx.theme.bg;
+        for y in 0..self.h {
+            for x in 0..self.w {
+                if !r.contains(x, y) {
+                    let i = (y * self.w + x) as usize;
+                    canvas[i] = canvas[i].lerp(bg, self.ctx.theme.style.spotlight);
+                }
+            }
+        }
+    }
+
+    /// Paints the top and bottom edges of a thick frame inside `r`.
+    fn thick(&self, canvas: &mut [Rgb], r: Rect) {
+        let accent = self.ctx.theme.accent;
+        let r = px(r).intersect(self.bounds());
+        for x in r.x..r.right() {
+            for y in [r.y, r.bottom() - 1] {
+                canvas[(y * self.w + x) as usize] = accent;
+            }
+        }
+    }
+
+    /// Line-drawn boxes: around tiles in the neon style, and around open
+    /// folders with framed headers.
+    fn lines(&self, buf: &mut Buffer, cells: CellRect, d: &DrawTile) {
+        if d.depth <= 0 {
+            return;
+        }
+        let th = self.ctx.theme;
+        let st = th.style;
+        let r = self.shown(d.rect.to_rect(), d.depth).intersect(self.col_bounds());
+        if r.is_empty() {
+            return;
+        }
+        let open = matches!(d.kind, TileKind::Dir { open: true, .. });
+        let header = matches!(d.kind, TileKind::Dir { header: Some(_), .. });
+        let chars = &ROUNDED;
+        if open && header && st.header == Header::Frame {
+            let colour = match st.surface {
+                Surface::Neon => th.folder_body(0).with_l(0.62).with_c(0.12).to_rgb(),
+                _ => th.dim.mix(th.bg, 0.25),
+            };
+            boxed(buf, cells, r, colour, chars);
+            return;
+        }
+        if !open && matches!(st.border, Border::Hairline | Border::Eighth) {
+            let line = self.base(d);
+            let line = line.with_l(line.l - if th.is_dark() { 0.13 } else { 0.10 }).to_rgb();
+            let (c0, c1) = (r.x, r.right() - 1);
+            let (r0, r1) = ((r.y + 1) / 2, r.bottom() / 2 - 1);
+            if c1 > c0 && r1 >= r0 {
+                let (v, h, corner) = if st.border == Border::Hairline {
+                    ("│", "─", "┘")
+                } else {
+                    ("▕", "▁", "▁")
+                };
+                for row in r0..r1 {
+                    set_line(buf, cells, c1, row, v, line);
+                }
+                for col in c0..c1 {
+                    set_line(buf, cells, col, r1, h, line);
+                }
+                set_line(buf, cells, c1, r1, corner, line);
+            }
+        }
+        if !open && st.glyph_fill() {
+            self.glyphs(buf, cells, d, r);
+            return;
+        }
+        if !open && self.boxed_surface() {
+            let base = self.base(d);
+            let colour = base.with_l(0.80).with_c(base.c.max(0.14));
+            boxed(buf, cells, r, colour.to_rgb(), chars);
+        }
+    }
+
+    /// Fills a tile's cells with characters: shade dithering, braille
+    /// stipple, a hatch for its type, or its own name.
+    fn glyphs(&self, buf: &mut Buffer, cells: CellRect, d: &DrawTile, r: Rect) {
+        let th = self.ctx.theme;
+        let st = th.style;
+        let base = self.base(d);
+        let (r0, r1) = ((r.y + 1) / 2, r.bottom() / 2 - 1);
+        if r1 < r0 || r.w < 1 {
+            return;
+        }
+        let rows = (r1 - r0 + 1) as f64;
+        let cols = r.w as f64;
+        let fg = match st.surface {
+            Surface::Typeset => base.to_rgb().mix(th.text_on(base.to_rgb()), 0.3),
+            Surface::Pattern if th.ansi_on() => th.ink_dark,
+            Surface::Dotted(_) => base.with_l(base.l + 0.02).to_rgb(),
+            Surface::Texture => base.with_l(base.l + 0.06).to_rgb(),
+            Surface::Pattern => base.with_l(base.l + 0.07).to_rgb(),
+            _ => base.with_l(base.l + 0.04).to_rgb(),
+        };
+        let class = match d.key {
+            TileKey::Node(n) if d.is_dir() => self.dominant.get(&n).copied().unwrap_or(FileClass::Other),
+            TileKey::Node(n) => self.tree.class(n),
+            TileKey::Rest(_) => FileClass::Folder,
+        };
+        let name: Vec<char> = match d.key {
+            TileKey::Node(n) => text::sanitize(self.tree.name(n))
+                .chars()
+                .map(|c| {
+                    if text::width(c.encode_utf8(&mut [0; 4])) == 1 {
+                        c
+                    } else {
+                        '·'
+                    }
+                })
+                .chain("   ".chars())
+                .collect(),
+            TileKey::Rest(_) => vec!['·', ' '],
+        };
+        for row in r0..=r1 {
+            for col in r.x..r.right() {
+                let u = (col - r.x) as f64 / cols;
+                let v = (row - r0) as f64 / rows;
+                // Light from the top left, falling off towards the bottom right.
+                let light = (1.0 - ((u - 0.3).powi(2) + (v - 0.3).powi(2)) * 1.3).clamp(0.0, 1.0);
+                let sym: String = match st.surface {
+                    Surface::Dither => {
+                        const SHADES: [&str; 5] = [" ", "░", "▒", "▓", "█"];
+                        let bayer = [[0.0, 0.5], [0.75, 0.25]][(row & 1) as usize][(col & 1) as usize];
+                        let q = (light * 4.0 + bayer - 0.35).round().clamp(0.0, 4.0) as usize;
+                        SHADES[q].into()
+                    }
+                    Surface::Braille => {
+                        let dots = (light * 8.0 + hash01(col, row) * 1.5 - 0.5).round().clamp(0.0, 8.0) as u32;
+                        let mut bits = 0u32;
+                        let mut order: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+                        let mut h = (hash01(col * 3 + 1, row * 5 + 2) * 40320.0) as usize;
+                        for i in (1..8).rev() {
+                            order.swap(i, h % (i + 1));
+                            h /= i + 1;
+                        }
+                        for &b in order.iter().take(dots as usize) {
+                            bits |= 1 << b;
+                        }
+                        char::from_u32(0x2800 + bits).unwrap_or(' ').into()
+                    }
+                    Surface::Pattern if st.glyphs != Glyphs::Blocks => {
+                        // Sparse ASCII hatching, every other column, dim.
+                        if (col - r.x) % 2 == 1 {
+                            continue;
+                        }
+                        ascii_pattern(class).into()
+                    }
+                    Surface::Pattern => pattern(class).into(),
+                    Surface::Texture => "░".into(),
+                    Surface::Dotted(kind) => {
+                        let (c, rr) = (col - r.x, row - r0);
+                        match kind {
+                            0 => "·",
+                            1 => "∙",
+                            2 if (c + rr) % 2 == 0 => "·",
+                            3 if c % 3 == 0 && rr % 2 == 0 => "•",
+                            _ => " ",
+                        }
+                        .into()
+                    }
+                    Surface::Typeset => {
+                        let k = (col - r.x + (row - r0) * 5).rem_euclid(name.len() as i32) as usize;
+                        name[k].into()
+                    }
+                    _ => return,
+                };
+                set_line(buf, cells, col, row, &sym, fg);
+                if st.glyphs != Glyphs::Blocks
+                    && col >= 0
+                    && row >= 0
+                    && col < cells.width as i32
+                    && row < cells.height as i32
+                {
+                    buf[(cells.x + col as u16, cells.y + row as u16)]
+                        .modifier
+                        .insert(Modifier::DIM);
+                }
+            }
+        }
+    }
+
+    /// Draws every tile's right and bottom edge as one grid of lines, with
+    /// proper junctions where lines meet.
+    fn grid(&self, buf: &mut Buffer, cells: CellRect, draw: &[DrawTile], sel: Option<Rect>) {
+        let (cw, ch) = (cells.width as i32, cells.height as i32);
+        let mut h = vec![false; (cw * ch) as usize];
+        let mut v = vec![false; (cw * ch) as usize];
+        for d in draw.iter().filter(|d| d.depth > 0 && !d.dissolve && d.alpha >= 0.5) {
+            let r = self.shown(d.rect.to_rect(), d.depth).intersect(self.col_bounds());
+            let (c0, c1) = (r.x, r.right() - 1);
+            let (r0, r1) = (r.y / 2, (r.bottom() - 1) / 2);
+            if c1 < c0 || r1 < r0 {
+                continue;
+            }
+            for row in r0..=r1.min(ch - 1) {
+                v[(row * cw + c1) as usize] = true;
+            }
+            if r1 < ch {
+                for col in c0..=c1 {
+                    h[(r1 * cw + col) as usize] = true;
+                }
+            }
+        }
+        let ascii = self.ctx.theme.style.glyphs == Glyphs::Ascii;
+        let at = |g: &Vec<bool>, c: i32, r: i32| c >= 0 && r >= 0 && c < cw && r < ch && g[(r * cw + c) as usize];
+        for row in 0..ch {
+            for col in 0..cw {
+                if !at(&h, col, row) && !at(&v, col, row) {
+                    continue;
+                }
+                let up = at(&v, col, row - 1) && at(&v, col, row);
+                let down = at(&v, col, row + 1) && at(&v, col, row);
+                let left = at(&h, col - 1, row);
+                let right = at(&h, col + 1, row);
+                let sym = junction(up, down, left, right, ascii, self.ctx.theme.style.grid);
+                let cell = &buf[(cells.x + col as u16, cells.y + row as u16)];
+                let under = match cell.bg {
+                    Color::Rgb(r, g, b) => Rgb(r, g, b),
+                    _ => self.ctx.theme.bg,
+                };
+                let mut line = under.lighten(if self.ctx.theme.is_dark() { -0.16 } else { -0.12 });
+                if matches!(self.ctx.theme.style.mark, Mark::Lines | Mark::LinesInside)
+                    && sel.is_some_and(|r| on_frame(r, col, row))
+                {
+                    line = self.ctx.theme.accent;
+                }
+                set_line(buf, cells, col, row, sym, line);
+            }
+        }
+    }
+
+    /// Writes the tile's text: a folder's title and size, a file's name and
+    /// size, or the count of small items.
     fn label(&self, buf: &mut Buffer, cells: CellRect, canvas: &[Rgb], d: &DrawTile) {
-        let r = d.rect.to_rect().intersect(Rect::new(0, 0, self.w, self.h));
+        let r = self.shown(d.rect.to_rect(), d.depth).intersect(self.col_bounds());
         // The view's root is named in the breadcrumb, not on the map.
         if r.w < 4 || d.depth <= 0 {
             return;
         }
-        let first_row = (r.y + 1) / 2;
-        let last_row = r.bottom() / 2 - 1;
-        if last_row < first_row {
+        let th = self.ctx.theme;
+        let st = th.style;
+        let open = matches!(d.kind, TileKind::Dir { open: true, .. });
+        let boxed = self.boxed_surface() && !open;
+        let mut first_row = (r.y + 1) / 2;
+        let mut last_row = r.bottom() / 2 - 1;
+        let x = r.x + 1;
+        let mut right = r.right() - 1;
+        if boxed {
+            first_row += 1;
+            last_row -= 1;
+            right -= 1;
+        }
+        if st.surface == Surface::Shadow {
+            right -= 1;
+        }
+        // The grid line runs along each tile's bottom row.
+        if st.glyphs != Glyphs::Blocks && !open {
+            last_row -= 1;
+        }
+        if last_row < first_row || right <= x {
             return;
         }
-        let th = self.ctx.theme;
-        let x = r.x + 1;
-        let max = (r.w - 2).max(0) as usize;
+        let max = (right - x) as usize;
         match (&d.kind, d.key) {
-            (
-                TileKind::Dir {
-                    header: Some(_), chain, ..
-                },
-                TileKey::Node(n),
-            ) => {
+            (TileKind::Dir { header: Some(_), .. }, TileKey::Node(n)) => {
                 let row = (r.y + (r.y & 1)) / 2;
-                let mut name = text::sanitize(self.tree.name(n));
-                for c in chain {
-                    name.push_str(" / ");
-                    name.push_str(&text::sanitize(self.tree.name(*c)));
-                }
-                let size = text::size(d.weight_for(self.ctx.size_mode));
-                let bg = cell_bg(canvas, self.w, x, row);
-                let fg = th.text_on(bg);
-                let sub = th.subtext_on(bg);
-                let size_w = text::width(&size);
-                // The name matters more than the size: when both do not fit, drop the size.
-                let with_size = text::width(&name) + size_w + 2 <= max
-                    || text::truncate_end(&name, max.saturating_sub(size_w + 2))
-                        .chars()
-                        .count()
-                        >= 8;
-                let name_max = if with_size { max.saturating_sub(size_w + 2) } else { max };
-                let shown = text::truncate_end(&name, name_max);
-                let name_ok = !(shown.ends_with('…') && text::width(&shown) < 5);
-                if name_ok {
-                    put(buf, cells, canvas, self.w, x, row, &shown, fg, true);
-                }
-                if (with_size || !name_ok) && size_w < max {
-                    let sx = r.right() - 1 - size_w as i32;
-                    put(buf, cells, canvas, self.w, sx, row, &size, sub, false);
-                }
-                if self.tree.flags(n).contains(Flags::ERROR_BELOW) || self.tree.flags(n).contains(Flags::UNREADABLE) {
-                    put(buf, cells, canvas, self.w, r.right() - 1, row, "!", th.error, true);
-                }
+                self.header_label(buf, cells, canvas, d, n, r, row);
             }
             (TileKind::Dir { header: None, .. } | TileKind::File, TileKey::Node(n)) => {
                 let name = text::sanitize(self.tree.name(n));
                 let bg = cell_bg(canvas, self.w, x, first_row);
-                let fg = th.text_on(bg);
-                let sub = th.subtext_on(bg);
+                let (fg, sub) = (th.text_on(bg), th.subtext_on(bg));
                 let name = if d.is_dir() {
                     text::truncate_end(&name, max)
                 } else {
@@ -887,26 +1428,60 @@ impl<T: TreeRead> Painter<'_, T> {
                 if name.is_empty() || (name.ends_with('…') && text::width(&name) < 5) {
                     return;
                 }
-                put(buf, cells, canvas, self.w, x, first_row, &name, fg, d.is_dir());
-                if last_row > first_row {
-                    let mut size = text::size(d.weight_for(self.ctx.size_mode));
-                    let f = self.tree.flags(n);
-                    if f.contains(Flags::UNREADABLE) {
-                        size = "unreadable".into();
-                    } else if f.contains(Flags::FOLDED) {
-                        size.push_str(" · folded");
+                let mut size = text::size(d.weight);
+                let f = self.tree.flags(n);
+                if f.contains(Flags::UNREADABLE) {
+                    size = "unreadable".into();
+                } else if f.contains(Flags::FOLDED) {
+                    size.push_str(" · folded");
+                }
+                let bold = d.is_dir() || st.bold_names;
+                let two = last_row > first_row && text::width(&size) <= max;
+                match st.label {
+                    Label::TwoLine | Label::NameOnly => {
+                        put(buf, cells, canvas, self.w, x, first_row, &name, fg, bold);
+                        if two && st.label == Label::TwoLine {
+                            put(buf, cells, canvas, self.w, x, first_row + 1, &size, sub, false);
+                        }
                     }
-                    if text::width(&size) <= max {
-                        put(buf, cells, canvas, self.w, x, first_row + 1, &size, sub, false);
+                    Label::Center => {
+                        let mid = (first_row + last_row) / 2;
+                        let row = if two && mid + 1 > last_row { mid - 1 } else { mid };
+                        let row = row.max(first_row);
+                        let cx = |s: &str| x + ((max as i32 - text::width(s) as i32) / 2).max(0);
+                        put(buf, cells, canvas, self.w, cx(&name), row, &name, fg, bold);
+                        if two && row < last_row {
+                            put(buf, cells, canvas, self.w, cx(&size), row + 1, &size, sub, false);
+                        }
+                    }
+                    Label::Chip => {
+                        let chip = bg.lighten(if th.is_dark() { -0.13 } else { -0.10 });
+                        let ink = th.text_on(chip);
+                        let name = text::truncate_middle(&name, max.saturating_sub(2));
+                        put_on(buf, cells, x, first_row, &format!(" {name} "), ink, chip, bold);
+                        if two && text::width(&size) + 2 <= max {
+                            let s = format!(" {size} ");
+                            put_on(buf, cells, x, first_row + 1, &s, ink.mix(chip, 0.25), chip, false);
+                        }
                     }
                 }
             }
             (TileKind::Rest { count, .. }, _) => {
                 let bg = cell_bg(canvas, self.w, r.x, first_row);
                 let dot = bg.lighten(if th.is_dark() { 0.10 } else { -0.10 });
-                for row in first_row..=last_row {
-                    for col in r.x..r.right() {
-                        put_raw(buf, cells, col, row, "⠿", dot, cell_bg(canvas, self.w, col, row));
+                if st.rest_glyph != " " {
+                    for row in first_row..=last_row {
+                        for col in x.max(r.x)..=right.min(r.right() - 1) {
+                            put_raw(
+                                buf,
+                                cells,
+                                col,
+                                row,
+                                st.rest_glyph,
+                                dot,
+                                cell_bg(canvas, self.w, col, row),
+                            );
+                        }
                     }
                 }
                 let label = format!("{} smaller", text::count(*count as u64));
@@ -919,14 +1494,97 @@ impl<T: TreeRead> Painter<'_, T> {
             _ => {}
         }
     }
+
+    /// An open folder's title row, in the header style.
+    #[allow(clippy::too_many_arguments)]
+    fn header_label(
+        &self,
+        buf: &mut Buffer,
+        cells: CellRect,
+        canvas: &[Rgb],
+        d: &DrawTile,
+        n: NodeId,
+        r: Rect,
+        row: i32,
+    ) {
+        let th = self.ctx.theme;
+        let st = th.style;
+        let name = self.title(d);
+        let size = text::size(d.weight);
+        let framed = st.header == Header::Frame;
+        // Inside a frame the title sits in the top line, between corner and line.
+        let (x0, x1) = if framed {
+            (r.x + 2, r.right() - 2)
+        } else {
+            (r.x + 1, r.right() - 1)
+        };
+        let max = (x1 - x0).max(0) as usize;
+        let (pre, post) = match st.header {
+            Header::Slash => ("/ ", " /"),
+            Header::Frame => (" ", " "),
+            _ => ("", ""),
+        };
+        let deco = text::width(pre) + text::width(post);
+        let size_w = text::width(&size) + if framed { 2 } else { 0 };
+        let room = max.saturating_sub(deco);
+        // The name matters more than the size: when both do not fit, drop the size.
+        let with_size = text::width(&name) + size_w + 2 <= room
+            || text::truncate_end(&name, room.saturating_sub(size_w + 2))
+                .chars()
+                .count()
+                >= 8;
+        let name_max = if with_size {
+            room.saturating_sub(size_w + 2)
+        } else {
+            room
+        };
+        let shown = text::truncate_end(&name, name_max);
+        if shown.ends_with('…') && text::width(&shown) < 5 {
+            return;
+        }
+        let bg = cell_bg(canvas, self.w, x0, row);
+        let fg = th.text_on(bg);
+        let faint = th.subtext_on(bg).mix(bg, 0.35);
+        let mut x = x0;
+        if !pre.is_empty() {
+            x = put(buf, cells, canvas, self.w, x, row, pre, faint, false);
+        }
+        x = put(buf, cells, canvas, self.w, x, row, &shown, fg, true);
+        if !post.is_empty() {
+            x = put(buf, cells, canvas, self.w, x, row, post, faint, false);
+        }
+        if with_size && size_w < max {
+            let size_s = if framed { format!(" {size} ") } else { size.clone() };
+            let sx = x1 - text::width(&size_s) as i32;
+            if st.header == Header::Rule && sx > x + 2 {
+                let rule = "─".repeat((sx - x - 2) as usize);
+                let line = th.subtext_on(bg).mix(bg, 0.5);
+                put(buf, cells, canvas, self.w, x + 1, row, &rule, line, false);
+            }
+            // The size can sit off the band (tab headers), so read the colour under it.
+            let under = cell_bg(canvas, self.w, sx, row);
+            put(
+                buf,
+                cells,
+                canvas,
+                self.w,
+                sx,
+                row,
+                &size_s,
+                th.subtext_on(under),
+                false,
+            );
+        }
+        let f = self.tree.flags(n);
+        if f.contains(Flags::ERROR_BELOW) || f.contains(Flags::UNREADABLE) {
+            put(buf, cells, canvas, self.w, x1, row, "!", th.error, true);
+        }
+    }
 }
 
 impl DrawTile {
     fn is_dir(&self) -> bool {
         matches!(self.kind, TileKind::Dir { .. })
-    }
-    fn weight_for(&self, _mode: SizeMode) -> u64 {
-        self.weight
     }
 }
 
@@ -943,6 +1601,71 @@ fn cushion(u: f64, v: f64) -> f64 {
     (0.07 * (i - 0.75)).clamp(-0.05, 0.02)
 }
 
+/// A strong pillow, as in Van Wijk and van de Wetering's cushion treemaps:
+/// a parabolic bump lit from the top left, dark towards the bottom right.
+fn pillow(u: f64, v: f64) -> f64 {
+    let (nx, ny) = (4.0 * u - 2.0, 4.0 * v - 2.0);
+    let len = (nx * nx + ny * ny + 1.0).sqrt();
+    let (lx, ly, lz) = (-0.45, -0.55, 0.70);
+    let i = (nx * lx + ny * ly + lz) / len;
+    (0.21 * (i - 0.70)).clamp(-0.24, 0.07)
+}
+
+/// Cold to hot: deep purple, purple, red, orange, yellow, in the terminal's colours.
+fn heat(t: f64) -> Lch {
+    use crate::theme::sonokai::*;
+    let stops = [BG4.mix(PURPLE, 0.35), PURPLE, RED, ORANGE, YELLOW];
+    let x = t.clamp(0.0, 1.0) * (stops.len() - 1) as f64;
+    let i = (x.floor() as usize).min(stops.len() - 2);
+    Lch::from_rgb(stops[i].mix(stops[i + 1], x - i as f64))
+}
+
+/// Smooth noise in about [-1, 1], for paint-like mottling.
+fn value_noise(x: f64, y: f64) -> f64 {
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let s = |t: f64| t * t * (3.0 - 2.0 * t);
+    let n = |i: f64, j: f64| hash01(i as i32 * 17 + 3, j as i32 * 31 + 11) * 2.0 - 1.0;
+    let top = n(x0, y0) + (n(x0 + 1.0, y0) - n(x0, y0)) * s(fx);
+    let bot = n(x0, y0 + 1.0) + (n(x0 + 1.0, y0 + 1.0) - n(x0, y0 + 1.0)) * s(fx);
+    top + (bot - top) * s(fy)
+}
+
+/// An ASCII character for each file type, to tell types apart without colour.
+fn ascii_pattern(class: FileClass) -> &'static str {
+    match class {
+        FileClass::Video => "%",
+        FileClass::Image => "*",
+        FileClass::Audio => "~",
+        FileClass::Archive => "#",
+        FileClass::Code => ";",
+        FileClass::Document => "=",
+        FileClass::Executable => "$",
+        FileClass::Data => ":",
+        FileClass::Cache => ",",
+        FileClass::System => "`",
+        FileClass::Other | FileClass::Folder => " ",
+    }
+}
+
+/// The hatch that fills a file type's tiles.
+fn pattern(class: FileClass) -> &'static str {
+    match class {
+        FileClass::Video => "╱",
+        FileClass::Image => "╲",
+        FileClass::Audio => "≈",
+        FileClass::Archive => "#",
+        FileClass::Code => "┼",
+        FileClass::Document => "═",
+        FileClass::Executable => "▚",
+        FileClass::Data => "∙",
+        FileClass::Cache => "░",
+        FileClass::System => "·",
+        FileClass::Other => " ",
+        FileClass::Folder => "·",
+    }
+}
+
 /// A one-subcell bevel: light along the top and left edges, dark along the
 /// bottom and right. It separates neighbours of the same colour without
 /// spending a cell on a border.
@@ -957,10 +1680,10 @@ fn bevel(from_left: i32, from_top: i32, from_right: i32, from_bottom: i32) -> f6
 }
 
 /// A soft diagonal band of light sweeping across a folder being scanned.
-fn shimmer(r: Fr, x: i32, y: i32, t: f64) -> f64 {
+fn shimmer(r: Fr, x: f64, y: i32, t: f64) -> f64 {
     let period = 1.6;
     let phase = (t % period) / period * 1.6 - 0.3;
-    let u = (x as f64 + 0.5 - r.x0) / r.w().max(1.0);
+    let u = (x + 0.25 - r.x0) / r.w().max(1.0);
     let v = (y as f64 + 0.5 - r.y0) / r.h().max(1.0);
     let d = (u + v) / 2.0 - phase;
     0.055 * (-(d / 0.10).powi(2)).exp()
@@ -975,38 +1698,265 @@ fn hash01(x: i32, y: i32) -> f64 {
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Converts the subcell canvas into cells: equal halves become a space with a
-/// background, different halves become `▀` with the top as foreground.
-fn flush(buf: &mut Buffer, cells: CellRect, canvas: &[Rgb], w: i32) {
+/// Pixels across per column. Each cell is 2×2 pixels, drawn with a quadrant
+/// block in at most two colours.
+const QX: i32 = 2;
+
+/// A layout rectangle (columns, half rows) in canvas pixels.
+fn px(r: Rect) -> Rect {
+    Rect::new(r.x * QX, r.y, r.w * QX, r.h)
+}
+
+/// Quadrant blocks by which quarters are drawn in the foreground: bit 0 top
+/// left, 1 top right, 2 bottom left, 3 bottom right.
+const QUADRANTS: [&str; 16] = [
+    " ", "▘", "▝", "▀", "▖", "▌", "▞", "▛", "▗", "▚", "▐", "▜", "▄", "▙", "▟", "█",
+];
+
+/// The quarters a quadrant block draws in the foreground, if it is one.
+pub fn quadrant_mask(sym: &str) -> Option<u8> {
+    QUADRANTS.iter().position(|&q| q == sym).map(|i| i as u8)
+}
+
+/// The quadrant block that draws the quarters in `mask`.
+pub fn quadrant(mask: u8) -> &'static str {
+    QUADRANTS[(mask & 15) as usize]
+}
+
+fn far(a: Rgb, b: Rgb) -> i32 {
+    let d = |x: u8, y: u8| (x as i32 - y as i32).pow(2);
+    d(a.0, b.0) + d(a.1, b.1) + d(a.2, b.2)
+}
+
+/// The four pixels of a cell: top left, top right, bottom left, bottom right.
+fn quad(canvas: &[Rgb], w: i32, col: i32, row: i32) -> [Rgb; 4] {
+    let at = |x: i32, y: i32| canvas[(y * w + x) as usize];
+    let (x, y) = (col * QX, row * 2);
+    [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)]
+}
+
+/// Two colours and a quadrant for four pixels: the commonest colour is the
+/// background, the one most unlike it the foreground, and each pixel takes
+/// whichever of the two it is closer to. The background stays the larger
+/// part, so text and lines drawn over the cell take the colour most of it shows.
+fn two_colours(p: [Rgb; 4]) -> (Rgb, Rgb, u8) {
+    let count = |c: Rgb| p.iter().filter(|&&q| q == c).count();
+    let bg = *p.iter().max_by_key(|&&c| count(c)).unwrap_or(&p[0]);
+    let fg = *p.iter().max_by_key(|&&c| far(c, bg)).unwrap_or(&bg);
+    let mut mask = 0u8;
+    for (i, &c) in p.iter().enumerate() {
+        if c != bg && far(c, fg) <= far(c, bg) {
+            mask |= 1 << i;
+        }
+    }
+    if mask.count_ones() > 2 {
+        (fg, bg, !mask & 15)
+    } else {
+        (bg, fg, mask)
+    }
+}
+
+/// Converts the pixel canvas into cells of quadrant blocks, or with
+/// `blocks` off, into whole cells of the commonest colour.
+fn flush(buf: &mut Buffer, cells: CellRect, canvas: &[Rgb], w: i32, blocks: bool) {
     for row in 0..cells.height as i32 {
         for col in 0..cells.width as i32 {
-            let top = canvas[((row * 2) * w + col) as usize];
-            let bot = canvas[((row * 2 + 1) * w + col) as usize];
+            let (bg, fg, mask) = two_colours(quad(canvas, w, col, row));
+            let mask = if blocks { mask } else { 0 };
             let cell = &mut buf[(cells.x + col as u16, cells.y + row as u16)];
             cell.reset();
-            if top == bot {
-                cell.set_symbol(" ").set_bg(top.to_color());
+            if mask == 0 {
+                cell.set_symbol(" ").set_bg(bg.to_color());
             } else {
-                cell.set_symbol("▀").set_fg(top.to_color()).set_bg(bot.to_color());
+                cell.set_symbol(quadrant(mask))
+                    .set_fg(fg.to_color())
+                    .set_bg(bg.to_color());
             }
         }
+    }
+}
+
+/// Whether a cell lies on the lines framing tile `r`: its own right column and
+/// bottom row, and its neighbours' lines along its top and left.
+fn on_frame(r: Rect, col: i32, row: i32) -> bool {
+    let (c0, c1) = (r.x, r.right() - 1);
+    let (r0, r1) = (r.y / 2, (r.bottom() - 1) / 2);
+    let rows = (r0 - 1)..=r1;
+    let cols = (c0 - 1)..=c1;
+    ((col == c1 || col == c0 - 1) && rows.contains(&row)) || ((row == r1 || row == r0 - 1) && cols.contains(&col))
+}
+
+/// The cells inside tile `r`, short of its lines on the right and bottom.
+fn inner_cells(r: Rect) -> (std::ops::Range<i32>, std::ops::Range<i32>) {
+    let (c0, c1) = (r.x, r.right() - 1);
+    let (r0, r1) = (r.y / 2, (r.bottom() - 1) / 2);
+    (c0..c1, r0..r1)
+}
+
+/// The line character for a grid cell with arms up, down, left and right.
+fn junction(up: bool, down: bool, left: bool, right: bool, ascii: bool, grid: Grid) -> &'static str {
+    let vertical = up || down;
+    let horizontal = left || right;
+    if ascii {
+        return match (grid, vertical, horizontal) {
+            (Grid::Dotted, true, true) => ".",
+            (Grid::Dotted, true, false) => ":",
+            (Grid::Dotted, false, _) => ".",
+            (Grid::Rounded, _, _) if (up ^ down) && (left ^ right) => {
+                if up {
+                    "'"
+                } else {
+                    "."
+                }
+            }
+            (_, true, true) => "+",
+            (_, true, false) => "|",
+            _ => "-",
+        };
+    }
+    match (up, down, left, right) {
+        (true, true, true, true) => "┼",
+        (true, true, true, false) => "┤",
+        (true, true, false, true) => "├",
+        (true, false, true, true) => "┴",
+        (false, true, true, true) => "┬",
+        (true, false, true, false) => "┘",
+        (true, false, false, true) => "└",
+        (false, true, true, false) => "┐",
+        (false, true, false, true) => "┌",
+        (_, _, false, false) => "│",
+        _ => "─",
+    }
+}
+
+/// ASCII for the few other characters the map draws; `?` for anything else.
+fn to_ascii(s: &str) -> &str {
+    match s {
+        "…" => "~",
+        "·" | "⠿" | "•" | "∙" => ".",
+        "│" | "▏" | "▕" => "|",
+        "─" | "━" => "-",
+        "┼" | "┤" | "├" | "┴" | "┬" | "┘" | "└" | "┐" | "┌" | "╭" | "╮" | "╰" | "╯" => "+",
+        s if s.is_ascii() => s,
+        _ => "?",
+    }
+}
+
+/// After a text-glyph map is drawn: moves colour from fills to text when
+/// asked, and replaces anything that is not ASCII in the ASCII style.
+fn text_pass(buf: &mut Buffer, cells: CellRect, th: &Theme) {
+    let st = th.style;
+    for row in 0..cells.height {
+        let mut col = 0;
+        while col < cells.width {
+            let pos = (cells.x + col, cells.y + row);
+            let sym = buf[pos].symbol().to_string();
+            let is_fill = sym == " " || quadrant_mask(&sym).is_some();
+            let is_line = matches!(to_ascii(&sym), "|" | "-" | "+") && !sym.is_ascii()
+                || (st.glyphs == Glyphs::Ascii && matches!(sym.as_str(), "|" | "-" | "+"));
+            let under = match buf[pos].bg {
+                Color::Rgb(r, g, b) => Rgb(r, g, b),
+                _ => th.bg,
+            };
+            if st.ink != Ink::Fill {
+                let cell = &mut buf[pos];
+                if is_fill {
+                    cell.set_symbol(" ").set_bg(th.bg.to_color());
+                } else if is_line {
+                    cell.set_fg(th.faint.to_color()).set_bg(th.bg.to_color());
+                } else {
+                    let ink = match st.ink {
+                        Ink::Text => {
+                            let c = Lch::from_rgb(under);
+                            if c.l < 0.62 { c.with_l(0.76).to_rgb() } else { under }
+                        }
+                        _ => th.text,
+                    };
+                    cell.set_fg(ink.to_color()).set_bg(th.bg.to_color());
+                }
+            }
+            if st.glyphs == Glyphs::Ascii && !sym.is_ascii() {
+                let wide = text::width(&sym) >= 2;
+                buf[pos].set_symbol(to_ascii(&sym));
+                // A wide character covered two cells; its stand-in covers one.
+                if wide && col + 1 < cells.width {
+                    buf[(cells.x + col + 1, cells.y + row)].set_symbol(" ");
+                }
+            }
+            col += 1;
+        }
+    }
+}
+
+/// Marks the selected tile on a text-glyph map with characters or reverse
+/// video, which show without colour.
+fn text_mark(buf: &mut Buffer, cells: CellRect, r: Rect, th: &Theme) {
+    let (cols, rows) = inner_cells(r);
+    let (cw, ch) = (cells.width as i32, cells.height as i32);
+    let inside = |c: i32, w: i32| c >= 0 && c < w;
+    let at = |c: i32, row: i32| (cells.x + c as u16, cells.y + row as u16);
+    match th.style.mark {
+        Mark::Reverse => {
+            for row in rows.filter(|&y| inside(y, ch)) {
+                for col in cols.clone().filter(|&x| inside(x, cw)) {
+                    buf[at(col, row)].modifier.insert(Modifier::REVERSED);
+                }
+            }
+        }
+        Mark::ReverseTitle => {
+            if inside(rows.start, ch) {
+                for col in cols.filter(|&x| inside(x, cw)) {
+                    buf[at(col, rows.start)].modifier.insert(Modifier::REVERSED);
+                }
+            }
+        }
+        Mark::ColonFill => {
+            for row in rows.filter(|&y| inside(y, ch)) {
+                for col in cols.clone().filter(|&x| inside(x, cw)) {
+                    if buf[at(col, row)].symbol() == " " {
+                        buf[at(col, row)].set_symbol(":");
+                    }
+                }
+            }
+        }
+        Mark::HashFrame => {
+            for row in 0..ch {
+                for col in 0..cw {
+                    let lineish = matches!(buf[at(col, row)].symbol(), "|" | "-" | "+" | ":" | "." | "'");
+                    if lineish && on_frame(r, col, row) {
+                        buf[at(col, row)].set_symbol("#").modifier.insert(Modifier::BOLD);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 
 /// The flat colour of a cell, for text drawn on it.
 fn cell_bg(canvas: &[Rgb], w: i32, col: i32, row: i32) -> Rgb {
     let h = canvas.len() as i32 / w;
-    if col < 0 || col >= w || row * 2 + 1 >= h || row < 0 {
+    if col < 0 || (col + 1) * QX > w || row * 2 + 1 >= h || row < 0 {
         return Rgb(0, 0, 0);
     }
-    let top = canvas[((row * 2) * w + col) as usize];
-    let bot = canvas[((row * 2 + 1) * w + col) as usize];
-    if top == bot { top } else { top.mix(bot, 0.5) }
+    let (bg, fg, mask) = two_colours(quad(canvas, w, col, row));
+    if mask.count_ones() == 2 { bg.mix(fg, 0.5) } else { bg }
 }
 
 /// Writes `s` at a cell position, each cell on its own flat background.
+/// Returns the column after the text.
 #[allow(clippy::too_many_arguments)]
-fn put(buf: &mut Buffer, cells: CellRect, canvas: &[Rgb], w: i32, col: i32, row: i32, s: &str, fg: Rgb, bold: bool) {
+fn put(
+    buf: &mut Buffer,
+    cells: CellRect,
+    canvas: &[Rgb],
+    w: i32,
+    col: i32,
+    row: i32,
+    s: &str,
+    fg: Rgb,
+    bold: bool,
+) -> i32 {
     use unicode_segmentation::UnicodeSegmentation;
     let mut x = col;
     for g in s.graphemes(true) {
@@ -1029,6 +1979,33 @@ fn put(buf: &mut Buffer, cells: CellRect, canvas: &[Rgb], w: i32, col: i32, row:
         }
         x += gw;
     }
+    x
+}
+
+/// Writes `s` on a fixed background colour.
+#[allow(clippy::too_many_arguments)]
+fn put_on(buf: &mut Buffer, cells: CellRect, col: i32, row: i32, s: &str, fg: Rgb, bg: Rgb, bold: bool) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut x = col;
+    let mut style = Style::default().fg(fg.to_color()).bg(bg.to_color());
+    if bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    for g in s.graphemes(true) {
+        let gw = text::width(g).max(1) as i32;
+        if x + gw > cells.width as i32 || x < 0 || row < 0 || row >= cells.height as i32 {
+            break;
+        }
+        buf[(cells.x + x as u16, cells.y + row as u16)]
+            .set_symbol(g)
+            .set_style(style);
+        for k in 1..gw {
+            buf[(cells.x + (x + k) as u16, cells.y + row as u16)]
+                .set_symbol("")
+                .set_style(style);
+        }
+        x += gw;
+    }
 }
 
 fn put_raw(buf: &mut Buffer, cells: CellRect, col: i32, row: i32, sym: &str, fg: Rgb, bg: Rgb) {
@@ -1039,42 +2016,93 @@ fn put_raw(buf: &mut Buffer, cells: CellRect, col: i32, row: i32, sym: &str, fg:
     buf[pos].set_symbol(sym).set_fg(fg.to_color()).set_bg(bg.to_color());
 }
 
-/// Draws a rounded outline around the selected tile, inside its cells.
-fn outline(buf: &mut Buffer, cells: CellRect, r: Rect, accent: Rgb, focused: bool) {
+/// Corner, edge and side characters for a box.
+struct BoxChars {
+    tl: &'static str,
+    tr: &'static str,
+    bl: &'static str,
+    br: &'static str,
+    h: &'static str,
+    v: &'static str,
+}
+
+const ROUNDED: BoxChars = BoxChars {
+    tl: "╭",
+    tr: "╮",
+    bl: "╰",
+    br: "╯",
+    h: "─",
+    v: "│",
+};
+
+/// Sets a line character on a cell, keeping the colour already painted there.
+fn set_line(buf: &mut Buffer, cells: CellRect, col: i32, row: i32, sym: &str, colour: Rgb) {
+    if col < 0 || row < 0 || col >= cells.width as i32 || row >= cells.height as i32 {
+        return;
+    }
+    let cell = &mut buf[(cells.x + col as u16, cells.y + row as u16)];
+    let bg = match cell.bg {
+        Color::Rgb(..) => cell.bg,
+        _ => Color::Reset,
+    };
+    cell.set_symbol(sym).set_fg(colour.to_color()).set_bg(bg);
+}
+
+/// Draws a box around the cells fully inside `r`.
+fn boxed(buf: &mut Buffer, cells: CellRect, r: Rect, colour: Rgb, k: &BoxChars) {
+    let (c0, c1) = (r.x, r.right() - 1);
+    let (r0, r1) = ((r.y + 1) / 2, r.bottom() / 2 - 1);
+    if c1 - c0 < 1 || r1 < r0 {
+        return;
+    }
+    if r1 == r0 {
+        set_line(buf, cells, c0, r0, k.v, colour);
+        set_line(buf, cells, c1, r0, k.v, colour);
+        return;
+    }
+    for col in (c0 + 1)..c1 {
+        set_line(buf, cells, col, r0, k.h, colour);
+        set_line(buf, cells, col, r1, k.h, colour);
+    }
+    for row in (r0 + 1)..r1 {
+        set_line(buf, cells, c0, row, k.v, colour);
+        set_line(buf, cells, c1, row, k.v, colour);
+    }
+    set_line(buf, cells, c0, r0, k.tl, colour);
+    set_line(buf, cells, c1, r0, k.tr, colour);
+    set_line(buf, cells, c0, r1, k.bl, colour);
+    set_line(buf, cells, c1, r1, k.br, colour);
+}
+
+/// Heavy corner marks around the selection.
+fn brackets(buf: &mut Buffer, cells: CellRect, r: Rect, colour: Rgb) {
     let (c0, c1) = (r.x, r.right() - 1);
     let (r0, r1) = ((r.y + 1) / 2, r.bottom() / 2 - 1);
     if c1 - c0 < 1 || r1 - r0 < 1 {
+        boxed(buf, cells, r, colour, &ROUNDED);
         return;
     }
-    let colour = if focused {
-        accent
-    } else {
-        accent.mix(Rgb(128, 128, 128), 0.5)
-    };
-    let mut set = |col: i32, row: i32, sym: &str| {
-        if col < 0 || row < 0 || col >= cells.width as i32 || row >= cells.height as i32 {
-            return;
-        }
-        let cell = &mut buf[(cells.x + col as u16, cells.y + row as u16)];
-        let bg = match cell.bg {
-            Color::Rgb(..) => cell.bg,
-            _ => Color::Reset,
-        };
-        let bg = if cell.symbol() == "▀" { cell.fg } else { bg };
-        cell.set_symbol(sym).set_fg(colour.to_color()).set_bg(bg);
-    };
-    for col in (c0 + 1)..c1 {
-        set(col, r0, "─");
-        set(col, r1, "─");
+    let arm = ((c1 - c0) / 4).clamp(1, 3);
+    for k in 1..=arm {
+        set_line(buf, cells, c0 + k, r0, "━", colour);
+        set_line(buf, cells, c1 - k, r0, "━", colour);
+        set_line(buf, cells, c0 + k, r1, "━", colour);
+        set_line(buf, cells, c1 - k, r1, "━", colour);
     }
-    for row in (r0 + 1)..r1 {
-        set(c0, row, "│");
-        set(c1, row, "│");
+    set_line(buf, cells, c0, r0, "┏", colour);
+    set_line(buf, cells, c1, r0, "┓", colour);
+    set_line(buf, cells, c0, r1, "┗", colour);
+    set_line(buf, cells, c1, r1, "┛", colour);
+}
+
+/// The left and right edges of the thick frame, as half blocks.
+fn thick_sides(buf: &mut Buffer, cells: CellRect, r: Rect, colour: Rgb) {
+    let (c0, c1) = (r.x, r.right() - 1);
+    let (r0, r1) = (r.y / 2, (r.bottom() - 1) / 2);
+    for row in r0..=r1 {
+        set_line(buf, cells, c0, row, "▌", colour);
+        set_line(buf, cells, c1, row, "▐", colour);
     }
-    set(c0, r0, "╭");
-    set(c1, r0, "╮");
-    set(c0, r1, "╰");
-    set(c1, r1, "╯");
 }
 
 /// The class holding most bytes below `dir`, from at most a few thousand entries.

@@ -25,18 +25,36 @@ pub struct Ink {
     pub fg: Rgb,
     pub bg: Rgb,
     pub bold: bool,
+    pub underline: bool,
 }
 
 impl Ink {
     pub fn new(fg: Rgb, bg: Rgb) -> Ink {
-        Ink { fg, bg, bold: false }
+        Ink {
+            fg,
+            bg,
+            bold: false,
+            underline: false,
+        }
     }
     pub fn bold(self) -> Ink {
         Ink { bold: true, ..self }
     }
+    pub fn underlined(self) -> Ink {
+        Ink {
+            underline: true,
+            ..self
+        }
+    }
     fn style(self) -> Style {
-        let s = Style::default().fg(self.fg.to_color()).bg(self.bg.to_color());
-        if self.bold { s.add_modifier(Modifier::BOLD) } else { s }
+        let mut s = Style::default().fg(self.fg.to_color()).bg(self.bg.to_color());
+        if self.bold {
+            s = s.add_modifier(Modifier::BOLD);
+        }
+        if self.underline {
+            s = s.add_modifier(Modifier::UNDERLINED);
+        }
+        s
     }
 }
 
