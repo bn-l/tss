@@ -352,7 +352,7 @@ pub fn catalogue() -> Vec<Page> {
     };
     let sel_variants = |g: theme::Glyphs, what: &str| {
         let v = |name: &str, notes: &str, m: theme::Mark| {
-            Variant::new(&format!("{name}"), notes, ascii_map(g, theme::Ink::Fill, m)).bare()
+            Variant::new(name, notes, ascii_map(g, theme::Ink::Fill, m)).bare()
         };
         vec![
             v(
