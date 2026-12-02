@@ -44,9 +44,6 @@ struct Cli {
     /// Tab to open on
     #[arg(long, value_enum, default_value_t = TabArg::Ncdu)]
     tab: TabArg,
-    /// Show Tree and ncdu together when the terminal is large enough
-    #[arg(long, value_enum, default_value_t = OnOff::Off)]
-    split: OnOff,
     /// Treemap layout
     #[arg(long, value_enum, default_value_t = LayoutArg::Squarified)]
     layout: LayoutArg,
@@ -109,12 +106,6 @@ enum TabArg {
     Ncdu,
     Smart,
     Dupes,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum OnOff {
-    On,
-    Off,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -219,7 +210,6 @@ fn options(cli: &Cli) -> Options {
             TabArg::Smart => Tab::Smart,
             TabArg::Dupes => Tab::Dupes,
         },
-        split: matches!(cli.split, OnOff::On),
         theme: match cli.theme {
             ThemeArg::Dark => ThemeName::Dark,
             ThemeArg::Light => ThemeName::Light,

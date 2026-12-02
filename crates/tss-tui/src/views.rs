@@ -1,5 +1,5 @@
 //! Drawing: the frame (tab bar, breadcrumb, status bar), the Tree and ncdu
-//! tabs and their split, the info panel and the overlays.
+//! tabs, the info panel and the overlays.
 
 use std::collections::HashSet;
 
@@ -8,7 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tss_model::{FileClass, Flags, NodeId, TreeRead};
 
-use crate::app::{App, Graph, Overlay, Pane, SortBy, Tab};
+use crate::app::{App, Graph, Overlay, SortBy, Tab};
 use crate::color::Rgb;
 use crate::text;
 use crate::theme::{Badges, Bars, Small, Theme};
@@ -62,30 +62,7 @@ fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
         body.width -= w;
         info_panel(app, buf, panel);
     }
-    let fits_side = body.width >= 180;
-    let fits_stack = body.height >= 60;
-    app.split_fits = fits_side || fits_stack;
     match app.tab {
-        Tab::Tree | Tab::Ncdu if app.split && app.split_fits => {
-            if fits_side {
-                let lw = (body.width as f32 * 0.38) as u16;
-                let lw = lw.clamp(64, 96);
-                let map = Rect::new(body.x, body.y, body.width - lw - 1, body.height);
-                let sep = Rect::new(map.right(), body.y, 1, body.height);
-                let list = Rect::new(sep.right(), body.y, lw, body.height);
-                draw_map(app, buf, map);
-                separator(app, buf, sep, true);
-                draw_list(app, buf, list);
-            } else {
-                let lh = (body.height as f32 * 0.42) as u16;
-                let map = Rect::new(body.x, body.y, body.width, body.height - lh - 1);
-                let sep = Rect::new(body.x, map.bottom(), body.width, 1);
-                let list = Rect::new(body.x, sep.bottom(), body.width, lh);
-                draw_map(app, buf, map);
-                separator(app, buf, sep, false);
-                draw_list(app, buf, list);
-            }
-        }
         Tab::Tree => draw_map(app, buf, body),
         Tab::Ncdu => draw_list(app, buf, body),
         Tab::Smart => crate::views_tabs::draw_smart(app, buf, body),
@@ -95,16 +72,6 @@ fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
         Some(Overlay::Help) => help(app, buf, area),
         Some(Overlay::Confirm { nodes, bytes }) => confirm(app, buf, area, nodes.len(), bytes),
         None => {}
-    }
-}
-
-fn separator(app: &App, buf: &mut Buffer, r: Rect, vertical: bool) {
-    let th = &app.theme;
-    let ink = Ink::new(th.chrome_hi, th.bg);
-    for y in r.top()..r.bottom() {
-        for x in r.left()..r.right() {
-            ui::put(buf, x, y, if vertical { "│" } else { "─" }, 1, ink);
-        }
     }
 }
 
@@ -123,9 +90,8 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
         _ => ui::put(buf, x, r.y, " ◆ tss ", 8, Ink::new(th.accent, bar_bg).bold()),
     };
     app.regions.tabs.clear();
-    let split = app.split && app.split_fits && matches!(app.tab, Tab::Tree | Tab::Ncdu);
     for (i, &tab) in Tab::ALL.iter().enumerate() {
-        let active = tab == app.tab || (split && matches!(tab, Tab::Tree | Tab::Ncdu));
+        let active = tab == app.tab;
         let badge = match tab {
             Tab::Smart => smart_badge(app),
             Tab::Dupes => dupe_badge(app),
@@ -200,14 +166,13 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
         x = end;
     }
     let mode = format!(
-        "{} · {} · colour by {}{} ",
+        "{} · {} · colour by {} ",
         app.size_mode().label(),
         match app.opts.map.algorithm {
             tss_layout::Algorithm::Squarified => "squarified",
             tss_layout::Algorithm::SpaceMonger => "SpaceMonger",
         },
         app.opts.color_by.label(),
-        if split { " · 1+2" } else { "" }
     );
     if th.style.badges == Badges::BarRight {
         // The sizes at the right end of the bar, where they push nothing.
@@ -365,25 +330,23 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
             Ink::new(th.accent, th.chrome),
         );
     }
-    let hints: &[(&str, &str)] = match (app.tab, app.active_pane()) {
-        (_, Some(Pane::Map)) => &[
+    let hints: &[(&str, &str)] = match app.tab {
+        Tab::Tree => &[
             ("↵", "zoom"),
             ("⌫", "up"),
             ("␣", "expand"),
             ("c", "colour"),
             ("L", "layout"),
-            ("|", "split"),
             ("?", "help"),
         ],
-        (_, Some(Pane::List)) => &[
+        Tab::Ncdu => &[
             ("↵", "open"),
             ("←", "up"),
             ("s n C M", "sort"),
             ("F", "largest"),
-            ("|", "split"),
             ("?", "help"),
         ],
-        (Tab::Smart, _) => &[
+        Tab::Smart => &[
             ("␣", "tick"),
             ("S", "suggest"),
             ("X", "untick"),
@@ -392,8 +355,7 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
             ("↵", "show"),
             ("?", "help"),
         ],
-        (Tab::Dupes, _) => &[("↵", "expand"), ("R", "reference"), ("?", "help")],
-        _ => &[("?", "help")],
+        Tab::Dupes => &[("↵", "expand"), ("R", "reference"), ("?", "help")],
     };
     let chips = th.style.hints == crate::theme::Hints::Chips;
     let width: usize = hints
@@ -429,7 +391,6 @@ fn draw_map(app: &mut App, buf: &mut Buffer, area: Rect) {
     let forced = app.forced_open();
     let (smart, dupes) = app.colour_maps();
     let lit = HashSet::new();
-    let focused = app.active_pane() == Some(Pane::Map);
     let mut settings = app.opts.map;
     settings.snap_rows = app.theme.style.snap_rows();
     settings.framed = app.theme.style.framed();
@@ -456,7 +417,6 @@ fn draw_map(app: &mut App, buf: &mut Buffer, area: Rect) {
         smart: &smart,
         dupes: &dupes,
         lit: &lit,
-        focused,
     };
     app.map.render(buf, &app.demo.tree, &ctx);
     if key_w > 0 {
@@ -547,7 +507,6 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
     let rows = list_rows(app);
     let t = &app.demo.tree;
     let mode = app.size_mode();
-    let focused = app.active_pane() == Some(Pane::List);
     let cur = if app.list.largest {
         app.selected.and_then(|s| rows.iter().position(|&x| x == s))
     } else {
@@ -609,8 +568,7 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
         let bg = if sel { th.chrome_hi } else { th.bg };
         ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
         if sel {
-            let mark = if focused { th.accent } else { th.faint };
-            ui::put(buf, r.x, y, "▌", 1, Ink::new(mark, bg));
+            ui::put(buf, r.x, y, "▌", 1, Ink::new(th.accent, bg));
         }
         let size = t.size(n, mode);
         let mut x = r.x + 2;
@@ -1295,7 +1253,6 @@ fn help(app: &App, buf: &mut Buffer, area: Rect) {
     let lines: &[(&str, &str)] = &[
         ("1 2 3 4", "Tree · ncdu · Smart · Duplicates"),
         ("Tab", "next tab"),
-        ("|", "Tree and ncdu side by side (when it fits)"),
         ("i", "info panel"),
         ("a", "disk usage ↔ apparent size"),
         ("T", "light ↔ dark theme"),

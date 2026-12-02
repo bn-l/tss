@@ -16,10 +16,6 @@ default:
 demo *ARGS:
     cargo run --release -p tss -- --demo {{ARGS}}
 
-# Demo with Tree and ncdu together (needs 180+ columns or 60+ rows)
-split *ARGS:
-    cargo run --release -p tss -- --demo --split on {{ARGS}}
-
 # Demo in the light theme
 light *ARGS:
     cargo run --release -p tss -- --demo --theme light {{ARGS}}

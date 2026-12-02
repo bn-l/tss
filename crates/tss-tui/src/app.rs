@@ -42,7 +42,6 @@ impl Tab {
 pub struct Options {
     pub demo: DemoConfig,
     pub tab: Tab,
-    pub split: bool,
     pub theme: ThemeName,
     pub motion: Motion,
     pub map: MapSettings,
@@ -62,7 +61,6 @@ impl Default for Options {
         Options {
             demo: DemoConfig::default(),
             tab: Tab::Tree,
-            split: false,
             theme: ThemeName::Dark,
             motion: Motion::Full,
             map: MapSettings::default(),
@@ -141,21 +139,11 @@ pub struct Regions {
     pub rows: Option<(ratatui::layout::Rect, usize)>,
 }
 
-/// Which pane has the keyboard while Tree and ncdu share the screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pane {
-    Map,
-    List,
-}
-
 pub struct App {
     pub demo: Demo,
     pub opts: Options,
     pub theme: Theme,
     pub tab: Tab,
-    pub split: bool,
-    pub split_fits: bool,
-    pub focus: Pane,
     pub cwd: NodeId,
     pub selected: Option<NodeId>,
     back: Vec<NodeId>,
@@ -190,9 +178,6 @@ impl App {
         let mut app = App {
             theme: opts.custom.clone().unwrap_or_else(|| Theme::new(opts.theme)),
             tab: opts.tab,
-            split: opts.split,
-            split_fits: false,
-            focus: if opts.tab == Tab::Ncdu { Pane::List } else { Pane::Map },
             cwd: root,
             selected: None,
             back: Vec::new(),
@@ -333,13 +318,11 @@ impl App {
     pub fn restart(&mut self) {
         let now = self.now;
         let theme = self.theme.clone();
-        let (tab, split) = (self.tab, self.split);
         let mut opts = self.opts.clone();
-        opts.tab = tab;
+        opts.tab = self.tab;
         tracing::info!("demo restarted");
         *self = App::new(opts);
         self.theme = theme;
-        self.split = split;
         self.now = now;
         self.say("rescanning · demo: the simulated scan starts again");
     }
@@ -473,23 +456,11 @@ impl App {
             self.overlay_key(o, k);
             return;
         }
+        if self.tab_key(k.code) {
+            return;
+        }
         match k.code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('1') => self.switch(Tab::Tree),
-            KeyCode::Char('2') => self.switch(Tab::Ncdu),
-            KeyCode::Char('3') => self.switch(Tab::Smart),
-            KeyCode::Char('4') => self.switch(Tab::Dupes),
-            KeyCode::Tab => self.switch(Tab::ALL[(self.tab.index() + 1) % 4]),
-            KeyCode::BackTab => self.switch(Tab::ALL[(self.tab.index() + 3) % 4]),
-            KeyCode::Char('|') => {
-                self.split = !self.split;
-                if self.split && !self.split_fits {
-                    self.say("split needs at least 180 columns or 60 rows");
-                }
-            }
-            KeyCode::Char('w') if ctrl => {
-                self.focus = if self.focus == Pane::Map { Pane::List } else { Pane::Map };
-            }
             KeyCode::Char('i') => self.info = !self.info,
             KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
             KeyCode::Char('a') if self.tab != Tab::Smart => {
@@ -510,45 +481,33 @@ impl App {
                 };
                 self.theme = Theme::new(next);
             }
-            _ => match self.active_pane() {
-                Some(Pane::Map) => self.map_key(k),
-                Some(Pane::List) => self.list_key(k),
-                None => match self.tab {
-                    Tab::Smart => crate::views::smart_key(self, k),
-                    Tab::Dupes => crate::views::dupes_key(self, k),
-                    _ => {}
-                },
+            _ => match self.tab {
+                Tab::Tree => self.map_key(k),
+                Tab::Ncdu => self.list_key(k),
+                Tab::Smart => crate::views::smart_key(self, k),
+                Tab::Dupes => crate::views::dupes_key(self, k),
             },
         }
     }
 
-    /// The pane that takes keys in the current tab, if it is Tree or ncdu.
-    pub fn active_pane(&self) -> Option<Pane> {
-        match self.tab {
-            Tab::Tree | Tab::Ncdu if self.split && self.split_fits => Some(self.focus),
-            Tab::Tree => Some(Pane::Map),
-            Tab::Ncdu => Some(Pane::List),
-            _ => None,
-        }
+    /// Switches tab on 1 to 4, Tab and Shift-Tab. Returns whether `code` was
+    /// one of those.
+    pub fn tab_key(&mut self, code: KeyCode) -> bool {
+        let tab = match code {
+            KeyCode::Char(c @ '1'..='4') => Tab::ALL[c as usize - '1' as usize],
+            KeyCode::Tab => Tab::ALL[(self.tab.index() + 1) % 4],
+            KeyCode::BackTab => Tab::ALL[(self.tab.index() + 3) % 4],
+            _ => return false,
+        };
+        self.switch(tab);
+        true
     }
 
     fn switch(&mut self, tab: Tab) {
-        if self.split
-            && self.split_fits
-            && matches!(tab, Tab::Tree | Tab::Ncdu)
-            && matches!(self.tab, Tab::Tree | Tab::Ncdu)
-        {
-            self.focus = if tab == Tab::Tree { Pane::Map } else { Pane::List };
-        }
         if tab == Tab::Smart && !self.smart.preselected {
             crate::views::smart_preselect(self);
         }
         self.tab = tab;
-        if tab == Tab::Ncdu && !self.split {
-            self.focus = Pane::List;
-        } else if tab == Tab::Tree && !self.split {
-            self.focus = Pane::Map;
-        }
     }
 
     fn overlay_key(&mut self, o: Overlay, k: KeyEvent) {
@@ -720,7 +679,6 @@ impl App {
                 if let Some(r) = self.regions.map
                     && r.contains((col, row).into())
                 {
-                    self.focus = Pane::Map;
                     if let Some(n) = self.map.node_at(col, row) {
                         if double {
                             if self.demo.tree.is_dir(n) {
@@ -735,7 +693,6 @@ impl App {
                 if let Some((r, first)) = self.regions.list
                     && r.contains((col, row).into())
                 {
-                    self.focus = Pane::List;
                     crate::views::list_click(self, first + (row - r.y) as usize, double);
                     return;
                 }

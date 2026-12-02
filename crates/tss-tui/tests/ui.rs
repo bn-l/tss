@@ -62,7 +62,7 @@ fn no_tab_ever_prints_a_control_character() {
     let mut a = app(0.0);
     let mut screens = Vec::new();
 
-    // Act: visit every tab, the split, the info panel and the help.
+    // Act: visit every tab, the info panel and the help.
     for k in ['1', '2', '3', '4'] {
         key(&mut a, KeyCode::Char(k));
         screens.push(run_for(&mut a, 0.5, 200, 60));
@@ -70,7 +70,6 @@ fn no_tab_ever_prints_a_control_character() {
     key(&mut a, KeyCode::Char('2'));
     key(&mut a, KeyCode::Char('F'));
     screens.push(run_for(&mut a, 0.2, 200, 60));
-    key(&mut a, KeyCode::Char('|'));
     key(&mut a, KeyCode::Char('i'));
     screens.push(run_for(&mut a, 0.5, 200, 60));
     key(&mut a, KeyCode::Char('?'));
@@ -151,24 +150,6 @@ fn switching_tabs_keeps_the_folder_and_selection() {
     // Assert
     assert_eq!((a.cwd, a.selected), (cwd, sel));
     assert_eq!(a.tab, Tab::Tree);
-}
-
-#[test]
-fn the_split_appears_only_when_it_fits() {
-    // Arrange
-    let mut a = app(0.0);
-    key(&mut a, KeyCode::Char('|'));
-
-    // Act
-    let wide = screen_text(&run_for(&mut a, 0.2, 200, 50));
-    let narrow = screen_text(&run_for(&mut a, 0.2, 120, 40));
-
-    // Assert: the ncdu footer only appears with the list on screen.
-    assert!(
-        wide.contains("Total disk usage"),
-        "split should show the list at 200 columns"
-    );
-    assert!(!narrow.contains("Total disk usage"), "split should not fit at 120x40");
 }
 
 #[test]

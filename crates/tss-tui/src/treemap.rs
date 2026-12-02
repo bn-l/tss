@@ -103,7 +103,6 @@ pub struct PaintCtx<'a> {
     pub dupes: &'a HashMap<NodeId, bool>,
     /// Nodes that a filter or search lights; everything else dims. Empty lights all.
     pub lit: &'a HashSet<NodeId>,
-    pub focused: bool,
 }
 
 /// A tile as drawn in one frame, possibly between two layouts.
@@ -743,12 +742,7 @@ impl Treemap {
             }
         }
         if let Some(r) = sel {
-            let th = ctx.theme;
-            let accent = if ctx.focused {
-                th.accent
-            } else {
-                th.accent.mix(Rgb(128, 128, 128), 0.5)
-            };
+            let accent = ctx.theme.accent;
             match style.select {
                 Select::Outline => boxed(buf, cells, r, accent, &ROUNDED),
                 Select::Brackets => brackets(buf, cells, r, accent),
