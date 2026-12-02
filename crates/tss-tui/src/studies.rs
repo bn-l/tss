@@ -394,6 +394,7 @@ pub fn catalogue() -> Vec<Page> {
     let h_colour = |class: FileClass| Theme::bevelled().class_lch(class);
     let (purple, mauve) = (h_colour(FileClass::Audio), h_colour(FileClass::Image));
     let violet = Lch::new(0.62, 0.11, purple.h - 13.0);
+    let lavender = Lch::new(0.86, 0.04, purple.h);
     // Each file type a shade from violet to mauve.
     let mut shades = [purple; 11];
     for (i, c) in shades.iter_mut().enumerate() {
@@ -416,7 +417,7 @@ pub fn catalogue() -> Vec<Page> {
             "Purple and lavender",
             "Purple folders, pale lavender files.",
             purple,
-            one(Lch::new(0.86, 0.04, purple.h)),
+            one(lavender),
         ),
         (
             "Violet and purple",
@@ -449,6 +450,76 @@ pub fn catalogue() -> Vec<Page> {
             shades,
         ),
     ];
+
+    // Round 10: the whole app with a braille bar in the ncdu list, and
+    // purple-grey-titles C's purple and lavender in a little more of it in
+    // each variant.
+    let accent = |mut t: Theme| {
+        t.accent = lavender.to_rgb();
+        t.accent_text = sonokai::BLACK;
+        t
+    };
+    let bars_too = |t: Theme| {
+        let mut t = accent(t);
+        t.list_kind = Some((purple, lavender));
+        t
+    };
+    let tiles_too = || bars_too(grey_titles(purple, one(lavender)));
+    let chrome_too = || {
+        let tint = |c: crate::color::Rgb, chroma: f64| Lch::new(Lch::from_rgb(c).l, chroma, purple.h).to_rgb();
+        let mut t = tiles_too();
+        t.bg = tint(t.bg, 0.02);
+        t.panel = tint(t.panel, 0.025);
+        t.chrome = tint(t.chrome, 0.03);
+        t.chrome_hi = tint(t.chrome_hi, 0.04);
+        t.dim = tint(t.dim, 0.015);
+        t.faint = tint(t.faint, 0.02);
+        t
+    };
+    let purple_apps = |bars: Bars| {
+        let app = |name: &str, notes: &str, mut t: Theme| {
+            t.style.bars = bars;
+            hv(name, notes, t).tab(Tab::Ncdu)
+        };
+        vec![
+            app(
+                "Accent",
+                "The accent in lavender: the active tab, the selected row's mark, highlights, the Duplicates ★. Tiles and bars keep H's type colours.",
+                accent(Theme::bevelled()),
+            ),
+            app(
+                "Accent and bars",
+                "A, with the ncdu bars purple for folders and lavender for files. The Tree keeps H's type colours.",
+                bars_too(Theme::bevelled()),
+            ),
+            app(
+                "Accent, bars and tiles",
+                "B, with the Tree coloured as purple-grey-titles C: purple closed folders, lavender files, H's grey title bars.",
+                tiles_too(),
+            ),
+            app(
+                "All purple",
+                "C, with the interface's greys (background, tab and status bars, panels, the selected row) tinted purple.",
+                chrome_too(),
+            ),
+        ]
+    };
+    out.extend(study(
+        "purple-app-middle",
+        "The app in purple and lavender, braille tip from the middle out",
+        "purple-app with the bar's last cell filled from the middle out (⠂ ⠆ ⠇ ⡇ ⡗ ⡷ ⡿ ⣿), not from the bottom up. Opens on ncdu; full screen, 1 to 4 switch tabs.",
+        2,
+        4,
+        purple_apps(Bars::BrailleMiddle),
+    ));
+    out.extend(study(
+        "purple-app",
+        "The app in purple and lavender, with bars-hybrid A",
+        "H with bars-hybrid A in the ncdu list, and purple-grey-titles C's purple and lavender in a little more of it each time. Opens on ncdu; full screen, 1 to 4 switch tabs.",
+        2,
+        4,
+        purple_apps(Bars::BrailleMatrix),
+    ));
     out.extend(fresh(study(
         "purple-grey-titles",
         "H's purples, H's grey title bars",

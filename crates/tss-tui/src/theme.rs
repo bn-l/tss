@@ -740,6 +740,9 @@ pub struct Theme {
     /// With `Style::by_kind`, the colour of every closed folder, apart from
     /// the open folders' title bars and ground; `None` derives it from those.
     pub kind_folder: Option<Lch>,
+    /// The ncdu list's rows and bars coloured by kind, folders then files,
+    /// whatever the map does; `None` colours them by type, as the map does.
+    pub list_kind: Option<(Lch, Lch)>,
     /// Text colours for light and dark tiles.
     pub ink_dark: Rgb,
     pub ink_light: Rgb,
@@ -990,6 +993,7 @@ impl Theme {
             header_l: Lch::from_rgb(BG4).l,
             header_step: 0.0,
             kind_folder: None,
+            list_kind: None,
             ink_dark: BLACK,
             ink_light: FG,
             style: Style {
@@ -1235,6 +1239,7 @@ impl Theme {
             header_l: 0.38,
             header_step: -0.025,
             kind_folder: None,
+            list_kind: None,
             ink_dark: Lch::new(0.18, 0.02, 265.0).to_rgb(),
             ink_light: Lch::new(0.95, 0.01, 265.0).to_rgb(),
             style: Style::default(),

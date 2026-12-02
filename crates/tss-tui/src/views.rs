@@ -580,12 +580,22 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
             10,
             Ink::new(th.text, bg),
         ) + 1;
-        // Folders take the colour of what fills them, as on the map.
-        let class = match t.class(n) {
-            FileClass::Folder => crate::treemap::dominant_class(t, n, mode).unwrap_or(FileClass::Folder),
-            c => c,
-        };
-        let fill = th.class_lch(class).to_rgb();
+        // Folders take the colour of what fills them, as on the map, unless
+        // the list is coloured by kind.
+        let fill = match th.list_kind {
+            Some((folder, file)) => {
+                if t.is_dir(n) {
+                    folder
+                } else {
+                    file
+                }
+            }
+            None => th.class_lch(match t.class(n) {
+                FileClass::Folder => crate::treemap::dominant_class(t, n, mode).unwrap_or(FileClass::Folder),
+                c => c,
+            }),
+        }
+        .to_rgb();
         let frac = size as f64 / max as f64;
         let pct = 100.0 * size as f64 / parent_total as f64;
         if show_bar {
