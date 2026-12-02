@@ -2625,7 +2625,7 @@ impl Studies {
                 continue;
             }
             let inner = Rect::new(b.x + 1, b.y + 1, b.width - 2, b.height - 2);
-            let notes = wrap(&v.notes, inner.width.saturating_sub(2) as usize);
+            let notes = text::wrap(&v.notes, inner.width.saturating_sub(2) as usize);
             let notes: Vec<String> = notes.into_iter().take(2).collect();
             let nh = notes.len() as u16;
             for (k, line) in notes.iter().enumerate() {
@@ -2638,25 +2638,6 @@ impl Studies {
             }
         }
     }
-}
-
-/// Splits `s` into lines of at most `w` columns at spaces.
-fn wrap(s: &str, w: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in s.split_whitespace() {
-        if !line.is_empty() && text::width(&line) + 1 + text::width(word) > w {
-            lines.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(word);
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
 }
 
 fn press(code: KeyCode) -> Event {
