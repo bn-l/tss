@@ -8,6 +8,7 @@ use crossterm::execute;
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 
 use crate::app::{App, Options};
+use crate::overline::OverlineBackend;
 use crate::screen::Screen;
 
 /// Runs the UI until the user quits.
@@ -18,7 +19,10 @@ pub fn run(opts: Options) -> io::Result<()> {
 
 /// Runs any screen in the terminal until it asks to quit.
 pub fn run_screen(app: &mut dyn Screen) -> io::Result<()> {
-    let mut terminal = ratatui::init();
+    // Raw mode, the alternate screen and restoring them on a panic; drawing
+    // goes through a backend that can also draw overlines.
+    drop(ratatui::init());
+    let mut terminal = ratatui::Terminal::new(OverlineBackend::new(stdout()))?;
     execute!(stdout(), EnableMouseCapture)?;
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

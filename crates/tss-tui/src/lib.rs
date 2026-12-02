@@ -6,6 +6,7 @@ pub mod anim;
 pub mod ansi;
 pub mod app;
 pub mod color;
+pub mod overline;
 pub mod record;
 pub mod run;
 pub mod screen;

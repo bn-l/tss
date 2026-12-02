@@ -241,6 +241,7 @@ pub fn ansi(buf: &Buffer) -> String {
                     (Modifier::ITALIC, ";3"),
                     (Modifier::UNDERLINED, ";4"),
                     (Modifier::REVERSED, ";7"),
+                    (crate::overline::OVERLINE, ";53"),
                 ] {
                     if style.2.contains(m) {
                         s.push_str(code);
