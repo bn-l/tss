@@ -153,6 +153,33 @@ fn switching_tabs_keeps_the_folder_and_selection() {
 }
 
 #[test]
+fn ctrl_r_and_cmd_r_reveal_the_selection_without_rescanning() {
+    // Arrange: a finished scan with a tile selected.
+    let mut a = app(0.0);
+    run_for(&mut a, 0.3, 160, 44);
+    key(&mut a, KeyCode::Down);
+    let selected = a.selected.expect("an arrow key selects the largest folder");
+    let mut screens = Vec::new();
+
+    // Act: Ctrl-R on the Tree tab, ⌘R on the ncdu tab, where a plain r rescans.
+    for (tab, held) in [('1', KeyModifiers::CONTROL), ('2', KeyModifiers::SUPER)] {
+        key(&mut a, KeyCode::Char(tab));
+        a.handle(Event::Key(KeyEvent::new(KeyCode::Char('r'), held)));
+        screens.push(screen_text(&run_for(&mut a, 0.1, 160, 44)));
+    }
+
+    // Assert
+    for (i, s) in screens.iter().enumerate() {
+        assert!(
+            s.contains("reveal in Finder"),
+            "screen {i} should say it reveals the item"
+        );
+        assert!(!s.contains("rescanning"), "screen {i} shows a rescan");
+    }
+    assert_eq!(a.selected, Some(selected), "a rescan would have cleared the selection");
+}
+
+#[test]
 fn opening_smart_ticks_only_suggested_items() {
     // Arrange
     let mut a = app(0.0);

@@ -455,6 +455,12 @@ impl App {
             self.overlay_key(o, k);
             return;
         }
+        // Before the tab's own keys, where a plain `r` rescans. ⌘R arrives
+        // only from terminals that report the Command key (run.rs).
+        if k.code == KeyCode::Char('r') && k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) {
+            self.say("reveal in Finder: not in demo mode");
+            return;
+        }
         if self.tab_key(k.code) {
             return;
         }
@@ -631,7 +637,6 @@ impl App {
                 }
             }
             KeyCode::Char('r') => self.restart(),
-            KeyCode::Char('o') => self.say("open in Finder: not in demo mode"),
             _ => {}
         }
     }

@@ -3,9 +3,12 @@
 use std::io::{self, stdout};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
-use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use crossterm::terminal::{self, BeginSynchronizedUpdate, EndSynchronizedUpdate};
 
 use crate::app::{App, Options};
 use crate::overline::OverlineBackend;
@@ -24,9 +27,22 @@ pub fn run_screen(app: &mut dyn Screen) -> io::Result<()> {
     drop(ratatui::init());
     let mut terminal = ratatui::Terminal::new(OverlineBackend::new(stdout()))?;
     execute!(stdout(), EnableMouseCapture)?;
+    // The kitty keyboard protocol, where the terminal has it, is how ⌘R
+    // reaches tss: other terminals keep the Command key to themselves.
+    let kitty_keys = terminal::supports_keyboard_enhancement().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "no answer to the keyboard protocol query");
+        false
+    });
+    tracing::info!(kitty_keys, "keyboard protocol");
+    if kitty_keys {
+        execute!(
+            stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(stdout(), DisableMouseCapture);
+        give_keys_back(kitty_keys);
         tracing::error!(%info, "panic");
         prev(info);
     }));
@@ -57,8 +73,17 @@ pub fn run_screen(app: &mut dyn Screen) -> io::Result<()> {
             }
         }
     })();
-    let _ = execute!(stdout(), DisableMouseCapture);
+    give_keys_back(kitty_keys);
     ratatui::restore();
     tracing::info!(frames = app.frames(), "terminal closed");
     result
+}
+
+/// Turns off the mouse reporting and keyboard protocol that `run_screen`
+/// turned on, so the shell gets back the terminal it had.
+fn give_keys_back(kitty_keys: bool) {
+    if kitty_keys {
+        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(stdout(), DisableMouseCapture);
 }
