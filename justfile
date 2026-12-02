@@ -1,7 +1,7 @@
 # tss development tasks. Run `just` to list them.
 #
 # Demo recipes read no files: everything on screen is generated in memory.
-# Extra arguments pass through to tss, e.g. `just demo --theme light`.
+# Extra arguments pass through to tss, e.g. `just demo --tab tree`.
 
 # Logs from development runs stay in the repo, not in ~/Library/Logs.
 export TSS_LOG := "target/dev-state/tss.log"
@@ -15,10 +15,6 @@ default:
 # Open the interface on generated demo data
 demo *ARGS:
     cargo run --release -p tss -- --demo {{ARGS}}
-
-# Demo in the light theme
-light *ARGS:
-    cargo run --release -p tss -- --demo --theme light {{ARGS}}
 
 # Demo with a slow simulated scan, to watch the map fill in
 slow *ARGS:

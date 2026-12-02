@@ -1360,7 +1360,6 @@ fn help(app: &App, buf: &mut Buffer, area: Rect) {
         ("Tab", "next tab"),
         ("i", "info panel"),
         ("a", "disk usage ↔ apparent size"),
-        ("T", "light ↔ dark theme"),
         ("r", "rescan (demo: the scan starts again)"),
         ("", ""),
         ("Tree", ""),

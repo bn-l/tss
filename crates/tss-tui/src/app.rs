@@ -9,7 +9,7 @@ use tss_model::analysis::{DupeReport, Safety, SmartReport};
 use tss_model::{NodeId, SizeMode, TreeRead};
 
 use crate::anim::Motion;
-use crate::theme::{Theme, ThemeName};
+use crate::theme::Theme;
 use crate::treemap::{ColorBy, Dir, MapSettings, Treemap};
 
 /// The four tabs.
@@ -42,12 +42,12 @@ impl Tab {
 pub struct Options {
     pub demo: DemoConfig,
     pub tab: Tab,
-    pub theme: ThemeName,
     pub motion: Motion,
     pub map: MapSettings,
     pub color_by: ColorBy,
     pub fps: u32,
-    /// A theme that replaces `theme`: a named look, or a study's variant.
+    /// A theme that replaces the chosen look: a named look, or a study's
+    /// variant.
     pub custom: Option<Theme>,
     /// Draw only the tab's content, without tab bar, breadcrumb and status bar.
     pub bare: bool,
@@ -61,7 +61,6 @@ impl Default for Options {
         Options {
             demo: DemoConfig::default(),
             tab: Tab::Tree,
-            theme: ThemeName::Dark,
             motion: Motion::Full,
             map: MapSettings::default(),
             color_by: ColorBy::Type,
@@ -176,7 +175,7 @@ impl App {
         let root = demo.tree.root();
         tracing::info!(entries = demo.tree.len(), seed = opts.demo.seed, "demo tree generated");
         let mut app = App {
-            theme: opts.custom.clone().unwrap_or_else(|| Theme::new(opts.theme)),
+            theme: opts.custom.clone().unwrap_or_else(Theme::bevelled),
             tab: opts.tab,
             cwd: root,
             selected: None,
@@ -472,14 +471,6 @@ impl App {
                 };
                 let label = self.opts.map.size_mode.label();
                 self.say(format!("showing {label}"));
-            }
-            KeyCode::Char('T') => {
-                let next = if self.theme.name == ThemeName::Dark {
-                    ThemeName::Light
-                } else {
-                    ThemeName::Dark
-                };
-                self.theme = Theme::new(next);
             }
             _ => match self.tab {
                 Tab::Tree => self.map_key(k),

@@ -12,7 +12,7 @@ use tss_tui::anim::Motion;
 use tss_tui::app::{Options, Tab};
 use tss_tui::record::{self, RecordSpec};
 use tss_tui::studies::Studies;
-use tss_tui::theme::{Look, Theme, ThemeName};
+use tss_tui::theme::{Look, Theme};
 use tss_tui::treemap::{ColorBy, MapSettings};
 
 /// A fast disk-usage analyser with an animated treemap.
@@ -62,10 +62,7 @@ struct Cli {
     /// Animation frame cap
     #[arg(long, default_value_t = 60)]
     fps: u32,
-    /// Colour theme
-    #[arg(long, value_enum, default_value_t = ThemeArg::Dark)]
-    theme: ThemeArg,
-    /// A complete look from the studies (overrides --theme)
+    /// A complete look from the studies, in place of the chosen one
     #[arg(long, value_enum)]
     look: Option<LookArg>,
     /// Open the look studies: pages of variants side by side. Optionally a
@@ -142,12 +139,6 @@ enum LookArg {
     Quiet,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum ThemeArg {
-    Dark,
-    Light,
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let _log = init_logging(&cli)?;
@@ -209,10 +200,6 @@ fn options(cli: &Cli) -> Options {
             TabArg::Ncdu => Tab::Ncdu,
             TabArg::Smart => Tab::Smart,
             TabArg::Dupes => Tab::Dupes,
-        },
-        theme: match cli.theme {
-            ThemeArg::Dark => ThemeName::Dark,
-            ThemeArg::Light => ThemeName::Light,
         },
         motion: match cli.motion {
             MotionArg::Full => Motion::Full,

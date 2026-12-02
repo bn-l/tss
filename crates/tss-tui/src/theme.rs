@@ -18,13 +18,6 @@ pub enum Ansi16 {
     Mono,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ThemeName {
-    #[default]
-    Dark,
-    Light,
-}
-
 /// How a tile's surface is shaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
@@ -711,7 +704,6 @@ impl Look {
 /// Colours for one terminal background, and the style switches.
 #[derive(Clone, Debug)]
 pub struct Theme {
-    pub name: ThemeName,
     pub bg: Rgb,
     pub panel: Rgb,
     pub chrome: Rgb,
@@ -1207,16 +1199,8 @@ impl Theme {
         }
     }
 
-    pub fn new(name: ThemeName) -> Theme {
-        match name {
-            ThemeName::Dark => Theme::bevelled(),
-            ThemeName::Light => Theme::current_light(),
-        }
-    }
-
     fn base_dark() -> Theme {
         Theme {
-            name: ThemeName::Dark,
             bg: Lch::new(0.17, 0.012, 265.0).to_rgb(),
             panel: Lch::new(0.205, 0.014, 265.0).to_rgb(),
             chrome: Lch::new(0.235, 0.018, 265.0).to_rgb(),
@@ -1250,7 +1234,6 @@ impl Theme {
 
     fn current_light() -> Theme {
         Theme {
-            name: ThemeName::Light,
             bg: Lch::new(0.97, 0.006, 265.0).to_rgb(),
             panel: Lch::new(0.94, 0.008, 265.0).to_rgb(),
             chrome: Lch::new(0.90, 0.012, 265.0).to_rgb(),
