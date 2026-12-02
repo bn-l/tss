@@ -2132,7 +2132,8 @@ impl<T: TreeRead> Painter<'_, T> {
         if shown.is_empty() {
             return false;
         }
-        if !shown.ends_with('…') {
+        // A file name is cut in the middle (`bo…lac`), a folder's at the end.
+        if shown == full {
             return true;
         }
         match st.small {
