@@ -62,6 +62,9 @@ pub enum Surface {
     Dotted(u8),
     /// A light shade texture ░ over the tile's colour.
     Texture,
+    /// Sparse marks, one character per file type, in characters no other
+    /// texture uses (`@ & ^ x { " > o` in ASCII).
+    Marks,
 }
 
 /// How an open folder shows its name.
@@ -168,6 +171,19 @@ pub enum Bars {
     HashHtop,
     /// Classic between thin edges: `▕#####     ▏`.
     HashThin,
+    /// Classic's brackets around whole blocks, with a half block at the tip:
+    /// `[█████▌    ]`.
+    Blocks,
+    /// Whole blocks with a light top quarter (`▆` on the light colour).
+    Lit,
+    /// A half-height bar (`▄`, `▖` at the tip) on a quarter-height track (`▂`).
+    Track,
+    /// Whole blocks shading from light at the start to dark at the tip.
+    Ramp,
+    /// Light over dark halves (`▀`), like a raised strip.
+    Raised,
+    /// Whole blocks with a dark half-column end (`▐`).
+    DarkEnd,
 }
 
 /// The style switches.
@@ -215,6 +231,65 @@ pub struct Style {
     pub mark: Mark,
     /// With ASCII glyphs: the characters of the grid.
     pub grid: Grid,
+    /// Width of vertical quarter-cell edges, in pixels (half columns). A pixel
+    /// is half a column wide but half a row tall, so 2 makes vertical edges as
+    /// thick as horizontal ones.
+    pub edge_w: i32,
+    /// Edges across drawn a quarter row thick with the lower one-quarter and
+    /// three-quarter blocks (`▂` `▆`), so they are as thick as a half-column
+    /// edge down. Tiles then start and end on whole rows.
+    pub quarter_rows: bool,
+    /// How `Border::FineBevel` shades its edges.
+    pub bevel: Bevel,
+    /// How much lighter than the tile the dots of "N smaller" tiles are.
+    pub rest_dots: f64,
+    /// ncdu bar colours (fill, light, dark) for every row; `None` colours each
+    /// bar by its type.
+    pub bar_tones: Option<[Rgb; 3]>,
+    /// A small shape before each file's name, one per file type.
+    pub icons: bool,
+    /// Each tile's top left and bottom right corners cut on the diagonal with
+    /// `◤` in the light edge's colour and `◢` in the dark one's.
+    pub diagonal_corners: bool,
+}
+
+/// The fine bevel: a light edge along each tile's top and left, a dark one
+/// along its bottom and right.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bevel {
+    /// Lightness added on the light edge, or with `neutral` how far it is
+    /// mixed towards the terminal's white.
+    pub light: f64,
+    /// Lightness taken off on the dark edge, or with `neutral` how far it is
+    /// mixed towards the terminal's black.
+    pub dark: f64,
+    /// Where the light left edge meets the dark bottom edge, the light edge
+    /// keeps the corner, so it runs the full height of the tile.
+    pub full_left: bool,
+    /// In tiles at least four rows tall, text starts on the second row, so it
+    /// does not cover the light top edge.
+    pub text_below: bool,
+    /// Tiles narrower (columns) or shorter (rows) than this get no light edge.
+    pub plain_below: (i32, i32),
+    /// One line per side instead of two: light down the left, dark along the
+    /// bottom.
+    pub one_line: bool,
+    /// Edges mixed towards the terminal's white and black instead of shades of
+    /// the tile, so they are the same on every colour.
+    pub neutral: bool,
+}
+
+impl Bevel {
+    /// The bevel of the first fine-bevel studies.
+    pub const FIRST: Bevel = Bevel {
+        light: 0.05,
+        dark: 0.09,
+        full_left: false,
+        text_below: false,
+        plain_below: (0, 0),
+        one_line: false,
+        neutral: false,
+    };
 }
 
 /// How a text-glyph map marks the selected tile.
@@ -236,6 +311,10 @@ pub enum Mark {
     HashFrame,
     /// The tile's empty cells filled with `:`.
     ColonFill,
+    /// Spotlight, the light running to the middle of the lines around the
+    /// tile: the cells those lines run through are split with half blocks,
+    /// lit on the tile's side and dim on the other.
+    Edge,
 }
 
 /// The characters of an ASCII grid.
@@ -247,6 +326,24 @@ pub enum Grid {
     Dotted,
     /// `|` and `-`, corners rounded with `.` and `'`.
     Rounded,
+    /// ASCII: `_` along each tile's bottom, `!` down its side.
+    Floors,
+    /// ASCII: `_` along each tile's bottom, `]` down its side.
+    Brackets,
+    /// ASCII: `_` along each tile's bottom, `/` down its side.
+    Leaning,
+    /// Dashed box lines: `┊` and `┈`.
+    Dashed,
+    /// Heavy box lines: `┃ ━ ╋`.
+    Heavy,
+    /// Double box lines: `║ ═ ╬`.
+    Double,
+    /// Double lines down, single across: `║ ─ ╫`.
+    DoubleWalls,
+    /// Each tile in its own double-line frame `╔═╗ ║ ╚═╝`, not a shared grid.
+    Frames,
+    /// Only each tile's corners, marked `⌜ ⌝ ⌞ ⌟`.
+    Corners,
 }
 
 /// The characters the map is drawn with.
@@ -308,6 +405,11 @@ pub enum Border {
     SeamMix,
     /// The single seam in one neutral dark grey everywhere.
     SeamNeutral,
+    /// The single seam in dashes: down, the top half of each row (`▝`);
+    /// across, every other column. Dash and gap are about as long both ways.
+    SeamDashed,
+    /// No lines: a darker quarter block at three corners of each tile.
+    Ticks,
 }
 
 /// The sweep surface: how far the hue turns, how much it darkens, and how
@@ -371,6 +473,7 @@ impl Style {
             || self.header == Header::Frame
             || matches!(self.border, Border::Hairline | Border::Eighth)
             || self.glyphs != Glyphs::Blocks
+            || self.quarter_rows
     }
 
     /// Surfaces drawn with characters over the whole tile, not only colour.
@@ -383,6 +486,7 @@ impl Style {
                 | Surface::Typeset
                 | Surface::Dotted(_)
                 | Surface::Texture
+                | Surface::Marks
         )
     }
 
@@ -419,6 +523,13 @@ impl Default for Style {
             spotlight: 0.62,
             mark: Mark::Spot,
             grid: Grid::Lines,
+            edge_w: 1,
+            quarter_rows: false,
+            bevel: Bevel::FIRST,
+            rest_dots: 0.10,
+            bar_tones: None,
+            icons: false,
+            diagonal_corners: false,
         }
     }
 }
@@ -502,6 +613,9 @@ pub struct Theme {
     /// Header band lightness at depth 0 and change per level.
     pub header_l: f64,
     pub header_step: f64,
+    /// With `Style::by_kind`, the colour of every closed folder, apart from
+    /// the open folders' title bars and ground; `None` derives it from those.
+    pub kind_folder: Option<Lch>,
     /// Text colours for light and dark tiles.
     pub ink_dark: Rgb,
     pub ink_light: Rgb,
@@ -751,6 +865,7 @@ impl Theme {
             folder_step: 0.012,
             header_l: Lch::from_rgb(BG4).l,
             header_step: 0.0,
+            kind_folder: None,
             ink_dark: BLACK,
             ink_light: FG,
             style: Style {
@@ -809,6 +924,25 @@ impl Theme {
         Theme::look(Look::Current).in_terminal_colours()
     }
 
+    /// The picks with the tree chosen in the bevel studies (bevel-2 H): flat
+    /// tiles with a quarter-block bevel, corners joined, the light edge as
+    /// strong as the dark, text below the light edge, Spotlight at 55%.
+    pub fn bevelled() -> Theme {
+        let mut t = Theme::picks();
+        t.style.surface = Surface::Flat;
+        t.style.border = Border::FineBevel;
+        t.style.spotlight = 0.55;
+        t.style.edge_w = 1;
+        t.style.quarter_rows = true;
+        t.style.bevel = Bevel {
+            light: 0.09,
+            full_left: true,
+            text_below: true,
+            ..Bevel::FIRST
+        };
+        t
+    }
+
     /// Everything picked in the studies so far: the interface in Sonokai with a
     /// yellow accent, the Current look's tiles, Spotlight selection, name and
     /// size labels, pill tabs, classic ncdu bars, the size only on the
@@ -823,7 +957,6 @@ impl Theme {
         t.style.bars = Bars::Hash;
         t.style.badges = Badges::DupesOnly;
         t.style.dupes = DupesView::List;
-        t.style.rest_glyph = "·";
         t
     }
 
@@ -852,7 +985,24 @@ impl Theme {
     /// SpaceSniffer's way of colouring: every closed folder in `folder`, files
     /// in `files` (one colour, or one per type), darker at each level.
     pub fn sniff(folder: Lch, files: [Lch; 11]) -> Theme {
-        let mut t = Theme::picks();
+        Theme::sniff_on(Theme::picks(), folder, files)
+    }
+
+    /// SpaceSniffer's way of colouring closed folders and files on `base`,
+    /// leaving open folders' title bars and ground as `base` has them.
+    pub fn sniff_plain_titles(base: Theme, folder: Lch, files: [Lch; 11]) -> Theme {
+        let mut t = base;
+        t.classes = files;
+        t.kind_folder = Some(folder);
+        t.style.by_kind = true;
+        t.style.level_contrast = 0.03;
+        t
+    }
+
+    /// SpaceSniffer's way of colouring on `base`: closed folders one colour,
+    /// files another (or by type), each level a little darker.
+    pub fn sniff_on(base: Theme, folder: Lch, files: [Lch; 11]) -> Theme {
+        let mut t = base;
         t.classes = files;
         t.folder_h = folder.h;
         t.folder_c = folder.c / 1.6;
@@ -929,7 +1079,7 @@ impl Theme {
 
     pub fn new(name: ThemeName) -> Theme {
         match name {
-            ThemeName::Dark => Theme::picks(),
+            ThemeName::Dark => Theme::bevelled(),
             ThemeName::Light => Theme::current_light(),
         }
     }
@@ -958,6 +1108,7 @@ impl Theme {
             folder_step: -0.02,
             header_l: 0.38,
             header_step: -0.025,
+            kind_folder: None,
             ink_dark: Lch::new(0.18, 0.02, 265.0).to_rgb(),
             ink_light: Lch::new(0.95, 0.01, 265.0).to_rgb(),
             style: Style::default(),
@@ -990,6 +1141,7 @@ impl Theme {
             folder_step: -0.035,
             header_l: 0.78,
             header_step: -0.035,
+            kind_folder: None,
             dark: false,
             ..Theme::base_dark()
         }
@@ -1287,7 +1439,9 @@ impl Theme {
     /// A folder too small to open: a muted cushion.
     pub fn closed_folder(&self) -> Lch {
         if self.style.by_kind {
-            return Lch::new(self.folder_l + 0.16, self.folder_c * 1.6, self.folder_h);
+            return self
+                .kind_folder
+                .unwrap_or(Lch::new(self.folder_l + 0.16, self.folder_c * 1.6, self.folder_h));
         }
         let l = if self.dark { 0.50 } else { 0.74 };
         Lch::new(l, self.folder_c.max(0.02) * 1.5, self.folder_h)

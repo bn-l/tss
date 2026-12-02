@@ -590,16 +590,38 @@ impl Treemap {
             dominant: &self.dominant,
             root_weight: draw.iter().find(|d| d.depth == 0).map_or(1, |d| d.weight),
         };
+        let style = ctx.theme.style;
+        let text = style.glyphs != Glyphs::Blocks;
+        let quarter = style.quarter_rows && !text;
         let mut owner = vec![u32::MAX; canvas.len()];
         let mut fills = vec![false; canvas.len()];
+        // Each pixel's colour before any bevel, for the bevel's edges across.
+        let mut faces = if quarter {
+            vec![ctx.theme.bg; canvas.len()]
+        } else {
+            Vec::new()
+        };
         for (k, d) in draw.iter().enumerate() {
-            painter.paint_tile(&mut canvas, &mut owner, &mut fills, k as u32, d);
+            painter.paint_tile(&mut canvas, &mut owner, &mut fills, &mut faces, k as u32, d);
         }
-        let style = ctx.theme.style;
-        if matches!(style.border, Border::SeamSingle | Border::SeamMix | Border::SeamNeutral) {
+        // Tiles too small for the bevel's light edge, by index in `draw`.
+        let plain: Vec<bool> = if quarter {
+            draw.iter()
+                .map(|d| painter.bevel_plain(painter.tile_cells(d)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // The canvas before seams and before the selection, for the edges
+        // drawn a quarter row thick.
+        let base = if quarter { canvas.clone() } else { Vec::new() };
+        if matches!(
+            style.border,
+            Border::SeamSingle | Border::SeamMix | Border::SeamNeutral | Border::SeamDashed
+        ) {
             painter.seams(&mut canvas, &owner, &fills);
         }
-        let text = style.glyphs != Glyphs::Blocks;
+        let pre = if quarter { canvas.clone() } else { Vec::new() };
         let sel = ctx
             .selected
             .and_then(|s| rects.get(&s))
@@ -614,7 +636,9 @@ impl Treemap {
                 Select::Outline => painter.shadow(&mut canvas, r),
                 Select::Spotlight if !text => painter.spotlight(&mut canvas, r),
                 Select::Spotlight => match style.mark {
-                    Mark::Spot => painter.spotlight(&mut canvas, r),
+                    // Edge lights the whole tile here; the cells its lines run
+                    // through are split after the grid is drawn.
+                    Mark::Spot | Mark::Edge => painter.spotlight(&mut canvas, r),
                     // Light only up to the grid lines along the right and bottom.
                     Mark::Inside | Mark::LinesInside => {
                         painter.spotlight(&mut canvas, Rect::new(r.x, r.y, (r.w - 1).max(1), (r.h - 2).max(1)))
@@ -625,12 +649,68 @@ impl Treemap {
                 Select::Brackets | Select::Invert => {}
             }
         }
-        flush(buf, cells, &canvas, w, !text);
+        if quarter {
+            let lit = sel.filter(|_| style.select == Select::Spotlight);
+            let layers = Layers {
+                base: &base,
+                pre: &pre,
+                canvas: &canvas,
+                owner: &owner,
+                fills: &fills,
+                faces: &faces,
+                plain: &plain,
+            };
+            let fine = painter.quarter_edges(&layers, lit);
+            flush_fine(buf, cells, &fine, w);
+            if style.diagonal_corners {
+                painter.diagonal_corners(buf, cells, &fine, &draw);
+            }
+        } else {
+            flush(buf, cells, &canvas, w, !text);
+        }
         for d in draw.iter().filter(|d| !d.dissolve && d.alpha >= 0.5) {
             painter.lines(buf, cells, d);
         }
         if text {
             painter.grid(buf, cells, &draw, sel);
+            // The light runs to the middle of the lines: each cell they run
+            // through is split, the half inside the line in the colour of the
+            // tile's cell inside it (lit), the half outside in the colour of
+            // the cell beyond (dim).
+            if let Some(r) = sel.filter(|_| style.select == Select::Spotlight && style.mark == Mark::Edge) {
+                let (ring, [c0, c1, r0, r1], floor) = painter.edge_light(cells, &draw, r);
+                let (cw, ch) = (cells.width as i32, cells.height as i32);
+                let colour = |col: i32, row: i32| {
+                    if col < 0 || row < 0 || col >= cw || row >= ch {
+                        ctx.theme.bg
+                    } else {
+                        cell_bg(&canvas, w, col, row)
+                    }
+                };
+                for (col, row) in ring {
+                    // Which cell each quarter takes its colour from.
+                    let from = |dx: i32, dy: i32| {
+                        let x = match (col, dx) {
+                            (c, 1) if c == c1 => c + 1,
+                            (c, 1) if c == c0 - 1 => c0,
+                            (c, _) => c,
+                        };
+                        let y = match (row, dy) {
+                            (rr, 1) if rr == r1 && !floor => rr + 1,
+                            (rr, 1) if rr == r0 - 1 && !floor => r0,
+                            (rr, _) => rr,
+                        };
+                        colour(x, y)
+                    };
+                    let (bg, fg, mask) = two_colours([from(0, 0), from(1, 0), from(0, 1), from(1, 1)]);
+                    if mask != 0 {
+                        buf[(cells.x + col as u16, cells.y + row as u16)]
+                            .set_symbol(quadrant(mask))
+                            .set_fg(fg.to_color())
+                            .set_bg(bg.to_color());
+                    }
+                }
+            }
         }
         if let Some(r) = sel {
             let th = ctx.theme;
@@ -660,6 +740,25 @@ impl Treemap {
         self.canvas = canvas;
         self.drawn = draw;
     }
+}
+
+/// The canvas at each stage, and what each pixel shows, for `quarter_edges`.
+#[derive(Clone, Copy)]
+struct Layers<'a> {
+    /// Before seams.
+    base: &'a [Rgb],
+    /// After seams, before the selection.
+    pre: &'a [Rgb],
+    /// Finished.
+    canvas: &'a [Rgb],
+    /// Which tile, by index in the drawn list, each pixel shows.
+    owner: &'a [u32],
+    /// Whether each pixel is a tile's body.
+    fills: &'a [bool],
+    /// Each pixel's colour before any bevel.
+    faces: &'a [Rgb],
+    /// Tiles too small for the bevel's light edge, by index in the drawn list.
+    plain: &'a [bool],
 }
 
 impl DrawTile {
@@ -714,7 +813,8 @@ impl<T: TreeRead> Painter<'_, T> {
     }
 
     fn boxed_surface(&self) -> bool {
-        self.ctx.theme.style.surface == Surface::Neon
+        let st = self.ctx.theme.style;
+        st.surface == Surface::Neon || (st.glyphs != Glyphs::Blocks && st.grid == Grid::Frames)
     }
 
     /// The tile's colour before shading.
@@ -848,10 +948,20 @@ impl<T: TreeRead> Painter<'_, T> {
         name
     }
 
-    /// Paints one tile, recording in `owner` which tile each pixel shows and
-    /// in `fills` whether it is a tile's body (not a title bar or folder ground).
-    fn paint_tile(&self, canvas: &mut [Rgb], owner: &mut [u32], fills: &mut [bool], k: u32, d: &DrawTile) {
-        let rc = self.shown(d.rect.to_rect(), d.depth).intersect(self.col_bounds());
+    /// Paints one tile, recording in `owner` which tile each pixel shows, in
+    /// `fills` whether it is a tile's body (not a title bar or folder ground),
+    /// and in `faces`, unless it is empty, its colour before any bevel.
+    fn paint_tile(
+        &self,
+        canvas: &mut [Rgb],
+        owner: &mut [u32],
+        fills: &mut [bool],
+        faces: &mut [Rgb],
+        k: u32,
+        d: &DrawTile,
+    ) {
+        let rc = self.tile_cells(d);
+        let plain = self.bevel_plain(rc);
         let r = px(rc);
         if r.is_empty() || d.alpha <= 0.01 {
             return;
@@ -939,6 +1049,7 @@ impl<T: TreeRead> Painter<'_, T> {
                 // Distances to the tile's edges: across in pixels (`pl`, `pr`)
                 // and in columns (`fl`, `fr`), down in half rows.
                 let (pl, pr) = (x - r.x, r.right() - 1 - x);
+                let ew = st.edge_w.max(1);
                 let (fl, ft, fr, fb) = (pl / QX, y - r.y, pr / QX, r.bottom() - 1 - y);
                 let edge = fl.min(ft).min(fr).min(fb);
                 if !open_dir
@@ -948,16 +1059,16 @@ impl<T: TreeRead> Painter<'_, T> {
                     continue;
                 }
                 if d.depth > 0 && !d.dissolve {
-                    let gap = pr == 0 || fb == 0;
+                    let gap = pr < ew || fb == 0;
                     match st.border {
                         Border::ThinGap if gap => continue,
-                        Border::RoundGap if gap || ((pl == 0 || pr == 1) && (ft == 0 || fb == 1)) => continue,
+                        Border::RoundGap if gap || ((pl == 0 || pr == ew) && (ft == 0 || fb == 1)) => continue,
                         Border::Grout if gap => {
                             canvas[i] = th.chrome;
                             continue;
                         }
                         Border::FineShadow if gap => {
-                            if !((pr == 0 && ft == 0) || (fb == 0 && pl == 0)) {
+                            if !((pr < ew && ft == 0) || (fb == 0 && pl < ew)) {
                                 let under = canvas[i];
                                 canvas[i] = *shadow_lut.entry(under).or_insert_with(|| under.lighten(shadow_dl));
                             }
@@ -983,6 +1094,10 @@ impl<T: TreeRead> Painter<'_, T> {
                 } else {
                     body.l
                 };
+                // The bevel's edge on this pixel: 1 light, -1 dark, and the
+                // lightness it adds.
+                let mut bev = 0i8;
+                let mut edge_dl = 0.0;
                 if !in_header && !open_dir {
                     let u = ((x as f64 + 0.5) / QX as f64 - d.rect.x0) / rw;
                     let v = (y as f64 + 0.5 - d.rect.y0) / rh;
@@ -1009,7 +1124,8 @@ impl<T: TreeRead> Painter<'_, T> {
                         | Surface::Pattern
                         | Surface::Typeset
                         | Surface::Dotted(_)
-                        | Surface::Texture => {}
+                        | Surface::Texture
+                        | Surface::Marks => {}
                         Surface::Scanline => {
                             l += 0.4 * cushion(u, v);
                             if y & 1 == 1 {
@@ -1036,17 +1152,41 @@ impl<T: TreeRead> Painter<'_, T> {
                         }
                         Surface::Gradient => {}
                     }
-                    // Subtle edges where tiles meet.
+                    // Subtle edges where tiles meet. With `quarter_rows` the
+                    // edges across are drawn later, a quarter row thick.
                     let rim = if th.is_dark() { 1.0 } else { 0.8 };
+                    let (ft, fb) = if st.quarter_rows {
+                        (i32::MAX, i32::MAX)
+                    } else {
+                        (ft, fb)
+                    };
                     match st.border {
                         Border::Rim if edge == 0 => l -= 0.06 * rim,
                         Border::RimStrong if edge == 0 => l -= 0.11 * rim,
                         Border::Shade if fr == 0 || fb == 0 => l -= 0.08 * rim,
-                        Border::Seam if pr == 0 || fb == 0 => l -= 0.16 * rim,
-                        Border::FineRim if pl == 0 || pr == 0 || ft == 0 || fb == 0 => l -= 0.07 * rim,
-                        Border::FineBevel if pr == 0 || fb == 0 => l -= 0.09 * rim,
-                        Border::FineBevel if pl == 0 || ft == 0 => l += 0.05,
-                        Border::Highlight if pl == 0 || ft == 0 => l += 0.07,
+                        Border::Seam if pr < ew || fb == 0 => l -= 0.16 * rim,
+                        Border::FineRim if pl < ew || pr < ew || ft == 0 || fb == 0 => l -= 0.07 * rim,
+                        Border::FineBevel => {
+                            let bv = st.bevel;
+                            let light = !plain && (pl < ew || (ft == 0 && !bv.one_line));
+                            let dark = (pr < ew && !bv.one_line) || fb == 0;
+                            bev = if light && (!dark || (bv.full_left && pl < ew)) {
+                                1
+                            } else if dark {
+                                -1
+                            } else {
+                                0
+                            };
+                            if !bv.neutral {
+                                edge_dl = match bev {
+                                    1 => bv.light,
+                                    -1 => -bv.dark * rim,
+                                    _ => 0.0,
+                                };
+                            }
+                        }
+                        Border::Highlight if pl < ew || ft == 0 => l += 0.07,
+                        Border::Ticks if (pr == 0 && (fb == 0 || ft == 0)) || (fb == 0 && pl == 0) => l -= 0.18 * rim,
                         _ => {}
                     }
                 }
@@ -1054,6 +1194,8 @@ impl<T: TreeRead> Painter<'_, T> {
                 if let Some(sr) = shimmer_rect {
                     l += shimmer(sr, x as f64 / QX as f64, y, t);
                 }
+                let l_face = l;
+                l += edge_dl;
                 let rgb = if st.surface == Surface::Gradient && !in_header && !open_dir {
                     // A diagonal sweep into the next hue, darkening as it goes.
                     let u = ((x as f64 + 0.5) / QX as f64 - d.rect.x0) / rw;
@@ -1070,11 +1212,21 @@ impl<T: TreeRead> Painter<'_, T> {
                 } else {
                     shade(in_header, l.clamp(0.0, 1.0))
                 };
-                canvas[i] = if d.alpha >= 0.999 {
-                    rgb
+                let (rgb, face) = if bev == 0 {
+                    (rgb, rgb)
+                } else if st.bevel.neutral {
+                    (self.bevel_edge(rgb, bev > 0), rgb)
+                } else if faces.is_empty() {
+                    (rgb, rgb)
                 } else {
-                    canvas[i].mix(rgb, d.alpha)
+                    (rgb, shade(in_header, l_face.clamp(0.0, 1.0)))
                 };
+                let under = canvas[i];
+                let blend = |c: Rgb| if d.alpha >= 0.999 { c } else { under.mix(c, d.alpha) };
+                canvas[i] = blend(rgb);
+                if !faces.is_empty() {
+                    faces[i] = blend(face);
+                }
                 owner[i] = k;
                 fills[i] = !in_header && !open_dir;
             }
@@ -1112,39 +1264,213 @@ impl<T: TreeRead> Painter<'_, T> {
         }
     }
 
-    /// One quarter-cell seam per boundary between two tiles' bodies: on the
-    /// upper or left tile, so it is never doubled, and none where a tile meets
-    /// a title bar or a folder's ground, which already mark the edge.
+    /// One seam per boundary between two tiles, on the upper or left tile, so
+    /// it is never doubled. With `quarter_rows` only the seams down are drawn
+    /// here; `quarter_edges` draws the ones across.
     fn seams(&self, canvas: &mut [Rgb], owner: &[u32], fills: &[bool]) {
         let th = self.ctx.theme;
         let dl = if th.is_dark() { -0.15 } else { -0.12 };
         let (w, h) = (self.w as usize, self.h as usize);
         let mut out = canvas.to_vec();
         for y in 0..h {
+            // Where the tile under `x` starts on this row, for dashes across.
+            let mut x0 = 0;
             for x in 0..w {
                 let i = y * w + x;
+                if x == 0 || owner[i - 1] != owner[i] {
+                    x0 = x;
+                }
                 if owner[i] == u32::MAX || !fills[i] {
                     continue;
                 }
-                let right = x + 1 < w && owner[i + 1] != owner[i] && fills[i + 1];
-                let below = y + 1 < h && owner[i + w] != owner[i] && fills[i + w];
+                let mut right = x + 1 < w && owner[i + 1] != owner[i] && owner[i + 1] != u32::MAX;
+                let mut below =
+                    !th.style.quarter_rows && y + 1 < h && owner[i + w] != owner[i] && owner[i + w] != u32::MAX;
+                if th.style.border == Border::SeamDashed {
+                    right &= dash_down(owner, w, h, x, y);
+                    below &= dash_across(owner, w, x0, x, y);
+                }
                 if !(right || below) {
                     continue;
                 }
                 let other = if right { canvas[i + 1] } else { canvas[i + w] };
-                out[i] = match th.style.border {
-                    Border::SeamMix => canvas[i].mix(other, 0.5).lighten(dl),
-                    Border::SeamNeutral => canvas[i].lerp(th.chrome, 0.6),
-                    _ => canvas[i].lighten(dl),
+                let seam = |c: Rgb| match th.style.border {
+                    Border::SeamMix => c.mix(other, 0.5).lighten(dl),
+                    Border::SeamNeutral => c.lerp(th.chrome, 0.6),
+                    _ => c.lighten(dl),
                 };
+                out[i] = seam(canvas[i]);
+                // A vertical seam is `edge_w` pixels wide, so it is as thick as a
+                // horizontal one.
+                if right {
+                    for k in 1..th.style.edge_w.max(1) as usize {
+                        if x >= k && owner[i - k] == owner[i] && fills[i - k] {
+                            out[i - k] = seam(canvas[i - k]);
+                        }
+                    }
+                }
             }
         }
         canvas.copy_from_slice(&out);
     }
 
+    /// A tile's cells as drawn: columns across, half rows down.
+    fn tile_cells(&self, d: &DrawTile) -> Rect {
+        self.shown(d.rect.to_rect(), d.depth).intersect(self.col_bounds())
+    }
+
+    /// Whether a tile is too small for the bevel's light edge.
+    fn bevel_plain(&self, rc: Rect) -> bool {
+        let (cols, rows) = self.ctx.theme.style.bevel.plain_below;
+        rc.w < cols || rc.h / 2 < rows
+    }
+
+    /// The bevel's light or dark edge on a tile of colour `face`.
+    fn bevel_edge(&self, face: Rgb, light: bool) -> Rgb {
+        let th = self.ctx.theme;
+        let bv = th.style.bevel;
+        let rim = if th.is_dark() { 1.0 } else { 0.8 };
+        match (bv.neutral, light) {
+            (true, true) => face.mix(crate::theme::sonokai::FG, bv.light),
+            (true, false) => face.mix(crate::theme::sonokai::BLACK, bv.dark),
+            (false, true) => face.lighten(bv.light),
+            (false, false) => face.lighten(-bv.dark * rim),
+        }
+    }
+
+    /// Cuts each tile's top left and bottom right corners on the diagonal:
+    /// `◤` in the light edge's colour, `◢` in the dark edge's, over the tile's
+    /// face, read from the four-sub-row canvas.
+    fn diagonal_corners(&self, buf: &mut Buffer, cells: CellRect, fine: &[Rgb], draw: &[DrawTile]) {
+        let w = self.w as usize;
+        let at = |col: i32, row: i32, sx: i32, sy: i32| fine[(4 * row + sy) as usize * w + (2 * col + sx) as usize];
+        for d in draw.iter().filter(|d| d.depth > 0 && !d.dissolve && d.alpha >= 0.5) {
+            if matches!(d.kind, TileKind::Dir { open: true, .. }) {
+                continue;
+            }
+            let r = self.tile_cells(d);
+            let (c0, c1) = (r.x, r.right() - 1);
+            let (r0, r1) = (r.y / 2, r.bottom() / 2 - 1);
+            if c1 - c0 < 2 || r1 - r0 < 1 || c0 < 0 || r0 < 0 || c1 >= cells.width as i32 || r1 >= cells.height as i32 {
+                continue;
+            }
+            let mut cut = |col: i32, row: i32, sym: &str, fg: Rgb, bg: Rgb| {
+                buf[(cells.x + col as u16, cells.y + row as u16)]
+                    .set_symbol(sym)
+                    .set_fg(fg.to_color())
+                    .set_bg(bg.to_color());
+            };
+            cut(c0, r0, "◤", at(c0, r0, 0, 0), at(c0, r0, 1, 2));
+            cut(c1, r1, "◢", at(c1, r1, 1, 3), at(c1, r1, 0, 0));
+        }
+    }
+
+    /// The canvas at four sub-rows per cell (each pixel's top and bottom half),
+    /// with the edges across a quarter row thick: the seam, or the bevel's dark
+    /// edge, in the bottom sub-row of each tile's last pixel row, and the
+    /// bevel's light edge in the top sub-row of its first. `lit` is the tile
+    /// Spotlight lights, if any.
+    fn quarter_edges(&self, layers: &Layers, lit: Option<Rect>) -> Vec<Rgb> {
+        let Layers {
+            base,
+            pre,
+            canvas,
+            owner,
+            fills,
+            faces,
+            plain,
+        } = *layers;
+        let th = self.ctx.theme;
+        let st = th.style;
+        let (w, h) = (self.w as usize, self.h as usize);
+        let dl = if th.is_dark() { -0.15 } else { -0.12 };
+        let lit = lit.map(px);
+        let mut fine = Vec::with_capacity(w * h * 2);
+        for y in 0..h {
+            let row = &canvas[y * w..(y + 1) * w];
+            fine.extend_from_slice(row);
+            fine.extend_from_slice(row);
+        }
+        for y in 0..h {
+            // Where the tile under `x` starts on this row, for dashes across.
+            let mut x0 = 0;
+            for x in 0..w {
+                let i = y * w + x;
+                let k = owner[i];
+                if x == 0 || owner[i - 1] != k {
+                    x0 = x;
+                }
+                if k == u32::MAX || !fills[i] {
+                    continue;
+                }
+                let left = x == 0 || owner[i - 1] != k;
+                let right = x + 1 == w || owner[i + 1] != k;
+                let top = y == 0 || owner[i - w] != k;
+                let bottom = y + 1 == h || owner[i + w] != k;
+                let (mut up, mut down) = (None, None);
+                match st.border {
+                    Border::FineBevel => {
+                        let bv = st.bevel;
+                        // The edges down, drawn by `paint_tile`: where one
+                        // meets an edge across, it keeps the corner, except
+                        // the light one when it does not run the full height.
+                        let small = plain.get(k as usize).copied().unwrap_or(false);
+                        let light_side = left && !small;
+                        let dark_side = right && !bv.one_line;
+                        if bottom && !dark_side && !(light_side && bv.full_left) {
+                            down = Some(self.bevel_edge(faces[i], false));
+                        }
+                        if top && !bv.one_line && !small && !light_side && !dark_side {
+                            up = Some(self.bevel_edge(faces[i], true));
+                        }
+                    }
+                    Border::SeamSingle | Border::SeamMix | Border::SeamNeutral | Border::SeamDashed
+                        if y + 1 < h
+                            && owner[i + w] != k
+                            && owner[i + w] != u32::MAX
+                            && (st.border != Border::SeamDashed || dash_across(owner, w, x0, x, y)) =>
+                    {
+                        // A pixel already in a seam down keeps it.
+                        down = Some(if pre[i] != base[i] {
+                            pre[i]
+                        } else {
+                            match st.border {
+                                Border::SeamMix => base[i].mix(base[i + w], 0.5).lighten(dl),
+                                Border::SeamNeutral => base[i].lerp(th.chrome, 0.6),
+                                _ => base[i].lighten(dl),
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+                // Whatever the selection did to the pixel, done to its edge too.
+                let finish = |c: Rgb| {
+                    if lit.is_some_and(|r| !r.contains(x as i32, y as i32)) {
+                        c.lerp(th.bg, st.spotlight)
+                    } else if canvas[i] != pre[i] {
+                        canvas[i]
+                    } else {
+                        c
+                    }
+                };
+                if let Some(c) = up {
+                    fine[2 * y * w + x] = finish(c);
+                }
+                if let Some(c) = down {
+                    fine[(2 * y + 1) * w + x] = finish(c);
+                }
+            }
+        }
+        fine
+    }
+
     /// Darkens everything outside `r`.
     fn spotlight(&self, canvas: &mut [Rgb], r: Rect) {
-        let r = px(r);
+        self.spotlight_px(canvas, px(r));
+    }
+
+    /// Darkens everything outside `r`, given in canvas pixels.
+    fn spotlight_px(&self, canvas: &mut [Rgb], r: Rect) {
         let bg = self.ctx.theme.bg;
         for y in 0..self.h {
             for x in 0..self.w {
@@ -1214,6 +1540,19 @@ impl<T: TreeRead> Painter<'_, T> {
             self.glyphs(buf, cells, d, r);
             return;
         }
+        if !open && st.glyphs != Glyphs::Blocks {
+            match st.grid {
+                Grid::Frames => {
+                    frame_tile(buf, cells, r, &DOUBLE, th);
+                    return;
+                }
+                Grid::Corners => {
+                    frame_tile(buf, cells, r, &CORNERS, th);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if !open && self.boxed_surface() {
             let base = self.base(d);
             let colour = base.with_l(0.80).with_c(base.c.max(0.14));
@@ -1238,7 +1577,7 @@ impl<T: TreeRead> Painter<'_, T> {
             Surface::Pattern if th.ansi_on() => th.ink_dark,
             Surface::Dotted(_) => base.with_l(base.l + 0.02).to_rgb(),
             Surface::Texture => base.with_l(base.l + 0.06).to_rgb(),
-            Surface::Pattern => base.with_l(base.l + 0.07).to_rgb(),
+            Surface::Pattern | Surface::Marks => base.with_l(base.l + 0.07).to_rgb(),
             _ => base.with_l(base.l + 0.04).to_rgb(),
         };
         let class = match d.key {
@@ -1296,6 +1635,14 @@ impl<T: TreeRead> Painter<'_, T> {
                     }
                     Surface::Pattern => pattern(class).into(),
                     Surface::Texture => "░".into(),
+                    Surface::Marks => {
+                        // Sparse, and clear of the tile's edges.
+                        let (c, rr) = (col - r.x, row - r0);
+                        if c % 3 != 1 || rr % 2 != 1 || col >= r.right() - 1 || row >= r1 {
+                            continue;
+                        }
+                        marks(class, st.glyphs == Glyphs::Ascii).into()
+                    }
                     Surface::Dotted(kind) => {
                         let (c, rr) = (col - r.x, row - r0);
                         match kind {
@@ -1331,34 +1678,24 @@ impl<T: TreeRead> Painter<'_, T> {
     /// Draws every tile's right and bottom edge as one grid of lines, with
     /// proper junctions where lines meet.
     fn grid(&self, buf: &mut Buffer, cells: CellRect, draw: &[DrawTile], sel: Option<Rect>) {
-        let (cw, ch) = (cells.width as i32, cells.height as i32);
-        let mut h = vec![false; (cw * ch) as usize];
-        let mut v = vec![false; (cw * ch) as usize];
-        for d in draw.iter().filter(|d| d.depth > 0 && !d.dissolve && d.alpha >= 0.5) {
-            let r = self.shown(d.rect.to_rect(), d.depth).intersect(self.col_bounds());
-            let (c0, c1) = (r.x, r.right() - 1);
-            let (r0, r1) = (r.y / 2, (r.bottom() - 1) / 2);
-            if c1 < c0 || r1 < r0 {
-                continue;
-            }
-            for row in r0..=r1.min(ch - 1) {
-                v[(row * cw + c1) as usize] = true;
-            }
-            if r1 < ch {
-                for col in c0..=c1 {
-                    h[(r1 * cw + col) as usize] = true;
-                }
-            }
+        if matches!(self.ctx.theme.style.grid, Grid::Frames | Grid::Corners) {
+            return;
         }
+        let (cw, ch) = (cells.width as i32, cells.height as i32);
+        let (h, v) = self.grid_masks(cells, draw);
         let ascii = self.ctx.theme.style.glyphs == Glyphs::Ascii;
         let at = |g: &Vec<bool>, c: i32, r: i32| c >= 0 && r >= 0 && c < cw && r < ch && g[(r * cw + c) as usize];
+        let on = |c: i32, r: i32| at(&h, c, r) || at(&v, c, r);
         for row in 0..ch {
             for col in 0..cw {
-                if !at(&h, col, row) && !at(&v, col, row) {
+                if !on(col, row) {
                     continue;
                 }
-                let up = at(&v, col, row - 1) && at(&v, col, row);
-                let down = at(&v, col, row + 1) && at(&v, col, row);
+                // A line down reaches the top and bottom of its cell, so a line
+                // in the cell above or below it reaches out to meet it: a side
+                // that starts just below a line across joins it with `┬`.
+                let up = at(&v, col, row) && on(col, row - 1);
+                let down = at(&v, col, row + 1);
                 let left = at(&h, col - 1, row);
                 let right = at(&h, col + 1, row);
                 let sym = junction(up, down, left, right, ascii, self.ctx.theme.style.grid);
@@ -1376,6 +1713,70 @@ impl<T: TreeRead> Painter<'_, T> {
                 set_line(buf, cells, col, row, sym, line);
             }
         }
+    }
+
+    /// Which cells the grid's lines run through: across (each tile's bottom
+    /// row) and down (each tile's right column).
+    fn grid_masks(&self, cells: CellRect, draw: &[DrawTile]) -> (Vec<bool>, Vec<bool>) {
+        let (cw, ch) = (cells.width as i32, cells.height as i32);
+        let mut h = vec![false; (cw * ch).max(0) as usize];
+        let mut v = vec![false; (cw * ch).max(0) as usize];
+        for d in draw.iter().filter(|d| d.depth > 0 && !d.dissolve && d.alpha >= 0.5) {
+            let r = self.shown(d.rect.to_rect(), d.depth).intersect(self.col_bounds());
+            let (c0, c1) = (r.x, r.right() - 1);
+            let (r0, r1) = (r.y / 2, (r.bottom() - 1) / 2);
+            if c1 < c0 || r1 < r0 || c1 >= cw {
+                continue;
+            }
+            for row in r0.max(0)..=r1.min(ch - 1) {
+                v[(row * cw + c1) as usize] = true;
+            }
+            if r1 < ch {
+                for col in c0.max(0)..=c1 {
+                    h[(r1 * cw + col) as usize] = true;
+                }
+            }
+        }
+        (h, v)
+    }
+
+    /// For `Mark::Edge`: the cells the lines around `r` (a tile in columns and
+    /// half rows) run through, and the tile's first and last column and row.
+    /// The tile's own right column and bottom row carry its lines; the column
+    /// to its left and the row above count only where a grid line runs there,
+    /// never a title bar or the map's edge.
+    /// Lines across drawn with `_` sit at the foot of their cells, so those
+    /// cells are not split across: the light runs down to the `_`.
+    fn edge_light(&self, cells: CellRect, draw: &[DrawTile], r: Rect) -> (Vec<(i32, i32)>, [i32; 4], bool) {
+        let (cw, ch) = (cells.width as i32, cells.height as i32);
+        let (h, v) = self.grid_masks(cells, draw);
+        let at =
+            |g: &Vec<bool>, c: i32, row: i32| c >= 0 && row >= 0 && c < cw && row < ch && g[(row * cw + c) as usize];
+        let (c0, c1) = (r.x, r.right() - 1);
+        let (r0, r1) = (r.y / 2, (r.bottom() - 1) / 2);
+        let floor = matches!(self.ctx.theme.style.grid, Grid::Floors | Grid::Brackets | Grid::Leaning);
+        let left = at(&v, c0 - 1, r0);
+        let up = !floor && at(&h, c0, r0 - 1);
+        let (ca, ra) = (c0 - left as i32, r0 - up as i32);
+        let mut ring = Vec::new();
+        if !floor {
+            for col in ca..=c1 {
+                ring.push((col, r1));
+                if up {
+                    ring.push((col, ra));
+                }
+            }
+        }
+        // Without split rows across, the columns run down to the last row.
+        let end = if floor { r1 + 1 } else { r1 };
+        for row in ra..end {
+            ring.push((c1, row));
+            if left {
+                ring.push((ca, row));
+            }
+        }
+        ring.retain(|&(c, row)| c >= 0 && row >= 0 && c < cw && row < ch);
+        (ring, [c0, c1, r0, r1], floor)
     }
 
     /// Writes the tile's text: a folder's title and size, a file's name and
@@ -1402,9 +1803,32 @@ impl<T: TreeRead> Painter<'_, T> {
         if st.surface == Surface::Shadow {
             right -= 1;
         }
-        // The grid line runs along each tile's bottom row.
-        if st.glyphs != Glyphs::Blocks && !open {
+        // Text below the bevel's light top edge, in tiles tall enough for it.
+        if st.border == Border::FineBevel && st.bevel.text_below && !open && r.h / 2 >= 4 {
+            first_row += 1;
+        }
+        // The grid line runs along each tile's bottom row (a frame's bottom
+        // is taken off above; corner marks leave the row's middle free).
+        if st.glyphs != Glyphs::Blocks && !open && !matches!(st.grid, Grid::Frames | Grid::Corners) {
             last_row -= 1;
+        }
+        // A gap or even edge along the bottom takes the last half row, and a
+        // quarter-row edge the last row's bottom: text stays above them.
+        let even_line = st.edge_w > 1 && matches!(st.border, Border::Seam | Border::FineBevel);
+        if st.quarter_rows
+            || even_line
+            || matches!(
+                st.border,
+                Border::ThinGap
+                    | Border::RoundGap
+                    | Border::Grout
+                    | Border::FineShadow
+                    | Border::SeamSingle
+                    | Border::SeamMix
+                    | Border::SeamNeutral
+            )
+        {
+            last_row = last_row.min((r.bottom() - 1) / 2 - 1);
         }
         if last_row < first_row || right <= x {
             return;
@@ -1419,15 +1843,21 @@ impl<T: TreeRead> Painter<'_, T> {
                 let name = text::sanitize(self.tree.name(n));
                 let bg = cell_bg(canvas, self.w, x, first_row);
                 let (fg, sub) = (th.text_on(bg), th.subtext_on(bg));
+                let icon = (st.icons && !d.is_dir()).then(|| icon(self.tree.class(n)));
+                let room = if icon.is_some() { max.saturating_sub(2) } else { max };
                 let name = if d.is_dir() {
-                    text::truncate_end(&name, max)
+                    text::truncate_end(&name, room)
                 } else {
-                    text::truncate_middle(&name, max)
+                    text::truncate_middle(&name, room)
                 };
                 // A name cut to one or two letters says nothing; leave the tile clean.
                 if name.is_empty() || (name.ends_with('…') && text::width(&name) < 5) {
                     return;
                 }
+                let name = match icon {
+                    Some(i) => format!("{i} {name}"),
+                    None => name,
+                };
                 let mut size = text::size(d.weight);
                 let f = self.tree.flags(n);
                 if f.contains(Flags::UNREADABLE) {
@@ -1468,7 +1898,7 @@ impl<T: TreeRead> Painter<'_, T> {
             }
             (TileKind::Rest { count, .. }, _) => {
                 let bg = cell_bg(canvas, self.w, r.x, first_row);
-                let dot = bg.lighten(if th.is_dark() { 0.10 } else { -0.10 });
+                let dot = bg.lighten(if th.is_dark() { st.rest_dots } else { -st.rest_dots });
                 if st.rest_glyph != " " {
                     for row in first_row..=last_row {
                         for col in x.max(r.x)..=right.min(r.right() - 1) {
@@ -1648,6 +2078,42 @@ fn ascii_pattern(class: FileClass) -> &'static str {
     }
 }
 
+/// The sparse mark for a file type's tiles, in characters no other texture
+/// uses: ASCII, or geometric shapes.
+fn marks(class: FileClass, ascii: bool) -> &'static str {
+    match (class, ascii) {
+        (FileClass::Video, true) => "@",
+        (FileClass::Image, true) => "&",
+        (FileClass::Audio, true) => "^",
+        (FileClass::Archive, true) => "x",
+        (FileClass::Code, true) => "{",
+        (FileClass::Document, true) => "\"",
+        (FileClass::Executable, true) => ">",
+        (FileClass::Data, true) => "o",
+        (FileClass::Cache, true) => "v",
+        (FileClass::System, true) => "<",
+        (_, true) => " ",
+        (c, false) => icon(c),
+    }
+}
+
+/// A small shape for a file type, shown before its name.
+fn icon(class: FileClass) -> &'static str {
+    match class {
+        FileClass::Video => "▶",
+        FileClass::Image => "◐",
+        FileClass::Audio => "♪",
+        FileClass::Archive => "■",
+        FileClass::Code => "◇",
+        FileClass::Document => "▤",
+        FileClass::Executable => "◆",
+        FileClass::Data => "◈",
+        FileClass::Cache => "○",
+        FileClass::System => "◉",
+        FileClass::Other | FileClass::Folder => "▫",
+    }
+}
+
 /// The hatch that fills a file type's tiles.
 fn pattern(class: FileClass) -> &'static str {
     match class {
@@ -1701,6 +2167,24 @@ fn hash01(x: i32, y: i32) -> f64 {
 /// Pixels across per column. Each cell is 2×2 pixels, drawn with a quadrant
 /// block in at most two colours.
 const QX: i32 = 2;
+
+/// Whether a dashed seam down is drawn at pixel `(x, y)` of a tile: the top
+/// half of each row, so dash and gap are each half a row, and all of the
+/// tile's last row, so the corner joins the seam across.
+fn dash_down(owner: &[u32], w: usize, h: usize, x: usize, y: usize) -> bool {
+    let next = (y | 1) + 1;
+    y.is_multiple_of(2) || next >= h || owner[next * w + x] != owner[y * w + x]
+}
+
+/// Whether a dashed seam across is drawn at pixel `(x, y)` of a tile that
+/// starts at pixel `x0` on this row: every other column from there, so dash
+/// and gap are each a column, and the tile's last column, so the corner joins
+/// the seam down.
+fn dash_across(owner: &[u32], w: usize, x0: usize, x: usize, y: usize) -> bool {
+    let q = QX as usize;
+    let next = x - x % q + q;
+    ((x - x0) / q).is_multiple_of(2) || next >= w || owner[y * w + next] != owner[y * w + x]
+}
 
 /// A layout rectangle (columns, half rows) in canvas pixels.
 fn px(r: Rect) -> Rect {
@@ -1776,6 +2260,101 @@ fn flush(buf: &mut Buffer, cells: CellRect, canvas: &[Rgb], w: i32, blocks: bool
     }
 }
 
+/// A quadrant's quarters at four sub-rows per cell, where bit `2 * row + col`
+/// is one sub-pixel: each quarter is two sub-rows of one column.
+fn fine_mask(q: u8) -> u8 {
+    let mut m = 0u8;
+    for (bit, sub) in [(1, 0b0000_0101), (2, 0b0000_1010), (4, 0b0101_0000), (8, 0b1010_0000)] {
+        if q & bit != 0 {
+            m |= sub;
+        }
+    }
+    m
+}
+
+/// Converts a canvas of four sub-rows per cell (from `quarter_edges`) into
+/// cells: quadrant blocks, plus `▂` and `▆` for edges a quarter row thick.
+/// Each cell takes the two colours that fit its eight sub-pixels best and the
+/// nearest shape; where none fits exactly (a corner where a line down meets a
+/// line across), the shape that gives more to the larger colour, so the two
+/// lines stay joined.
+fn flush_fine(buf: &mut Buffer, cells: CellRect, fine: &[Rgb], w: i32) {
+    let mut shapes: Vec<(u8, &str)> = (0..16u8).map(|q| (fine_mask(q), quadrant(q))).collect();
+    shapes.push((0b1100_0000, "▂"));
+    shapes.push((0b1111_1100, "▆"));
+    let w = w as usize;
+    let mut distinct: Vec<Rgb> = Vec::with_capacity(8);
+    for row in 0..cells.height as usize {
+        for col in 0..cells.width as usize {
+            let mut p = [Rgb(0, 0, 0); 8];
+            for r in 0..4 {
+                for c in 0..2 {
+                    p[2 * r + c] = fine[(4 * row + r) * w + 2 * col + c];
+                }
+            }
+            let cell = &mut buf[(cells.x + col as u16, cells.y + row as u16)];
+            cell.reset();
+            if p.iter().all(|&c| c == p[0]) {
+                cell.set_symbol(" ").set_bg(p[0].to_color());
+                continue;
+            }
+            distinct.clear();
+            for &c in &p {
+                if !distinct.contains(&c) {
+                    distinct.push(c);
+                }
+            }
+            let (mut a, mut b, mut least) = (p[0], p[0], i64::MAX);
+            for (n, &x) in distinct.iter().enumerate() {
+                for &y in &distinct[n + 1..] {
+                    let e: i64 = p.iter().map(|&c| far(c, x).min(far(c, y)) as i64).sum();
+                    if e < least {
+                        (a, b, least) = (x, y, e);
+                    }
+                }
+            }
+            // Which sub-pixels are `b`.
+            let mut target = 0u8;
+            for (k, &c) in p.iter().enumerate() {
+                if far(c, b) < far(c, a) {
+                    target |= 1 << k;
+                }
+            }
+            let b_larger = target.count_ones() >= 4;
+            // Fewest wrong sub-pixels; then the larger colour gaining; then the
+            // background being the larger part, as in `flush`.
+            let score = |b_mask: u8, fg_bits: u32| {
+                let miss = (b_mask ^ target).count_ones() as i32;
+                let gain = if b_larger {
+                    b_mask.count_ones()
+                } else {
+                    8 - b_mask.count_ones()
+                } as i32;
+                (miss * 16 - gain) * 2 + (fg_bits > 4) as i32
+            };
+            let mut best = (i32::MAX, 0u8, " ", true);
+            for &(m, sym) in &shapes {
+                for fg_is_b in [true, false] {
+                    let b_mask = if fg_is_b { m } else { !m };
+                    let s = score(b_mask, m.count_ones());
+                    if s < best.0 {
+                        best = (s, b_mask, sym, fg_is_b);
+                    }
+                }
+            }
+            let (_, b_mask, sym, fg_is_b) = best;
+            match b_mask {
+                0 => cell.set_symbol(" ").set_bg(a.to_color()),
+                0xFF => cell.set_symbol(" ").set_bg(b.to_color()),
+                _ => {
+                    let (fg, bg) = if fg_is_b { (b, a) } else { (a, b) };
+                    cell.set_symbol(sym).set_fg(fg.to_color()).set_bg(bg.to_color())
+                }
+            };
+        }
+    }
+}
+
 /// Whether a cell lies on the lines framing tile `r`: its own right column and
 /// bottom row, and its neighbours' lines along its top and left.
 fn on_frame(r: Rect, col: i32, row: i32) -> bool {
@@ -1809,12 +2388,16 @@ fn junction(up: bool, down: bool, left: bool, right: bool, ascii: bool, grid: Gr
                     "."
                 }
             }
+            (Grid::Floors, true, _) => "!",
+            (Grid::Brackets, true, _) => "]",
+            (Grid::Leaning, true, _) => "/",
+            (Grid::Floors | Grid::Brackets | Grid::Leaning, false, _) => "_",
             (_, true, true) => "+",
             (_, true, false) => "|",
             _ => "-",
         };
     }
-    match (up, down, left, right) {
+    let light = match (up, down, left, right) {
         (true, true, true, true) => "┼",
         (true, true, true, false) => "┤",
         (true, true, false, true) => "├",
@@ -1826,10 +2409,30 @@ fn junction(up: bool, down: bool, left: bool, right: bool, ascii: bool, grid: Gr
         (false, true, false, true) => "┌",
         (_, _, false, false) => "│",
         _ => "─",
+    };
+    restyle(light, grid)
+}
+
+/// A light box-drawing character in the grid's line style.
+fn restyle(light: &'static str, grid: Grid) -> &'static str {
+    const LIGHT: [&str; 11] = ["┼", "┤", "├", "┴", "┬", "┘", "└", "┐", "┌", "│", "─"];
+    const HEAVY: [&str; 11] = ["╋", "┫", "┣", "┻", "┳", "┛", "┗", "┓", "┏", "┃", "━"];
+    const DOUBLE: [&str; 11] = ["╬", "╣", "╠", "╩", "╦", "╝", "╚", "╗", "╔", "║", "═"];
+    const WALLS: [&str; 11] = ["╫", "╢", "╟", "╨", "╥", "╜", "╙", "╖", "╓", "║", "─"];
+    let i = LIGHT.iter().position(|&c| c == light).unwrap_or(9);
+    match grid {
+        Grid::Heavy => HEAVY[i],
+        Grid::Double => DOUBLE[i],
+        Grid::DoubleWalls => WALLS[i],
+        Grid::Dashed if light == "│" => "┊",
+        Grid::Dashed if light == "─" => "┈",
+        _ => light,
     }
 }
 
-/// ASCII for the few other characters the map draws; `?` for anything else.
+/// The ASCII look of the map's own lines, ellipsis and dots. Anything else,
+/// such as a file name's letters or the light's half blocks, is kept: the
+/// style is an ASCII look, not ASCII only.
 fn to_ascii(s: &str) -> &str {
     match s {
         "…" => "~",
@@ -1837,13 +2440,13 @@ fn to_ascii(s: &str) -> &str {
         "│" | "▏" | "▕" => "|",
         "─" | "━" => "-",
         "┼" | "┤" | "├" | "┴" | "┬" | "┘" | "└" | "┐" | "┌" | "╭" | "╮" | "╰" | "╯" => "+",
-        s if s.is_ascii() => s,
-        _ => "?",
+        s => s,
     }
 }
 
 /// After a text-glyph map is drawn: moves colour from fills to text when
-/// asked, and replaces anything that is not ASCII in the ASCII style.
+/// asked, and in the ASCII style gives the map's lines and dots their ASCII
+/// look.
 fn text_pass(buf: &mut Buffer, cells: CellRect, th: &Theme) {
     let st = th.style;
     for row in 0..cells.height {
@@ -1875,12 +2478,10 @@ fn text_pass(buf: &mut Buffer, cells: CellRect, th: &Theme) {
                     cell.set_fg(ink.to_color()).set_bg(th.bg.to_color());
                 }
             }
-            if st.glyphs == Glyphs::Ascii && !sym.is_ascii() {
-                let wide = text::width(&sym) >= 2;
-                buf[pos].set_symbol(to_ascii(&sym));
-                // A wide character covered two cells; its stand-in covers one.
-                if wide && col + 1 < cells.width {
-                    buf[(cells.x + col + 1, cells.y + row)].set_symbol(" ");
+            if st.glyphs == Glyphs::Ascii {
+                let ascii = to_ascii(&sym);
+                if ascii != sym {
+                    buf[pos].set_symbol(ascii);
                 }
             }
             col += 1;
@@ -2026,6 +2627,58 @@ struct BoxChars {
     v: &'static str,
 }
 
+const DOUBLE: BoxChars = BoxChars {
+    tl: "╔",
+    tr: "╗",
+    bl: "╚",
+    br: "╝",
+    h: "═",
+    v: "║",
+};
+
+/// Corner marks only: the sides are left as they are.
+const CORNERS: BoxChars = BoxChars {
+    tl: "⌜",
+    tr: "⌝",
+    bl: "⌞",
+    br: "⌟",
+    h: "",
+    v: "",
+};
+
+/// Draws a tile's own frame inside its cells, each line a shade darker than
+/// the cell it sits on, so it dims with the tile under Spotlight.
+fn frame_tile(buf: &mut Buffer, cells: CellRect, r: Rect, k: &BoxChars, th: &Theme) {
+    let (c0, c1) = (r.x, r.right() - 1);
+    let (r0, r1) = ((r.y + 1) / 2, r.bottom() / 2 - 1);
+    if c1 <= c0 || r1 <= r0 {
+        return;
+    }
+    let dl = if th.is_dark() { -0.16 } else { -0.12 };
+    let mut mark = |col: i32, row: i32, sym: &str| {
+        if sym.is_empty() || col < 0 || row < 0 || col >= cells.width as i32 || row >= cells.height as i32 {
+            return;
+        }
+        let under = match buf[(cells.x + col as u16, cells.y + row as u16)].bg {
+            Color::Rgb(r, g, b) => Rgb(r, g, b),
+            _ => th.bg,
+        };
+        set_line(buf, cells, col, row, sym, under.lighten(dl));
+    };
+    for col in c0 + 1..c1 {
+        mark(col, r0, k.h);
+        mark(col, r1, k.h);
+    }
+    for row in r0 + 1..r1 {
+        mark(c0, row, k.v);
+        mark(c1, row, k.v);
+    }
+    mark(c0, r0, k.tl);
+    mark(c1, r0, k.tr);
+    mark(c0, r1, k.bl);
+    mark(c1, r1, k.br);
+}
+
 const ROUNDED: BoxChars = BoxChars {
     tl: "╭",
     tr: "╮",
@@ -2125,4 +2778,79 @@ pub fn dominant_class<T: TreeRead>(tree: &T, dir: NodeId, mode: SizeMode) -> Opt
     }
     let (i, &best) = by.iter().enumerate().max_by_key(|e| e.1)?;
     (best > 0).then(|| FileClass::FILES.get(i).copied().unwrap_or(FileClass::Other))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FACE: Rgb = Rgb(200, 120, 110);
+    const LINE: Rgb = Rgb(120, 70, 65);
+
+    /// One cell's eight sub-pixels, top row first, left then right.
+    fn one_cell(sub: [Rgb; 8]) -> Buffer {
+        let mut buf = Buffer::empty(CellRect::new(0, 0, 1, 1));
+        flush_fine(&mut buf, CellRect::new(0, 0, 1, 1), &sub, 2);
+        buf
+    }
+
+    #[test]
+    fn the_ascii_look_keeps_letters_and_blocks_it_does_not_draw_itself() {
+        // Arrange: a name's letters, an emoji, and the light's half block.
+        let kept = ["é", "日", "🎉", "▌"];
+
+        // Act
+        let shown: Vec<&str> = kept.iter().map(|s| to_ascii(s)).collect();
+
+        // Assert
+        assert_eq!(shown, kept);
+    }
+
+    #[test]
+    fn the_ascii_look_draws_lines_ellipses_and_dots_in_ascii() {
+        // Arrange
+        let drawn = ["│", "─", "┼", "…", "·"];
+
+        // Act
+        let shown: Vec<&str> = drawn.iter().map(|s| to_ascii(s)).collect();
+
+        // Assert
+        assert_eq!(shown, ["|", "-", "+", "~", "."]);
+    }
+
+    #[test]
+    fn a_line_along_the_bottom_quarter_is_a_lower_quarter_block() {
+        // Arrange
+        let sub = [FACE, FACE, FACE, FACE, FACE, FACE, LINE, LINE];
+
+        // Act
+        let buf = one_cell(sub);
+
+        // Assert
+        let cell = &buf[(0, 0)];
+        assert_eq!(cell.symbol(), "▂");
+        assert_eq!(cell.fg, LINE.to_color());
+        assert_eq!(cell.bg, FACE.to_color());
+    }
+
+    #[test]
+    fn where_a_line_down_meets_a_line_across_the_corner_stays_joined() {
+        // Arrange: the right half is a line down, the bottom quarter a line
+        // across. No block draws that shape exactly.
+        let sub = [FACE, LINE, FACE, LINE, FACE, LINE, LINE, LINE];
+
+        // Act
+        let buf = one_cell(sub);
+
+        // Assert: the line keeps both arms (right half and bottom left), so
+        // the two lines meet instead of leaving a gap.
+        let cell = &buf[(0, 0)];
+        let mask = quadrant_mask(cell.symbol()).expect("a quadrant block");
+        let shows = |q: u8| if mask & (1 << q) != 0 { cell.fg } else { cell.bg };
+        let [top_left, top_right, bottom_left, bottom_right] = [0, 1, 2, 3].map(shows);
+        assert_eq!(top_left, FACE.to_color());
+        assert_eq!(top_right, LINE.to_color());
+        assert_eq!(bottom_left, LINE.to_color());
+        assert_eq!(bottom_right, LINE.to_color());
+    }
 }

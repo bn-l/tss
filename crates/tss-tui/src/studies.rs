@@ -91,9 +91,17 @@ fn fresh(pages: Vec<Page>) -> Vec<Page> {
     pages.into_iter().map(|p| Page { new: true, ..p }).collect()
 }
 
-/// Splits a study's variants over pages of `per_page`.
+/// At most this many variants to a page.
+const MAX_PER_PAGE: usize = 4;
+
+/// Splits a study's variants over pages of at most `per_page`, and never more
+/// than four, shared out evenly (9 become 3, 3 and 3, not 4, 4 and 1).
 fn study(id: &str, title: &str, summary: &str, columns: u16, per_page: usize, variants: Vec<Variant>) -> Vec<Page> {
-    let pages = variants.len().div_ceil(per_page).max(1);
+    let cap = per_page.clamp(1, MAX_PER_PAGE);
+    let pages = variants.len().div_ceil(cap).max(1);
+    let per_page = variants.len().div_ceil(pages).max(1);
+    // Four or fewer sit best two by two (one column stays one column).
+    let columns = columns.min(2);
     variants
         .chunks(per_page)
         .enumerate()
@@ -257,55 +265,445 @@ pub fn catalogue() -> Vec<Page> {
 
     // Round 5.
     // The picked tree with quarter-cell edges and a softer Spotlight.
-    let picks_edge = |b: Border, spot: f64| {
+    // Spotlight a little softer than the picked 62%, as asked: one strength for all.
+    let picks_edge = |b: Border| {
         let mut t = Theme::picks();
         t.style.surface = Surface::Flat;
         t.style.border = b;
-        t.style.spotlight = spot;
+        t.style.spotlight = 0.55;
+        // A column across and half a row down: the same thickness both ways.
+        t.style.edge_w = 2;
         t
     };
-    let pe = |name: &str, notes: &str, b: Border, spot: f64| {
-        let mut v = Variant::new(name, notes, picks_edge(b, spot));
+    let pe = |name: &str, notes: &str, b: Border| {
+        let mut v = Variant::new(name, notes, picks_edge(b));
         v.opts.map.zoom_anim = false;
         v
     };
-    out.extend(fresh(study(
+    // Quarter blocks: half a column down, a quarter row across, even both ways.
+    let pq = |name: &str, notes: &str, b: Border| {
+        let mut v = pe(name, notes, b);
+        if let Some(t) = v.opts.custom.as_mut() {
+            t.style.edge_w = 1;
+            t.style.quarter_rows = true;
+        }
+        v
+    };
+    out.extend(study(
         "picks-edges",
-        "Picks: quarter-cell edges, softer Spotlight",
-        "The picked Tree with its edges drawn in quarter cells. Top row: the others dimmed 45% (was 62%). Bottom row: 35%.",
+        "Picks: even edges, softer Spotlight",
+        "The picked Tree, the others dimmed 55% (picked: 62%). A to C: edges a column down and half a row across. D and E: quarter blocks, half a column down and a quarter row across (▂ ▆).",
         3,
-        6,
+        5,
         vec![
-            pe("Thin gap, 45%", "A quarter-cell gap between tiles, the folder showing through.", Border::ThinGap, 0.45),
-            pe("Single seam, 45%", "One darker quarter-cell line per boundary, never doubled.", Border::SeamSingle, 0.45),
-            pe("Fine bevel, 45%", "Quarter-cell edges: lighter top and left, darker right and bottom.", Border::FineBevel, 0.45),
-            pe("Thin gap, 35%", "The same, the others dimmed less.", Border::ThinGap, 0.35),
-            pe("Single seam, 35%", "The same, the others dimmed less.", Border::SeamSingle, 0.35),
-            pe("Fine bevel, 35%", "The same, the others dimmed less.", Border::FineBevel, 0.35),
+            pe("Thin gap", "A gap between tiles, the same thickness both ways, the folder showing through.", Border::ThinGap),
+            pe("Single seam", "One darker line per boundary, never doubled, as thick across as down.", Border::SeamSingle),
+            pe("Fine bevel", "Even edges: lighter top and left, darker right and bottom.", Border::FineBevel),
+            pq("Quarter-block seam", "B's seam, thin: half a column down, a quarter row across.", Border::SeamSingle),
+            pq(
+                "Quarter-block fine bevel",
+                "C's bevel, thin: half a column down, a quarter row across.",
+                Border::FineBevel,
+            ),
+        ],
+    ));
+
+    // Round 7. Everything on the tree starts from bevel-2 H (`Theme::bevelled`).
+    let hv = |name: &str, notes: &str, t: Theme| {
+        let mut v = Variant::new(name, notes, t);
+        v.opts.map.zoom_anim = false;
+        v
+    };
+    let h_with = |f: &dyn Fn(&mut Theme)| {
+        let mut t = Theme::bevelled();
+        f(&mut t);
+        t
+    };
+
+    // SpaceSniffer colouring around island coral, #c28775.
+    let coral = Lch::new(0.678, 0.078, 37.7);
+    let one = |c: Lch| [c; 11];
+    // Each file type its own hue near coral's, from rose to sand.
+    let mut near = [coral; 11];
+    for (i, c) in near.iter_mut().enumerate() {
+        *c = Lch::new(0.70 + 0.02 * (i % 3) as f64, 0.075, 8.0 + 8.0 * i as f64);
+    }
+    let coral_pairs: Vec<(&str, &str, Lch, [Lch; 11])> = vec![
+        (
+            "Coral and light coral",
+            "Coral folders, the same coral lighter for files.",
+            coral,
+            one(coral.with_l(0.78)),
+        ),
+        (
+            "Deep coral and coral",
+            "Darker coral folders, coral files.",
+            coral.with_l(0.56),
+            one(coral),
+        ),
+        (
+            "Coral and cream",
+            "Coral folders, cream files.",
+            coral,
+            one(Lch::new(0.86, 0.035, 75.0)),
+        ),
+        (
+            "Coral and peach",
+            "Coral folders, peach files: coral shifted towards yellow.",
+            coral,
+            one(Lch::new(0.80, 0.075, 58.0)),
+        ),
+        (
+            "Coral and rose",
+            "Coral folders, rose files: coral shifted towards pink.",
+            coral,
+            one(Lch::new(0.76, 0.07, 12.0)),
+        ),
+        (
+            "Dusty coral and coral",
+            "Greyed coral folders, coral files.",
+            Lch::new(0.62, 0.03, 38.0),
+            one(coral),
+        ),
+        (
+            "Grey and coral",
+            "Neutral grey folders, coral files.",
+            Lch::new(0.55, 0.012, 260.0),
+            one(coral),
+        ),
+        (
+            "Deep coral, typed files",
+            "Darker coral folders; each file type a hue near coral, rose to sand.",
+            coral.with_l(0.56),
+            near,
+        ),
+    ];
+    let coral_page = |make: &dyn Fn(Lch, [Lch; 11]) -> Theme| -> Vec<Variant> {
+        coral_pairs
+            .iter()
+            .map(|&(name, notes, folder, files)| hv(name, notes, make(folder, files)).bare().no_select())
+            .collect()
+    };
+    out.extend(fresh(study(
+        "coral-grey-titles",
+        "Coral colouring, H's grey title bars",
+        "coral-1 and coral-2 with each open folder's title bar and ground in H's muted grey, so the coral is only on closed folders and files. Map only.",
+        2,
+        4,
+        coral_page(&|folder, files| Theme::sniff_plain_titles(Theme::bevelled(), folder, files)),
+    )));
+    out.extend(fresh(study(
+        "coral",
+        "SpaceSniffer colouring with island coral",
+        "Closed folders one colour, files another (or by type), each level a little darker, all built on coral #c28775. On bevel-2 H. Map only.",
+        2,
+        4,
+        coral_page(&|folder, files| Theme::sniff_on(Theme::bevelled(), folder, files)),
+    )));
+
+    // H's small-item dots, quieter.
+    // Inside Music, the demo's full 50,000 entries: folders full of small
+    // items, so the dots fill large tiles.
+    let dots = |name: &str, notes: &str, contrast: f64| {
+        let mut v = hv(name, notes, h_with(&|t| t.style.rest_dots = contrast)).bare();
+        v.opts.demo.entries = 50_000;
+        v.keys = vec![
+            (1.15, KeyCode::Down),
+            (1.3, KeyCode::Right),
+            (1.45, KeyCode::Right),
+            (1.6, KeyCode::Enter),
+        ];
+        v
+    };
+    out.extend(fresh(study(
+        "dots-quiet",
+        "Small-item dots, less contrast (bevel-2 H)",
+        "The dots on \"N smaller\" tiles, closer to the tile's colour, inside Music. A is H as it is. Map only.",
+        2,
+        4,
+        vec![
+            dots("H as it is", "Dots 0.10 lighter than the tile.", 0.10),
+            dots("Quieter", "Dots 0.06 lighter than the tile.", 0.06),
+            dots("Quiet", "Dots 0.04 lighter than the tile.", 0.04),
+            dots("Faint", "Dots 0.025 lighter than the tile.", 0.025),
         ],
     )));
+
+    // Text maps on H's colours.
+    let text_map = |glyphs: theme::Glyphs, grid: theme::Grid, mark: theme::Mark| {
+        h_with(&|t| {
+            t.style.border = Border::None;
+            t.style.quarter_rows = false;
+            t.style.glyphs = glyphs;
+            t.style.ink = theme::Ink::Fill;
+            t.style.grid = grid;
+            t.style.mark = mark;
+        })
+    };
+    let tm = |name: &str, notes: &str, t: Theme| hv(name, notes, t).bare();
+    // The ASCII and line sets, with the selection marked by `mark`.
+    let ascii_set = |mark: theme::Mark| {
+        let ascii = |grid: theme::Grid| text_map(theme::Glyphs::Ascii, grid, mark);
+        vec![
+            tm(
+                "Floors and posts",
+                "_ along each tile's bottom, ! down its side.",
+                ascii(theme::Grid::Floors),
+            ),
+            tm(
+                "Brackets",
+                "_ along each tile's bottom, ] closing its side.",
+                ascii(theme::Grid::Brackets),
+            ),
+            tm(
+                "Leaning",
+                "_ along each tile's bottom, / down its side.",
+                ascii(theme::Grid::Leaning),
+            ),
+            tm(
+                "Type marks",
+                "A's lines; tiles marked by type: @ video, & images, ^ audio, x archives, { code.",
+                {
+                    let mut t = ascii(theme::Grid::Floors);
+                    t.style.surface = Surface::Marks;
+                    t
+                },
+            ),
+        ]
+    };
+    let lines_set = |mark: theme::Mark| {
+        let lines = |grid: theme::Grid| text_map(theme::Glyphs::Lines, grid, mark);
+        vec![
+            tm(
+                "Dashed",
+                "Fine dashed lines: ┊ down, ┈ across.",
+                lines(theme::Grid::Dashed),
+            ),
+            tm("Heavy", "Heavy lines: ┃ ━ ╋.", lines(theme::Grid::Heavy)),
+            tm("Double", "Double lines: ║ ═ ╬.", lines(theme::Grid::Double)),
+            tm(
+                "Double walls",
+                "Double lines down, single across: ║ ─ ╫.",
+                lines(theme::Grid::DoubleWalls),
+            ),
+        ]
+    };
+    out.extend(fresh(study(
+        "ascii-more",
+        "ASCII only, new characters",
+        "Lines and marks in ASCII characters no earlier ASCII map used. H's colours; the light stops at the lines. Map only.",
+        2,
+        4,
+        ascii_set(theme::Mark::Inside),
+    )));
+    out.extend(fresh(study(
+        "lines-more",
+        "ASCII and a bit of Unicode, new lines",
+        "ASCII text with box lines no earlier map used. H's colours; the light stops at the lines. Map only.",
+        2,
+        4,
+        lines_set(theme::Mark::Inside),
+    )));
+    // ascii-more and lines-more with the light running to the lines around
+    // the selected tile. Listed first: the newest pages.
+    let mut edge = fresh(study(
+        "ascii-edge",
+        "ASCII look, light to the lines",
+        "ascii-more with the light running to the middle of the lines around the selected tile: the cells they run through are split, lit on the tile's side. Map only.",
+        2,
+        4,
+        ascii_set(theme::Mark::Edge),
+    ));
+    // lines-more's lines on the tile edges. Box characters run through the
+    // middle of a cell and no character draws two edges of one, so these are
+    // drawn on H's canvas instead: half a column down, a quarter row across,
+    // which meet and are the same thickness both ways.
+    let edge_line = |name: &str, notes: &str, b: Border| hv(name, notes, h_with(&|t| t.style.border = b)).bare();
+    edge.extend(fresh(study(
+        "lines-edge",
+        "Lines on the tile edges",
+        "One line per boundary, on the edge itself: half a column down, a quarter row across, joined, the colour running to it. On bevel-2 H. Map only.",
+        2,
+        4,
+        vec![
+            edge_line(
+                "Dashed",
+                "Dashes half a row long down, a column long across.",
+                Border::SeamDashed,
+            ),
+            edge_line("Solid", "An unbroken line.", Border::SeamSingle),
+        ],
+    )));
+    out.splice(0..0, edge);
+    out.extend(fresh(study(
+        "unicode-more",
+        "Unicode, new characters",
+        "Frames, corner marks, shapes and triangles no earlier map used, on H. A and B are text maps in H's colours; C and D are H itself. Map only.",
+        2,
+        4,
+        vec![
+            tm(
+                "Double frames",
+                "Each tile in its own frame: ╔═╗ ║ ╚═╝.",
+                text_map(theme::Glyphs::Lines, theme::Grid::Frames, theme::Mark::Spot),
+            ),
+            tm(
+                "Corner marks",
+                "Only each tile's corners: ⌜ ⌝ ⌞ ⌟.",
+                text_map(theme::Glyphs::Lines, theme::Grid::Corners, theme::Mark::Spot),
+            ),
+            tm(
+                "Type icons",
+                "H, a shape before each file's name: ▶ video, ◐ images, ♪ audio, ■ archives.",
+                h_with(&|t| t.style.icons = true),
+            ),
+            tm(
+                "Triangle corners",
+                "H, corners cut on the diagonal: ◤ light at the top left, ◢ dark at the bottom right.",
+                h_with(&|t| t.style.diagonal_corners = true),
+            ),
+        ],
+    )));
+
+    // ncdu bars from whole, half and quarter blocks, in H's coral.
+    use crate::color::Rgb;
+    let tones = [Rgb::hex(0xd69985), Rgb::hex(0xe5a793), Rgb::hex(0xaa705e)];
+    let block_bar = |name: &str, notes: &str, bars: Bars| {
+        hv(
+            name,
+            notes,
+            h_with(&|t| {
+                t.style.bars = bars;
+                t.style.bar_tones = Some(tones);
+            }),
+        )
+        .tab(Tab::Ncdu)
+    };
+    out.extend(fresh(study(
+        "bars-blocks",
+        "ncdu bars in blocks, H's coral",
+        "Bars built from whole, half and quarter blocks in #d69985, #e5a793 (light) and #aa705e (dark).",
+        2,
+        3,
+        vec![
+            block_bar(
+                "Blocks in brackets",
+                "Classic's brackets around whole blocks, a half block at the tip: [█████▌   ].",
+                Bars::Blocks,
+            ),
+            block_bar(
+                "Lit",
+                "Whole blocks with a light top quarter, like H's tiles: ▆ on #e5a793.",
+                Bars::Lit,
+            ),
+            block_bar(
+                "On a track",
+                "A half-height bar ▄ on a dark quarter-height track ▂.",
+                Bars::Track,
+            ),
+            block_bar(
+                "Light to dark",
+                "Whole blocks shading from #e5a793 at the start to #aa705e at the tip.",
+                Bars::Ramp,
+            ),
+            block_bar("Raised", "Light over dark halves, ▀: a raised strip.", Bars::Raised),
+            block_bar(
+                "Dark end",
+                "Whole blocks ending in a dark half column, like a tile's dark right edge.",
+                Bars::DarkEnd,
+            ),
+        ],
+    )));
+
+    // Round 6.
+    // Picks-edges E, the quarter-block fine bevel, with its bevel done better.
+    let bevel = |name: &str, notes: &str, f: &dyn Fn(&mut theme::Bevel)| {
+        let mut v = pq(name, notes, Border::FineBevel);
+        if let Some(t) = v.opts.custom.as_mut() {
+            f(&mut t.style.bevel);
+        }
+        v
+    };
+    // B's fix, kept in every variant after it.
+    let joined = |b: &mut theme::Bevel| b.full_left = true;
+    out.extend(study(
+        "bevel",
+        "Quarter-block bevel (picks-edges E), done better",
+        "A is picks-edges E as it is. B joins the corners; C to G each make one more change to B; H is B, C and D together.",
+        2,
+        4,
+        vec![
+            bevel(
+                "E as it is",
+                "Light +0.05, dark −0.09. The light left edge stops a row short at the bottom.",
+                &|_| {},
+            ),
+            bevel(
+                "Corners joined",
+                "The light left edge keeps the bottom-left corner and runs the full height.",
+                &|b| joined(b),
+            ),
+            bevel("Brighter light", "B, with the light edge as strong as the dark: +0.09 and −0.09.", &|b| {
+                joined(b);
+                b.light = 0.09;
+            }),
+            bevel(
+                "Text below the light",
+                "B, with text starting on the second row of tiles four rows or taller, so the light top edge is unbroken.",
+                &|b| {
+                    joined(b);
+                    b.text_below = true;
+                },
+            ),
+            bevel("Small tiles plain", "B, with tiles under 4 columns or 2 rows given only the dark edge.", &|b| {
+                joined(b);
+                b.plain_below = (4, 2);
+            }),
+            bevel("One line per side", "B, with light only down the left and dark only along the bottom.", &|b| {
+                joined(b);
+                b.one_line = true;
+            }),
+            bevel(
+                "Neutral light and dark",
+                "B, with the edges mixed towards your terminal's white and black, not shades of each tile.",
+                &|b| {
+                    joined(b);
+                    b.neutral = true;
+                    b.light = 0.16;
+                    b.dark = 0.30;
+                },
+            ),
+            bevel("B, C and D", "Corners joined, brighter light, and text below the light edge.", &|b| {
+                joined(b);
+                b.light = 0.09;
+                b.text_below = true;
+            }),
+        ],
+    ));
 
     // Seams that never double up.
     let seamed = |b: Border| {
         let mut t = Theme::picks();
         t.style.surface = Surface::Flat;
         t.style.border = b;
+        // A column down and half a row across, so the lines are even both ways.
+        t.style.edge_w = 2;
         t
     };
     let sv = |name: &str, notes: &str, b: Border| Variant::new(name, notes, seamed(b)).bare().no_select();
-    out.extend(fresh(study(
-        "seams",
-        "Seams that don't double up",
-        "Edges D Seam and three single seams: one line per boundary, and none where a tile meets a folder's title bar. Map only.",
+    out.extend(study(
+        "seam-colours",
+        "Single seams: three colourings",
+        "All four with even edges, a column down and half a row across. A is Edges D's seam on every tile's right and bottom; B to D draw one line per boundary. Map only.",
         2,
         4,
         vec![
-            sv("Seam, as before", "On every tile's right and bottom, so it doubles next to title bars.", Border::Seam),
+            sv("Seam on every tile", "Edges D: on every tile's right and bottom, now even both ways.", Border::Seam),
             sv("Single seam", "One line per boundary, in a darker shade of the upper or left tile.", Border::SeamSingle),
             sv("Single seam, mixed", "One line per boundary in a darker mix of the two tiles' colours.", Border::SeamMix),
             sv("Single seam, neutral", "One line per boundary in the same dark grey everywhere.", Border::SeamNeutral),
         ],
-    )));
+    ));
 
     // SpaceSniffer's way of colouring, with colours chosen to work with it.
     use crate::color::Lch;
@@ -316,7 +714,7 @@ pub fn catalogue() -> Vec<Page> {
             .bare()
             .no_select()
     };
-    out.extend(fresh(study(
+    out.extend(study(
         "sniff",
         "SpaceSniffer colouring, new colours",
         "Every closed folder in one colour, files in another (or by type), each level a little darker. Eight colour pairs. Map only.",
@@ -337,7 +735,7 @@ pub fn catalogue() -> Vec<Page> {
             sniff("Grey folders, typed files", "Neutral folders; files in your picked colours by type.", Lch::new(0.48, 0.012, 260.0), pastel),
             sniff("Warm folders, typed files", "Warm grey folders; files in your picked colours by type.", Lch::new(0.50, 0.025, 60.0), pastel),
         ],
-    )));
+    ));
 
     // ASCII maps: highlights that do not spill past the lines.
     let ascii_map = |glyphs: theme::Glyphs, ink: theme::Ink, mark: theme::Mark| {
@@ -379,14 +777,14 @@ pub fn catalogue() -> Vec<Page> {
     };
     let mut sel_all = sel_variants(theme::Glyphs::Lines, "ASCII and a little Unicode");
     sel_all.extend(sel_variants(theme::Glyphs::Ascii, "ASCII only"));
-    out.extend(fresh(study(
+    out.extend(study(
         "ascii-select",
         "ASCII: selection without bad CSS",
         "Page 1: ASCII and a little Unicode (A). Page 2: ASCII only (B). The folder beside the largest is selected. Map only.",
         2,
         4,
         sel_all,
-    )));
+    ));
 
     // Plain ASCII, no colour: selection marks, then other looks.
     let plain = |mark: theme::Mark| ascii_map(theme::Glyphs::Ascii, theme::Ink::Plain, mark);
@@ -395,7 +793,7 @@ pub fn catalogue() -> Vec<Page> {
         f(&mut t);
         t
     };
-    out.extend(fresh(study(
+    out.extend(study(
         "ascii-plain",
         "ASCII, no colour",
         "Page 1: four ways to show the selection without colour. Page 2: other looks, each with the title in reverse video. The folder beside the largest is selected. Map only.",
@@ -432,7 +830,7 @@ pub fn catalogue() -> Vec<Page> {
             )
             .bare(),
         ],
-    )));
+    ));
 
     // Round 4.
     // Everything picked so far, on all four tabs.

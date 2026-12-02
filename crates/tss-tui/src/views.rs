@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use tss_model::{FileClass, Flags, NodeId, TreeRead};
 
 use crate::app::{App, Graph, Overlay, Pane, SortBy, Tab};
+use crate::color::Rgb;
 use crate::text;
 use crate::theme::{Badges, Bars, Theme};
 use crate::treemap::PaintCtx;
@@ -634,7 +635,7 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
         let name = text::truncate_middle(&name, room as usize);
         ui::put(buf, x, y, &name, room, ink);
         if f.contains(Flags::SCANNING) && t.is_dir(n) {
-            let spin = ["▖", "▘", "▝", "▗"][((app.now * 8.0) as usize) % 4];
+            let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][((app.now * 12.0) as usize) % 10];
             ui::put(buf, r.right() - 2, y, spin, 1, Ink::new(th.warn, bg));
         }
         if bars == Bars::Row && app.list.graph != Graph::Percent {
@@ -815,6 +816,9 @@ fn size_bar(
                 }
             }
         }
+        Bars::Blocks | Bars::Lit | Bars::Track | Bars::Ramp | Bars::Raised | Bars::DarkEnd => {
+            blocks_bar(th, buf, x, y, frac, fill, bg);
+        }
         Bars::Thin => {
             let filled = (frac * W as f64).round() as u16;
             for i in 0..W {
@@ -825,6 +829,105 @@ fn size_bar(
                 }
             }
         }
+    }
+}
+
+/// Bars built from whole, half and quarter blocks in three tones: the
+/// theme's `bar_tones`, or the row's colour with a light and a dark shade.
+fn blocks_bar(th: &Theme, buf: &mut Buffer, x: u16, y: u16, frac: f64, fill: Rgb, bg: Rgb) {
+    const W: u16 = 16;
+    let [face, light, dark] = th
+        .style
+        .bar_tones
+        .unwrap_or([fill, fill.lighten(0.045), fill.lighten(-0.135)]);
+    let mut cell = |i: u16, sym: &str, fg: Rgb, under: Rgb| {
+        buf[(x + i, y)]
+            .set_symbol(sym)
+            .set_fg(fg.to_color())
+            .set_bg(under.to_color());
+    };
+    // How much of cell `i` of a `width`-cell bar is filled, in halves (0 to 2),
+    // and the index of the bar's last half column.
+    let halves_in = |width: u16, i: u16| {
+        ((frac * width as f64 * 2.0).round() as u16)
+            .saturating_sub(i * 2)
+            .min(2)
+    };
+    let last_half = |width: u16| ((frac * width as f64 * 2.0).round() as u16).max(1) - 1;
+    match th.style.bars {
+        Bars::Blocks => {
+            const INNER: u16 = W - 2;
+            cell(0, "[", th.faint, bg);
+            for i in 0..INNER {
+                match halves_in(INNER, i) {
+                    2 => cell(1 + i, "█", face, bg),
+                    1 => cell(1 + i, "▌", face, bg),
+                    _ => cell(1 + i, " ", bg, bg),
+                }
+            }
+            cell(W - 1, "]", th.faint, bg);
+        }
+        Bars::Lit => {
+            for i in 0..W {
+                match halves_in(W, i) {
+                    2 => cell(i, "▆", face, light),
+                    1 => cell(i, "▌", face, bg),
+                    _ => cell(i, " ", bg, bg),
+                }
+            }
+        }
+        Bars::Track => {
+            for i in 0..W {
+                match halves_in(W, i) {
+                    2 => cell(i, "▄", face, bg),
+                    1 => cell(i, "▖", face, bg),
+                    _ => cell(i, "▂", dark, bg),
+                }
+            }
+        }
+        Bars::Ramp => {
+            // Light at the start, the fill in the middle, dark at the tip.
+            let last = last_half(W) as f64 / 2.0;
+            let tone = |i: u16| {
+                let t = if last > 0.0 { (i as f64 / last).min(1.0) } else { 1.0 };
+                if t < 0.5 {
+                    light.mix(face, t * 2.0)
+                } else {
+                    face.mix(dark, (t - 0.5) * 2.0)
+                }
+            };
+            for i in 0..W {
+                match halves_in(W, i) {
+                    2 => cell(i, "█", tone(i), bg),
+                    1 => cell(i, "▌", tone(i), bg),
+                    _ => cell(i, " ", bg, bg),
+                }
+            }
+        }
+        Bars::Raised => {
+            let n = (frac * W as f64).round() as u16;
+            for i in 0..W {
+                if i < n {
+                    cell(i, "▀", light, dark);
+                } else {
+                    cell(i, " ", bg, bg);
+                }
+            }
+        }
+        Bars::DarkEnd => {
+            // The bar's last half column is dark, like a tile's dark right edge.
+            let end = last_half(W);
+            for i in 0..W {
+                match (halves_in(W, i), end / 2 == i) {
+                    (2, true) => cell(i, "▐", dark, face),
+                    (1, true) => cell(i, "▌", dark, bg),
+                    (2, false) => cell(i, "█", face, bg),
+                    (1, false) => cell(i, "▌", face, bg),
+                    _ => cell(i, " ", bg, bg),
+                }
+            }
+        }
+        _ => {}
     }
 }
 

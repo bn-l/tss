@@ -270,7 +270,7 @@ fn r_after_the_scan_starts_the_demo_scan_again() {
 }
 
 #[test]
-fn the_ascii_map_style_prints_only_ascii() {
+fn the_ascii_map_draws_its_lines_and_dots_in_ascii() {
     // Arrange: the map alone, through a scan with odd names and live changes.
     let mut theme = tss_tui::theme::Theme::picks();
     theme.style.glyphs = tss_tui::theme::Glyphs::Ascii;
@@ -286,6 +286,12 @@ fn the_ascii_map_style_prints_only_ascii() {
         ..Options::default()
     };
     let mut a = App::new(opts);
+    // The characters the Unicode styles draw lines, cut names and small items
+    // with. Names keep their own letters: the style is an ASCII look.
+    let unicode_drawing = |s: &str| {
+        s.chars()
+            .any(|c| matches!(c, '\u{2500}'..='\u{257F}' | '…' | '·' | '•' | '∙' | '⠿'))
+    };
 
     // Act
     let mut seen = Vec::new();
@@ -297,12 +303,48 @@ fn the_ascii_map_style_prints_only_ascii() {
             buf.content()
                 .iter()
                 .map(|c| c.symbol().to_string())
-                .filter(|s| !s.is_ascii()),
+                .filter(|s| unicode_drawing(s)),
         );
     }
 
     // Assert
     seen.sort();
     seen.dedup();
-    assert!(seen.is_empty(), "non-ASCII characters on the map: {seen:?}");
+    assert!(seen.is_empty(), "Unicode lines or dots on the ASCII map: {seen:?}");
+}
+
+#[test]
+fn a_dashed_seam_leaves_gaps_a_solid_one_fills() {
+    // Arrange: the same finished map with a solid and a dashed seam on H.
+    let map = |border: tss_tui::theme::Border| {
+        let mut theme = tss_tui::theme::Theme::bevelled();
+        theme.style.border = border;
+        let opts = Options {
+            demo: DemoConfig {
+                seed: 3,
+                entries: 8_000,
+                rate: 50_000.0,
+                live_changes: false,
+            },
+            custom: Some(theme),
+            bare: true,
+            ..Options::default()
+        };
+        let mut a = App::new(opts);
+        run_for(&mut a, 1.0, 140, 40)
+    };
+    // Cells drawing a line along a tile's bottom: a quarter row in the line's
+    // colour over the tile's.
+    let feet = |buf: &Buffer| buf.content().iter().filter(|c| c.symbol() == "▂").count();
+
+    // Act
+    let solid = feet(&map(tss_tui::theme::Border::SeamSingle));
+    let dashed = feet(&map(tss_tui::theme::Border::SeamDashed));
+
+    // Assert: dashes cover every other column, so about half as many cells.
+    assert!(solid > 50, "the solid seam drew {solid} cells along tile bottoms");
+    assert!(
+        dashed * 10 > solid * 3 && dashed * 10 < solid * 7,
+        "dashed {dashed} should be about half of solid {solid}"
+    );
 }
