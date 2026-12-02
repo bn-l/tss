@@ -9,7 +9,8 @@ use tss_model::analysis::{DupeReport, Safety, SmartReport};
 use tss_model::{NodeId, SizeMode, TreeRead};
 
 use crate::anim::Motion;
-use crate::theme::Theme;
+use crate::settings;
+use crate::theme::{LookChoice, Theme};
 use crate::treemap::{ColorBy, Dir, MapSettings, Treemap};
 
 /// The four tabs.
@@ -54,6 +55,10 @@ pub struct Options {
     /// A folder to open as soon as the scan finds it, by path from the root
     /// (`Music`, `a/b`), so a study can show one folder at any size.
     pub open: Option<&'static str>,
+    /// The tree's colours and the ncdu bars the user chose.
+    pub look: LookChoice,
+    /// How the settings screen is shown.
+    pub settings: settings::View,
 }
 
 impl Default for Options {
@@ -68,6 +73,8 @@ impl Default for Options {
             custom: None,
             bare: false,
             open: None,
+            look: LookChoice::default(),
+            settings: settings::View::default(),
         }
     }
 }
@@ -126,7 +133,16 @@ pub struct DupesState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Overlay {
     Help,
-    Confirm { nodes: Vec<NodeId>, bytes: u64 },
+    Confirm {
+        nodes: Vec<NodeId>,
+        bytes: u64,
+    },
+    /// The settings screen: the row the cursor is on, and in the palette
+    /// view what has been typed to filter it.
+    Settings {
+        row: usize,
+        filter: String,
+    },
 }
 
 /// Screen regions from the last frame, for the mouse.
@@ -175,7 +191,7 @@ impl App {
         let root = demo.tree.root();
         tracing::info!(entries = demo.tree.len(), seed = opts.demo.seed, "demo tree generated");
         let mut app = App {
-            theme: opts.custom.clone().unwrap_or_else(Theme::bevelled),
+            theme: opts.custom.clone().unwrap_or_else(|| Theme::chosen(opts.look)),
             tab: opts.tab,
             cwd: root,
             selected: None,
@@ -482,6 +498,12 @@ impl App {
                 let label = self.opts.map.size_mode.label();
                 self.say(format!("showing {label}"));
             }
+            KeyCode::Char('o') => {
+                self.overlay = Some(Overlay::Settings {
+                    row: 0,
+                    filter: String::new(),
+                })
+            }
             _ => match self.tab {
                 Tab::Tree => self.map_key(k),
                 Tab::Ncdu => self.list_key(k),
@@ -541,7 +563,14 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
                 _ => {}
             },
+            Overlay::Settings { row, filter } => settings::key(self, row, filter, k),
         }
+    }
+
+    /// Sets the look the user chose, and the theme with it.
+    pub fn set_look(&mut self, look: LookChoice) {
+        self.opts.look = look;
+        self.theme = Theme::chosen(look);
     }
 
     /// Asks to delete `nodes`.

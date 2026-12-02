@@ -71,6 +71,7 @@ fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
     match app.overlay.clone() {
         Some(Overlay::Help) => help(app, buf, area),
         Some(Overlay::Confirm { nodes, bytes }) => confirm(app, buf, area, nodes.len(), bytes),
+        Some(Overlay::Settings { row, filter }) => crate::settings::draw(app, buf, area, row, &filter),
         None => {}
     }
 }
@@ -744,24 +745,24 @@ fn heat_rgb(t: f64) -> crate::color::Rgb {
 }
 
 /// What one ncdu row's graph shows.
-struct BarFacts<'a> {
+pub(crate) struct BarFacts<'a> {
     /// The row's size as a share of the largest row's.
-    frac: f64,
+    pub(crate) frac: f64,
     /// The row's size as a percentage of the folder.
-    pct: f64,
+    pub(crate) pct: f64,
     /// The rows above it, as a share of the folder.
-    before: f64,
-    /// The row's type colour.
-    fill: Rgb,
+    pub(crate) before: f64,
+    /// The row's colour.
+    pub(crate) fill: Rgb,
     /// The row's background.
-    bg: Rgb,
+    pub(crate) bg: Rgb,
     /// What the row holds by type, largest first (for the stack and cache
     /// styles only).
-    stack: &'a [(FileClass, f64)],
+    pub(crate) stack: &'a [(FileClass, f64)],
 }
 
 /// The graph of one ncdu row, in the theme's bar style, `Bars::width` cells.
-fn size_bar(th: &Theme, buf: &mut Buffer, x: u16, y: u16, f: &BarFacts) {
+pub(crate) fn size_bar(th: &Theme, buf: &mut Buffer, x: u16, y: u16, f: &BarFacts) {
     const W: u16 = 16;
     let (frac, pct, fill, bg, stack) = (f.frac.clamp(0.0, 1.0), f.pct, f.fill, f.bg, f.stack);
     let track = th.panel.mix(bg, 0.3);
@@ -1359,6 +1360,7 @@ fn help(app: &App, buf: &mut Buffer, area: Rect) {
         ("1 2 3 4", "Tree · ncdu · Smart · Duplicates"),
         ("Tab", "next tab"),
         ("i", "info panel"),
+        ("o", "options"),
         ("a", "disk usage ↔ apparent size"),
         ("r", "rescan (demo: the scan starts again)"),
         ("ctrl-r  ⌘r", "reveal in Finder"),

@@ -504,6 +504,42 @@ pub fn catalogue() -> Vec<Page> {
             ),
         ]
     };
+    // Round 11: ways of showing the settings, on the chosen look (purple).
+    let settings_view = |name: &str, notes: &str, view: crate::settings::View| {
+        let mut v = hv(name, notes, Theme::chosen(theme::LookChoice::default())).tab(Tab::Ncdu);
+        v.opts.settings = view;
+        v.keys.push((1.0, KeyCode::Char('o')));
+        v
+    };
+    out.extend(fresh(study(
+        "settings",
+        "The settings screen",
+        "Ways of showing the settings, opened with o. Every change shows at once behind it, and 1 to 4 and Tab change tabs with it open. B, the drawer, is picked and is the app's settings screen.",
+        2,
+        2,
+        vec![
+            settings_view(
+                "Panel",
+                "A panel in the middle, one row per setting: ↑↓ choose, ←→ change, the description of the one chosen below.",
+                crate::settings::View::Panel,
+            ),
+            settings_view(
+                "Drawer",
+                "A drawer down the right, each setting's choices side by side, the one in force on a pill; the tab stays in view beside it.",
+                crate::settings::View::Drawer,
+            ),
+            settings_view(
+                "Cards",
+                "Cards previewing each tree colouring and bar style, drawn as the app draws them; the other settings as rows below.",
+                crate::settings::View::Cards,
+            ),
+            settings_view(
+                "Command palette",
+                "Type to find any choice of any setting (\"bars\", \"apparent\"), ↵ to put it in force.",
+                crate::settings::View::Palette,
+            ),
+        ],
+    )));
     out.extend(study(
         "purple-app-middle",
         "The app in purple and lavender, braille tip from the middle out",
@@ -520,14 +556,14 @@ pub fn catalogue() -> Vec<Page> {
         4,
         purple_apps(Bars::BrailleMatrix),
     ));
-    out.extend(fresh(study(
+    out.extend(study(
         "purple-grey-titles",
         "H's purples, H's grey title bars",
         "coral-grey-titles in shades of H's purples instead of coral: closed folders one colour, files another, each open folder's title bar and ground in H's muted grey. Map only.",
         2,
         4,
         sniff_page(&purple_pairs, &grey_titles),
-    )));
+    ));
     out.extend(study(
         "coral-grey-titles",
         "Coral colouring, H's grey title bars",

@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 use tss_demo::DemoConfig;
 use tss_model::TreeRead;
 use tss_tui::app::{App, Options, Overlay, Tab};
+use tss_tui::theme::{NcduBars, Theme, TreeColours};
 
 fn app(rate: f64) -> App {
     let opts = Options {
@@ -150,6 +151,66 @@ fn switching_tabs_keeps_the_folder_and_selection() {
     // Assert
     assert_eq!((a.cwd, a.selected), (cwd, sel));
     assert_eq!(a.tab, Tab::Tree);
+}
+
+#[test]
+fn the_tab_keys_switch_tabs_with_the_settings_open() {
+    // Arrange
+    let mut a = app(0.0);
+    run_for(&mut a, 0.2, 160, 44);
+    key(&mut a, KeyCode::Char('o'));
+
+    // Act
+    let mut tabs = Vec::new();
+    for k in [KeyCode::Char('2'), KeyCode::Tab, KeyCode::Char('4'), KeyCode::BackTab] {
+        key(&mut a, k);
+        run_for(&mut a, 0.1, 160, 44);
+        tabs.push(a.tab);
+    }
+
+    // Assert
+    assert_eq!(tabs, [Tab::Ncdu, Tab::Smart, Tab::Dupes, Tab::Smart]);
+    assert!(
+        matches!(a.overlay, Some(Overlay::Settings { .. })),
+        "the settings should stay open while tabs change, got {:?}",
+        a.overlay
+    );
+}
+
+#[test]
+fn the_app_is_purple_only_while_the_tree_and_the_bars_both_are() {
+    // Arrange: the default look is purple for both.
+    let mut a = app(0.0);
+    let lavender = Theme::purple_pair().1.to_rgb();
+    let purple_at_start = a.theme.accent == lavender;
+    key(&mut a, KeyCode::Char('o'));
+
+    // Act: tree colours to Type colouring and back, then the bars to Type
+    // coloured.
+    key(&mut a, KeyCode::Right);
+    let tree_type = (a.opts.look.tree, a.theme.accent == lavender);
+    key(&mut a, KeyCode::Left);
+    let both_purple = a.theme.accent == lavender;
+    key(&mut a, KeyCode::Down);
+    key(&mut a, KeyCode::Right);
+    let bars_type = (a.opts.look.ncdu, a.theme.accent == lavender);
+
+    // Assert
+    assert!(purple_at_start, "the default look should have the lavender accent");
+    assert_eq!(
+        tree_type,
+        (TreeColours::Type, false),
+        "a type-coloured tree keeps the usual accent"
+    );
+    assert!(
+        both_purple,
+        "back to purple for both should bring the lavender accent back"
+    );
+    assert_eq!(
+        bars_type,
+        (NcduBars::Type, false),
+        "type-coloured bars keep the usual accent"
+    );
 }
 
 #[test]

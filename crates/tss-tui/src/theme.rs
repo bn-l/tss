@@ -284,6 +284,33 @@ pub enum Small {
     Fold,
 }
 
+/// How the tree is coloured: a setting the user chooses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TreeColours {
+    /// Purple closed folders, lavender files, grey title bars.
+    #[default]
+    Purple,
+    /// Each file type its own colour.
+    Type,
+}
+
+/// How the ncdu list colours its braille bars: a setting the user chooses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NcduBars {
+    /// Braille, purple for folders and lavender for files.
+    #[default]
+    Purple,
+    /// Braille in each row's type colour, as on the tree.
+    Type,
+}
+
+/// The look the user chose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LookChoice {
+    pub tree: TreeColours,
+    pub ncdu: NcduBars,
+}
+
 /// The style switches.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Style {
@@ -1108,6 +1135,33 @@ impl Theme {
     /// in `files` (one colour, or one per type), darker at each level.
     pub fn sniff(folder: Lch, files: [Lch; 11]) -> Theme {
         Theme::sniff_on(Theme::picks(), folder, files)
+    }
+
+    /// The purple look's colours: H's purple (its audio colour) for closed
+    /// folders, and a pale lavender of the same hue for files.
+    pub fn purple_pair() -> (Lch, Lch) {
+        let purple = Theme::bevelled().class_lch(FileClass::Audio);
+        (purple, Lch::new(0.86, 0.04, purple.h))
+    }
+
+    /// The app's one theme, in the look the user chose. The rest of the app
+    /// takes the lavender accent only when both the tree and the bars are
+    /// purple.
+    pub fn chosen(look: LookChoice) -> Theme {
+        let (purple, lavender) = Theme::purple_pair();
+        let mut t = match look.tree {
+            TreeColours::Purple => Theme::sniff_plain_titles(Theme::bevelled(), purple, [lavender; 11]),
+            TreeColours::Type => Theme::bevelled(),
+        };
+        t.style.bars = Bars::BrailleMiddle;
+        if look.ncdu == NcduBars::Purple {
+            t.list_kind = Some((purple, lavender));
+        }
+        if look.tree == TreeColours::Purple && look.ncdu == NcduBars::Purple {
+            t.accent = lavender.to_rgb();
+            t.accent_text = sonokai::BLACK;
+        }
+        t
     }
 
     /// SpaceSniffer's way of colouring closed folders and files on `base`,

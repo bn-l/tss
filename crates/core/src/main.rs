@@ -242,8 +242,7 @@ fn options(cli: &Cli) -> Options {
                 LookArg::Quiet => Look::Quiet,
             })
         }),
-        bare: false,
-        open: None,
+        ..Options::default()
     }
 }
 

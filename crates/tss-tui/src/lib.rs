@@ -10,6 +10,7 @@ pub mod overline;
 pub mod record;
 pub mod run;
 pub mod screen;
+pub mod settings;
 pub mod studies;
 pub mod text;
 pub mod theme;
