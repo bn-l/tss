@@ -6,7 +6,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tss_demo::DemoConfig;
 use tss_model::TreeRead;
-use tss_tui::app::{App, Options, Tab};
+use tss_tui::app::{App, Options, Overlay, Tab};
 
 fn app(rate: f64) -> App {
     let opts = Options {
@@ -161,7 +161,7 @@ fn ctrl_r_and_cmd_r_reveal_the_selection_without_rescanning() {
     let selected = a.selected.expect("an arrow key selects the largest folder");
     let mut screens = Vec::new();
 
-    // Act: Ctrl-R on the Tree tab, ⌘R on the ncdu tab, where a plain r rescans.
+    // Act: Ctrl-r on the Tree tab, ⌘r on the ncdu tab, where a plain r rescans.
     for (tab, held) in [('1', KeyModifiers::CONTROL), ('2', KeyModifiers::SUPER)] {
         key(&mut a, KeyCode::Char(tab));
         a.handle(Event::Key(KeyEvent::new(KeyCode::Char('r'), held)));
@@ -177,6 +177,72 @@ fn ctrl_r_and_cmd_r_reveal_the_selection_without_rescanning() {
         assert!(!s.contains("rescanning"), "screen {i} shows a rescan");
     }
     assert_eq!(a.selected, Some(selected), "a rescan would have cleared the selection");
+}
+
+#[test]
+fn letters_held_with_ctrl_or_cmd_are_not_the_plain_letters() {
+    // Arrange: a finished scan with a tile selected, on the Tree tab, where
+    // a plain r rescans and a plain d asks to delete.
+    let mut a = app(0.0);
+    run_for(&mut a, 0.3, 160, 44);
+    key(&mut a, KeyCode::Down);
+    let selected = a.selected.expect("an arrow key selects the largest folder");
+    let shift = KeyModifiers::SHIFT;
+    let presses = [
+        // As the kitty keyboard protocol sends them: the unshifted letter
+        // with Shift among the modifiers.
+        (KeyCode::Char('r'), KeyModifiers::CONTROL | shift),
+        (KeyCode::Char('r'), KeyModifiers::SUPER | shift),
+        (KeyCode::Char('d'), KeyModifiers::CONTROL),
+        (KeyCode::Char('d'), KeyModifiers::SUPER),
+    ];
+    let mut seen = Vec::new();
+
+    // Act
+    for (code, held) in presses {
+        a.handle(Event::Key(KeyEvent::new(code, held)));
+        let text = screen_text(&run_for(&mut a, 0.1, 160, 44));
+        seen.push((
+            format!("{held:?} {code:?}"),
+            text.contains("reveal in Finder"),
+            text.contains("rescanning"),
+            a.overlay.is_some(),
+            a.selected == Some(selected),
+        ));
+    }
+
+    // Assert: nothing revealed, rescanned or asked, and the selection kept.
+    for (press, revealed, rescanned, overlay, kept) in seen {
+        assert!(!revealed, "{press} revealed the item: only Ctrl-r and ⌘r do");
+        assert!(!rescanned, "{press} rescanned like a plain r");
+        assert!(!overlay, "{press} opened a dialog like a plain letter");
+        assert!(kept, "{press} lost the selection");
+    }
+}
+
+#[test]
+fn ctrl_y_does_not_confirm_a_delete() {
+    // Arrange: the delete dialog open on the selected folder.
+    let mut a = app(0.0);
+    run_for(&mut a, 0.3, 160, 44);
+    key(&mut a, KeyCode::Down);
+    let selected = a.selected.expect("an arrow key selects the largest folder");
+    key(&mut a, KeyCode::Char('d'));
+    assert!(matches!(a.overlay, Some(Overlay::Confirm { .. })), "d should ask first");
+
+    // Act
+    a.handle(Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)));
+    run_for(&mut a, 0.1, 160, 44);
+
+    // Assert
+    assert!(
+        matches!(a.overlay, Some(Overlay::Confirm { .. })),
+        "Ctrl-y answered the dialog like a plain y"
+    );
+    assert!(
+        a.demo.tree.children(a.cwd).contains(&selected),
+        "the folder was deleted"
+    );
 }
 
 #[test]

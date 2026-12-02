@@ -1361,7 +1361,7 @@ fn help(app: &App, buf: &mut Buffer, area: Rect) {
         ("i", "info panel"),
         ("a", "disk usage ↔ apparent size"),
         ("r", "rescan (demo: the scan starts again)"),
-        ("^R  ⌘R", "reveal in Finder"),
+        ("ctrl-r  ⌘r", "reveal in Finder"),
         ("", ""),
         ("Tree", ""),
         ("arrows hjkl", "move to the next tile on screen"),

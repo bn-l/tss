@@ -446,19 +446,23 @@ impl App {
     }
 
     fn key(&mut self, k: KeyEvent) {
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && k.code == KeyCode::Char('c') {
-            self.quit = true;
+        // With Ctrl or ⌘ held, only Ctrl-c, and Ctrl-r and ⌘r without Shift,
+        // mean anything. Nothing else may fall through to the plain letters,
+        // where `r` rescans, `d` deletes and `y` confirms. ⌘ arrives only
+        // from terminals that report it (run.rs).
+        let held = k.modifiers;
+        if held.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) {
+            match k.code {
+                KeyCode::Char('c') if held.contains(KeyModifiers::CONTROL) => self.quit = true,
+                KeyCode::Char('r') if !held.contains(KeyModifiers::SHIFT) => {
+                    self.say("reveal in Finder: not in demo mode")
+                }
+                _ => {}
+            }
             return;
         }
         if let Some(o) = self.overlay.clone() {
             self.overlay_key(o, k);
-            return;
-        }
-        // Before the tab's own keys, where a plain `r` rescans. ⌘R arrives
-        // only from terminals that report the Command key (run.rs).
-        if k.code == KeyCode::Char('r') && k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) {
-            self.say("reveal in Finder: not in demo mode");
             return;
         }
         if self.tab_key(k.code) {
