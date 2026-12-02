@@ -249,6 +249,10 @@ pub enum Small {
     Ext,
     /// The size, short: `5.7M`.
     Size,
+    /// The extension and the size where the name would be (`.flac` over
+    /// `12.1 MiB`, or `.flac 12M` on one row); the size alone where only it
+    /// fits; nothing where the size does not fit.
+    ExtSize,
     /// The name written down the tile, a letter a row.
     Down,
     /// When selected, a tag beside the tile with its full name and size.

@@ -508,7 +508,20 @@ pub fn catalogue() -> Vec<Page> {
         ));
         v
     };
-    out.extend(fresh(study(
+    // Round 9: the extension and size in place of a name that does not fit.
+    out.extend(study(
+        "small-ext-size",
+        "Tiles too small for their names: extension and size (bevel-2 H)",
+        "Where a name does not fit (it would lose more than half its letters), the extension and size, then the size alone, then nothing. Inside Music. Map only.",
+        1,
+        4,
+        vec![small(
+            "Extension and size",
+            "The extension over the size (.flac / 12.1 MiB), or beside it on one row (.flac 12M); the size alone where only it fits; nothing where the size does not fit. / for a folder.",
+            theme::Small::ExtSize,
+        )],
+    ));
+    out.extend(study(
         "small-tiles",
         "Tiles too small for their names (bevel-2 H)",
         "What a tile shows when its name does not fit. From B on, a name that would lose more than half its letters counts as not fitting. Inside Music. Map only.",
@@ -552,7 +565,7 @@ pub fn catalogue() -> Vec<Page> {
                 theme::Small::Fold,
             ),
         ],
-    )));
+    ));
 
     // H's small-item dots, quieter.
     // Inside Music, the demo's full 50,000 entries: folders full of small
@@ -704,7 +717,7 @@ pub fn catalogue() -> Vec<Page> {
         t.style.size_mark = m;
         tm(name, notes, t)
     };
-    out.extend(fresh(study(
+    out.extend(study(
         "ascii-sizes",
         "ASCII look, big files stand out",
         "ascii-edge A with how big a file is shown beyond its size. Largest means among the tiles on screen; the top tenth count as big. Folders stay bold. Map only.",
@@ -748,7 +761,7 @@ pub fn catalogue() -> Vec<Page> {
                 theme::SizeMark::Hashes,
             ),
         ],
-    )));
+    ));
     out.extend(study(
         "unicode-more",
         "Unicode, new characters",

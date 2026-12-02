@@ -1991,10 +1991,12 @@ impl<T: TreeRead> Painter<'_, T> {
                 if !fits {
                     // Something else in the tile, or the cut name where it
                     // still says something; a name cut to a letter or two
-                    // says nothing, so the tile stays clean.
+                    // says nothing, so the tile stays clean. With the
+                    // extension and size, a tile with no room for the size
+                    // stays clean too.
                     let drew = self.small_label(buf, cells, canvas, d, n, &full, area);
                     let says_little = cut.is_empty() || (cut.ends_with('…') && text::width(&cut) < 5);
-                    if drew || st.small == Small::Key || says_little {
+                    if drew || matches!(st.small, Small::Key | Small::ExtSize) || says_little {
                         return true;
                     }
                 }
@@ -2171,18 +2173,46 @@ impl<T: TreeRead> Painter<'_, T> {
             }
             fits
         };
+        let ext = if d.is_dir() {
+            "/".to_string()
+        } else {
+            extension(full).map_or_else(String::new, |e| format!(".{e}"))
+        };
         match th.style.small {
             Small::Icon => show(if d.is_dir() { "/" } else { icon(self.tree.class(n)) }),
-            Small::Ext => {
-                let ext = if d.is_dir() {
-                    "/".to_string()
-                } else {
-                    extension(full).map_or_else(String::new, |e| format!(".{e}"))
-                };
-                // Without its dot when the dot does not fit.
-                show(&ext) || show(ext.trim_start_matches('.'))
-            }
+            // Without its dot when the dot does not fit.
+            Small::Ext => show(&ext) || show(ext.trim_start_matches('.')),
             Small::Size => show(&text::size_short(d.weight)),
+            Small::ExtSize => {
+                // Where the name and size would be: the extension over the
+                // size, or beside it on one row; the size alone where only it
+                // fits; nothing where the size does not fit.
+                let size_in = |room: usize| {
+                    [text::size(d.weight), text::size_short(d.weight)]
+                        .into_iter()
+                        .find(|s| text::width(s) <= room)
+                };
+                let top = cell_bg(canvas, self.w, a.x, a.first);
+                let (fg, sub) = (th.text_on(top), th.subtext_on(top));
+                let ext_w = text::width(&ext);
+                if a.last > a.first
+                    && (1..=max).contains(&ext_w)
+                    && let Some(size) = size_in(max)
+                {
+                    put(buf, cells, canvas, self.w, a.x, a.first, &ext, fg, d.is_dir());
+                    put(buf, cells, canvas, self.w, a.x, a.first + 1, &size, sub, false);
+                } else if ext_w > 0
+                    && let Some(size) = size_in(max.saturating_sub(ext_w + 1))
+                {
+                    let after = put(buf, cells, canvas, self.w, a.x, a.first, &ext, fg, d.is_dir());
+                    put(buf, cells, canvas, self.w, after + 1, a.first, &size, sub, false);
+                } else if let Some(size) = size_in(max) {
+                    put(buf, cells, canvas, self.w, a.x, a.first, &size, sub, false);
+                } else {
+                    return false;
+                }
+                true
+            }
             Small::Down => {
                 let rows = (a.last - a.first + 1) as usize;
                 if rows < 3 {
