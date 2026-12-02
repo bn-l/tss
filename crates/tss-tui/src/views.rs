@@ -848,7 +848,16 @@ fn size_bar(th: &Theme, buf: &mut Buffer, x: u16, y: u16, f: &BarFacts) {
         | Bars::HashHeat
         | Bars::HashTint
         | Bars::Slice
-        | Bars::Cache => classic(th, buf, x, y, f),
+        | Bars::Cache
+        | Bars::BrailleMatrix
+        | Bars::BrailleMiddle
+        | Bars::BrailleRibbon
+        | Bars::Checker
+        | Bars::Led
+        | Bars::Segments
+        | Bars::Ncdu2Braille
+        | Bars::HashBraille
+        | Bars::BraillePercent => classic(th, buf, x, y, f),
         Bars::Label => {
             let filled = (frac * W as f64).round() as u16;
             let label = format!(" {pct:.1}%");
@@ -894,6 +903,11 @@ fn classic(th: &Theme, buf: &mut Buffer, x: u16, y: u16, f: &BarFacts) {
     let n = (frac * inner as f64).round() as usize;
     let hash = Ink::new(th.dim, bg);
     let faint = Ink::new(th.faint.mix(bg, 0.4), bg);
+    // The Unicode styles: lit in the row's type colour; unlit dots and
+    // segments the same colour, nearly gone into the background.
+    let lit = Ink::new(f.fill, bg);
+    let unlit = Ink::new(f.fill.mix(bg, 0.8), bg);
+    let hollow = Ink::new(f.fill.mix(bg, 0.55), bg);
     let cell = |s: &str, ink: Ink| (s.to_string(), ink);
     let hashes = |ink: Ink| -> Vec<(String, Ink)> {
         (0..inner)
@@ -1007,11 +1021,92 @@ fn classic(th: &Theme, buf: &mut Buffer, x: u16, y: u16, f: &BarFacts) {
                 })
                 .collect()
         }
+        Bars::BrailleMatrix | Bars::BrailleMiddle => {
+            let tip = if bars == Bars::BrailleMiddle {
+                &BRAILLE_MIDDLE
+            } else {
+                &BRAILLE
+            };
+            fill_steps(frac, inner, 8)
+                .map(|k| match k {
+                    0 => cell("⣿", unlit),
+                    k => cell(tip[k], lit),
+                })
+                .collect()
+        }
+        Bars::BrailleRibbon => fill_steps(frac, inner, 4)
+            .map(|k| match k {
+                0 => cell("⠤", unlit),
+                k => cell(RIBBON[k], lit),
+            })
+            .collect(),
+        Bars::Checker => fill_steps(frac, inner, 2)
+            .map(|k| cell([" ", "▘", "▚"][k], lit))
+            .collect(),
+        Bars::Led => {
+            // How lit each segment is: the last one partway. A half block
+            // covers far more of the cell than a dot, so unlit is dimmer.
+            let units = frac * inner as f64;
+            let off = f.fill.mix(bg, 0.88);
+            (0..inner)
+                .map(|i| cell("▌", Ink::new(off.mix(f.fill, (units - i as f64).clamp(0.0, 1.0)), bg)))
+                .collect()
+        }
+        Bars::Segments => (0..inner)
+            .map(|i| if i < n { cell("▰", lit) } else { cell("▱", hollow) })
+            .collect(),
+        Bars::Ncdu2Braille => {
+            let label = format!("{:>5.1}% ", f.pct);
+            let ink = if f.pct < 1.0 { faint } else { hash };
+            let graph = inner.saturating_sub(label.len());
+            label
+                .chars()
+                .map(|c| cell(&c.to_string(), ink))
+                .chain(fill_steps(frac, graph, 8).map(|k| cell(BRAILLE[k], lit)))
+                .collect()
+        }
+        Bars::HashBraille => fill_steps(frac, inner, 8)
+            .map(|k| if k == 8 { cell("#", lit) } else { cell(BRAILLE[k], lit) })
+            .collect(),
+        Bars::BraillePercent => {
+            let mut cells: Vec<(String, Ink)> = fill_steps(frac, inner, 8).map(|k| cell(BRAILLE[k], lit)).collect();
+            // The percentage a space after the tip, or on the bar's end, in
+            // the bar's colour, when there is no room after it.
+            let label = format!("{:.1}%", f.pct);
+            let tip = (frac * inner as f64).ceil() as usize;
+            let from = (tip + 1).min(inner.saturating_sub(label.len()));
+            let on_bar = Ink::new(th.text_on(f.fill), f.fill);
+            let off_bar = if f.pct < 1.0 { faint } else { hash };
+            for (i, c) in label.chars().enumerate() {
+                if let Some(slot) = cells.get_mut(from + i) {
+                    *slot = cell(&c.to_string(), if from + i < tip { on_bar } else { off_bar });
+                }
+            }
+            cells
+        }
         _ => Vec::new(),
     };
     for (i, (sym, ink)) in cells.iter().enumerate() {
         ui::put(buf, x + 1 + i as u16, y, sym, 1, *ink);
     }
+}
+
+/// Braille filled dot by dot, the left column then the right, each from the
+/// bottom up: eight steps a cell (index 0 is empty, 8 is full).
+const BRAILLE: [&str; 9] = [" ", "⡀", "⡄", "⡆", "⡇", "⣇", "⣧", "⣷", "⣿"];
+
+/// Braille filled from the middle out: the left column's second and third
+/// dots, then its top and bottom, then the right column the same way.
+const BRAILLE_MIDDLE: [&str; 9] = [" ", "⠂", "⠆", "⠇", "⡇", "⡗", "⡷", "⡿", "⣿"];
+
+/// The middle two rows of braille dots, filled as `BRAILLE`: four steps a cell.
+const RIBBON: [&str; 5] = [" ", "⠄", "⠆", "⠦", "⠶"];
+
+/// How many of its `per` steps each of `inner` cells has filled, for a bar
+/// `frac` of their length.
+fn fill_steps(frac: f64, inner: usize, per: usize) -> impl Iterator<Item = usize> {
+    let total = (frac * (inner * per) as f64).round() as usize;
+    (0..inner).map(move |i| total.saturating_sub(i * per).min(per))
 }
 
 /// A colour for a share of the folder: faint under 1%, then green through

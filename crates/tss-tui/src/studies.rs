@@ -795,7 +795,58 @@ pub fn catalogue() -> Vec<Page> {
     // Round 8: ncdu's own bars, each with one improvement. No blocks.
     let ncdu_bar =
         |name: &str, notes: &str, bars: Bars| hv(name, notes, h_with(&|t| t.style.bars = bars)).tab(Tab::Ncdu);
-    out.extend(fresh(study(
+    // Round 9: ncdu's bracketed column, its hashes redrawn with braille,
+    // quadrants and Unicode shapes.
+    out.extend(study(
+        "bars-hybrid",
+        "ncdu's bars in braille, quadrants and Unicode",
+        "ncdu's bracketed [#####     ] column kept, its # redrawn in braille, quadrant blocks or Unicode shapes, in each row's type colour. On H, in the ncdu list.",
+        2,
+        4,
+        vec![
+            ncdu_bar(
+                "Braille dot matrix",
+                "Full braille cells for the hashes, the last cell lit dot by dot (eight steps a cell), over the unlit dots of the rest.",
+                Bars::BrailleMatrix,
+            ),
+            ncdu_bar(
+                "Braille ribbon",
+                "A slim ribbon of the middle braille dots, four steps a cell, running on from a faint dotted floor.",
+                Bars::BrailleRibbon,
+            ),
+            ncdu_bar(
+                "Quadrant checker",
+                "The hashes as a checker of quarter blocks (▚), crisp where # is blurred; half a cell at the tip (▘).",
+                Bars::Checker,
+            ),
+            ncdu_bar(
+                "LED segments",
+                "A half block per cell, like an LED bar graph: lit, unlit, and the last segment lit partway.",
+                Bars::Led,
+            ),
+            ncdu_bar(
+                "Parallelograms",
+                "Filled and hollow parallelograms: ▰▰▰▰▱▱▱.",
+                Bars::Segments,
+            ),
+            ncdu_bar(
+                "ncdu 2, braille",
+                "ncdu 2's percentage and graph in one bracket, the graph in braille: eight steps a cell.",
+                Bars::Ncdu2Braille,
+            ),
+            ncdu_bar(
+                "Hashes, braille tip",
+                "ncdu's own # in the type colour; only the part-filled last cell is braille, eight steps a cell.",
+                Bars::HashBraille,
+            ),
+            ncdu_bar(
+                "Braille, percentage at the tip",
+                "Braille bars with the percentage a space after the tip, or on the bar's end where there is no room after it.",
+                Bars::BraillePercent,
+            ),
+        ],
+    ));
+    out.extend(study(
         "bars-ncdu",
         "ncdu's bars, upgraded",
         "ncdu's [#####     ] kept as it is, with one improvement in each. On H, in the ncdu list.",
@@ -835,7 +886,7 @@ pub fn catalogue() -> Vec<Page> {
                 Bars::Underline,
             ),
         ],
-    )));
+    ));
 
     // Round 6.
     // Picks-edges E, the quarter-block fine bevel, with its bevel done better.

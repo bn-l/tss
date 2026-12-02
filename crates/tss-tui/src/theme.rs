@@ -189,6 +189,31 @@ pub enum Bars {
     Cache,
     /// No graph column: the row is underlined as far as its bar would reach.
     Underline,
+    /// ncdu's brackets with braille for the hashes, the last cell filled dot
+    /// by dot (eight steps a cell), over unlit dots: `[⣿⣿⣿⣷⣿⣿⣿]`.
+    BrailleMatrix,
+    /// The braille dot matrix, its last cell filled from the middle out:
+    /// each column's middle dots first, then its top and bottom.
+    BrailleMiddle,
+    /// A slim ribbon of the middle braille dots (four steps a cell) running
+    /// on from a faint dotted floor: `[⠶⠶⠶⠆⠤⠤⠤]`.
+    BrailleRibbon,
+    /// A quadrant checker for the hashes, a half cell at the tip: `[▚▚▚▘   ]`.
+    Checker,
+    /// A half block per cell, lit or unlit, like an LED bar graph; the last
+    /// segment lit partway: `[▌▌▌▌▌▌▌]`.
+    Led,
+    /// Filled and hollow parallelograms: `[▰▰▰▰▱▱▱]`.
+    Segments,
+    /// ncdu 2's percentage and graph in one bracket, the graph in braille:
+    /// `[ 45.2% ⣿⣿⣿⡇  ]`.
+    Ncdu2Braille,
+    /// ncdu's own hashes, with the part-filled last cell in braille (eight
+    /// steps a cell): `[#####⡆    ]`.
+    HashBraille,
+    /// Braille, with the percentage just after the bar's tip, or on the bar's
+    /// end when there is no room after it: `[⣿⣿⣿⣷ 13.3%   ]`.
+    BraillePercent,
 }
 
 impl Bars {
@@ -196,9 +221,9 @@ impl Bars {
     pub fn width(self) -> u16 {
         match self {
             Bars::Row | Bars::Underline => 0,
-            Bars::Ncdu2 => 19,
+            Bars::Ncdu2 | Bars::Ncdu2Braille => 19,
             Bars::Wide => 30,
-            Bars::Ticks | Bars::Slice => 22,
+            Bars::Ticks | Bars::Slice | Bars::BraillePercent => 22,
             _ => 16,
         }
     }
@@ -206,7 +231,10 @@ impl Bars {
     /// Whether the graph writes the percentage itself, so the list leaves
     /// out its percentage column.
     pub fn has_percent(self) -> bool {
-        matches!(self, Bars::Label | Bars::HashHtop | Bars::Ncdu2)
+        matches!(
+            self,
+            Bars::Label | Bars::HashHtop | Bars::Ncdu2 | Bars::Ncdu2Braille | Bars::BraillePercent
+        )
     }
 }
 
