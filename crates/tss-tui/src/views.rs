@@ -11,7 +11,7 @@ use tss_model::{FileClass, Flags, NodeId, TreeRead};
 use crate::app::{App, Graph, Overlay, Pane, SortBy, Tab};
 use crate::color::Rgb;
 use crate::text;
-use crate::theme::{Badges, Bars, Theme};
+use crate::theme::{Badges, Bars, Small, Theme};
 use crate::treemap::PaintCtx;
 use crate::ui::{self, Ink};
 
@@ -414,10 +414,17 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
     }
 }
 
-fn draw_map(app: &mut App, buf: &mut Buffer, r: Rect) {
-    if r.width < 4 || r.height < 2 {
+fn draw_map(app: &mut App, buf: &mut Buffer, area: Rect) {
+    if area.width < 4 || area.height < 2 {
         return;
     }
+    // With a key, the map gives up a column on its right for it.
+    let key_w = if app.theme.style.small == Small::Key {
+        KEY_W.min(area.width / 3)
+    } else {
+        0
+    };
+    let r = Rect::new(area.x, area.y, area.width - key_w, area.height);
     app.regions.map = Some(r);
     let forced = app.forced_open();
     let (smart, dupes) = app.colour_maps();
@@ -427,6 +434,7 @@ fn draw_map(app: &mut App, buf: &mut Buffer, r: Rect) {
     settings.snap_rows = app.theme.style.snap_rows();
     settings.framed = app.theme.style.framed();
     settings.stable = app.theme.style.stable;
+    settings.min_tile = app.theme.style.min_tile();
     app.map.update(
         &app.demo.tree,
         app.cwd,
@@ -451,6 +459,43 @@ fn draw_map(app: &mut App, buf: &mut Buffer, r: Rect) {
         focused,
     };
     app.map.render(buf, &app.demo.tree, &ctx);
+    if key_w > 0 {
+        draw_key(app, buf, Rect::new(r.right(), area.y, key_w, area.height));
+    }
+}
+
+/// Columns the key beside the map takes, with `Small::Key`.
+const KEY_W: u16 = 34;
+
+/// The key to the tags on tiles too small for their names: each tag with
+/// the full name and size.
+fn draw_key(app: &App, buf: &mut Buffer, r: Rect) {
+    let th = &app.theme;
+    let t = &app.demo.tree;
+    ui::fill(buf, r, th.bg);
+    let x = r.x + 2;
+    let w = r.width.saturating_sub(3);
+    ui::put(buf, x, r.y, "Too small to name", w, Ink::new(th.faint, th.bg));
+    for (i, &(tag, n)) in app
+        .map
+        .tags()
+        .iter()
+        .enumerate()
+        .take(r.height.saturating_sub(1) as usize)
+    {
+        let y = r.y + 1 + i as u16;
+        let size = text::size(t.size(n, app.size_mode()));
+        let mut name = text::sanitize(t.name(n));
+        if t.is_dir(n) {
+            name.push('/');
+        }
+        let room = (w as usize).saturating_sub(text::width(&size) + 3);
+        let name = text::truncate_middle(&name, room);
+        ui::put(buf, x, y, &tag.to_string(), 1, Ink::new(th.text, th.bg).bold());
+        ui::put(buf, x + 2, y, &name, room as u16, Ink::new(th.text, th.bg));
+        let sx = x + w - text::width(&size) as u16;
+        ui::put(buf, sx, y, &size, text::width(&size) as u16, Ink::new(th.dim, th.bg));
+    }
 }
 
 /// Rows of the ncdu list: the current folder's children, or its largest files.
@@ -520,16 +565,27 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
     let max = rows.first().map_or(1, |&n| t.size(n, mode)).max(1);
     let parent_total = t.size(app.cwd, mode).max(1);
     let bars = th.style.bars;
-    // The row style draws its bar behind the whole row; the label style
-    // writes the percentage inside the bar.
-    let show_bar = app.list.graph != Graph::Percent && bars != Bars::Row;
-    let show_pct = app.list.graph != Graph::Bar && !(matches!(bars, Bars::Label | Bars::HashHtop) && show_bar);
+    // The row and underline styles draw their bar across the whole row, with
+    // no graph column; some styles write the percentage inside the bar.
+    let bar_w = bars.width();
+    let show_bar = app.list.graph != Graph::Percent && bar_w > 0;
+    let show_pct = app.list.graph != Graph::Bar && !(bars.has_percent() && show_bar);
+    // Bytes in the rows above each row, for bars that slice the folder.
+    let before: Vec<u64> = rows
+        .iter()
+        .scan(0u64, |acc, &n| {
+            let above = *acc;
+            *acc += t.size(n, mode);
+            Some(above)
+        })
+        .collect();
     // Column header.
     let mut hx = r.x + 2;
     let head = Ink::new(th.faint, th.bg);
     hx = ui::put(buf, hx, r.y, &format!("{:>10}", "Size"), 10, head) + 1;
     if show_bar {
-        hx = ui::put(buf, hx, r.y, "Graph", 18, head) + 13;
+        ui::put(buf, hx, r.y, "Graph", bar_w, head);
+        hx += bar_w + 1;
     }
     if show_pct {
         hx = ui::put(buf, hx, r.y, &format!("{:>6}", "%"), 6, head) + 1;
@@ -575,13 +631,21 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
         let frac = size as f64 / max as f64;
         let pct = 100.0 * size as f64 / parent_total as f64;
         if show_bar {
-            let stack = if bars == Bars::Stack {
+            let stack = if matches!(bars, Bars::Stack | Bars::Cache) {
                 composition(t, n, mode)
             } else {
                 Vec::new()
             };
-            size_bar(&th, buf, x, y, frac, pct, fill, bg, &stack);
-            x += 17;
+            let facts = BarFacts {
+                frac,
+                pct,
+                before: before[i] as f64 / parent_total as f64,
+                fill,
+                bg,
+                stack: &stack,
+            };
+            size_bar(&th, buf, x, y, &facts);
+            x += bar_w + 1;
         }
         if show_pct {
             x = ui::put(buf, x, y, &format!("{pct:>5.1}%"), 6, Ink::new(th.dim, bg)) + 1;
@@ -646,6 +710,16 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
                 buf[(cx, y)].set_bg(tint);
             }
         }
+        if bars == Bars::Underline && app.list.graph != Graph::Percent {
+            // The bar is a line under the row, in the row's type colour.
+            let span = r.width.saturating_sub(3) as f64;
+            let end = r.x + 2 + (frac * span).round().max(1.0) as u16;
+            for cx in r.x + 2..end.min(r.right()) {
+                let cell = &mut buf[(cx, y)];
+                cell.modifier.insert(ratatui::style::Modifier::UNDERLINED);
+                cell.underline_color = fill.to_color();
+            }
+        }
     }
     // Footer, as in ncdu.
     let fy = r.bottom() - 1;
@@ -701,21 +775,27 @@ fn heat_rgb(t: f64) -> crate::color::Rgb {
     stops[i].mix(stops[i + 1], x - i as f64)
 }
 
-/// The 16-cell size bar of one ncdu row, in the theme's bar style.
-#[allow(clippy::too_many_arguments)]
-fn size_bar(
-    th: &Theme,
-    buf: &mut Buffer,
-    x: u16,
-    y: u16,
+/// What one ncdu row's graph shows.
+struct BarFacts<'a> {
+    /// The row's size as a share of the largest row's.
     frac: f64,
+    /// The row's size as a percentage of the folder.
     pct: f64,
-    fill: crate::color::Rgb,
-    bg: crate::color::Rgb,
-    stack: &[(FileClass, f64)],
-) {
+    /// The rows above it, as a share of the folder.
+    before: f64,
+    /// The row's type colour.
+    fill: Rgb,
+    /// The row's background.
+    bg: Rgb,
+    /// What the row holds by type, largest first (for the stack and cache
+    /// styles only).
+    stack: &'a [(FileClass, f64)],
+}
+
+/// The graph of one ncdu row, in the theme's bar style, `Bars::width` cells.
+fn size_bar(th: &Theme, buf: &mut Buffer, x: u16, y: u16, f: &BarFacts) {
     const W: u16 = 16;
-    let frac = frac.clamp(0.0, 1.0);
+    let (frac, pct, fill, bg, stack) = (f.frac.clamp(0.0, 1.0), f.pct, f.fill, f.bg, f.stack);
     let track = th.panel.mix(bg, 0.3);
     let faint = th.faint.mix(bg, 0.3);
     let cell = |buf: &mut Buffer, i: u16, sym: &str, fg: crate::color::Rgb, bg: crate::color::Rgb| {
@@ -778,7 +858,7 @@ fn size_bar(
                 cell(buf, i, EIGHTHS[e], heat_rgb(i as f64 / (W - 1) as f64), track);
             }
         }
-        Bars::Row => {}
+        Bars::Row | Bars::Underline => {}
         Bars::Stack => {
             const EIGHTHS: [&str; 9] = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
             let total = (frac * W as f64 * 8.0).round() as u32;
@@ -798,9 +878,19 @@ fn size_bar(
                 cell(buf, i, EIGHTHS[e], th.class_lch(class).to_rgb(), track);
             }
         }
-        Bars::HashColour | Bars::HashFine | Bars::HashDots | Bars::HashArrow | Bars::HashHtop | Bars::HashThin => {
-            classic(th, buf, x, y, frac, pct, fill, bg);
-        }
+        Bars::HashColour
+        | Bars::HashFine
+        | Bars::HashDots
+        | Bars::HashArrow
+        | Bars::HashHtop
+        | Bars::HashThin
+        | Bars::Ncdu2
+        | Bars::Wide
+        | Bars::Ticks
+        | Bars::HashHeat
+        | Bars::HashTint
+        | Bars::Slice
+        | Bars::Cache => classic(th, buf, x, y, f),
         Bars::Label => {
             let filled = (frac * W as f64).round() as u16;
             let label = format!(" {pct:.1}%");
@@ -816,9 +906,6 @@ fn size_bar(
                 }
             }
         }
-        Bars::Blocks | Bars::Lit | Bars::Track | Bars::Ramp | Bars::Raised | Bars::DarkEnd => {
-            blocks_bar(th, buf, x, y, frac, fill, bg);
-        }
         Bars::Thin => {
             let filled = (frac * W as f64).round() as u16;
             for i in 0..W {
@@ -832,175 +919,132 @@ fn size_bar(
     }
 }
 
-/// Bars built from whole, half and quarter blocks in three tones: the
-/// theme's `bar_tones`, or the row's colour with a light and a dark shade.
-fn blocks_bar(th: &Theme, buf: &mut Buffer, x: u16, y: u16, frac: f64, fill: Rgb, bg: Rgb) {
-    const W: u16 = 16;
-    let [face, light, dark] = th
-        .style
-        .bar_tones
-        .unwrap_or([fill, fill.lighten(0.045), fill.lighten(-0.135)]);
-    let mut cell = |i: u16, sym: &str, fg: Rgb, under: Rgb| {
-        buf[(x + i, y)]
-            .set_symbol(sym)
-            .set_fg(fg.to_color())
-            .set_bg(under.to_color());
-    };
-    // How much of cell `i` of a `width`-cell bar is filled, in halves (0 to 2),
-    // and the index of the bar's last half column.
-    let halves_in = |width: u16, i: u16| {
-        ((frac * width as f64 * 2.0).round() as u16)
-            .saturating_sub(i * 2)
-            .min(2)
-    };
-    let last_half = |width: u16| ((frac * width as f64 * 2.0).round() as u16).max(1) - 1;
-    match th.style.bars {
-        Bars::Blocks => {
-            const INNER: u16 = W - 2;
-            cell(0, "[", th.faint, bg);
-            for i in 0..INNER {
-                match halves_in(INNER, i) {
-                    2 => cell(1 + i, "█", face, bg),
-                    1 => cell(1 + i, "▌", face, bg),
-                    _ => cell(1 + i, " ", bg, bg),
-                }
-            }
-            cell(W - 1, "]", th.faint, bg);
-        }
-        Bars::Lit => {
-            for i in 0..W {
-                match halves_in(W, i) {
-                    2 => cell(i, "▆", face, light),
-                    1 => cell(i, "▌", face, bg),
-                    _ => cell(i, " ", bg, bg),
-                }
-            }
-        }
-        Bars::Track => {
-            for i in 0..W {
-                match halves_in(W, i) {
-                    2 => cell(i, "▄", face, bg),
-                    1 => cell(i, "▖", face, bg),
-                    _ => cell(i, "▂", dark, bg),
-                }
-            }
-        }
-        Bars::Ramp => {
-            // Light at the start, the fill in the middle, dark at the tip.
-            let last = last_half(W) as f64 / 2.0;
-            let tone = |i: u16| {
-                let t = if last > 0.0 { (i as f64 / last).min(1.0) } else { 1.0 };
-                if t < 0.5 {
-                    light.mix(face, t * 2.0)
-                } else {
-                    face.mix(dark, (t - 0.5) * 2.0)
-                }
-            };
-            for i in 0..W {
-                match halves_in(W, i) {
-                    2 => cell(i, "█", tone(i), bg),
-                    1 => cell(i, "▌", tone(i), bg),
-                    _ => cell(i, " ", bg, bg),
-                }
-            }
-        }
-        Bars::Raised => {
-            let n = (frac * W as f64).round() as u16;
-            for i in 0..W {
-                if i < n {
-                    cell(i, "▀", light, dark);
-                } else {
-                    cell(i, " ", bg, bg);
-                }
-            }
-        }
-        Bars::DarkEnd => {
-            // The bar's last half column is dark, like a tile's dark right edge.
-            let end = last_half(W);
-            for i in 0..W {
-                match (halves_in(W, i), end / 2 == i) {
-                    (2, true) => cell(i, "▐", dark, face),
-                    (1, true) => cell(i, "▌", dark, bg),
-                    (2, false) => cell(i, "█", face, bg),
-                    (1, false) => cell(i, "▌", face, bg),
-                    _ => cell(i, " ", bg, bg),
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Variations on ncdu's `[#####     ]`.
-#[allow(clippy::too_many_arguments)]
-fn classic(
-    th: &Theme,
-    buf: &mut Buffer,
-    x: u16,
-    y: u16,
-    frac: f64,
-    pct: f64,
-    fill: crate::color::Rgb,
-    bg: crate::color::Rgb,
-) {
-    const INNER: usize = 14;
+/// Variations on ncdu's `[#####     ]`, `Bars::width` cells wide.
+fn classic(th: &Theme, buf: &mut Buffer, x: u16, y: u16, f: &BarFacts) {
+    let bars = th.style.bars;
+    let inner = bars.width().saturating_sub(2) as usize;
+    let bg = f.bg;
+    let frac = f.frac.clamp(0.0, 1.0);
     let edge = Ink::new(th.faint, bg);
-    let (open, close) = if th.style.bars == Bars::HashThin {
+    let (open, close) = if bars == Bars::HashThin {
         ("▕", "▏")
     } else {
         ("[", "]")
     };
     ui::put(buf, x, y, open, 1, edge);
-    ui::put(buf, x + INNER as u16 + 1, y, close, 1, edge);
-    let n = (frac * INNER as f64).round() as usize;
-    let cells: Vec<(String, Ink)> = match th.style.bars {
-        Bars::HashColour | Bars::HashThin => (0..INNER)
-            .map(|i| {
-                if i < n {
-                    ("#".into(), Ink::new(fill, bg))
-                } else {
-                    (" ".into(), edge)
-                }
-            })
-            .collect(),
-        Bars::HashFine => {
-            let halves = (frac * INNER as f64 * 2.0).round() as usize;
-            (0..INNER)
+    ui::put(buf, x + inner as u16 + 1, y, close, 1, edge);
+    let n = (frac * inner as f64).round() as usize;
+    let hash = Ink::new(th.dim, bg);
+    let faint = Ink::new(th.faint.mix(bg, 0.4), bg);
+    let cell = |s: &str, ink: Ink| (s.to_string(), ink);
+    let hashes = |ink: Ink| -> Vec<(String, Ink)> {
+        (0..inner)
+            .map(|i| if i < n { cell("#", ink) } else { cell(" ", edge) })
+            .collect()
+    };
+    let cells: Vec<(String, Ink)> = match bars {
+        Bars::HashColour | Bars::HashThin => hashes(Ink::new(f.fill, bg)),
+        Bars::HashHeat => hashes(Ink::new(share_heat(th, f.pct), bg)),
+        Bars::HashTint => hashes(Ink::new(f.fill, f.fill.mix(bg, 0.72))),
+        Bars::HashFine | Bars::Wide => {
+            let halves = (frac * inner as f64 * 2.0).round() as usize;
+            (0..inner)
                 .map(|i| match halves.saturating_sub(i * 2).min(2) {
-                    2 => ("#".into(), Ink::new(th.dim, bg)),
-                    1 => (":".into(), Ink::new(th.dim, bg)),
-                    _ => (" ".into(), edge),
+                    2 => cell("#", hash),
+                    1 => cell(":", hash),
+                    _ => cell(" ", edge),
                 })
                 .collect()
         }
-        Bars::HashDots => (0..INNER)
-            .map(|i| {
-                if i < n {
-                    ("#".into(), Ink::new(th.dim, bg))
-                } else {
-                    ("·".into(), Ink::new(th.faint.mix(bg, 0.4), bg))
-                }
-            })
+        Bars::HashDots => (0..inner)
+            .map(|i| if i < n { cell("#", hash) } else { cell("·", faint) })
             .collect(),
-        Bars::HashArrow => (0..INNER)
+        Bars::HashArrow => (0..inner)
             .map(|i| match (i + 1).cmp(&n) {
-                std::cmp::Ordering::Less => ("=".into(), Ink::new(th.dim, bg)),
-                std::cmp::Ordering::Equal => (">".into(), Ink::new(th.text, bg).bold()),
-                std::cmp::Ordering::Greater => (" ".into(), edge),
+                std::cmp::Ordering::Less => cell("=", hash),
+                std::cmp::Ordering::Equal => cell(">", Ink::new(th.text, bg).bold()),
+                std::cmp::Ordering::Greater => cell(" ", edge),
             })
             .collect(),
         Bars::HashHtop => {
             // Bars in colour, the percentage at the right inside the brackets.
-            let label: Vec<char> = format!("{pct:.1}%").chars().collect();
-            let from = INNER - label.len();
-            (0..INNER)
+            let label: Vec<char> = format!("{:.1}%", f.pct).chars().collect();
+            let from = inner - label.len();
+            (0..inner)
                 .map(|i| {
                     if i >= from {
-                        (label[i - from].to_string(), Ink::new(th.dim, bg))
+                        cell(&label[i - from].to_string(), hash)
                     } else if i < n {
-                        ("|".into(), Ink::new(fill, bg).bold())
+                        cell("|", Ink::new(f.fill, bg).bold())
                     } else {
-                        (" ".into(), edge)
+                        cell(" ", edge)
+                    }
+                })
+                .collect()
+        }
+        Bars::Ncdu2 => {
+            // ncdu 2 with graph and percentage both on: the percentage, then
+            // ten hashes. Under 1% the percentage is faint.
+            let label = format!("{:>5.1}% ", f.pct);
+            let graph = inner.saturating_sub(label.len());
+            let m = (frac * graph as f64).round() as usize;
+            let ink = if f.pct < 1.0 { faint } else { hash };
+            label
+                .chars()
+                .map(|c| cell(&c.to_string(), ink))
+                .chain((0..graph).map(|i| if i < m { cell("#", hash) } else { cell(" ", edge) }))
+                .collect()
+        }
+        Bars::Ticks => {
+            let quarter = (inner / 4).max(1);
+            (0..inner)
+                .map(|i| {
+                    if i < n {
+                        cell("#", hash)
+                    } else if (i + 1) % quarter == 0 && i + 1 < inner {
+                        cell("|", faint)
+                    } else {
+                        cell(" ", edge)
+                    }
+                })
+                .collect()
+        }
+        Bars::Slice => {
+            // Where this row's bytes fall in the folder's total, after the
+            // rows above it (dashed). A slice under a cell wide is a `|`.
+            let at = |share: f64| share.clamp(0.0, 1.0) * inner as f64;
+            let (from, to) = (at(f.before), at(f.before + f.pct / 100.0));
+            let thin = (from as usize).min(inner.saturating_sub(1));
+            (0..inner)
+                .map(|i| {
+                    let mid = i as f64 + 0.5;
+                    if mid >= from && mid < to {
+                        cell("#", hash)
+                    } else if to - from < 1.0 && i == thin {
+                        cell("|", hash)
+                    } else if mid < from {
+                        cell("-", faint)
+                    } else {
+                        cell(" ", edge)
+                    }
+                })
+                .collect()
+        }
+        Bars::Cache => {
+            // The part of the bar that is caches, at its end.
+            let share = f.stack.iter().find(|c| c.0 == FileClass::Cache).map_or(0.0, |c| c.1);
+            let mut k = (n as f64 * share).round() as usize;
+            if share >= 0.03 && n > 0 {
+                k = k.max(1);
+            }
+            (0..inner)
+                .map(|i| {
+                    if i + k < n {
+                        cell("#", hash)
+                    } else if i < n {
+                        cell("x", Ink::new(th.warn, bg))
+                    } else {
+                        cell(" ", edge)
                     }
                 })
                 .collect()
@@ -1010,6 +1054,15 @@ fn classic(
     for (i, (sym, ink)) in cells.iter().enumerate() {
         ui::put(buf, x + 1 + i as u16, y, sym, 1, *ink);
     }
+}
+
+/// A colour for a share of the folder: faint under 1%, then green through
+/// yellow and orange to red at half or more, on a log scale.
+fn share_heat(th: &Theme, pct: f64) -> Rgb {
+    if pct < 1.0 {
+        return th.faint;
+    }
+    heat_rgb((pct.ln() / 50f64.ln()).clamp(0.0, 1.0))
 }
 
 /// `a/b/c` from `top` down to `n`.

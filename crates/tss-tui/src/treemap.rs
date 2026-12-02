@@ -12,8 +12,9 @@ use tss_model::{FileClass, Flags, NodeId, SizeMode, TreeRead};
 
 use crate::anim::{Camera, Fr, Motion, ease_out_cubic};
 use crate::color::{Lch, Rgb};
+use crate::overline::OVERLINE;
 use crate::text;
-use crate::theme::{Border, Glyphs, Grid, Header, Ink, Label, Mark, Select, Surface, Theme};
+use crate::theme::{Border, Glyphs, Grid, Header, Ink, Label, Mark, Select, SizeMark, Small, Surface, Theme};
 
 pub type Key = TileKey<NodeId>;
 
@@ -65,6 +66,9 @@ pub struct MapSettings {
     pub zoom_anim: bool,
     /// Children in scan order, not by size (set from the theme's style).
     pub stable: bool,
+    /// The smallest tile drawn on its own, in columns and half rows; smaller
+    /// ones join the "N smaller" tile (set from the theme's style).
+    pub min_tile: (i32, i32),
 }
 
 impl Default for MapSettings {
@@ -78,6 +82,7 @@ impl Default for MapSettings {
             framed: false,
             stable: false,
             zoom_anim: true,
+            min_tile: (4, 2),
         }
     }
 }
@@ -167,6 +172,9 @@ pub struct Treemap {
     canvas: Vec<Rgb>,
     /// The class holding most bytes in each closed folder on screen, for its colour.
     dominant: HashMap<NodeId, FileClass>,
+    /// With `Small::Key`: the tag drawn on each tile too small for its name,
+    /// in reading order, for the key beside the map.
+    tags: Vec<(char, NodeId)>,
 }
 
 /// Reads children for the layout.
@@ -211,6 +219,12 @@ impl Treemap {
         Treemap::default()
     }
 
+    /// The tags on tiles too small for their names, from the last render,
+    /// with `Small::Key`.
+    pub fn tags(&self) -> &[(char, NodeId)] {
+        &self.tags
+    }
+
     /// Lays out `root` in `cells` if anything that affects the layout changed.
     /// Relayouts caused only by a running scan are limited to 10 a second.
     #[allow(clippy::too_many_arguments)]
@@ -252,6 +266,8 @@ impl Treemap {
             stable: s.stable,
             inset_x: if s.framed { 1 } else { 0 },
             inset_bottom: if s.framed { 2 } else { 0 },
+            min_w: s.min_tile.0,
+            min_h: s.min_tile.1,
             ..Params::default()
         };
         let src = LayoutSource {
@@ -579,7 +595,7 @@ impl Treemap {
             .filter(|d| d.labels)
             .filter_map(|d| d.key_node().map(|n| (n, d.rect)))
             .collect();
-        let painter = Painter {
+        let mut painter = Painter {
             w,
             h,
             cols: cells.width as i32,
@@ -589,7 +605,21 @@ impl Treemap {
             flashes: &self.flashes,
             dominant: &self.dominant,
             root_weight: draw.iter().find(|d| d.depth == 0).map_or(1, |d| d.weight),
+            sizes: Vec::new(),
         };
+        // Ranked only among tiles with room for a label (six columns, two
+        // rows), so the many tiny ones do not push every label to the top.
+        let mut sizes: Vec<u64> = draw
+            .iter()
+            .filter(|d| d.labels && !d.dissolve && d.depth > 0 && d.is_leaf())
+            .filter(|d| {
+                let r = painter.shown(d.rect.to_rect(), d.depth);
+                r.w >= 6 && r.h >= 4
+            })
+            .map(|d| d.weight)
+            .collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        painter.sizes = sizes;
         let style = ctx.theme.style;
         let text = style.glyphs != Glyphs::Blocks;
         let quarter = style.quarter_rows && !text;
@@ -617,7 +647,7 @@ impl Treemap {
         let base = if quarter { canvas.clone() } else { Vec::new() };
         if matches!(
             style.border,
-            Border::SeamSingle | Border::SeamMix | Border::SeamNeutral | Border::SeamDashed
+            Border::SeamSingle | Border::SeamMix | Border::SeamNeutral | Border::SeamDotted
         ) {
             painter.seams(&mut canvas, &owner, &fills);
         }
@@ -727,8 +757,25 @@ impl Treemap {
                 Select::Spotlight | Select::Invert => {}
             }
         }
+        // Files and closed folders whose names do not fit.
+        let mut nameless: Vec<&DrawTile> = Vec::new();
         for d in draw.iter().filter(|d| d.labels && !d.dissolve) {
-            painter.label(buf, cells, &canvas, d);
+            if painter.label(buf, cells, &canvas, d) {
+                nameless.push(d);
+            }
+        }
+        self.tags.clear();
+        match style.small {
+            Small::Peek => {
+                if let Some(d) = nameless
+                    .iter()
+                    .find(|d| d.key_node().is_some() && d.key_node() == ctx.selected)
+                {
+                    painter.peek(buf, cells, d);
+                }
+            }
+            Small::Key => self.tags = painter.tag(buf, cells, &canvas, &nameless),
+            _ => {}
         }
         if text {
             text_pass(buf, cells, ctx.theme);
@@ -789,6 +836,9 @@ struct Painter<'a, T: TreeRead> {
     dominant: &'a HashMap<NodeId, FileClass>,
     /// Size of the view's root, for colouring by share of it.
     root_weight: u64,
+    /// Sizes of the files and closed folders on screen with room for a
+    /// label, largest first, for marking the big ones (`Style::size_mark`).
+    sizes: Vec<u64>,
 }
 
 impl<T: TreeRead> Painter<'_, T> {
@@ -1273,23 +1323,17 @@ impl<T: TreeRead> Painter<'_, T> {
         let (w, h) = (self.w as usize, self.h as usize);
         let mut out = canvas.to_vec();
         for y in 0..h {
-            // Where the tile under `x` starts on this row, for dashes across.
-            let mut x0 = 0;
             for x in 0..w {
                 let i = y * w + x;
-                if x == 0 || owner[i - 1] != owner[i] {
-                    x0 = x;
-                }
                 if owner[i] == u32::MAX || !fills[i] {
                     continue;
                 }
-                let mut right = x + 1 < w && owner[i + 1] != owner[i] && owner[i + 1] != u32::MAX;
-                let mut below =
-                    !th.style.quarter_rows && y + 1 < h && owner[i + w] != owner[i] && owner[i + w] != u32::MAX;
-                if th.style.border == Border::SeamDashed {
-                    right &= dash_down(owner, w, h, x, y);
-                    below &= dash_across(owner, w, x0, x, y);
+                // Dotted: every other pixel along a line, one quadrant per cell.
+                if th.style.border == Border::SeamDotted && (x + y) % 2 == 1 {
+                    continue;
                 }
+                let right = x + 1 < w && owner[i + 1] != owner[i] && owner[i + 1] != u32::MAX;
+                let below = !th.style.quarter_rows && y + 1 < h && owner[i + w] != owner[i] && owner[i + w] != u32::MAX;
                 if !(right || below) {
                     continue;
                 }
@@ -1392,14 +1436,9 @@ impl<T: TreeRead> Painter<'_, T> {
             fine.extend_from_slice(row);
         }
         for y in 0..h {
-            // Where the tile under `x` starts on this row, for dashes across.
-            let mut x0 = 0;
             for x in 0..w {
                 let i = y * w + x;
                 let k = owner[i];
-                if x == 0 || owner[i - 1] != k {
-                    x0 = x;
-                }
                 if k == u32::MAX || !fills[i] {
                     continue;
                 }
@@ -1424,11 +1463,8 @@ impl<T: TreeRead> Painter<'_, T> {
                             up = Some(self.bevel_edge(faces[i], true));
                         }
                     }
-                    Border::SeamSingle | Border::SeamMix | Border::SeamNeutral | Border::SeamDashed
-                        if y + 1 < h
-                            && owner[i + w] != k
-                            && owner[i + w] != u32::MAX
-                            && (st.border != Border::SeamDashed || dash_across(owner, w, x0, x, y)) =>
+                    Border::SeamSingle | Border::SeamMix | Border::SeamNeutral
+                        if y + 1 < h && owner[i + w] != k && owner[i + w] != u32::MAX =>
                     {
                         // A pixel already in a seam down keeps it.
                         down = Some(if pre[i] != base[i] {
@@ -1686,9 +1722,17 @@ impl<T: TreeRead> Painter<'_, T> {
         let ascii = self.ctx.theme.style.glyphs == Glyphs::Ascii;
         let at = |g: &Vec<bool>, c: i32, r: i32| c >= 0 && r >= 0 && c < cw && r < ch && g[(r * cw + c) as usize];
         let on = |c: i32, r: i32| at(&h, c, r) || at(&v, c, r);
+        let grid = self.ctx.theme.style.grid;
+        let over = self.ctx.theme.style.overline_across && !ascii;
+        let line_colour = |under: Rgb| under.lighten(if self.ctx.theme.is_dark() { -0.16 } else { -0.12 });
         for row in 0..ch {
             for col in 0..cw {
                 if !on(col, row) {
+                    continue;
+                }
+                // Lines across are overlines on the row below, drawn after this
+                // pass; a cell here only takes a line down.
+                if over && !at(&v, col, row) {
                     continue;
                 }
                 // A line down reaches the top and bottom of its cell, so a line
@@ -1698,19 +1742,75 @@ impl<T: TreeRead> Painter<'_, T> {
                 let down = at(&v, col, row + 1);
                 let left = at(&h, col - 1, row);
                 let right = at(&h, col + 1, row);
-                let sym = junction(up, down, left, right, ascii, self.ctx.theme.style.grid);
+                let sym = if over {
+                    down_line(grid, !at(&v, col, row + 1))
+                } else {
+                    junction(up, down, left, right, ascii, grid)
+                };
                 let cell = &buf[(cells.x + col as u16, cells.y + row as u16)];
                 let under = match cell.bg {
                     Color::Rgb(r, g, b) => Rgb(r, g, b),
                     _ => self.ctx.theme.bg,
                 };
-                let mut line = under.lighten(if self.ctx.theme.is_dark() { -0.16 } else { -0.12 });
+                let mut line = line_colour(under);
                 if matches!(self.ctx.theme.style.mark, Mark::Lines | Mark::LinesInside)
                     && sel.is_some_and(|r| on_frame(r, col, row))
                 {
                     line = self.ctx.theme.accent;
                 }
                 set_line(buf, cells, col, row, sym, line);
+            }
+        }
+        if over {
+            self.overlines(buf, cells, draw, &h, line_colour);
+        }
+    }
+
+    /// The lines across as overlines: along the top edge of the cell below
+    /// each cell a line across runs through, in a darker shade of that cell,
+    /// as the lines down are of theirs. Title bars are left out: their text
+    /// would colour the line, and the bar's own edge already marks the
+    /// boundary. Dashed lines take every other column, starting at each run's
+    /// left end and always including its right end, where it meets a line down.
+    fn overlines(&self, buf: &mut Buffer, cells: CellRect, draw: &[DrawTile], h: &[bool], colour: impl Fn(Rgb) -> Rgb) {
+        let (cw, ch) = (cells.width as i32, cells.height as i32);
+        let at = |c: i32, r: i32| c >= 0 && r >= 0 && c < cw && r < ch && h[(r * cw + c) as usize];
+        let mut title = vec![false; (cw * ch).max(0) as usize];
+        for d in draw
+            .iter()
+            .filter(|d| matches!(d.kind, TileKind::Dir { header: Some(_), .. }))
+        {
+            let r = self.shown(d.rect.to_rect(), d.depth).intersect(self.col_bounds());
+            let row = (r.y + (r.y & 1)) / 2;
+            for col in r.x.max(0)..r.right().min(cw) {
+                if row >= 0 && row < ch {
+                    title[(row * cw + col) as usize] = true;
+                }
+            }
+        }
+        let dashed = self.ctx.theme.style.grid == Grid::Dashed;
+        for row in 0..ch - 1 {
+            let mut start = 0;
+            for col in 0..cw {
+                if !at(col, row) {
+                    continue;
+                }
+                if !at(col - 1, row) {
+                    start = col;
+                }
+                if title[((row + 1) * cw + col) as usize] {
+                    continue;
+                }
+                if dashed && (col - start) % 2 == 1 && at(col + 1, row) {
+                    continue;
+                }
+                let cell = &mut buf[(cells.x + col as u16, cells.y + row as u16 + 1)];
+                let under = match cell.bg {
+                    Color::Rgb(r, g, b) => Rgb(r, g, b),
+                    _ => self.ctx.theme.bg,
+                };
+                cell.set_fg(colour(under).to_color());
+                cell.modifier.insert(OVERLINE);
             }
         }
     }
@@ -1781,14 +1881,17 @@ impl<T: TreeRead> Painter<'_, T> {
 
     /// Writes the tile's text: a folder's title and size, a file's name and
     /// size, or the count of small items.
-    fn label(&self, buf: &mut Buffer, cells: CellRect, canvas: &[Rgb], d: &DrawTile) {
+    /// Where a tile's text may go, or `None` when it has no room for any.
+    fn text_area(&self, buf: &Buffer, cells: CellRect, d: &DrawTile) -> Option<TextArea> {
         let r = self.shown(d.rect.to_rect(), d.depth).intersect(self.col_bounds());
-        // The view's root is named in the breadcrumb, not on the map.
-        if r.w < 4 || d.depth <= 0 {
-            return;
-        }
         let th = self.ctx.theme;
         let st = th.style;
+        // A tile too small for its name can still hold one character.
+        let min_w = if d.is_leaf() && st.small != Small::Blank { 3 } else { 4 };
+        // The view's root is named in the breadcrumb, not on the map.
+        if r.w < min_w || d.depth <= 0 {
+            return None;
+        }
         let open = matches!(d.kind, TileKind::Dir { open: true, .. });
         let boxed = self.boxed_surface() && !open;
         let mut first_row = (r.y + 1) / 2;
@@ -1808,9 +1911,20 @@ impl<T: TreeRead> Painter<'_, T> {
             first_row += 1;
         }
         // The grid line runs along each tile's bottom row (a frame's bottom
-        // is taken off above; corner marks leave the row's middle free).
+        // is taken off above; corner marks leave the row's middle free). Drawn
+        // as an overline, it is on the top of the first row instead, and text
+        // there would colour it, so text starts a row lower.
         if st.glyphs != Glyphs::Blocks && !open && !matches!(st.grid, Grid::Frames | Grid::Corners) {
-            last_row -= 1;
+            if !st.overline_across {
+                last_row -= 1;
+            } else if (0..cells.width as i32).contains(&x)
+                && (0..cells.height as i32).contains(&first_row)
+                && buf[(cells.x + x as u16, cells.y + first_row as u16)]
+                    .modifier
+                    .contains(OVERLINE)
+            {
+                first_row += 1;
+            }
         }
         // A gap or even edge along the bottom takes the last half row, and a
         // quarter-row edge the last row's bottom: text stays above them.
@@ -1830,9 +1944,30 @@ impl<T: TreeRead> Painter<'_, T> {
         {
             last_row = last_row.min((r.bottom() - 1) / 2 - 1);
         }
-        if last_row < first_row || right <= x {
-            return;
-        }
+        (last_row >= first_row && right > x).then_some(TextArea {
+            r,
+            x,
+            right,
+            first: first_row,
+            last: last_row,
+        })
+    }
+
+    /// A tile's label. Returns whether it is a file or closed folder whose
+    /// name does not fit (`Style::small`).
+    fn label(&self, buf: &mut Buffer, cells: CellRect, canvas: &[Rgb], d: &DrawTile) -> bool {
+        let Some(area) = self.text_area(buf, cells, d) else {
+            return d.is_leaf() && d.depth > 0;
+        };
+        let TextArea {
+            r,
+            x,
+            right,
+            first: first_row,
+            last: last_row,
+        } = area;
+        let th = self.ctx.theme;
+        let st = th.style;
         let max = (right - x) as usize;
         match (&d.kind, d.key) {
             (TileKind::Dir { header: Some(_), .. }, TileKey::Node(n)) => {
@@ -1840,23 +1975,38 @@ impl<T: TreeRead> Painter<'_, T> {
                 self.header_label(buf, cells, canvas, d, n, r, row);
             }
             (TileKind::Dir { header: None, .. } | TileKind::File, TileKey::Node(n)) => {
-                let name = text::sanitize(self.tree.name(n));
+                let full = text::sanitize(self.tree.name(n));
                 let bg = cell_bg(canvas, self.w, x, first_row);
-                let (fg, sub) = (th.text_on(bg), th.subtext_on(bg));
+                let (mut fg, mut sub) = (th.text_on(bg), th.subtext_on(bg));
                 let icon = (st.icons && !d.is_dir()).then(|| icon(self.tree.class(n)));
-                let room = if icon.is_some() { max.saturating_sub(2) } else { max };
-                let name = if d.is_dir() {
-                    text::truncate_end(&name, room)
+                let (rank, share) = self.size_rank(d.weight);
+                let prefix = if st.size_mark == SizeMark::Rank && rank < 10 {
+                    format!("{}.", rank + 1)
                 } else {
-                    text::truncate_middle(&name, room)
+                    String::new()
                 };
-                // A name cut to one or two letters says nothing; leave the tile clean.
-                if name.is_empty() || (name.ends_with('…') && text::width(&name) < 5) {
-                    return;
+                let room = max
+                    .saturating_sub(if icon.is_some() { 2 } else { 0 })
+                    .saturating_sub(text::width(&prefix));
+                let cut = if d.is_dir() {
+                    text::truncate_end(&full, room)
+                } else {
+                    text::truncate_middle(&full, room)
+                };
+                let fits = self.name_fits(&full, &cut);
+                if !fits {
+                    // Something else in the tile, or the cut name where it
+                    // still says something; a name cut to a letter or two
+                    // says nothing, so the tile stays clean.
+                    let drew = self.small_label(buf, cells, canvas, d, n, &full, area);
+                    let says_little = cut.is_empty() || (cut.ends_with('…') && text::width(&cut) < 5);
+                    if drew || st.small == Small::Key || says_little {
+                        return true;
+                    }
                 }
-                let name = match icon {
-                    Some(i) => format!("{i} {name}"),
-                    None => name,
+                let mut name = match icon {
+                    Some(i) => format!("{prefix}{i} {cut}"),
+                    None => format!("{prefix}{cut}"),
                 };
                 let mut size = text::size(d.weight);
                 let f = self.tree.flags(n);
@@ -1865,13 +2015,50 @@ impl<T: TreeRead> Painter<'_, T> {
                 } else if f.contains(Flags::FOLDED) {
                     size.push_str(" · folded");
                 }
-                let bold = d.is_dir() || st.bold_names;
+                let mut bold = d.is_dir() || st.bold_names;
+                let mut size_bold = false;
+                let top = share < TOP_SHARE;
+                match st.size_mark {
+                    SizeMark::None | SizeMark::Rank => {}
+                    SizeMark::BoldTop => {
+                        bold |= top;
+                        size_bold = top;
+                    }
+                    SizeMark::Fade => {
+                        fg = fg.mix(bg, 0.6 * share);
+                        sub = sub.mix(bg, 0.6 * share);
+                    }
+                    SizeMark::Hue => {
+                        fg = size_tint(fg, share);
+                        sub = size_tint(sub, share);
+                    }
+                    SizeMark::BoldTopHue if top => {
+                        bold = true;
+                        size_bold = true;
+                    }
+                    SizeMark::BoldTopHue => {
+                        fg = size_tint(fg, share);
+                        sub = size_tint(sub, share);
+                    }
+                    SizeMark::Units => (sub, size_bold) = unit_ink(sub, bg, d.weight),
+                    SizeMark::Caps if top => name = name.to_ascii_uppercase(),
+                    SizeMark::Caps => {}
+                    SizeMark::Hashes => {
+                        // With the short size where the long one leaves no room.
+                        let hashes = "#".repeat(5 - ((share * 5.0) as usize).min(4));
+                        let long = format!("{size} {hashes}");
+                        let short = format!("{} {hashes}", text::size_short(d.weight));
+                        if let Some(s) = [long, short].into_iter().find(|s| text::width(s) <= max) {
+                            size = s;
+                        }
+                    }
+                }
                 let two = last_row > first_row && text::width(&size) <= max;
                 match st.label {
                     Label::TwoLine | Label::NameOnly => {
                         put(buf, cells, canvas, self.w, x, first_row, &name, fg, bold);
                         if two && st.label == Label::TwoLine {
-                            put(buf, cells, canvas, self.w, x, first_row + 1, &size, sub, false);
+                            put(buf, cells, canvas, self.w, x, first_row + 1, &size, sub, size_bold);
                         }
                     }
                     Label::Center => {
@@ -1881,7 +2068,7 @@ impl<T: TreeRead> Painter<'_, T> {
                         let cx = |s: &str| x + ((max as i32 - text::width(s) as i32) / 2).max(0);
                         put(buf, cells, canvas, self.w, cx(&name), row, &name, fg, bold);
                         if two && row < last_row {
-                            put(buf, cells, canvas, self.w, cx(&size), row + 1, &size, sub, false);
+                            put(buf, cells, canvas, self.w, cx(&size), row + 1, &size, sub, size_bold);
                         }
                     }
                     Label::Chip => {
@@ -1895,13 +2082,20 @@ impl<T: TreeRead> Painter<'_, T> {
                         }
                     }
                 }
+                return !fits;
             }
             (TileKind::Rest { count, .. }, _) => {
                 let bg = cell_bg(canvas, self.w, r.x, first_row);
                 let dot = bg.lighten(if th.is_dark() { st.rest_dots } else { -st.rest_dots });
                 if st.rest_glyph != " " {
+                    // On a text map the last column carries the line down.
+                    let last_col = if st.glyphs == Glyphs::Blocks {
+                        right.min(r.right() - 1)
+                    } else {
+                        right - 1
+                    };
                     for row in first_row..=last_row {
-                        for col in x.max(r.x)..=right.min(r.right() - 1) {
+                        for col in x.max(r.x)..=last_col {
                             put_raw(
                                 buf,
                                 cells,
@@ -1923,6 +2117,148 @@ impl<T: TreeRead> Painter<'_, T> {
             }
             _ => {}
         }
+        false
+    }
+
+    /// Where a tile of `weight` ranks among the files and closed folders on
+    /// screen: its index from the largest, and that index as a share of them
+    /// (0 for the largest, near 1 for the smallest).
+    fn size_rank(&self, weight: u64) -> (usize, f64) {
+        let i = self.sizes.partition_point(|&s| s > weight);
+        (i, i as f64 / self.sizes.len().max(1) as f64)
+    }
+
+    /// Whether the name as cut, `shown`, still says what `full` is. With
+    /// `Small::Blank` a name cut to a few letters still counts (the tile is
+    /// then left clean); with `Small::Peek` any cut name gets the tag; else a
+    /// name losing more than `Style::small_cut` of its characters does not
+    /// fit.
+    fn name_fits(&self, full: &str, shown: &str) -> bool {
+        let st = self.ctx.theme.style;
+        if shown.is_empty() {
+            return false;
+        }
+        if !shown.ends_with('…') {
+            return true;
+        }
+        match st.small {
+            Small::Blank => return text::width(shown) >= 5,
+            Small::Peek => return false,
+            _ => {}
+        }
+        let kept = text::width(shown) - 1;
+        kept as f64 >= (1.0 - st.small_cut) * text::width(full) as f64
+    }
+
+    /// What a file or closed folder shows in place of a name that does not
+    /// fit, in the `Style::small` way. Returns whether it drew anything.
+    #[allow(clippy::too_many_arguments)]
+    fn small_label(
+        &self,
+        buf: &mut Buffer,
+        cells: CellRect,
+        canvas: &[Rgb],
+        d: &DrawTile,
+        n: NodeId,
+        full: &str,
+        a: TextArea,
+    ) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+        let th = self.ctx.theme;
+        let max = (a.right - a.x) as usize;
+        let mid = (a.first + a.last) / 2;
+        let bg = cell_bg(canvas, self.w, a.x, mid);
+        let centre = |s: &str| a.x + ((max as i32 - text::width(s) as i32) / 2).max(0);
+        let mut show = |s: &str| {
+            let fits = !s.is_empty() && text::width(s) <= max;
+            if fits {
+                put(buf, cells, canvas, self.w, centre(s), mid, s, th.subtext_on(bg), false);
+            }
+            fits
+        };
+        match th.style.small {
+            Small::Icon => show(if d.is_dir() { "/" } else { icon(self.tree.class(n)) }),
+            Small::Ext => {
+                let ext = if d.is_dir() {
+                    "/".to_string()
+                } else {
+                    extension(full).map_or_else(String::new, |e| format!(".{e}"))
+                };
+                // Without its dot when the dot does not fit.
+                show(&ext) || show(ext.trim_start_matches('.'))
+            }
+            Small::Size => show(&text::size_short(d.weight)),
+            Small::Down => {
+                let rows = (a.last - a.first + 1) as usize;
+                if rows < 3 {
+                    return false;
+                }
+                let letters: Vec<&str> = full.graphemes(true).collect();
+                let cut = letters.len() > rows;
+                let col = centre("x");
+                let fg = th.text_on(bg);
+                for (i, &g) in letters.iter().take(rows).enumerate() {
+                    let g = if cut && i + 1 == rows { "…" } else { g };
+                    put(buf, cells, canvas, self.w, col, a.first + i as i32, g, fg, d.is_dir());
+                }
+                true
+            }
+            Small::Blank | Small::Peek | Small::Key | Small::Fold => false,
+        }
+    }
+
+    /// With `Small::Peek`: a tag under the selected tile, or over it at the
+    /// map's foot, with the full name and size its own label has no room for.
+    fn peek(&self, buf: &mut Buffer, cells: CellRect, d: &DrawTile) {
+        let Some(n) = d.key_node() else { return };
+        let th = self.ctx.theme;
+        let r = self.shown(d.rect.to_rect(), d.depth).intersect(self.col_bounds());
+        let mut name = text::sanitize(self.tree.name(n));
+        if d.is_dir() {
+            name.push('/');
+        }
+        let size = format!("  {} ", text::size(d.weight));
+        let (cw, ch) = (cells.width as i32, cells.height as i32);
+        let name = text::truncate_middle(&name, (cw as usize).saturating_sub(text::width(&size) + 1));
+        let w = (text::width(&name) + text::width(&size) + 1) as i32;
+        let below = (r.bottom() + 1) / 2;
+        let row = if below < ch { below } else { (r.y / 2 - 1).max(0) };
+        let col = r.x.min(cw - w).max(0);
+        let (ink, bg) = (th.bg, th.text);
+        let x = put_on(buf, cells, col, row, &format!(" {name}"), ink, bg, true);
+        put_on(buf, cells, x, row, &size, ink.mix(bg, 0.3), bg, false);
+    }
+
+    /// With `Small::Key`: a tag (1 to 9, then a to z) in the middle of each
+    /// tile in `nameless`, in reading order. Returns the tags for the key.
+    fn tag(&self, buf: &mut Buffer, cells: CellRect, canvas: &[Rgb], nameless: &[&DrawTile]) -> Vec<(char, NodeId)> {
+        const TAGS: &str = "123456789abcdefghijklmnopqrstuvwxyz";
+        let mut spots: Vec<(TextArea, NodeId)> = nameless
+            .iter()
+            .filter_map(|d| Some((self.text_area(buf, cells, d)?, d.key_node()?)))
+            .collect();
+        spots.sort_by_key(|(a, _)| ((a.first + a.last) / 2, a.x));
+        spots
+            .into_iter()
+            .zip(TAGS.chars())
+            .map(|((a, n), tag)| {
+                let mid = (a.first + a.last) / 2;
+                let col = a.x + ((a.right - a.x - 1) / 2).max(0);
+                let bg = cell_bg(canvas, self.w, col, mid);
+                put(
+                    buf,
+                    cells,
+                    canvas,
+                    self.w,
+                    col,
+                    mid,
+                    &tag.to_string(),
+                    self.ctx.theme.text_on(bg),
+                    true,
+                );
+                (tag, n)
+            })
+            .collect()
     }
 
     /// An open folder's title row, in the header style.
@@ -2016,6 +2352,56 @@ impl DrawTile {
     fn is_dir(&self) -> bool {
         matches!(self.kind, TileKind::Dir { .. })
     }
+
+    /// A file or closed folder: labelled with its own name and size.
+    fn is_leaf(&self) -> bool {
+        matches!(self.kind, TileKind::File | TileKind::Dir { header: None, .. })
+    }
+}
+
+/// Where a tile's text may go: columns `x..right`, rows `first..=last`, in a
+/// tile shown at `r` (columns and half rows).
+#[derive(Clone, Copy)]
+struct TextArea {
+    r: Rect,
+    x: i32,
+    right: i32,
+    first: i32,
+    last: i32,
+}
+
+/// The share of the tiles on screen, largest first, that `SizeMark` treats
+/// as the big ones.
+const TOP_SHARE: f64 = 0.10;
+
+/// Text tinted by a tile's place in the size order (`share` 0 for the
+/// largest): red on the largest, through orange to grey on the smallest. Dark
+/// text stays dark and light text light, a little nearer the middle so the
+/// colour shows.
+fn size_tint(ink: Rgb, share: f64) -> Rgb {
+    let share = share.clamp(0.0, 1.0);
+    let l = if Lch::from_rgb(ink).l < 0.5 { 0.34 } else { 0.86 };
+    Lch::new(l, 0.15 * (1.0 - share) + 0.01, 25.0 + 50.0 * share).to_rgb()
+}
+
+/// A size's colour and weight by its unit, as eza colours sizes: bytes and
+/// KiB faint, MiB as they are, GiB and up warm and bold.
+fn unit_ink(ink: Rgb, bg: Rgb, bytes: u64) -> (Rgb, bool) {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if bytes < MIB {
+        (ink.mix(bg, 0.45), false)
+    } else if bytes < GIB {
+        (ink, false)
+    } else {
+        (size_tint(ink, 0.0), true)
+    }
+}
+
+/// A file name's extension, if it has a short one: `flac` from `a.flac`.
+fn extension(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty() && !ext.is_empty() && text::width(ext) <= 5).then_some(ext)
 }
 
 /// Lightness offset of a cushion lit from the top left: a little brighter near
@@ -2167,24 +2553,6 @@ fn hash01(x: i32, y: i32) -> f64 {
 /// Pixels across per column. Each cell is 2×2 pixels, drawn with a quadrant
 /// block in at most two colours.
 const QX: i32 = 2;
-
-/// Whether a dashed seam down is drawn at pixel `(x, y)` of a tile: the top
-/// half of each row, so dash and gap are each half a row, and all of the
-/// tile's last row, so the corner joins the seam across.
-fn dash_down(owner: &[u32], w: usize, h: usize, x: usize, y: usize) -> bool {
-    let next = (y | 1) + 1;
-    y.is_multiple_of(2) || next >= h || owner[next * w + x] != owner[y * w + x]
-}
-
-/// Whether a dashed seam across is drawn at pixel `(x, y)` of a tile that
-/// starts at pixel `x0` on this row: every other column from there, so dash
-/// and gap are each a column, and the tile's last column, so the corner joins
-/// the seam down.
-fn dash_across(owner: &[u32], w: usize, x0: usize, x: usize, y: usize) -> bool {
-    let q = QX as usize;
-    let next = x - x % q + q;
-    ((x - x0) / q).is_multiple_of(2) || next >= w || owner[y * w + next] != owner[y * w + x]
-}
 
 /// A layout rectangle (columns, half rows) in canvas pixels.
 fn px(r: Rect) -> Rect {
@@ -2413,6 +2781,19 @@ fn junction(up: bool, down: bool, left: bool, right: bool, ascii: bool, grid: Gr
     restyle(light, grid)
 }
 
+/// The line down for a grid whose lines across are overlines: one character
+/// from the top of the cell to the bottom, so it meets the overline at either
+/// end. Dashed, it is the top half of each cell (`╵`), so dash and gap are
+/// half a row each, and the whole of a line's last cell, where it meets the
+/// line across below.
+fn down_line(grid: Grid, last: bool) -> &'static str {
+    match grid {
+        Grid::Dashed if !last => "╵",
+        Grid::Dashed => "│",
+        _ => restyle("│", grid),
+    }
+}
+
 /// A light box-drawing character in the grid's line style.
 fn restyle(light: &'static str, grid: Grid) -> &'static str {
     const LIGHT: [&str; 11] = ["┼", "┤", "├", "┴", "┬", "┘", "└", "┐", "┌", "│", "─"];
@@ -2583,9 +2964,9 @@ fn put(
     x
 }
 
-/// Writes `s` on a fixed background colour.
+/// Writes `s` on a fixed background colour. Returns the column after the text.
 #[allow(clippy::too_many_arguments)]
-fn put_on(buf: &mut Buffer, cells: CellRect, col: i32, row: i32, s: &str, fg: Rgb, bg: Rgb, bold: bool) {
+fn put_on(buf: &mut Buffer, cells: CellRect, col: i32, row: i32, s: &str, fg: Rgb, bg: Rgb, bold: bool) -> i32 {
     use unicode_segmentation::UnicodeSegmentation;
     let mut x = col;
     let mut style = Style::default().fg(fg.to_color()).bg(bg.to_color());
@@ -2607,6 +2988,7 @@ fn put_on(buf: &mut Buffer, cells: CellRect, col: i32, row: i32, s: &str, fg: Rg
         }
         x += gw;
     }
+    x
 }
 
 fn put_raw(buf: &mut Buffer, cells: CellRect, col: i32, row: i32, sym: &str, fg: Rgb, bg: Rgb) {

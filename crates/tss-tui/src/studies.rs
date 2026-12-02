@@ -8,6 +8,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tss_demo::DemoConfig;
+use tss_model::FileClass;
 
 use crate::anim::Motion;
 use crate::app::{App, Options, Tab};
@@ -378,27 +379,179 @@ pub fn catalogue() -> Vec<Page> {
             near,
         ),
     ];
-    let coral_page = |make: &dyn Fn(Lch, [Lch; 11]) -> Theme| -> Vec<Variant> {
-        coral_pairs
+    type Pair<'a> = (&'a str, &'a str, Lch, [Lch; 11]);
+    let sniff_page = |pairs: &[Pair], make: &dyn Fn(Lch, [Lch; 11]) -> Theme| -> Vec<Variant> {
+        pairs
             .iter()
             .map(|&(name, notes, folder, files)| hv(name, notes, make(folder, files)).bare().no_select())
             .collect()
     };
+    let grey_titles = |folder: Lch, files: [Lch; 11]| Theme::sniff_plain_titles(Theme::bevelled(), folder, files);
+
+    // Round 8: coral-grey-titles in H's purples: its audio colour (the lilac)
+    // and its images' mauve, with a violet between the purple and H's
+    // programs' colour (which reads as blue).
+    let h_colour = |class: FileClass| Theme::bevelled().class_lch(class);
+    let (purple, mauve) = (h_colour(FileClass::Audio), h_colour(FileClass::Image));
+    let violet = Lch::new(0.62, 0.11, purple.h - 13.0);
+    // Each file type a shade from violet to mauve.
+    let mut shades = [purple; 11];
+    for (i, c) in shades.iter_mut().enumerate() {
+        *c = Lch::new(0.70 + 0.02 * (i % 3) as f64, 0.09, violet.h - 1.0 + 5.0 * i as f64);
+    }
+    let purple_pairs: Vec<Pair> = vec![
+        (
+            "Purple and light purple",
+            "H's purple (its audio colour) for folders, the same purple lighter for files.",
+            purple,
+            one(purple.with_l(0.80)),
+        ),
+        (
+            "Deep purple and purple",
+            "Darker purple folders, purple files.",
+            purple.with_l(0.56),
+            one(purple),
+        ),
+        (
+            "Purple and lavender",
+            "Purple folders, pale lavender files.",
+            purple,
+            one(Lch::new(0.86, 0.04, purple.h)),
+        ),
+        (
+            "Violet and purple",
+            "Violet folders, a little bluer and deeper than the purple; purple files.",
+            violet,
+            one(purple),
+        ),
+        (
+            "Purple and mauve",
+            "Purple folders, H's mauve (its images) for files.",
+            purple,
+            one(mauve),
+        ),
+        (
+            "Dusty purple and purple",
+            "Greyed purple folders, purple files.",
+            Lch::new(0.62, 0.035, purple.h),
+            one(purple),
+        ),
+        (
+            "Grey and purple",
+            "Neutral grey folders, purple files.",
+            Lch::new(0.55, 0.012, 260.0),
+            one(purple),
+        ),
+        (
+            "Deep purple, typed files",
+            "Darker purple folders; each file type a shade from violet to H's mauve.",
+            purple.with_l(0.56),
+            shades,
+        ),
+    ];
     out.extend(fresh(study(
+        "purple-grey-titles",
+        "H's purples, H's grey title bars",
+        "coral-grey-titles in shades of H's purples instead of coral: closed folders one colour, files another, each open folder's title bar and ground in H's muted grey. Map only.",
+        2,
+        4,
+        sniff_page(&purple_pairs, &grey_titles),
+    )));
+    out.extend(study(
         "coral-grey-titles",
         "Coral colouring, H's grey title bars",
         "coral-1 and coral-2 with each open folder's title bar and ground in H's muted grey, so the coral is only on closed folders and files. Map only.",
         2,
         4,
-        coral_page(&|folder, files| Theme::sniff_plain_titles(Theme::bevelled(), folder, files)),
-    )));
-    out.extend(fresh(study(
+        sniff_page(&coral_pairs, &grey_titles),
+    ));
+    out.extend(study(
         "coral",
         "SpaceSniffer colouring with island coral",
         "Closed folders one colour, files another (or by type), each level a little darker, all built on coral #c28775. On bevel-2 H. Map only.",
         2,
         4,
-        coral_page(&|folder, files| Theme::sniff_on(Theme::bevelled(), folder, files)),
+        sniff_page(&coral_pairs, &|folder, files| Theme::sniff_on(Theme::bevelled(), folder, files)),
+    ));
+
+    // Round 8: what tiles too small for their names show. Inside one album in
+    // Music, with the demo's full 50,000 entries: a folder of many small
+    // files. Opened by path, since arrow keys land elsewhere when the
+    // variants are small.
+    let small = |name: &str, notes: &str, s: theme::Small| {
+        let mut v = hv(name, notes, h_with(&|t| t.style.small = s)).bare().no_select();
+        v.opts.demo.entries = 50_000;
+        v.opts.open = Some("Music/Humble Otter/Icy Estuary");
+        v
+    };
+    // The selection walks over the small tiles, out and back, once Music is
+    // open.
+    let walking = |mut v: Variant| {
+        v.keys = vec![(1.5, KeyCode::Down)];
+        let steps = [
+            KeyCode::Right,
+            KeyCode::Down,
+            KeyCode::Right,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Up,
+            KeyCode::Left,
+            KeyCode::Up,
+        ];
+        v.looped = Some((
+            10.0,
+            steps
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| (2.0 + i as f64, k))
+                .collect(),
+        ));
+        v
+    };
+    out.extend(fresh(study(
+        "small-tiles",
+        "Tiles too small for their names (bevel-2 H)",
+        "What a tile shows when its name does not fit. From B on, a name that would lose more than half its letters counts as not fitting. Inside Music. Map only.",
+        2,
+        4,
+        vec![
+            small(
+                "As it is",
+                "H today: a tile too small for its name stays clean; a longer name is cut with ….",
+                theme::Small::Blank,
+            ),
+            small(
+                "Type shape",
+                "A shape for the file type in the middle: ♪ audio, ◐ images, ▶ video, ■ archives; / for a folder.",
+                theme::Small::Icon,
+            ),
+            small(
+                "Extension",
+                "The extension in place of the name: .flac, .mp3; / for a folder.",
+                theme::Small::Ext,
+            ),
+            small("Size", "The size, short, in place of the name: 5.7M.", theme::Small::Size),
+            small(
+                "Down the tile",
+                "Tall, narrow tiles write the name downwards, a letter a row.",
+                theme::Small::Down,
+            ),
+            walking(small(
+                "Peek",
+                "The selected tile gets a tag under it with its full name and size. Here the selection walks the map.",
+                theme::Small::Peek,
+            )),
+            small(
+                "Numbered key",
+                "A number or letter on each, and a key beside the map with the full names and sizes.",
+                theme::Small::Key,
+            ),
+            small(
+                "Fold them away",
+                "Tiles too small for about ten letters join the \"N smaller\" tile, so every tile shown has a name.",
+                theme::Small::Fold,
+            ),
+        ],
     )));
 
     // H's small-item dots, quieter.
@@ -415,19 +568,19 @@ pub fn catalogue() -> Vec<Page> {
         ];
         v
     };
-    out.extend(fresh(study(
+    out.extend(study(
         "dots-quiet",
         "Small-item dots, less contrast (bevel-2 H)",
-        "The dots on \"N smaller\" tiles, closer to the tile's colour, inside Music. A is H as it is. Map only.",
+        "The dots on \"N smaller\" tiles, closer to the tile's colour, inside Music. A is H before; B is picked and now H's. Map only.",
         2,
         4,
         vec![
-            dots("H as it is", "Dots 0.10 lighter than the tile.", 0.10),
-            dots("Quieter", "Dots 0.06 lighter than the tile.", 0.06),
+            dots("H before", "Dots 0.10 lighter than the tile.", 0.10),
+            dots("Quieter (picked)", "Dots 0.06 lighter than the tile.", 0.06),
             dots("Quiet", "Dots 0.04 lighter than the tile.", 0.04),
             dots("Faint", "Dots 0.025 lighter than the tile.", 0.025),
         ],
-    )));
+    ));
 
     // Text maps on H's colours.
     let text_map = |glyphs: theme::Glyphs, grid: theme::Grid, mark: theme::Mark| {
@@ -488,54 +641,115 @@ pub fn catalogue() -> Vec<Page> {
             ),
         ]
     };
-    out.extend(fresh(study(
+    out.extend(study(
         "ascii-more",
         "ASCII only, new characters",
         "Lines and marks in ASCII characters no earlier ASCII map used. H's colours; the light stops at the lines. Map only.",
         2,
         4,
         ascii_set(theme::Mark::Inside),
-    )));
-    out.extend(fresh(study(
+    ));
+    out.extend(study(
         "lines-more",
         "ASCII and a bit of Unicode, new lines",
         "ASCII text with box lines no earlier map used. H's colours; the light stops at the lines. Map only.",
         2,
         4,
         lines_set(theme::Mark::Inside),
-    )));
+    ));
     // ascii-more and lines-more with the light running to the lines around
     // the selected tile. Listed first: the newest pages.
-    let mut edge = fresh(study(
+    let mut edge = study(
         "ascii-edge",
         "ASCII look, light to the lines",
         "ascii-more with the light running to the middle of the lines around the selected tile: the cells they run through are split, lit on the tile's side. Map only.",
         2,
         4,
         ascii_set(theme::Mark::Edge),
-    ));
-    // lines-more's lines on the tile edges. Box characters run through the
-    // middle of a cell and no character draws two edges of one, so these are
-    // drawn on H's canvas instead: half a column down, a quarter row across,
-    // which meet and are the same thickness both ways.
-    let edge_line = |name: &str, notes: &str, b: Border| hv(name, notes, h_with(&|t| t.style.border = b)).bare();
-    edge.extend(fresh(study(
+    );
+    // lines-more with its lines across on the tile edges: an overline along
+    // the top of the row below each boundary, as thin as the lines down and
+    // meeting them. An overline is always single and thin, so the heavy and
+    // double styles across cannot be drawn; the lines down keep their style.
+    let over = |grid: theme::Grid| {
+        let mut t = text_map(theme::Glyphs::Lines, grid, theme::Mark::Spot);
+        t.style.overline_across = true;
+        t
+    };
+    edge.extend(study(
         "lines-edge",
-        "Lines on the tile edges",
-        "One line per boundary, on the edge itself: half a column down, a quarter row across, joined, the colour running to it. On bevel-2 H. Map only.",
+        "ASCII and a bit of Unicode, lines on the edges",
+        "Lines across drawn by the terminal along the top edge of the row below each boundary: on the tile edge, as thin as the lines down, meeting them. Map only.",
         2,
         4,
         vec![
-            edge_line(
+            tm(
                 "Dashed",
-                "Dashes half a row long down, a column long across.",
-                Border::SeamDashed,
+                "Dashes half a row long down (╵), a column long across.",
+                over(theme::Grid::Dashed),
             ),
-            edge_line("Solid", "An unbroken line.", Border::SeamSingle),
+            tm("Single", "│ down, a single line across.", over(theme::Grid::Lines)),
+            tm(
+                "Double walls",
+                "║ down, a single line across.",
+                over(theme::Grid::DoubleWalls),
+            ),
+        ],
+    ));
+    out.splice(0..0, edge);
+
+    // Round 8: ascii-edge A with big files told apart.
+    let sized = |name: &str, notes: &str, m: theme::SizeMark| {
+        let mut t = text_map(theme::Glyphs::Ascii, theme::Grid::Floors, theme::Mark::Edge);
+        t.style.size_mark = m;
+        tm(name, notes, t)
+    };
+    out.extend(fresh(study(
+        "ascii-sizes",
+        "ASCII look, big files stand out",
+        "ascii-edge A with how big a file is shown beyond its size. Largest means among the tiles on screen; the top tenth count as big. Folders stay bold. Map only.",
+        2,
+        4,
+        vec![
+            sized(
+                "Top tenth bold",
+                "The largest tenth of tiles in bold, name and size; the rest regular.",
+                theme::SizeMark::BoldTop,
+            ),
+            sized(
+                "Fading",
+                "Text at full strength on the largest tiles, fading towards faint on the smallest.",
+                theme::SizeMark::Fade,
+            ),
+            sized(
+                "Coloured by size",
+                "Name and size red on the largest, through orange to grey on the smallest.",
+                theme::SizeMark::Hue,
+            ),
+            sized(
+                "Bold top, coloured rest",
+                "The largest tenth bold; the rest coloured by size as in C.",
+                theme::SizeMark::BoldTopHue,
+            ),
+            sized(
+                "Unit colours",
+                "The size coloured by its unit, as eza does: KiB faint, MiB plain, GiB red and bold.",
+                theme::SizeMark::Units,
+            ),
+            sized(
+                "Capitals",
+                "The largest tenth's names in CAPITALS, which shows without colour or bold.",
+                theme::SizeMark::Caps,
+            ),
+            sized("Ranked", "The ten largest numbered 1. to 10. before the name.", theme::SizeMark::Rank),
+            sized(
+                "Hash marks",
+                "One to five # after the size, one per fifth of the size order: ##### on the biggest.",
+                theme::SizeMark::Hashes,
+            ),
         ],
     )));
-    out.splice(0..0, edge);
-    out.extend(fresh(study(
+    out.extend(study(
         "unicode-more",
         "Unicode, new characters",
         "Frames, corner marks, shapes and triangles no earlier map used, on H. A and B are text maps in H's colours; C and D are H itself. Map only.",
@@ -563,54 +777,49 @@ pub fn catalogue() -> Vec<Page> {
                 h_with(&|t| t.style.diagonal_corners = true),
             ),
         ],
-    )));
+    ));
 
-    // ncdu bars from whole, half and quarter blocks, in H's coral.
-    use crate::color::Rgb;
-    let tones = [Rgb::hex(0xd69985), Rgb::hex(0xe5a793), Rgb::hex(0xaa705e)];
-    let block_bar = |name: &str, notes: &str, bars: Bars| {
-        hv(
-            name,
-            notes,
-            h_with(&|t| {
-                t.style.bars = bars;
-                t.style.bar_tones = Some(tones);
-            }),
-        )
-        .tab(Tab::Ncdu)
-    };
+    // Round 8: ncdu's own bars, each with one improvement. No blocks.
+    let ncdu_bar =
+        |name: &str, notes: &str, bars: Bars| hv(name, notes, h_with(&|t| t.style.bars = bars)).tab(Tab::Ncdu);
     out.extend(fresh(study(
-        "bars-blocks",
-        "ncdu bars in blocks, H's coral",
-        "Bars built from whole, half and quarter blocks in #d69985, #e5a793 (light) and #aa705e (dark).",
+        "bars-ncdu",
+        "ncdu's bars, upgraded",
+        "ncdu's [#####     ] kept as it is, with one improvement in each. On H, in the ncdu list.",
         2,
-        3,
+        4,
         vec![
-            block_bar(
-                "Blocks in brackets",
-                "Classic's brackets around whole blocks, a half block at the tip: [█████▌   ].",
-                Bars::Blocks,
+            ncdu_bar(
+                "ncdu 2",
+                "Percentage and graph in one bracket, as ncdu 2 shows both: [ 45.2% ##########]. Under 1% the percentage is faint.",
+                Bars::Ncdu2,
             ),
-            block_bar(
-                "Lit",
-                "Whole blocks with a light top quarter, like H's tiles: ▆ on #e5a793.",
-                Bars::Lit,
+            ncdu_bar("Wide", "Twice as long, with : for a half step, so small differences show.", Bars::Wide),
+            ncdu_bar(
+                "Quarter ticks",
+                "Faint | at a quarter, a half and three quarters, so lengths can be read off.",
+                Bars::Ticks,
             ),
-            block_bar(
-                "On a track",
-                "A half-height bar ▄ on a dark quarter-height track ▂.",
-                Bars::Track,
+            ncdu_bar(
+                "Heat",
+                "The hashes coloured by share of the folder: grey under 1%, then green and yellow to red at a half.",
+                Bars::HashHeat,
             ),
-            block_bar(
-                "Light to dark",
-                "Whole blocks shading from #e5a793 at the start to #aa705e at the tip.",
-                Bars::Ramp,
+            ncdu_bar("Tinted", "The hashes in the row's type colour, on a dark tint of it.", Bars::HashTint),
+            ncdu_bar(
+                "Slices",
+                "Each row's hashes where its bytes fall in the folder, after the rows above (- - -): the column reads as one bar cut into slices.",
+                Bars::Slice,
             ),
-            block_bar("Raised", "Light over dark halves, ▀: a raised strip.", Bars::Raised),
-            block_bar(
-                "Dark end",
-                "Whole blocks ending in a dark half column, like a tile's dark right edge.",
-                Bars::DarkEnd,
+            ncdu_bar(
+                "Caches",
+                "The part of each bar that is caches marked x, so what can safely go shows.",
+                Bars::Cache,
+            ),
+            ncdu_bar(
+                "Underlined",
+                "No graph column: each row underlined as far as its bar would reach, in the row's type colour.",
+                Bars::Underline,
             ),
         ],
     )));

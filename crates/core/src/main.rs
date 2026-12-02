@@ -266,6 +266,7 @@ fn options(cli: &Cli) -> Options {
             })
         }),
         bare: false,
+        open: None,
     }
 }
 

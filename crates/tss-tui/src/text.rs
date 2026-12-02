@@ -114,6 +114,22 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
+/// At most four characters: `5.7M`, `57M`, `571M`, `12K`, `512B`.
+pub fn size_short(bytes: u64) -> String {
+    let units = ["B", "K", "M", "G", "T", "P", "E"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 999.5 && u < units.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u > 0 && v < 9.95 {
+        format!("{v:.1}{}", units[u])
+    } else {
+        format!("{v:.0}{}", units[u])
+    }
+}
+
 /// `41,233`.
 pub fn count(n: u64) -> String {
     let s = n.to_string();
@@ -206,5 +222,30 @@ mod tests {
             got,
             ("512 B".into(), "412 GiB".into(), "41.2 GiB".into(), "1,234,567".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod short_size_tests {
+    use super::size_short;
+
+    #[test]
+    fn short_sizes_never_pass_four_characters() {
+        // Arrange: every unit boundary, and either side of each.
+        let mut sizes = vec![0u64, 1, 9, 10, 99, 100, 999, 1000, 1023, 1024, u64::MAX];
+        for p in 1..6 {
+            let b = 1024u64.pow(p);
+            sizes.extend([b - 1, b, b + 1, 10 * b - 1, 10 * b, 100 * b - 1, 999 * b, 1000 * b - 1]);
+        }
+
+        // Act
+        let shown: Vec<(u64, String)> = sizes.iter().map(|&b| (b, size_short(b))).collect();
+
+        // Assert
+        for (b, s) in shown {
+            assert!(s.chars().count() <= 4, "{b} bytes shown as {s:?}");
+        }
+        assert_eq!(size_short(5_976_883), "5.7M");
+        assert_eq!(size_short(512), "512B");
     }
 }

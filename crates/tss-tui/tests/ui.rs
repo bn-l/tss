@@ -314,37 +314,267 @@ fn the_ascii_map_draws_its_lines_and_dots_in_ascii() {
 }
 
 #[test]
-fn a_dashed_seam_leaves_gaps_a_solid_one_fills() {
-    // Arrange: the same finished map with a solid and a dashed seam on H.
-    let map = |border: tss_tui::theme::Border| {
-        let mut theme = tss_tui::theme::Theme::bevelled();
-        theme.style.border = border;
-        let opts = Options {
+fn overline_lines_use_no_blocks_keep_text_off_them_and_meet_the_lines_down() {
+    // Arrange: the box-line map with its lines across drawn as overlines, the
+    // scan done and nothing fading (a fading tile has no lines).
+    let mut theme = tss_tui::theme::Theme::bevelled();
+    theme.style.glyphs = tss_tui::theme::Glyphs::Lines;
+    theme.style.grid = tss_tui::theme::Grid::Lines;
+    theme.style.border = tss_tui::theme::Border::None;
+    theme.style.quarter_rows = false;
+    theme.style.overline_across = true;
+    let opts = Options {
+        demo: DemoConfig {
+            seed: 3,
+            entries: 8_000,
+            rate: 50_000.0,
+            live_changes: false,
+        },
+        custom: Some(theme),
+        bare: true,
+        ..Options::default()
+    };
+    let mut a = App::new(opts);
+    let over = tss_tui::overline::OVERLINE;
+    let down = |s: &str| s == "│";
+
+    // Act
+    let buf = run_for(&mut a, 2.0, 140, 40);
+
+    // Assert
+    let area = buf.area;
+    let (mut blocks, mut lettered, mut unmet, mut overlined, mut ends) = (Vec::new(), Vec::new(), Vec::new(), 0, 0);
+    // A title bar: the run of cells of this colour to the left holds its bold name.
+    let in_title = |x: u16, y: u16| {
+        let bg = buf[(x, y)].bg;
+        (area.left()..=x)
+            .rev()
+            .take_while(|&i| buf[(i, y)].bg == bg)
+            .any(|i| buf[(i, y)].modifier.contains(ratatui::style::Modifier::BOLD))
+    };
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &buf[(x, y)];
+            let sym = cell.symbol();
+            if sym.chars().any(|c| ('\u{2580}'..='\u{259F}').contains(&c)) {
+                blocks.push(sym.to_string());
+            }
+            if cell.modifier.contains(over) {
+                overlined += 1;
+                if sym != " " && !down(sym) {
+                    lettered.push((x, y, sym.to_string()));
+                }
+            }
+            // A line down that ends here, above another tile.
+            if down(sym) && y + 1 < area.bottom() && !down(buf[(x, y + 1)].symbol()) {
+                ends += 1;
+                if !buf[(x, y + 1)].modifier.contains(over) && !in_title(x, y + 1) {
+                    unmet.push((x, y));
+                }
+            }
+        }
+    }
+    blocks.sort();
+    blocks.dedup();
+    assert!(blocks.is_empty(), "block characters on the map: {blocks:?}");
+    assert!(overlined > 100, "only {overlined} overlined cells");
+    assert!(
+        lettered.is_empty(),
+        "text on cells carrying a line across: {lettered:?}"
+    );
+    assert!(ends > 20, "only {ends} lines down end above a tile");
+    assert!(
+        unmet.is_empty(),
+        "lines down that end without meeting a line across: {unmet:?}"
+    );
+}
+
+/// The app on H's look with `f` applied, settled after a quick scan.
+fn settled_h(f: impl Fn(&mut tss_tui::theme::Theme), tab: Tab, w: u16, h: u16) -> (App, Buffer) {
+    let mut theme = tss_tui::theme::Theme::bevelled();
+    f(&mut theme);
+    let mut a = App::new(Options {
+        demo: DemoConfig {
+            seed: 3,
+            entries: 8_000,
+            rate: 50_000.0,
+            live_changes: false,
+        },
+        custom: Some(theme),
+        tab,
+        bare: true,
+        ..Options::default()
+    });
+    let buf = run_for(&mut a, 2.0, w, h);
+    (a, buf)
+}
+
+#[test]
+fn a_folder_asked_for_opens_once_the_scan_finds_it_and_a_missing_one_leaves_the_top() {
+    // Arrange: a real folder two levels down, found in a fully scanned tree.
+    let mut full = app(0.0);
+    full.tick(0.1);
+    let t = &full.demo.tree;
+    let dirs = |n| {
+        t.children(n)
+            .iter()
+            .copied()
+            .filter(|&c| t.is_dir(c))
+            .collect::<Vec<_>>()
+    };
+    let (top, inner) = dirs(t.root())
+        .into_iter()
+        .find_map(|d| dirs(d).first().map(|&i| (d, i)))
+        .expect("the demo has a folder inside a folder");
+    let name = |n| String::from_utf8_lossy(t.name(n)).into_owned();
+    let path: &'static str = Box::leak(format!("{}/{}", name(top), name(inner)).into_boxed_str());
+    let opened = |open: &'static str| {
+        let mut a = App::new(Options {
             demo: DemoConfig {
                 seed: 3,
                 entries: 8_000,
-                rate: 50_000.0,
+                rate: 5_000.0,
                 live_changes: false,
             },
-            custom: Some(theme),
-            bare: true,
+            open: Some(open),
             ..Options::default()
-        };
-        let mut a = App::new(opts);
-        run_for(&mut a, 1.0, 140, 40)
+        });
+        run_for(&mut a, 3.0, 120, 36);
+        let cwd = a.cwd;
+        let root = a.demo.tree.root();
+        (String::from_utf8_lossy(a.demo.tree.name(cwd)).into_owned(), cwd == root)
     };
-    // Cells drawing a line along a tile's bottom: a quarter row in the line's
-    // colour over the tile's.
-    let feet = |buf: &Buffer| buf.content().iter().filter(|c| c.symbol() == "▂").count();
 
     // Act
-    let solid = feet(&map(tss_tui::theme::Border::SeamSingle));
-    let dashed = feet(&map(tss_tui::theme::Border::SeamDashed));
+    let (found, found_at_top) = opened(path);
+    let (missing, missing_at_top) = opened("No such folder/anywhere");
 
-    // Assert: dashes cover every other column, so about half as many cells.
-    assert!(solid > 50, "the solid seam drew {solid} cells along tile bottoms");
-    assert!(
-        dashed * 10 > solid * 3 && dashed * 10 < solid * 7,
-        "dashed {dashed} should be about half of solid {solid}"
-    );
+    // Assert
+    assert_eq!(found, name(inner), "asked for {path}");
+    assert!(!found_at_top);
+    assert!(missing_at_top, "a missing folder moved the view to {missing}");
+}
+
+#[test]
+fn every_tag_on_the_map_is_in_the_key_once_with_its_name() {
+    use tss_tui::theme::Small;
+
+    // Arrange
+    let (a, buf) = settled_h(|t| t.style.small = Small::Key, Tab::Tree, 140, 40);
+
+    // Act
+    let tags = a.map.tags().to_vec();
+    let text = screen_text(&buf);
+    let key: Vec<&str> = text
+        .lines()
+        .skip(1)
+        .map(|l| l.chars().skip(140 - 34).collect::<String>())
+        .map(|l| Box::leak(l.into_boxed_str()) as &str)
+        .collect();
+
+    // Assert: tiles too small for names exist on this map, each tag is
+    // unique, and its key line starts with the tag and part of the name.
+    assert!(tags.len() > 5, "only {} tiles tagged", tags.len());
+    let mut seen = std::collections::HashSet::new();
+    for (i, &(tag, n)) in tags.iter().enumerate().take(key.len()) {
+        assert!(seen.insert(tag), "tag {tag} used twice");
+        let line = key[i].trim_start();
+        assert!(line.starts_with(tag), "key line {i} is {line:?}, not tag {tag}");
+        let name = String::from_utf8_lossy(a.demo.tree.name(n)).into_owned();
+        let head: String = name.chars().take(3).collect();
+        assert!(line.contains(&head), "key line {line:?} lacks the start of {name:?}");
+    }
+}
+
+#[test]
+fn every_ncdu_bar_stays_in_its_column_so_names_line_up() {
+    use tss_tui::theme::Bars;
+
+    let all = [
+        Bars::Eighths,
+        Bars::Hash,
+        Bars::Mono,
+        Bars::Shade,
+        Bars::Braille,
+        Bars::Line,
+        Bars::Dots,
+        Bars::Heat,
+        Bars::Row,
+        Bars::Stack,
+        Bars::Label,
+        Bars::Thin,
+        Bars::HashColour,
+        Bars::HashFine,
+        Bars::HashDots,
+        Bars::HashArrow,
+        Bars::HashHtop,
+        Bars::HashThin,
+        Bars::Ncdu2,
+        Bars::Wide,
+        Bars::Ticks,
+        Bars::HashHeat,
+        Bars::HashTint,
+        Bars::Slice,
+        Bars::Cache,
+        Bars::Underline,
+    ];
+    for bars in all {
+        // Arrange
+        let (_, buf) = settled_h(|t| t.style.bars = bars, Tab::Ncdu, 120, 30);
+
+        // Act: where the header puts "Name", and what each row has there.
+        let text = screen_text(&buf);
+        let lines: Vec<Vec<char>> = text.lines().map(|l| l.chars().collect()).collect();
+        let head = &lines[0];
+        let name_x = (0..head.len().saturating_sub(4))
+            .find(|&i| head[i..i + 4].iter().collect::<String>() == "Name")
+            .unwrap_or_else(|| panic!("{bars:?}: no Name header in {:?}", head.iter().collect::<String>()));
+
+        // Assert: every row's name starts right under the header's.
+        let rows: Vec<&Vec<char>> = lines[1..].iter().filter(|l| l.contains(&'/')).collect();
+        assert!(rows.len() > 5, "{bars:?}: only {} rows", rows.len());
+        for row in rows {
+            let s: String = row.iter().collect();
+            assert!(
+                row[name_x] != ' ' && row[name_x - 1] == ' ',
+                "{bars:?}: name not under its header in {s:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ncdu_slices_follow_one_another_down_the_column() {
+    use tss_tui::theme::Bars;
+
+    // Arrange
+    let (_, buf) = settled_h(|t| t.style.bars = Bars::Slice, Tab::Ncdu, 120, 30);
+
+    // Act: the span of each row's slice inside the graph's brackets.
+    let text = screen_text(&buf);
+    let spans: Vec<(usize, usize)> = text
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let chars: Vec<char> = l.chars().collect();
+            let open = chars.iter().position(|&c| c == '[')?;
+            let inner = &chars[open + 1..(open + 21).min(chars.len())];
+            let first = inner.iter().position(|&c| c == '#' || c == '|')?;
+            let last = inner.iter().rposition(|&c| c == '#' || c == '|')?;
+            Some((first, last))
+        })
+        .collect();
+
+    // Assert: rows come largest first, so each slice starts no earlier than
+    // the one above ended, and the first starts at the left.
+    assert!(spans.len() > 5, "only {} slices", spans.len());
+    assert_eq!(spans[0].0, 0, "the first slice starts at the left");
+    for w in spans.windows(2) {
+        assert!(
+            w[1].0 >= w[0].1,
+            "slice {:?} starts inside the one above, {:?}",
+            w[1],
+            w[0]
+        );
+    }
 }

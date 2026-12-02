@@ -52,6 +52,9 @@ pub struct Options {
     pub custom: Option<Theme>,
     /// Draw only the tab's content, without tab bar, breadcrumb and status bar.
     pub bare: bool,
+    /// A folder to open as soon as the scan finds it, by path from the root
+    /// (`Music`, `a/b`), so a study can show one folder at any size.
+    pub open: Option<&'static str>,
 }
 
 impl Default for Options {
@@ -67,6 +70,7 @@ impl Default for Options {
             fps: 60,
             custom: None,
             bare: false,
+            open: None,
         }
     }
 }
@@ -174,6 +178,8 @@ pub struct App {
     pub regions: Regions,
     last_click: Option<(f64, u16, u16)>,
     pub frames: u64,
+    /// `Options::open` has been opened, or given up on.
+    opened: bool,
 }
 
 impl App {
@@ -209,6 +215,7 @@ impl App {
             regions: Regions::default(),
             last_click: None,
             frames: 0,
+            opened: false,
             demo,
             opts,
         };
@@ -254,6 +261,39 @@ impl App {
             && !self.demo.tree.is_present(sel)
         {
             self.selected = None;
+        }
+        self.open_pending();
+    }
+
+    /// Opens `Options::open` once the scan has found it, from the root only,
+    /// so the user can still move about afterwards.
+    fn open_pending(&mut self) {
+        let Some(path) = self.opts.open.filter(|_| !self.opened) else {
+            return;
+        };
+        let t = &self.demo.tree;
+        let found = path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .try_fold(t.root(), |dir, name| {
+                t.children(dir)
+                    .iter()
+                    .copied()
+                    .find(|&c| t.is_dir(c) && t.name(c) == name.as_bytes())
+            });
+        match found {
+            Some(dir) => {
+                self.opened = true;
+                tracing::info!(path, "opening the folder asked for");
+                if self.cwd == t.root() {
+                    self.set_cwd(dir, None);
+                }
+            }
+            None if !self.scanning() => {
+                self.opened = true;
+                tracing::warn!(path, "the folder asked for is not in the tree");
+            }
+            None => {}
         }
     }
 

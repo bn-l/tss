@@ -171,19 +171,92 @@ pub enum Bars {
     HashHtop,
     /// Classic between thin edges: `▕#####     ▏`.
     HashThin,
-    /// Classic's brackets around whole blocks, with a half block at the tip:
-    /// `[█████▌    ]`.
-    Blocks,
-    /// Whole blocks with a light top quarter (`▆` on the light colour).
-    Lit,
-    /// A half-height bar (`▄`, `▖` at the tip) on a quarter-height track (`▂`).
-    Track,
-    /// Whole blocks shading from light at the start to dark at the tip.
-    Ramp,
-    /// Light over dark halves (`▀`), like a raised strip.
-    Raised,
-    /// Whole blocks with a dark half-column end (`▐`).
-    DarkEnd,
+    /// ncdu 2 with both graph and percentage on: `[ 45.2% ##########]`.
+    Ncdu2,
+    /// Classic twice as wide, with a half step `:` at the tip.
+    Wide,
+    /// Classic with faint ticks at a quarter, half and three quarters.
+    Ticks,
+    /// Classic, the hashes coloured by share of the folder: grey when small,
+    /// through green and yellow to red.
+    HashHeat,
+    /// Classic, the hashes on a tint of the row's type colour.
+    HashTint,
+    /// Each row's hashes where its bytes fall in the folder's total, after
+    /// the rows above it, so the column reads as one bar cut into slices.
+    Slice,
+    /// Classic, the part that is caches marked `x` in the warning colour.
+    Cache,
+    /// No graph column: the row is underlined as far as its bar would reach.
+    Underline,
+}
+
+impl Bars {
+    /// Cells the graph column takes in the ncdu list.
+    pub fn width(self) -> u16 {
+        match self {
+            Bars::Row | Bars::Underline => 0,
+            Bars::Ncdu2 => 19,
+            Bars::Wide => 30,
+            Bars::Ticks | Bars::Slice => 22,
+            _ => 16,
+        }
+    }
+
+    /// Whether the graph writes the percentage itself, so the list leaves
+    /// out its percentage column.
+    pub fn has_percent(self) -> bool {
+        matches!(self, Bars::Label | Bars::HashHtop | Bars::Ncdu2)
+    }
+}
+
+/// How a tile's label shows how big the file is, beyond the size itself.
+/// "Largest" is among the tiles on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeMark {
+    /// Every label alike.
+    None,
+    /// The largest tenth of tiles in bold.
+    BoldTop,
+    /// Text at full strength on the largest tiles, fading to faint on the
+    /// smallest.
+    Fade,
+    /// Name and size tinted by size: red on the largest, through orange to
+    /// grey on the smallest.
+    Hue,
+    /// The largest tenth bold, the rest tinted by size.
+    BoldTopHue,
+    /// The size coloured by its unit, as eza does: bytes and KiB faint, MiB
+    /// plain, GiB warm and bold.
+    Units,
+    /// The largest tenth of names in capitals.
+    Caps,
+    /// The ten largest numbered before the name, `1.` to `10.`.
+    Rank,
+    /// One to five `#` after the size, one per fifth of the size order.
+    Hashes,
+}
+
+/// What a tile shows when its name does not fit, or would lose more than
+/// `Style::small_cut` of its characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Small {
+    /// Nothing: the tile stays clean, and longer names are cut with `…`.
+    Blank,
+    /// A shape for the file type in the middle of the tile (`/` for a folder).
+    Icon,
+    /// The file's extension, `.flac`, or a folder's `/`.
+    Ext,
+    /// The size, short: `5.7M`.
+    Size,
+    /// The name written down the tile, a letter a row.
+    Down,
+    /// When selected, a tag beside the tile with its full name and size.
+    Peek,
+    /// A number or letter, with a key beside the map.
+    Key,
+    /// Never drawn: tiles too small for a name join the "N smaller" tile.
+    Fold,
 }
 
 /// The style switches.
@@ -243,14 +316,23 @@ pub struct Style {
     pub bevel: Bevel,
     /// How much lighter than the tile the dots of "N smaller" tiles are.
     pub rest_dots: f64,
-    /// ncdu bar colours (fill, light, dark) for every row; `None` colours each
-    /// bar by its type.
-    pub bar_tones: Option<[Rgb; 3]>,
+    /// How labels show which files are big.
+    pub size_mark: SizeMark,
+    /// What tiles too small for their name show.
+    pub small: Small,
+    /// With `small` other than `Blank`: a name cut by more than this share of
+    /// its characters counts as not fitting.
+    pub small_cut: f64,
     /// A small shape before each file's name, one per file type.
     pub icons: bool,
     /// Each tile's top left and bottom right corners cut on the diagonal with
     /// `◤` in the light edge's colour and `◢` in the dark one's.
     pub diagonal_corners: bool,
+    /// With box lines: each line across is an overline (SGR 53) along the top
+    /// edge of the row below the boundary, so it sits exactly on the tile edge
+    /// and is as thick as the box lines down, which meet it. A terminal draws
+    /// an overline in its cell's text colour, so text keeps off those rows.
+    pub overline_across: bool,
 }
 
 /// The fine bevel: a light edge along each tile's top and left, a dark one
@@ -405,9 +487,9 @@ pub enum Border {
     SeamMix,
     /// The single seam in one neutral dark grey everywhere.
     SeamNeutral,
-    /// The single seam in dashes: down, the top half of each row (`▝`);
-    /// across, every other column. Dash and gap are about as long both ways.
-    SeamDashed,
+    /// The single seam drawn on every other pixel, so every line is made of
+    /// single quarter blocks (▘ ▝ ▖ ▗), dashed.
+    SeamDotted,
     /// No lines: a darker quarter block at three corners of each tile.
     Ticks,
 }
@@ -494,6 +576,13 @@ impl Style {
     pub fn framed(&self) -> bool {
         self.header == Header::Frame || self.surface == Surface::Terraces
     }
+
+    /// The smallest tile the layout draws on its own, in columns and half
+    /// rows. Folding small tiles away keeps only tiles with room for a name
+    /// of about ten letters on one row.
+    pub fn min_tile(&self) -> (i32, i32) {
+        if self.small == Small::Fold { (12, 4) } else { (4, 2) }
+    }
 }
 
 impl Default for Style {
@@ -527,9 +616,12 @@ impl Default for Style {
             quarter_rows: false,
             bevel: Bevel::FIRST,
             rest_dots: 0.10,
-            bar_tones: None,
+            size_mark: SizeMark::None,
+            small: Small::Blank,
+            small_cut: 0.5,
             icons: false,
             diagonal_corners: false,
+            overline_across: false,
         }
     }
 }
@@ -926,7 +1018,8 @@ impl Theme {
 
     /// The picks with the tree chosen in the bevel studies (bevel-2 H): flat
     /// tiles with a quarter-block bevel, corners joined, the light edge as
-    /// strong as the dark, text below the light edge, Spotlight at 55%.
+    /// strong as the dark, text below the light edge, Spotlight at 55%, and
+    /// the quieter small-item dots of dots-quiet B.
     pub fn bevelled() -> Theme {
         let mut t = Theme::picks();
         t.style.surface = Surface::Flat;
@@ -934,6 +1027,7 @@ impl Theme {
         t.style.spotlight = 0.55;
         t.style.edge_w = 1;
         t.style.quarter_rows = true;
+        t.style.rest_dots = 0.06;
         t.style.bevel = Bevel {
             light: 0.09,
             full_left: true,
