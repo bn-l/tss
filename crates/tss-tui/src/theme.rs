@@ -1159,8 +1159,9 @@ impl Theme {
             NcduBars::Classic => Bars::Hash,
             NcduBars::Purple | NcduBars::Type => Bars::BrailleMiddle,
         };
+        // Purple bars are all one colour, the lavender, folders and files alike.
         if look.ncdu == NcduBars::Purple {
-            t.list_kind = Some((purple, lavender));
+            t.list_kind = Some((lavender, lavender));
         }
         if look.tree == TreeColours::Purple && look.ncdu == NcduBars::Purple {
             t.accent = lavender.to_rgb();

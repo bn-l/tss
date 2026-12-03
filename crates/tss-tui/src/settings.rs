@@ -77,7 +77,7 @@ impl Setting {
                 "Purple: purple folders, lavender files. Type colouring: each file type its own colour. Purple here and for the ncdu bars themes the whole app in purple."
             }
             Setting::NcduBars => {
-                "Classic is ncdu's [#####]. Purple and Type coloured are braille: purple folders and lavender files, or each row in its type's colour."
+                "Classic is ncdu's [#####]. Purple and Type coloured are braille: every bar lavender, or each row in its type's colour."
             }
             Setting::Layout => "Squarified keeps tiles close to square; SpaceMonger keeps the biggest top left.",
             Setting::Detail => "How many levels below the current folder the tree opens. + and - change it too.",
