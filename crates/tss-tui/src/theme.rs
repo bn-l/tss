@@ -294,9 +294,11 @@ pub enum TreeColours {
     Type,
 }
 
-/// How the ncdu list colours its braille bars: a setting the user chooses.
+/// How the ncdu list draws its bars: a setting the user chooses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NcduBars {
+    /// ncdu's own `[#####     ]`.
+    Classic,
     /// Braille, purple for folders and lavender for files.
     #[default]
     Purple,
@@ -1153,7 +1155,10 @@ impl Theme {
             TreeColours::Purple => Theme::sniff_plain_titles(Theme::bevelled(), purple, [lavender; 11]),
             TreeColours::Type => Theme::bevelled(),
         };
-        t.style.bars = Bars::BrailleMiddle;
+        t.style.bars = match look.ncdu {
+            NcduBars::Classic => Bars::Hash,
+            NcduBars::Purple | NcduBars::Type => Bars::BrailleMiddle,
+        };
         if look.ncdu == NcduBars::Purple {
             t.list_kind = Some((purple, lavender));
         }

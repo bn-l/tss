@@ -39,7 +39,7 @@ pub enum Setting {
 }
 
 const TREES: [TreeColours; 2] = [TreeColours::Purple, TreeColours::Type];
-const BARS: [NcduBars; 2] = [NcduBars::Purple, NcduBars::Type];
+const BARS: [NcduBars; 3] = [NcduBars::Classic, NcduBars::Purple, NcduBars::Type];
 const LAYOUTS: [Algorithm; 2] = [Algorithm::Squarified, Algorithm::SpaceMonger];
 
 /// Where `v` is in `all`, or the first choice when it is not there.
@@ -77,7 +77,7 @@ impl Setting {
                 "Purple: purple folders, lavender files. Type colouring: each file type its own colour. Purple here and for the ncdu bars themes the whole app in purple."
             }
             Setting::NcduBars => {
-                "Purple: purple folders, lavender files. Type coloured: each row in its type's colour, as on the tree."
+                "Classic is ncdu's [#####]. Purple and Type coloured are braille: purple folders and lavender files, or each row in its type's colour."
             }
             Setting::Layout => "Squarified keeps tiles close to square; SpaceMonger keeps the biggest top left.",
             Setting::Detail => "How many levels below the current folder the tree opens. + and - change it too.",
@@ -87,7 +87,7 @@ impl Setting {
     pub fn choices(self) -> &'static [&'static str] {
         match self {
             Setting::TreeColours => &["Purple", "Type colouring"],
-            Setting::NcduBars => &["Purple", "Type coloured"],
+            Setting::NcduBars => &["Classic", "Purple", "Type coloured"],
             Setting::Layout => &["Squarified", "SpaceMonger"],
             Setting::Detail => &["1", "2", "3", "4", "5", "6", "7", "8"],
         }

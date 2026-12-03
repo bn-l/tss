@@ -187,7 +187,7 @@ fn the_app_is_purple_only_while_the_tree_and_the_bars_both_are() {
     key(&mut a, KeyCode::Char('o'));
 
     // Act: tree colours to Type colouring and back, then the bars to Type
-    // coloured.
+    // coloured and to Classic.
     key(&mut a, KeyCode::Right);
     let tree_type = (a.opts.look.tree, a.theme.accent == lavender);
     key(&mut a, KeyCode::Left);
@@ -195,6 +195,9 @@ fn the_app_is_purple_only_while_the_tree_and_the_bars_both_are() {
     key(&mut a, KeyCode::Down);
     key(&mut a, KeyCode::Right);
     let bars_type = (a.opts.look.ncdu, a.theme.accent == lavender);
+    key(&mut a, KeyCode::Left);
+    key(&mut a, KeyCode::Left);
+    let bars_classic = (a.opts.look.ncdu, a.theme.accent == lavender);
 
     // Assert
     assert!(purple_at_start, "the default look should have the lavender accent");
@@ -211,6 +214,11 @@ fn the_app_is_purple_only_while_the_tree_and_the_bars_both_are() {
         bars_type,
         (NcduBars::Type, false),
         "type-coloured bars keep the usual accent"
+    );
+    assert_eq!(
+        bars_classic,
+        (NcduBars::Classic, false),
+        "classic bars keep the usual accent"
     );
 }
 
