@@ -68,6 +68,15 @@ fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
         Tab::Smart => crate::views_tabs::draw_smart(app, buf, body),
         Tab::Dupes => crate::views_tabs::draw_dupes(app, buf, body),
     }
+    // Every overlay dims the tab behind it, so it stands forward; only the
+    // drawers studied without dimming are left as they were.
+    let drawer = matches!(app.overlay, Some(Overlay::Filter { .. }))
+        || matches!(app.overlay, Some(Overlay::Settings { .. }))
+            && app.opts.shown.settings == crate::settings::View::Drawer;
+    if app.overlay.is_some() && !(drawer && !app.opts.shown.drawer.dim) {
+        let tab = Rect::new(area.x, area.y + 1, area.width, area.height.saturating_sub(2));
+        crate::panes::dim(buf, tab, th.bg, 0.5);
+    }
     match app.overlay.clone() {
         Some(Overlay::Help) => help(app, buf, area),
         Some(Overlay::Confirm { nodes, bytes }) => app.regions.dialog = confirm(app, buf, area, nodes.len(), bytes),

@@ -50,7 +50,8 @@ pub fn drawer(th: &Theme, buf: &mut Buffer, area: Rect, w: u16, title: &str) -> 
 pub struct DrawerStyle {
     pub shape: Shape,
     pub mark: Mark,
-    /// The tab behind dimmed, so the drawer stands forward.
+    /// The tab behind dimmed, so the drawer stands forward (done where
+    /// every overlay is drawn).
     pub dim: bool,
 }
 
@@ -108,14 +109,6 @@ pub enum Mark {
 /// A drawer `w` columns wide in `style`, titled `title`. Returns the space
 /// for its rows, which keep two columns free at their left for a mark.
 pub fn styled_drawer(th: &Theme, buf: &mut Buffer, area: Rect, w: u16, title: &str, style: DrawerStyle) -> Rect {
-    if style.dim {
-        dim(
-            buf,
-            Rect::new(area.x, area.y + 1, area.width, area.height.saturating_sub(2)),
-            th.bg,
-            0.5,
-        );
-    }
     match style.shape {
         Shape::Floating => {
             let r = Rect::new(
