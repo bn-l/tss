@@ -314,8 +314,8 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
         );
         x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.warn, th.chrome).bold());
     } else {
-        let s = format!("✓ {} items", text::count(t.items(t.root())));
-        x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.good, th.chrome));
+        let s = format!("{} items", text::count(t.items(t.root())));
+        x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.dim, th.chrome));
     }
     if app.demo.hashing() {
         x = ui::put(buf, x, r.y, " · hashing duplicates", 22, Ink::new(th.dim, th.chrome));
@@ -337,7 +337,7 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
     }
     if t.flags(t.root()).contains(Flags::ERROR_BELOW) {
         let s = format!("  ! {} unreadable", crate::errors::unreadable(t).len());
-        x = ui::put(buf, x, r.y, &s, 20, Ink::new(th.error, th.chrome));
+        x = ui::put(buf, x, r.y, &s, 20, Ink::new(th.error.mix(th.chrome, 0.3), th.chrome));
     }
     if let Some(msg) = app.status() {
         x = ui::put(
