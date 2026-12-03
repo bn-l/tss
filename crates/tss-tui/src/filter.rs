@@ -76,15 +76,15 @@ impl Row {
     }
 }
 
-/// The rows of `view`, top to bottom.
+/// The rows of `view`, top to bottom: the type, the names, then the size
+/// and age.
 fn rows(view: View) -> Vec<Row> {
-    let mut out = vec![Row::Include, Row::Exclude];
-    if view == View::Swatches {
-        out.extend(FileClass::FILES.map(Row::Class));
+    let mut out = if view == View::Swatches {
+        FileClass::FILES.map(Row::Class).to_vec()
     } else {
-        out.push(Row::Type);
-    }
-    out.extend([Row::Bigger, Row::Older]);
+        vec![Row::Type]
+    };
+    out.extend([Row::Include, Row::Exclude, Row::Bigger, Row::Older]);
     out
 }
 
@@ -390,14 +390,14 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
         if y + 2 > inner.bottom().saturating_sub(5) {
             break;
         }
-        // A gap between the names and the rest, and before the sizes in
-        // the swatches view.
-        if matches!(r, Row::Type | Row::Bigger) || (r == Row::Class(FileClass::FILES[0])) {
+        // A gap before the names and before the size; the swatches under
+        // their heading.
+        if matches!(r, Row::Include | Row::Bigger) {
             y += 1;
-            if r == Row::Class(FileClass::FILES[0]) {
-                panes::section(th, buf, inner.x, y, "Type", inner.width);
-                y += 1;
-            }
+        }
+        if r == Row::Class(FileClass::FILES[0]) {
+            panes::section(th, buf, inner.x, y, "Type", inner.width);
+            y += 1;
         }
         let on = i == row;
         y = match view {
@@ -452,12 +452,15 @@ fn field(app: &App, buf: &mut Buffer, at: Rect, r: Row, on: bool, bg: Rgb) {
 fn stepper(app: &App, buf: &mut Buffer, inner: Rect, y: u16, r: Row, on: bool) -> u16 {
     let th = &app.theme;
     let f = &app.filter;
+    let mark = app.opts.shown.drawer.mark;
     let bg = if on {
-        panes::mark_rows(th, buf, inner, y, 1, app.opts.shown.drawer.mark)
+        panes::mark_rows(th, buf, inner, y, 1, mark)
     } else {
         th.panel
     };
-    let vx = inner.x + 14;
+    // Room for the pointer before every row, so the rows stay in line.
+    let x0 = inner.x + panes::indent(mark);
+    let vx = x0 + 14;
     let vw = inner.right().saturating_sub(vx);
     let label = if on {
         Ink::new(th.text, bg).bold()
@@ -468,23 +471,16 @@ fn stepper(app: &App, buf: &mut Buffer, inner: Rect, y: u16, r: Row, on: bool) -
         Row::Class(c) => {
             let ticked = f.types.contains(&c);
             let swatch = Theme::bevelled().class_lch(c).to_rgb();
-            ui::put(
-                buf,
-                inner.x,
-                y,
-                if ticked { "[x]" } else { "[ ]" },
-                3,
-                Ink::new(th.dim, bg),
-            );
-            ui::put(buf, inner.x + 4, y, "■", 1, Ink::new(swatch, bg));
-            ui::put(buf, inner.x + 6, y, r.label(), inner.width.saturating_sub(6), label);
+            ui::put(buf, x0, y, if ticked { "[x]" } else { "[ ]" }, 3, Ink::new(th.dim, bg));
+            ui::put(buf, x0 + 4, y, "■", 1, Ink::new(swatch, bg));
+            ui::put(buf, x0 + 6, y, r.label(), inner.width.saturating_sub(6), label);
         }
         _ if r.typed() => {
-            ui::put(buf, inner.x, y, r.label(), 13, label);
+            ui::put(buf, x0, y, r.label(), 13, label);
             field(app, buf, Rect::new(vx, y, vw, 1), r, on, bg);
         }
         _ => {
-            ui::put(buf, inner.x, y, r.label(), 13, label);
+            ui::put(buf, x0, y, r.label(), 13, label);
             let v = f.value(r);
             if on {
                 ui::put(buf, vx, y, &format!("‹ {v} ›"), vw, Ink::new(th.accent, bg).bold());

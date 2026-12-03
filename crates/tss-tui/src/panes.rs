@@ -56,11 +56,11 @@ pub struct DrawerStyle {
 }
 
 impl DrawerStyle {
-    /// The app's: a card floating over the dimmed tab, the chosen row on a
-    /// lighter band.
+    /// The app's: a card floating over the dimmed tab, a ❯ before the
+    /// chosen row.
     pub const CHOSEN: DrawerStyle = DrawerStyle {
         shape: Shape::Floating,
-        mark: Mark::Band,
+        mark: Mark::Pointer,
         dim: true,
     };
     /// As settings-1 B drew it, before the drawer studies.
@@ -139,8 +139,9 @@ pub fn styled_drawer(th: &Theme, buf: &mut Buffer, area: Rect, w: u16, title: &s
 }
 
 /// Marks `rows` rows from `y` in `inner` as the cursor's, in `mark`'s way
-/// where that is a matter of the ground or the margin. Returns the ground
-/// for their text.
+/// where that is a matter of the ground, the margin or the pointer (rows
+/// with a pointer start `indent` columns in). Returns the ground for their
+/// text.
 pub fn mark_rows(th: &Theme, buf: &mut Buffer, inner: Rect, y: u16, rows: u16, mark: Mark) -> Rgb {
     match mark {
         Mark::Band => {
@@ -160,8 +161,17 @@ pub fn mark_rows(th: &Theme, buf: &mut Buffer, inner: Rect, y: u16, rows: u16, m
             }
             th.panel
         }
-        Mark::Accent | Mark::Pointer | Mark::Outline => th.panel,
+        Mark::Pointer => {
+            ui::put(buf, inner.x, y, "❯", 1, Ink::new(th.accent, th.panel).bold());
+            th.panel
+        }
+        Mark::Accent | Mark::Outline => th.panel,
     }
+}
+
+/// How far a drawer's rows move right to leave room for `mark`.
+pub fn indent(mark: Mark) -> u16 {
+    if mark == Mark::Pointer { 2 } else { 0 }
 }
 
 /// A sheet `h` rows tall along the bottom, above the status bar, leaving the

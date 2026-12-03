@@ -310,14 +310,11 @@ fn drawer_rows(app: &App, buf: &mut Buffer, inner: Rect, cursor: usize, mark: Ma
         };
         if on {
             match mark {
-                Mark::Pointer => {
-                    ui::put(buf, inner.x, y, "❯", 1, Ink::new(th.accent, bg).bold());
-                }
                 Mark::Outline => {
                     let r = Rect::new(inner.x - 2, y - 1, inner.width + 4, 4);
                     panes::frame(buf, r, th.accent, th.panel);
                 }
-                Mark::Bar | Mark::Band | Mark::Accent => {}
+                Mark::Bar | Mark::Band | Mark::Accent | Mark::Pointer => {}
             }
         }
         let label = match (on, mark) {

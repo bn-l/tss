@@ -818,6 +818,7 @@ fn a_filter_keeps_only_matching_rows_in_the_ncdu_list_after_its_drawer_closes() 
 
     // Act: the name pattern typed in the drawer's first row, then closed.
     key(&mut a, KeyCode::Char('f'));
+    key(&mut a, KeyCode::Down);
     type_text(&mut a, "*.mkv");
     key(&mut a, KeyCode::Esc);
     let screen = screen_text(&run_for(&mut a, 0.2, 160, 44));
@@ -839,6 +840,7 @@ fn a_pattern_ending_in_a_slash_keeps_everything_inside_folders_of_that_name() {
 
     // Act
     key(&mut a, KeyCode::Char('f'));
+    key(&mut a, KeyCode::Down);
     type_text(&mut a, "node_modules/");
 
     // Assert: some files pass, and each has a node_modules folder above it.
@@ -862,16 +864,16 @@ fn a_pattern_ending_in_a_slash_keeps_everything_inside_folders_of_that_name() {
 
 #[test]
 fn digits_type_into_the_filters_include_row_but_switch_tabs_from_its_other_rows() {
-    // Arrange: on the Tree tab, the drawer open on its Include row.
+    // Arrange: on the Tree tab, the drawer open on its Include row, under Type.
     let mut a = app(0.0);
     run_for(&mut a, 0.2, 160, 44);
     key(&mut a, KeyCode::Char('f'));
+    key(&mut a, KeyCode::Down);
 
     // Act
     key(&mut a, KeyCode::Char('2'));
     let on_include = (a.tab, a.filter.include.clone());
-    key(&mut a, KeyCode::Down);
-    key(&mut a, KeyCode::Down);
+    key(&mut a, KeyCode::Up);
     key(&mut a, KeyCode::Char('2'));
     let on_type = a.tab;
 

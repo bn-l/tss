@@ -613,9 +613,10 @@ pub fn catalogue() -> Vec<Page> {
         ],
     ));
     // Videos of 100 MiB or more: the type one step right, the size three.
-    let rows_keys = typed(4.0, 0.15, &[Char('f'), Down, Down, Right, Down, Right, Right, Right]);
-    let mut ticks = vec![Char('f'), Down, Down, Char(' ')];
-    ticks.extend([Down; 11]);
+    // Type first, then Include, Exclude, Bigger than and Older than.
+    let rows_keys = typed(4.0, 0.15, &[Char('f'), Right, Down, Down, Down, Right, Right, Right]);
+    let mut ticks = vec![Char('f'), Char(' ')];
+    ticks.extend([Down; 13]);
     ticks.extend([Right; 3]);
     let ticks_keys = typed(4.0, 0.1, &ticks);
     let filter = |name: &str, notes: &str, view: crate::filter::View| {
@@ -675,7 +676,7 @@ pub fn catalogue() -> Vec<Page> {
             ),
             accepted(
                 "Options",
-                "o: a card floating over the dimmed tab (drawers A with D's dimming), the chosen setting on a band (drawer-marks A).",
+                "o: a card floating over the dimmed tab (drawers A with D's dimming), a ❯ before the chosen setting (drawer-marks C).",
                 Tab::Ncdu,
                 &|_| {},
                 &typed(1.0, 0.3, &[Char('o'), Down]),
@@ -689,7 +690,7 @@ pub fn catalogue() -> Vec<Page> {
             ),
             accepted(
                 "Filter",
-                "f: the steppers (filter A) in the same floating card, here videos of 100 MiB or more; the tree lights what passes.",
+                "f: the steppers (filter A), Type at the top, in the same floating card; here videos of 100 MiB or more, the tree lighting what passes.",
                 Tab::Tree,
                 &|_| {},
                 &rows_keys,
