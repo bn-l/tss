@@ -88,13 +88,18 @@ pub fn put_right(buf: &mut Buffer, right: u16, y: u16, s: &str, ink: Ink) -> u16
     x
 }
 
-/// A horizontal bar `width` cells long, filled to `frac` with eighth blocks.
+/// A horizontal bar `width` cells long, filled to `frac` with eighth blocks,
+/// clipped to the buffer.
 pub fn bar(buf: &mut Buffer, x: u16, y: u16, width: u16, frac: f64, fill: Rgb, track: Rgb) {
     const EIGHTHS: [&str; 9] = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
     let total = (frac.clamp(0.0, 1.0) * width as f64 * 8.0).round() as u32;
     for i in 0..width {
+        let at = (x.saturating_add(i), y);
+        if !buf.area.contains(at.into()) {
+            continue;
+        }
         let filled = total.saturating_sub(i as u32 * 8).min(8) as usize;
-        let cell = &mut buf[(x + i, y)];
+        let cell = &mut buf[at];
         cell.set_symbol(EIGHTHS[filled])
             .set_fg(fill.to_color())
             .set_bg(track.to_color());

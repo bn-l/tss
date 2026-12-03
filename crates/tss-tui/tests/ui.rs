@@ -917,3 +917,20 @@ fn the_errors_overlay_lists_every_unreadable_folder_and_enter_opens_the_chosen_o
     assert_eq!(a.selected, Some(second), "↵ shows the chosen folder");
     assert_eq!(Some(a.cwd), a.demo.tree.parent(second));
 }
+
+#[test]
+fn the_smart_goal_bar_fits_every_width() {
+    for w in 0..=80u16 {
+        // Arrange
+        let mut a = app(0.0);
+        key(&mut a, KeyCode::Char('3'));
+        run_for(&mut a, 0.1, w, 24);
+
+        // Act: goal mode draws a bar beside the goal.
+        key(&mut a, KeyCode::Char('g'));
+        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_for(&mut a, 0.1, w, 24)));
+
+        // Assert
+        assert!(drawn.is_ok(), "the Smart tab in goal mode panicked at {w} columns");
+    }
+}
