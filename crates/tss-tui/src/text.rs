@@ -69,7 +69,16 @@ pub fn truncate_middle(s: &str, max: usize) -> String {
     }
     let gs: Vec<&str> = s.graphemes(true).collect();
     let budget = max - 1;
-    let tail_w = (budget / 3).max(3);
+    // The tail holds the whole extension, dot and all, when that leaves at
+    // least half for the start of the name.
+    let ext = s
+        .rsplit_once('.')
+        .filter(|(stem, e)| !stem.is_empty() && !e.is_empty())
+        .map(|(_, e)| width(e) + 1);
+    let tail_w = match ext {
+        Some(e) if e <= budget / 2 => (budget / 3).max(e),
+        _ => (budget / 3).max(3),
+    };
     let mut tail = Vec::new();
     let mut w = 0;
     for g in gs.iter().rev() {
@@ -204,16 +213,34 @@ mod tests {
 
     #[test]
     fn middle_truncation_keeps_the_extension_and_fits() {
-        // Arrange
-        let name = "holiday_footage_from_the_long_summer_final.mkv";
+        // Arrange: plain, wide, emoji, dotless and short names.
+        let names = [
+            "holiday_footage_from_the_long_summer_final.mkv",
+            "日本語のファイル名がとても長い場合.pdf",
+            "🎉🎉🎉 party mix for the whole long night.mp3",
+            "a-name-with-no-extension-at-all-and-going-on",
+            "short.txt",
+        ];
 
-        // Act
-        let out = truncate_middle(name, 24);
+        for name in names {
+            for max in [6, 9, 12, 24] {
+                // Act
+                let out = truncate_middle(name, max);
 
-        // Assert
-        assert!(width(&out) <= 24, "{out}");
-        assert!(out.ends_with(".mkv") || out.ends_with("mkv"), "{out}");
-        assert!(out.contains('…'));
+                // Assert
+                assert!(width(&out) <= max, "{out:?} is wider than {max}");
+                if width(name) <= max {
+                    assert_eq!(out, name, "a name that fits is left alone");
+                    continue;
+                }
+                assert!(out.contains('…'), "{out:?} doesn't show it was cut");
+                if let Some(ext) = name.rsplit_once('.').map(|(_, e)| format!(".{e}"))
+                    && max >= 12
+                {
+                    assert!(out.ends_with(&ext), "{out:?} lost {ext}");
+                }
+            }
+        }
     }
 
     #[test]
