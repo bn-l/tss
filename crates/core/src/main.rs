@@ -42,7 +42,7 @@ struct Cli {
     no_live: bool,
 
     /// Tab to open on
-    #[arg(long, value_enum, default_value_t = TabArg::Ncdu)]
+    #[arg(long, value_enum, default_value_t = TabArg::Tree)]
     tab: TabArg,
     /// Treemap layout
     #[arg(long, value_enum, default_value_t = LayoutArg::Squarified)]

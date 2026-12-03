@@ -668,8 +668,8 @@ pub fn catalogue() -> Vec<Page> {
         vec![
             accepted(
                 "The app",
-                "As tss opens: the ncdu tab, purple braille bars filling from the middle out. 1 to 4 show the Tree, Smart and Duplicates tabs.",
-                Tab::Ncdu,
+                "As tss opens: the Tree tab, in purple and lavender. 2 shows the ncdu tab's lavender braille bars, 3 and 4 Smart and Duplicates.",
+                Tab::Tree,
                 &|_| {},
                 &[],
             ),
