@@ -33,6 +33,8 @@ tracing-appender = "0.2"
 eyre = "0.6"
 thiserror = "2"
 proptest = "1.12"
+nucleo-matcher = "0.3.1"
+globset = "0.4.22"
 
 [profile.release]
 debug = "line-tables-only"

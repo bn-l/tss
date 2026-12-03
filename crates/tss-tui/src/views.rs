@@ -72,6 +72,10 @@ fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
         Some(Overlay::Help) => help(app, buf, area),
         Some(Overlay::Confirm { nodes, bytes }) => confirm(app, buf, area, nodes.len(), bytes),
         Some(Overlay::Settings { row, filter }) => crate::settings::draw(app, buf, area, row, &filter),
+        Some(Overlay::Errors { row }) => crate::errors::draw(app, buf, area, row),
+        Some(Overlay::Disks { row }) => crate::disks::draw(app, buf, area, row),
+        Some(Overlay::Search(s)) => crate::search::draw(app, buf, area, &s),
+        Some(Overlay::Filter { row }) => crate::filter::draw(app, buf, area, row),
         None => {}
     }
 }
@@ -280,7 +284,13 @@ fn breadcrumb(app: &App, buf: &mut Buffer, r: Rect) {
     if t.flags(app.cwd).contains(Flags::ERROR_BELOW) {
         right = format!("≥ {right}");
     }
-    ui::put_right(buf, r.right() - 1, r.y, &right, Ink::new(th.dim, th.bg));
+    let x = ui::put_right(buf, r.right() - 1, r.y, &right, Ink::new(th.dim, th.bg));
+    // The drawer says it all while it's open.
+    let drawer = matches!(app.overlay, Some(Overlay::Filter { .. }));
+    if let Some(what) = app.filter.summary().filter(|_| !drawer) {
+        let what = format!("filter: {what}");
+        ui::put_right(buf, x.saturating_sub(3), r.y, &what, Ink::new(th.accent, th.bg));
+    }
 }
 
 fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
@@ -319,7 +329,8 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
         }
     }
     if t.flags(t.root()).contains(Flags::ERROR_BELOW) {
-        x = ui::put(buf, x, r.y, "  ! 1 unreadable", 16, Ink::new(th.error, th.chrome));
+        let s = format!("  ! {} unreadable", crate::errors::unreadable(t).len());
+        x = ui::put(buf, x, r.y, &s, 20, Ink::new(th.error, th.chrome));
     }
     if let Some(msg) = app.status() {
         x = ui::put(
@@ -391,7 +402,6 @@ fn draw_map(app: &mut App, buf: &mut Buffer, area: Rect) {
     app.regions.map = Some(r);
     let forced = app.forced_open();
     let (smart, dupes) = app.colour_maps();
-    let lit = HashSet::new();
     let mut settings = app.opts.map;
     settings.snap_rows = app.theme.style.snap_rows();
     settings.framed = app.theme.style.framed();
@@ -417,7 +427,7 @@ fn draw_map(app: &mut App, buf: &mut Buffer, area: Rect) {
         size_mode: app.opts.map.size_mode,
         smart: &smart,
         dupes: &dupes,
-        lit: &lit,
+        lit: lit(&app.overlay, &app.filter),
     };
     app.map.render(buf, &app.demo.tree, &ctx);
     if key_w > 0 {
@@ -475,11 +485,17 @@ pub fn list_rows(app: &App) -> Vec<NodeId> {
                 }
             }
         }
+        if let Some(lit) = lit(&app.overlay, &app.filter) {
+            files.retain(|f| lit.contains(f));
+        }
         files.sort_by_key(|&f| std::cmp::Reverse(t.size(f, mode)));
         files.truncate(1000);
         return files;
     }
     let mut rows: Vec<NodeId> = t.children(app.cwd).to_vec();
+    if let Some(lit) = lit(&app.overlay, &app.filter) {
+        rows.retain(|r| lit.contains(r));
+    }
     let l = &app.list;
     rows.sort_by(|&a, &b| {
         let o = match l.sort {
@@ -759,6 +775,43 @@ pub(crate) struct BarFacts<'a> {
     /// What the row holds by type, largest first (for the stack and cache
     /// styles only).
     pub(crate) stack: &'a [(FileClass, f64)],
+}
+
+/// What a search or the filter lights: the search's matches while it is
+/// open and has been typed in, otherwise the filter's. None lights all.
+pub(crate) fn lit<'a>(overlay: &'a Option<Overlay>, filter: &'a crate::filter::Filter) -> Option<&'a HashSet<NodeId>> {
+    match overlay {
+        Some(Overlay::Search(s)) if !s.query.is_empty() => Some(&s.lit),
+        _ => filter.lit(),
+    }
+}
+
+/// A bar across `at`'s first row, in the theme's bar style where it has one:
+/// braille over unlit dots, or ncdu's `[###   ]`; otherwise eighth blocks.
+pub(crate) fn wide_bar(th: &Theme, buf: &mut Buffer, at: Rect, frac: f64, fill: Rgb, bg: Rgb) {
+    let (x, y, width) = (at.x, at.y, at.width);
+    let frac = frac.clamp(0.0, 1.0);
+    match th.style.bars {
+        Bars::BrailleMiddle | Bars::BrailleMatrix => {
+            let tip = if th.style.bars == Bars::BrailleMiddle {
+                &BRAILLE_MIDDLE
+            } else {
+                &BRAILLE
+            };
+            let (lit, unlit) = (Ink::new(fill, bg), Ink::new(fill.mix(bg, 0.8), bg));
+            for (i, k) in fill_steps(frac, width as usize, 8).enumerate() {
+                let (s, ink) = if k == 0 { ("⣿", unlit) } else { (tip[k], lit) };
+                ui::put(buf, x + i as u16, y, s, 1, ink);
+            }
+        }
+        Bars::Hash => {
+            let inner = width.saturating_sub(2) as usize;
+            let n = (frac * inner as f64).round() as usize;
+            let s = format!("[{}{}]", "#".repeat(n), " ".repeat(inner - n));
+            ui::put(buf, x, y, &s, width, Ink::new(th.dim, bg));
+        }
+        _ => ui::bar(buf, x, y, width, frac, fill, th.panel.mix(bg, 0.3)),
+    }
 }
 
 /// The graph of one ncdu row, in the theme's bar style, `Bars::width` cells.
@@ -1361,6 +1414,10 @@ fn help(app: &App, buf: &mut Buffer, area: Rect) {
         ("Tab", "next tab"),
         ("i", "info panel"),
         ("o", "options"),
+        ("/", "search by name"),
+        ("f", "filter"),
+        ("!", "errors and warnings"),
+        ("D", "mounted disks"),
         ("a", "disk usage ↔ apparent size"),
         ("r", "rescan (demo: the scan starts again)"),
         ("ctrl-r  ⌘r", "reveal in Finder"),

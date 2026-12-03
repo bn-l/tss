@@ -9,9 +9,9 @@ use tss_model::analysis::{DupeReport, Safety, SmartReport};
 use tss_model::{NodeId, SizeMode, TreeRead};
 
 use crate::anim::Motion;
-use crate::settings;
 use crate::theme::{LookChoice, Theme};
 use crate::treemap::{ColorBy, Dir, MapSettings, Treemap};
+use crate::{disks, errors, filter, search, settings};
 
 /// The four tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -57,8 +57,18 @@ pub struct Options {
     pub open: Option<&'static str>,
     /// The tree's colours and the ncdu bars the user chose.
     pub look: LookChoice,
-    /// How the settings screen is shown.
+    /// How each overlay is shown.
+    pub shown: Shown,
+}
+
+/// How each overlay is shown: the studies compare the ways.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shown {
     pub settings: settings::View,
+    pub errors: errors::View,
+    pub disks: disks::View,
+    pub search: search::View,
+    pub filter: filter::View,
 }
 
 impl Default for Options {
@@ -74,7 +84,7 @@ impl Default for Options {
             bare: false,
             open: None,
             look: LookChoice::default(),
-            settings: settings::View::default(),
+            shown: Shown::default(),
         }
     }
 }
@@ -143,6 +153,20 @@ pub enum Overlay {
         row: usize,
         filter: String,
     },
+    /// What couldn't be read, and warnings: the problem the cursor is on.
+    Errors {
+        row: usize,
+    },
+    /// Mounted disks: the one the cursor is on.
+    Disks {
+        row: usize,
+    },
+    /// Search by name, as typed so far.
+    Search(Box<search::Search>),
+    /// The filter's conditions: the row the cursor is on.
+    Filter {
+        row: usize,
+    },
 }
 
 /// Screen regions from the last frame, for the mouse.
@@ -170,6 +194,8 @@ pub struct App {
     pub dupes: DupesState,
     pub info: bool,
     pub overlay: Option<Overlay>,
+    /// The filter, kept when its drawer closes.
+    pub filter: filter::Filter,
     pub hover: Option<NodeId>,
     pub now: f64,
     status: Option<(String, f64)>,
@@ -204,6 +230,7 @@ impl App {
             dupes: DupesState::default(),
             info: false,
             overlay: None,
+            filter: filter::Filter::default(),
             hover: None,
             now: 0.0,
             status: None,
@@ -343,6 +370,14 @@ impl App {
     }
 
     // ----- navigation -----
+
+    /// Opens `n`'s folder with `n` selected.
+    pub fn show(&mut self, n: NodeId) {
+        if let Some(p) = self.demo.tree.parent(n) {
+            self.set_cwd(p, Some(n));
+            self.selected = Some(n);
+        }
+    }
 
     pub fn set_cwd(&mut self, dir: NodeId, select: Option<NodeId>) {
         if dir == self.cwd {
@@ -504,6 +539,10 @@ impl App {
                     filter: String::new(),
                 })
             }
+            KeyCode::Char('!') => self.overlay = Some(Overlay::Errors { row: 0 }),
+            KeyCode::Char('D') => self.overlay = Some(Overlay::Disks { row: 0 }),
+            KeyCode::Char('/') => self.overlay = Some(Overlay::Search(Box::default())),
+            KeyCode::Char('f') => self.overlay = Some(Overlay::Filter { row: 0 }),
             _ => match self.tab {
                 Tab::Tree => self.map_key(k),
                 Tab::Ncdu => self.list_key(k),
@@ -564,6 +603,10 @@ impl App {
                 _ => {}
             },
             Overlay::Settings { row, filter } => settings::key(self, row, filter, k),
+            Overlay::Errors { row } => errors::key(self, row, k),
+            Overlay::Disks { row } => disks::key(self, row, k),
+            Overlay::Search(s) => search::key(self, *s, k),
+            Overlay::Filter { row } => filter::key(self, row, k),
         }
     }
 

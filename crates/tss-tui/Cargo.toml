@@ -16,6 +16,8 @@ crossterm.workspace = true
 unicode-width.workspace = true
 unicode-segmentation.workspace = true
 tracing.workspace = true
+nucleo-matcher.workspace = true
+globset.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

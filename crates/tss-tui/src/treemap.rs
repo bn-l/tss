@@ -101,8 +101,9 @@ pub struct PaintCtx<'a> {
     pub smart: &'a HashMap<NodeId, (Safety, bool)>,
     /// Members of duplicate groups: true for the proposed original.
     pub dupes: &'a HashMap<NodeId, bool>,
-    /// Nodes that a filter or search lights; everything else dims. Empty lights all.
-    pub lit: &'a HashSet<NodeId>,
+    /// Nodes that a filter or search lights; everything else dims. None
+    /// lights all.
+    pub lit: Option<&'a HashSet<NodeId>>,
 }
 
 /// A tile as drawn in one frame, possibly between two layouts.
@@ -879,7 +880,7 @@ impl<T: TreeRead> Painter<'_, T> {
         if open {
             return th.folder_body(d.depth.max(0) as u16);
         }
-        if !self.ctx.lit.is_empty() && !self.ctx.lit.contains(&n) {
+        if self.ctx.lit.is_some_and(|lit| !lit.contains(&n)) {
             return th.dimmed();
         }
         if th.style.surface == Surface::Thermal && self.ctx.color_by == ColorBy::Type {

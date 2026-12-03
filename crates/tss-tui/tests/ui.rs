@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 use tss_demo::DemoConfig;
 use tss_model::TreeRead;
 use tss_tui::app::{App, Options, Overlay, Tab};
+use tss_tui::errors::Group;
 use tss_tui::theme::{NcduBars, Theme, TreeColours};
 
 fn app(rate: f64) -> App {
@@ -725,4 +726,194 @@ fn ncdu_slices_follow_one_another_down_the_column() {
             w[0]
         );
     }
+}
+
+fn type_text(app: &mut App, s: &str) {
+    for c in s.chars() {
+        key(app, KeyCode::Char(c));
+    }
+}
+
+/// The names in the ncdu list on `screen`, read from under its Name heading.
+fn listed_names(screen: &str) -> Vec<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let head = lines
+        .iter()
+        .position(|l| l.contains("Size") && l.contains("Name"))
+        .expect("the list's heading");
+    let col = lines[head].chars().collect::<Vec<_>>();
+    let at = (0..col.len())
+        .find(|&i| col[i..].starts_with(&['N', 'a', 'm', 'e']))
+        .unwrap();
+    lines[head + 1..]
+        .iter()
+        .take_while(|l| !l.contains("Total disk usage"))
+        .map(|l| l.chars().skip(at).collect::<String>().trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+#[test]
+fn searching_a_whole_name_and_pressing_enter_opens_its_folder_with_it_selected() {
+    // Arrange: a file deep in the tree whose name is in no other name.
+    let mut a = app(0.0);
+    run_for(&mut a, 0.2, 160, 44);
+    let t = &a.demo.tree;
+    let names: Vec<(u32, String)> = (1..t.len() as u32)
+        .map(|n| (n, String::from_utf8_lossy(t.name(n)).into_owned()))
+        .collect();
+    let (target, name) = names
+        .iter()
+        .find(|(n, name)| {
+            !t.is_dir(*n)
+                && t.path_ids(*n).len() > 3
+                && name.len() > 12
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+                && names.iter().filter(|(_, other)| other.contains(name.as_str())).count() == 1
+        })
+        .cloned()
+        .expect("a uniquely named file");
+    let folder = t.parent(target);
+
+    // Act
+    key(&mut a, KeyCode::Char('/'));
+    type_text(&mut a, &name);
+    run_for(&mut a, 0.1, 160, 44);
+    key(&mut a, KeyCode::Enter);
+
+    // Assert
+    assert_eq!(a.overlay, None, "↵ closes the search");
+    assert_eq!((Some(a.cwd), a.selected), (folder, Some(target)), "{name} wasn't shown");
+}
+
+#[test]
+fn a_filter_keeps_only_matching_rows_in_the_ncdu_list_after_its_drawer_closes() {
+    // Arrange
+    let mut a = app(0.0);
+    run_for(&mut a, 0.2, 160, 44);
+    key(&mut a, KeyCode::Char('2'));
+    let t = &a.demo.tree;
+    let holds_mkv = |n: u32| -> bool {
+        let mut stack = vec![n];
+        while let Some(x) = stack.pop() {
+            if !t.is_dir(x) && t.name(x).ends_with(b".mkv") {
+                return true;
+            }
+            stack.extend_from_slice(t.children(x));
+        }
+        false
+    };
+    let mut want: Vec<String> = t
+        .children(t.root())
+        .iter()
+        .filter(|&&c| holds_mkv(c))
+        .map(|&c| format!("{}/", String::from_utf8_lossy(t.name(c))))
+        .collect();
+
+    // Act: the name pattern typed in the drawer's first row, then closed.
+    key(&mut a, KeyCode::Char('f'));
+    type_text(&mut a, "*.mkv");
+    key(&mut a, KeyCode::Esc);
+    let screen = screen_text(&run_for(&mut a, 0.2, 160, 44));
+
+    // Assert
+    let mut got = listed_names(&screen);
+    want.sort();
+    got.sort();
+    assert!(!want.is_empty(), "the demo has .mkv files");
+    assert_eq!(got, want, "the list should hold just the folders with .mkv files");
+    assert!(screen.contains("filter: *.mkv"), "the breadcrumb bar shows the filter");
+}
+
+#[test]
+fn a_pattern_ending_in_a_slash_keeps_everything_inside_folders_of_that_name() {
+    // Arrange
+    let mut a = app(0.0);
+    run_for(&mut a, 0.2, 160, 44);
+
+    // Act
+    key(&mut a, KeyCode::Char('f'));
+    type_text(&mut a, "node_modules/");
+
+    // Assert: some files pass, and each has a node_modules folder above it.
+    let t = &a.demo.tree;
+    let lit = a.filter.lit().expect("a filter is set");
+    let files: Vec<u32> = lit.iter().copied().filter(|&n| !t.is_dir(n)).collect();
+    assert!(!files.is_empty(), "the demo's projects have node_modules");
+    assert_eq!(files.len() as u64, a.filter.files);
+    for f in files {
+        let inside = t
+            .path_ids(f)
+            .iter()
+            .any(|&p| t.is_dir(p) && t.name(p) == b"node_modules");
+        assert!(
+            inside,
+            "{} passed outside node_modules",
+            String::from_utf8_lossy(t.name(f))
+        );
+    }
+}
+
+#[test]
+fn digits_type_into_a_filter_name_but_switch_tabs_from_its_other_rows() {
+    // Arrange: on the Tree tab, the drawer open on its Name row.
+    let mut a = app(0.0);
+    run_for(&mut a, 0.2, 160, 44);
+    key(&mut a, KeyCode::Char('f'));
+
+    // Act
+    key(&mut a, KeyCode::Char('2'));
+    let on_name = (a.tab, a.filter.name.clone());
+    key(&mut a, KeyCode::Down);
+    key(&mut a, KeyCode::Down);
+    key(&mut a, KeyCode::Char('2'));
+    let on_type = a.tab;
+
+    // Assert
+    assert_eq!(on_name, (Tab::Tree, "2".to_string()), "on Name, 2 is typed");
+    assert_eq!(on_type, Tab::Ncdu, "on Type, 2 switches to ncdu");
+    assert!(
+        matches!(a.overlay, Some(Overlay::Filter { .. })),
+        "the drawer stays open"
+    );
+}
+
+#[test]
+fn the_errors_overlay_lists_every_unreadable_folder_and_enter_opens_the_chosen_one() {
+    // Arrange: the demo with the folders macOS keeps private locked.
+    let mut a = App::new(Options {
+        demo: DemoConfig {
+            seed: 3,
+            entries: 8_000,
+            rate: 0.0,
+            live_changes: false,
+            private_folders: true,
+        },
+        ..Options::default()
+    });
+    let screen = screen_text(&run_for(&mut a, 0.2, 160, 44));
+    let unreadable = tss_tui::errors::unreadable(&a.demo.tree);
+
+    // Act
+    key(&mut a, KeyCode::Char('!'));
+    let listed = tss_tui::errors::problems(&a);
+    key(&mut a, KeyCode::Down);
+    key(&mut a, KeyCode::Enter);
+
+    // Assert
+    let shown: Vec<u32> = listed
+        .iter()
+        .filter(|p| matches!(p.group, Group::Private | Group::Denied))
+        .filter_map(|p| p.node)
+        .collect();
+    assert_eq!(shown.len(), unreadable.len(), "every unreadable folder is listed once");
+    assert!(unreadable.iter().all(|n| shown.contains(n)));
+    assert!(
+        screen.contains(&format!("! {} unreadable", unreadable.len())),
+        "the status bar counts them all"
+    );
+    let second = listed[1].node.expect("a folder");
+    assert_eq!(a.overlay, None, "↵ closes the overlay");
+    assert_eq!(a.selected, Some(second), "↵ shows the chosen folder");
+    assert_eq!(Some(a.cwd), a.demo.tree.parent(second));
 }
