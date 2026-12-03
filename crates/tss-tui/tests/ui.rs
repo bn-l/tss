@@ -346,8 +346,9 @@ fn deleting_in_the_demo_removes_the_item_and_lowers_the_total() {
     let before = a.demo.tree.disk(0);
     let size = a.demo.tree.disk(victim);
 
-    // Act
+    // Act: the dialog drawn, then answered.
     key(&mut a, KeyCode::Char('d'));
+    run_for(&mut a, 0.1, 160, 44);
     key(&mut a, KeyCode::Char('y'));
     run_for(&mut a, 1.0, 160, 44);
 
@@ -916,6 +917,51 @@ fn the_errors_overlay_lists_every_unreadable_folder_and_enter_opens_the_chosen_o
     assert_eq!(a.overlay, None, "↵ closes the overlay");
     assert_eq!(a.selected, Some(second), "↵ shows the chosen folder");
     assert_eq!(Some(a.cwd), a.demo.tree.parent(second));
+}
+
+#[test]
+fn a_delete_is_confirmed_only_from_a_dialog_on_screen() {
+    for h in 1..=14u16 {
+        // Arrange: a folder selected and its delete asked for, the dialog
+        // drawn at least once.
+        let mut a = app(0.0);
+        run_for(&mut a, 0.2, 80, h);
+        key(&mut a, KeyCode::Down);
+        let target = a.selected.expect("an arrow key selects the largest folder");
+        key(&mut a, KeyCode::Char('d'));
+        let shown = screen_text(&run_for(&mut a, 0.1, 80, h)).contains("Move to Trash");
+
+        // Act
+        key(&mut a, KeyCode::Char('y'));
+
+        // Assert
+        let deleted = !a.demo.tree.is_present(target);
+        assert_eq!(deleted, shown, "at 80×{h}: dialog on screen {shown}, deleted {deleted}");
+        if h >= 7 {
+            assert!(shown, "at 80×{h} there is room for the dialog, but it wasn't shown");
+        }
+    }
+}
+
+#[test]
+fn keys_typed_before_the_delete_dialog_is_drawn_dont_answer_it() {
+    // Arrange
+    let mut a = app(0.0);
+    run_for(&mut a, 0.2, 160, 44);
+    key(&mut a, KeyCode::Down);
+    let target = a.selected.expect("selected");
+
+    // Act: d and y in one burst, as a paste or fast typing delivers them.
+    key(&mut a, KeyCode::Char('d'));
+    key(&mut a, KeyCode::Char('y'));
+    run_for(&mut a, 0.1, 160, 44);
+
+    // Assert
+    assert!(a.demo.tree.is_present(target), "y answered a dialog nobody saw");
+    assert!(
+        matches!(a.overlay, Some(Overlay::Confirm { .. })),
+        "the dialog waits on screen"
+    );
 }
 
 #[test]

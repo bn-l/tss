@@ -27,6 +27,8 @@ pub fn render(app: &mut App, buf: &mut Buffer, area: Rect) {
 
 fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
     app.frames += 1;
+    // Until the dialog is drawn again, it can't be answered.
+    app.regions.dialog = None;
     app.dirty = false;
     let th = app.theme.clone();
     ui::fill(buf, area, th.bg);
@@ -70,7 +72,7 @@ fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
     }
     match app.overlay.clone() {
         Some(Overlay::Help) => help(app, buf, area),
-        Some(Overlay::Confirm { nodes, bytes }) => confirm(app, buf, area, nodes.len(), bytes),
+        Some(Overlay::Confirm { nodes, bytes }) => app.regions.dialog = confirm(app, buf, area, nodes.len(), bytes),
         Some(Overlay::Settings { row, filter }) => crate::settings::draw(app, buf, area, row, &filter),
         Some(Overlay::Errors { row }) => crate::errors::draw(app, buf, area, row),
         Some(Overlay::Disks { row }) => crate::disks::draw(app, buf, area, row),
@@ -1471,11 +1473,15 @@ fn help(app: &App, buf: &mut Buffer, area: Rect) {
     }
 }
 
-fn confirm(app: &App, buf: &mut Buffer, area: Rect, n: usize, bytes: u64) {
+/// The delete dialog, as big as fits. Returns where it is, or None when
+/// there is no room to show it.
+fn confirm(app: &App, buf: &mut Buffer, area: Rect, n: usize, bytes: u64) -> Option<Rect> {
     let th = &app.theme;
-    let w = 54.min(area.width.saturating_sub(4));
-    let h = 7;
-    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    let r = crate::panes::centred(area, 54.min(area.width.saturating_sub(4)), 7);
+    if r.width < 4 || r.height < 3 {
+        return None;
+    }
+    let w = r.width;
     ui::panel(
         buf,
         r,
@@ -1489,13 +1495,20 @@ fn confirm(app: &App, buf: &mut Buffer, area: Rect, n: usize, bytes: u64) {
         if n == 1 { "" } else { "s" },
         text::size(bytes)
     );
-    ui::put(buf, r.x + 3, r.y + 2, &s, w - 6, Ink::new(th.text, th.panel).bold());
+    ui::put(
+        buf,
+        r.x + 3,
+        r.y + 2,
+        &s,
+        w.saturating_sub(6),
+        Ink::new(th.text, th.panel).bold(),
+    );
     ui::put(
         buf,
         r.x + 3,
         r.y + 3,
         "Demo mode: this only changes memory.",
-        w - 6,
+        w.saturating_sub(6),
         Ink::new(th.dim, th.panel),
     );
     let x = ui::put(
@@ -1509,4 +1522,5 @@ fn confirm(app: &App, buf: &mut Buffer, area: Rect, n: usize, bytes: u64) {
     let x = ui::put(buf, x, r.y + 5, " move  ", 7, Ink::new(th.dim, th.panel));
     let x = ui::put(buf, x, r.y + 5, " n ", 3, Ink::new(th.text, th.chrome_hi).bold());
     ui::put(buf, x, r.y + 5, " keep", 5, Ink::new(th.dim, th.panel));
+    Some(r)
 }

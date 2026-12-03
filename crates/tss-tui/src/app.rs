@@ -176,6 +176,9 @@ pub struct Regions {
     pub map: Option<ratatui::layout::Rect>,
     pub list: Option<(ratatui::layout::Rect, usize)>,
     pub rows: Option<(ratatui::layout::Rect, usize)>,
+    /// The delete dialog, when the last frame showed it: it can be answered
+    /// only then, never before it is seen or when there's no room for it.
+    pub dialog: Option<ratatui::layout::Rect>,
 }
 
 pub struct App {
@@ -583,7 +586,7 @@ impl App {
                 }
             }
             Overlay::Confirm { nodes, bytes } => match k.code {
-                KeyCode::Char('y') | KeyCode::Enter => {
+                KeyCode::Char('y') | KeyCode::Enter if self.regions.dialog.is_some() => {
                     self.overlay = None;
                     for &n in &nodes {
                         self.map.dissolve_hint(n);
