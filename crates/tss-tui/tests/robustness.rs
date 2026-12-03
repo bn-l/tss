@@ -76,7 +76,6 @@ fn states() -> Vec<State> {
         );
     }
     add("ncdu's largest files".into(), &|_| {}, &[Char('2'), Char('F')]);
-    add("Smart's goal".into(), &|_| {}, &[Char('3'), Char('g')]);
     for view in [
         settings::View::Panel,
         settings::View::Drawer,

@@ -11,7 +11,7 @@ use tss_layout::{FRect, PHI};
 use tss_model::analysis::{DupeGroup, DupeKind};
 use tss_model::{FileClass, NodeId, TreeRead};
 
-use crate::app::{App, Tab};
+use crate::app::App;
 use crate::color::Rgb;
 use crate::text;
 use crate::theme::DupesView;
@@ -129,31 +129,9 @@ pub fn key(app: &mut App, k: KeyEvent) -> bool {
         KeyCode::Up | KeyCode::Char('k') => cur.saturating_sub(across),
         KeyCode::Right | KeyCode::Char('l') => (cur + 1).min(n.saturating_sub(1)),
         KeyCode::Left | KeyCode::Char('h') => cur.saturating_sub(1),
-        KeyCode::Enter => {
-            show_in_tree(app);
-            cur
-        }
         _ => cur,
     };
     true
-}
-
-/// Opens the Tree tab on the chosen group's original, or the pair's copy folder.
-fn show_in_tree(app: &mut App) {
-    let t = &app.demo.tree;
-    let target = match app.theme.style.dupes {
-        DupesView::Pairs => pairs(app).get(app.dupes.cursor).map(|p| p.copy),
-        _ => in_scope(app)
-            .get(app.dupes.cursor)
-            .map(|&gi| &app.dupe_report.groups[gi])
-            .map(|g| g.members[g.original]),
-    };
-    if let Some(n) = target
-        && let Some(p) = t.parent(n)
-    {
-        app.tab = Tab::Tree;
-        app.set_cwd(p, Some(n));
-    }
 }
 
 /// Groups on the left; the chosen group's copies in full on the right.
@@ -265,7 +243,7 @@ fn detail(app: &mut App, buf: &mut Buffer, r: Rect) {
             buf,
             x,
             right.bottom() - 1,
-            "↵ show in Tree · d replace copies with clones · R reference folder",
+            "d replace copies with clones · R reference folder",
             w,
             Ink::new(th.faint, th.bg),
         );

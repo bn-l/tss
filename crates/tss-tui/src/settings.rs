@@ -10,6 +10,7 @@ use tss_model::FileClass;
 use crate::app::{App, Overlay};
 use crate::color::Rgb;
 use crate::panes::{self, Mark, Shape};
+use crate::strings;
 use crate::theme::{LookChoice, NcduBars, Theme, TreeColours};
 use crate::ui::{self, Ink};
 use crate::views::{BarFacts, size_bar};
@@ -56,40 +57,35 @@ impl Setting {
     ];
 
     fn section(self) -> &'static str {
+        strings::s(match self {
+            Setting::TreeColours | Setting::NcduBars => "options.style",
+            Setting::Layout | Setting::Detail => "options.tree",
+        })
+    }
+
+    /// Its name in strings.md, under which its label, choices and
+    /// description are found.
+    fn key(self) -> &'static str {
         match self {
-            Setting::TreeColours | Setting::NcduBars => "Style",
-            Setting::Layout | Setting::Detail => "Tree",
+            Setting::TreeColours => "options.tree_colours",
+            Setting::NcduBars => "options.ncdu_bars",
+            Setting::Layout => "options.layout",
+            Setting::Detail => "options.detail",
         }
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Setting::TreeColours => "Tree colours",
-            Setting::NcduBars => "ncdu bars",
-            Setting::Layout => "Layout",
-            Setting::Detail => "Detail, in levels",
-        }
+        strings::s(self.key())
     }
 
     fn about(self) -> &'static str {
-        match self {
-            Setting::TreeColours => {
-                "Purple: purple folders, lavender files. Type colouring: each file type its own colour. Purple here and for the ncdu bars themes the whole app in purple."
-            }
-            Setting::NcduBars => {
-                "Classic is ncdu's [#####]. Purple and Type coloured are braille: every bar lavender, or each row in its type's colour."
-            }
-            Setting::Layout => "Squarified keeps tiles close to square; SpaceMonger keeps the biggest top left.",
-            Setting::Detail => "How many levels below the current folder the tree opens. + and - change it too.",
-        }
+        strings::s(&format!("{}.about", self.key()))
     }
 
-    pub fn choices(self) -> &'static [&'static str] {
+    pub fn choices(self) -> Vec<&'static str> {
         match self {
-            Setting::TreeColours => &["Purple", "Type colouring"],
-            Setting::NcduBars => &["Classic", "Purple", "Type coloured"],
-            Setting::Layout => &["Squarified", "SpaceMonger"],
-            Setting::Detail => &["1", "2", "3", "4", "5", "6", "7", "8"],
+            Setting::Detail => vec!["1", "2", "3", "4", "5", "6", "7", "8"],
+            _ => strings::list(&format!("{}.choices", self.key())),
         }
     }
 
@@ -248,7 +244,7 @@ fn rows(app: &App, buf: &mut Buffer, r: Rect, cursor: usize, first: usize) -> u1
 /// A: a panel in the middle, one row per setting.
 fn panel(app: &App, buf: &mut Buffer, area: Rect, cursor: usize) {
     let r = panes::centred(area, 62, 26);
-    let inner = panes::boxed(&app.theme, buf, r, "Options", app.theme.accent);
+    let inner = panes::boxed(&app.theme, buf, r, strings::s("options.title"), app.theme.accent);
     rows(app, buf, inner, cursor, 0);
     panes::foot(&app.theme, buf, inner, Setting::ALL[cursor].about(), KEYS);
 }
@@ -258,19 +254,13 @@ fn panel(app: &App, buf: &mut Buffer, area: Rect, cursor: usize) {
 fn drawer(app: &App, buf: &mut Buffer, area: Rect, cursor: usize) {
     let th = &app.theme;
     let style = app.opts.shown.drawer;
-    let inner = panes::styled_drawer(th, buf, area, 48, "Options", style);
+    let inner = panes::styled_drawer(th, buf, area, 48, strings::s("options.title"), style);
     if style.shape == Shape::Accordion {
         accordion(app, buf, inner, cursor);
     } else {
         drawer_rows(app, buf, inner, cursor, style.mark);
     }
-    panes::foot(
-        th,
-        buf,
-        inner,
-        Setting::ALL[cursor].about(),
-        "↑↓ choose  ←→ change  esc close",
-    );
+    panes::foot(th, buf, inner, Setting::ALL[cursor].about(), strings::s("options.keys"));
 }
 
 /// The drawer's settings under their sections, each a name over its choices
@@ -410,7 +400,7 @@ fn accordion(app: &App, buf: &mut Buffer, inner: Rect, cursor: usize) {
 fn cards(app: &App, buf: &mut Buffer, area: Rect, cursor: usize) {
     let th = &app.theme;
     let r = panes::centred(area, 100, 36);
-    let inner = panes::boxed(&app.theme, buf, r, "Options", th.accent);
+    let inner = panes::boxed(&app.theme, buf, r, strings::s("options.title"), th.accent);
     let gap = 2;
     let card_w = inner.width.saturating_sub(2 * gap) / 3;
     let mut y = inner.y + 1;

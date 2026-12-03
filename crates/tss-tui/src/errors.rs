@@ -13,7 +13,7 @@ use crate::app::{App, Overlay};
 use crate::color::Rgb;
 use crate::theme::Theme;
 use crate::ui::{self, Ink};
-use crate::{panes, text, views};
+use crate::{panes, strings, text, views};
 
 /// How the errors overlay is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -42,37 +42,33 @@ pub enum Group {
 }
 
 impl Group {
+    /// Its name in strings.md, under which its title, meaning and advice
+    /// are found.
+    fn key(self) -> &'static str {
+        match self {
+            Group::Eperm => "errors.eperm",
+            Group::Eacces => "errors.eacces",
+            Group::TimedOut => "errors.timed_out",
+            Group::Warning => "errors.warnings",
+        }
+    }
+
     /// The error's identifier, or what happened.
     pub fn title(self) -> &'static str {
-        match self {
-            Group::Eperm => "EPERM",
-            Group::Eacces => "EACCES",
-            Group::TimedOut => "Timed out",
-            Group::Warning => "Warnings",
-        }
+        strings::s(self.key())
     }
 
     /// What the identifier stands for.
     pub fn meaning(self) -> &'static str {
         match self {
-            Group::Eperm => "operation not permitted",
-            Group::Eacces => "permission denied",
+            Group::Eperm | Group::Eacces => strings::s(&format!("{}.meaning", self.key())),
             Group::TimedOut | Group::Warning => "",
         }
     }
 
     /// What it means and what to do.
     pub fn advice(self) -> &'static str {
-        match self {
-            Group::Eperm => {
-                "macOS lets only apps with Full Disk Access read these, whatever their permissions say. Give your terminal Full Disk Access in System Settings › Privacy & Security, then press r."
-            }
-            Group::Eacces => "Their permissions don't let you in, so their sizes are missing from the totals.",
-            Group::TimedOut => {
-                "The network share stopped answering, so tss skipped it rather than wait. Press r to try again."
-            }
-            Group::Warning => "From the log: nothing is missing, but worth knowing.",
-        }
+        strings::s(&format!("{}.advice", self.key()))
     }
 
     fn ink(self, th: &Theme) -> Rgb {
@@ -117,7 +113,7 @@ pub fn problems(app: &App) -> Vec<Problem> {
                 group: if private { Group::Eperm } else { Group::Eacces },
                 node: Some(n),
                 what: format!("~/{path}"),
-                detail: "list folder".into(),
+                detail: strings::s("errors.list_folder").into(),
             }
         })
         .collect();
@@ -128,22 +124,10 @@ pub fn problems(app: &App) -> Vec<Problem> {
         detail: detail.into(),
     };
     out.extend([
-        made(
-            Group::TimedOut,
-            "/Volumes/media",
-            "list folder · no answer for 30 s, skipped",
-        ),
-        made(
-            Group::Warning,
-            "/Volumes/Photos is exFAT: disk usage there is the apparent size",
-            "10:42:07",
-        ),
-        made(
-            Group::Warning,
-            "The scan cache was written by an older tss and was rebuilt",
-            "10:42:01",
-        ),
-        made(Group::Warning, "3 hard-linked files are counted once", "10:42:19"),
+        made(Group::TimedOut, "/Volumes/media", strings::s("errors.demo.timed_out")),
+        made(Group::Warning, strings::s("errors.demo.exfat"), "10:42:07"),
+        made(Group::Warning, strings::s("errors.demo.cache"), "10:42:01"),
+        made(Group::Warning, strings::s("errors.demo.hardlinks"), "10:42:19"),
     ]);
     out.sort_by_key(|p| p.group);
     out
@@ -164,7 +148,7 @@ pub fn key(app: &mut App, row: usize, k: KeyEvent) {
         }
         KeyCode::Up | KeyCode::Char('k') => row = row.saturating_sub(1),
         KeyCode::Down | KeyCode::Char('j') => row = (row + 1).min(last),
-        KeyCode::Char('r') => app.say("retried: demo, so nothing is read again"),
+        KeyCode::Char('r') => app.say(strings::s("errors.retried")),
         _ => {}
     }
     app.overlay = Some(Overlay::Errors { row });
@@ -182,8 +166,13 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
     }
 }
 
-const TITLE: &str = "Errors and warnings";
-const KEYS: &str = "↑↓ choose  r retry  esc close";
+fn title() -> &'static str {
+    strings::s("errors.title")
+}
+
+fn keys() -> &'static str {
+    strings::s("errors.keys")
+}
 
 /// One line of a list: a gap, a group's heading, its advice, or a problem.
 #[derive(Clone, Copy, PartialEq)]
@@ -248,7 +237,7 @@ fn heading(th: &Theme, buf: &mut Buffer, x: u16, y: u16, w: u16, g: Group, n: us
 fn panel(app: &App, buf: &mut Buffer, area: Rect, all: &[Problem], row: usize) {
     let th = &app.theme;
     let r = panes::centred(area, 104, 30);
-    let inner = panes::boxed(th, buf, r, TITLE, th.accent);
+    let inner = panes::boxed(th, buf, r, title(), th.accent);
     let list = Rect::new(inner.x, inner.y + 1, inner.width, inner.height.saturating_sub(6));
     let ls = lines(all, None);
     let first = scroll(&ls, row, list.height as usize, 1);
@@ -276,13 +265,13 @@ fn panel(app: &App, buf: &mut Buffer, area: Rect, all: &[Problem], row: usize) {
         }
     }
     let about = all.get(row).map_or("", |p| p.group.advice());
-    panes::foot(th, buf, inner, about, KEYS);
+    panes::foot(th, buf, inner, about, keys());
 }
 
 /// B: a drawer down the right, two lines a problem.
 fn drawer(app: &App, buf: &mut Buffer, area: Rect, all: &[Problem], row: usize) {
     let th = &app.theme;
-    let inner = panes::drawer(th, buf, area, 58, TITLE);
+    let inner = panes::drawer(th, buf, area, 58, title());
     let list = Rect::new(inner.x, inner.y + 1, inner.width, inner.height.saturating_sub(7));
     let ls = lines(all, None);
     // Problems take two rows and a gap; headings and gaps one.
@@ -326,7 +315,7 @@ fn drawer(app: &App, buf: &mut Buffer, area: Rect, all: &[Problem], row: usize) 
         y += rows(&l);
     }
     let about = all.get(row).map_or("", |p| p.group.advice());
-    panes::foot(th, buf, inner, about, KEYS);
+    panes::foot(th, buf, inner, about, keys());
 }
 
 /// C: a sheet along the bottom, one line a problem.
@@ -334,7 +323,8 @@ fn sheet(app: &App, buf: &mut Buffer, area: Rect, all: &[Problem], row: usize) {
     let th = &app.theme;
     let count = |g: Group| all.iter().filter(|p| p.group == g).count();
     let title = format!(
-        "{TITLE}   {} unreadable · {} timed out · {} warnings",
+        "{}   {} unreadable · {} timed out · {} warnings",
+        title(),
         count(Group::Eperm) + count(Group::Eacces),
         count(Group::TimedOut),
         count(Group::Warning)
@@ -374,7 +364,7 @@ fn sheet(app: &App, buf: &mut Buffer, area: Rect, all: &[Problem], row: usize) {
     }
     let about = all.get(row).map_or("", |p| p.group.advice());
     let keys_y = inner.bottom().saturating_sub(1);
-    let x = ui::put(buf, inner.x, keys_y, KEYS, inner.width, Ink::new(th.faint, th.panel));
+    let x = ui::put(buf, inner.x, keys_y, keys(), inner.width, Ink::new(th.faint, th.panel));
     ui::put(
         buf,
         x + 4,
@@ -389,7 +379,7 @@ fn sheet(app: &App, buf: &mut Buffer, area: Rect, all: &[Problem], row: usize) {
 fn grouped(app: &App, buf: &mut Buffer, area: Rect, all: &[Problem], row: usize) {
     let th = &app.theme;
     let r = panes::centred(area, 96, 34);
-    let inner = panes::boxed(th, buf, r, TITLE, th.accent);
+    let inner = panes::boxed(th, buf, r, title(), th.accent);
     let list = Rect::new(inner.x, inner.y + 1, inner.width, inner.height.saturating_sub(3));
     let advice_w = list.width.saturating_sub(4) as usize;
     let ls = lines(all, Some(advice_w));
@@ -434,7 +424,7 @@ fn grouped(app: &App, buf: &mut Buffer, area: Rect, all: &[Problem], row: usize)
         buf,
         inner.x,
         inner.bottom().saturating_sub(1),
-        KEYS,
+        keys(),
         inner.width,
         Ink::new(th.faint, th.panel),
     );

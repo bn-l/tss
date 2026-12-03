@@ -11,7 +11,7 @@ use tss_model::{NodeId, SizeMode, TreeRead};
 use crate::anim::Motion;
 use crate::theme::{LookChoice, Theme};
 use crate::treemap::{ColorBy, Dir, MapSettings, Treemap};
-use crate::{errors, filter, settings};
+use crate::{errors, filter, settings, strings};
 
 /// The four tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -26,12 +26,12 @@ pub enum Tab {
 impl Tab {
     pub const ALL: [Tab; 4] = [Tab::Tree, Tab::Ncdu, Tab::Smart, Tab::Dupes];
     pub fn label(self) -> &'static str {
-        match self {
-            Tab::Tree => "Tree",
-            Tab::Ncdu => "ncdu",
-            Tab::Smart => "Smart",
-            Tab::Dupes => "Duplicates",
-        }
+        strings::s(match self {
+            Tab::Tree => "tab.tree",
+            Tab::Ncdu => "tab.ncdu",
+            Tab::Smart => "tab.smart",
+            Tab::Dupes => "tab.dupes",
+        })
     }
 }
 
@@ -96,14 +96,6 @@ pub enum SortBy {
     Mtime,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Graph {
-    #[default]
-    Both,
-    Bar,
-    Percent,
-}
-
 #[derive(Debug, Default)]
 pub struct ListState {
     pub sort: SortBy,
@@ -111,7 +103,6 @@ pub struct ListState {
     pub dirs_first: bool,
     pub show_count: bool,
     pub show_mtime: bool,
-    pub graph: Graph,
     pub largest: bool,
     pub scroll: usize,
     pub cursor: usize,
@@ -126,7 +117,6 @@ pub struct SmartState {
     pub filter: Option<Safety>,
     pub cursor: usize,
     pub scroll: usize,
-    pub goal: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -186,7 +176,6 @@ pub struct App {
     pub selected: Option<NodeId>,
     back: Vec<NodeId>,
     fwd: Vec<NodeId>,
-    pub expanded: HashSet<NodeId>,
     pub map: Treemap,
     pub list: ListState,
     pub smart: SmartState,
@@ -222,7 +211,6 @@ impl App {
             selected: None,
             back: Vec::new(),
             fwd: Vec::new(),
-            expanded: HashSet::new(),
             map: Treemap::new(),
             list: ListState::default(),
             smart: SmartState::default(),
@@ -365,7 +353,7 @@ impl App {
         *self = App::new(opts);
         self.theme = theme;
         self.now = now;
-        self.say("rescanning · demo: the simulated scan starts again");
+        self.say(strings::s("message.rescanning"));
     }
 
     // ----- navigation -----
@@ -395,7 +383,7 @@ impl App {
 
     pub fn zoom_out(&mut self) {
         let Some(parent) = self.demo.tree.parent(self.cwd) else {
-            self.say("already at the top");
+            self.say(strings::s("message.at_top"));
             return;
         };
         let old = self.cwd;
@@ -458,10 +446,10 @@ impl App {
         Some(self.child_toward(self.cwd, s))
     }
 
-    /// Folders the map must open beyond the detail level: expanded ones and
-    /// those on the way to the selection.
+    /// Folders the map must open beyond the detail level: those on the way
+    /// to the selection.
     pub fn forced_open(&self) -> HashSet<NodeId> {
-        let mut out: HashSet<NodeId> = self.expanded.clone();
+        let mut out = HashSet::new();
         if let Some(s) = self.selected {
             let mut at = self.demo.tree.parent(s);
             while let Some(p) = at {
@@ -496,9 +484,7 @@ impl App {
         if held.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) {
             match k.code {
                 KeyCode::Char('c') if held.contains(KeyModifiers::CONTROL) => self.quit = true,
-                KeyCode::Char('r') if !held.contains(KeyModifiers::SHIFT) => {
-                    self.say("reveal in Finder: not in demo mode")
-                }
+                KeyCode::Char('r') if !held.contains(KeyModifiers::SHIFT) => self.say(strings::s("message.reveal")),
                 _ => {}
             }
             return;
@@ -521,8 +507,8 @@ impl App {
                 } else {
                     SizeMode::Disk
                 };
-                let label = self.opts.map.size_mode.label();
-                self.say(format!("showing {label}"));
+                let mode = strings::size_mode(self.opts.map.size_mode);
+                self.say(strings::fill("message.size_mode", &[("size_mode", &mode)]));
             }
             KeyCode::Char('o') => {
                 self.overlay = Some(Overlay::Settings {
@@ -562,7 +548,9 @@ impl App {
         match o {
             Overlay::Help { scroll } => {
                 // As far down as the last frame's box lets the last line show.
-                let last = crate::views::HELP.len().saturating_sub(self.regions.help_rows as usize);
+                let last = crate::views::help_lines()
+                    .len()
+                    .saturating_sub(self.regions.help_rows as usize);
                 let page = (self.regions.help_rows as usize).max(1);
                 let scroll = match k.code {
                     KeyCode::Esc | KeyCode::Char('?' | 'q') | KeyCode::Enter => {
@@ -590,12 +578,8 @@ impl App {
                     }
                     self.smart.ticked.retain(|t| !nodes.contains(t));
                     let n = nodes.len();
-                    self.say(format!(
-                        "moved {} item{} ({}) to the Trash · demo: nothing on disk was touched",
-                        n,
-                        if n == 1 { "" } else { "s" },
-                        crate::text::size(bytes)
-                    ));
+                    let size = crate::text::size(bytes);
+                    self.say(strings::fill("message.moved", &[("count", &n), ("size", &size)]));
                     self.refresh_reports(true);
                 }
                 KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
@@ -667,22 +651,15 @@ impl App {
                     self.set_cwd(root, Some(child));
                 }
             }
-            KeyCode::Char(' ') => {
-                if let Some(s) = sel.filter(|&s| self.demo.tree.is_dir(s))
-                    && !self.expanded.remove(&s)
-                {
-                    self.expanded.insert(s);
-                }
-            }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 self.opts.map.detail = (self.opts.map.detail + 1).min(12);
                 let d = self.opts.map.detail;
-                self.say(format!("detail: {d} levels"));
+                self.say(strings::fill("message.detail", &[("detail", &d)]));
             }
             KeyCode::Char('-') => {
                 self.opts.map.detail = self.opts.map.detail.saturating_sub(1).max(1);
                 let d = self.opts.map.detail;
-                self.say(format!("detail: {d} levels"));
+                self.say(strings::fill("message.detail", &[("detail", &d)]));
             }
             KeyCode::Char('d') => {
                 if let Some(s) = sel {

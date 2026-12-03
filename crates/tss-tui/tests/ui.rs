@@ -1004,20 +1004,3 @@ fn keys_typed_before_the_delete_dialog_is_drawn_dont_answer_it() {
         "the dialog waits on screen"
     );
 }
-
-#[test]
-fn the_smart_goal_bar_fits_every_width() {
-    for w in 0..=80u16 {
-        // Arrange
-        let mut a = app(0.0);
-        key(&mut a, KeyCode::Char('3'));
-        run_for(&mut a, 0.1, w, 24);
-
-        // Act: goal mode draws a bar beside the goal.
-        key(&mut a, KeyCode::Char('g'));
-        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_for(&mut a, 0.1, w, 24)));
-
-        // Assert
-        assert!(drawn.is_ok(), "the Smart tab in goal mode panicked at {w} columns");
-    }
-}

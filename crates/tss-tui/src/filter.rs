@@ -18,7 +18,7 @@ use crate::app::{App, Overlay};
 use crate::color::Rgb;
 use crate::theme::Theme;
 use crate::ui::{self, Ink};
-use crate::{panes, text, views};
+use crate::{panes, strings, text, views};
 
 /// How the filter drawer is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -50,12 +50,12 @@ pub enum Row {
 impl Row {
     fn label(self) -> &'static str {
         match self {
-            Row::Include => "Include",
-            Row::Exclude => "Exclude",
-            Row::Type => "Type",
-            Row::Class(c) => c.label(),
-            Row::Bigger => "Bigger than",
-            Row::Older => "Older than",
+            Row::Include => strings::s("filter.include"),
+            Row::Exclude => strings::s("filter.exclude"),
+            Row::Type => strings::s("filter.type"),
+            Row::Class(c) => strings::class(c),
+            Row::Bigger => strings::s("filter.bigger"),
+            Row::Older => strings::s("filter.older"),
         }
     }
 
@@ -67,9 +67,7 @@ impl Row {
     /// What the row is for, where it needs saying.
     fn about(self) -> &'static str {
         match self {
-            Row::Include => {
-                "Separate these filters with a comma. A `*` is a wildcard for any letters, e.g `*.mp4`. A filter ending in a `/` is considered a folder, e.g `node_modules/`."
-            }
+            Row::Include => strings::s("filter.include.about"),
             Row::Class(_) => "Space ticks the types to keep. With none ticked, every type is kept.",
             _ => "",
         }
@@ -88,26 +86,20 @@ fn rows(view: View) -> Vec<Row> {
     out
 }
 
-/// The sizes to pick from, and their bytes.
-pub const SIZES: [(&str, u64); 6] = [
-    ("any", 0),
-    ("1 MiB", 1 << 20),
-    ("10 MiB", 10 << 20),
-    ("100 MiB", 100 << 20),
-    ("1 GiB", 1 << 30),
-    ("10 GiB", 10 << 30),
-];
+/// The sizes to pick from, in bytes; their names are `filter.sizes` in
+/// strings.md, in the same order.
+pub const SIZES: [u64; 6] = [0, 1 << 20, 10 << 20, 100 << 20, 1 << 30, 10 << 30];
 
-/// The ages to pick from, and their days.
-pub const AGES: [(&str, i64); 7] = [
-    ("any", 0),
-    ("a week", 7),
-    ("a month", 30),
-    ("6 months", 182),
-    ("a year", 365),
-    ("2 years", 730),
-    ("5 years", 1826),
-];
+/// The ages to pick from, in days; their names are `filter.ages`.
+pub const AGES: [i64; 7] = [0, 7, 30, 182, 365, 730, 1826];
+
+fn size_name(i: usize) -> &'static str {
+    strings::list("filter.sizes")[i]
+}
+
+fn age_name(i: usize) -> &'static str {
+    strings::list("filter.ages")[i]
+}
 
 /// The filter's conditions, and what passes them.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -154,16 +146,28 @@ impl Filter {
             parts.push(self.include.trim().to_string());
         }
         if !self.exclude.trim().is_empty() {
-            parts.push(format!("not {}", self.exclude.trim()));
+            parts.push(strings::fill(
+                "filter.summary.exclude",
+                &[("patterns", &self.exclude.trim())],
+            ));
         }
         if !self.types.is_empty() {
-            parts.push(self.types.iter().map(|c| c.label()).collect::<Vec<_>>().join(" + "));
+            parts.push(
+                self.types
+                    .iter()
+                    .map(|&c| strings::class(c))
+                    .collect::<Vec<_>>()
+                    .join(" + "),
+            );
         }
         if self.bigger > 0 {
-            parts.push(format!("≥ {}", SIZES[self.bigger].0));
+            parts.push(strings::fill(
+                "filter.summary.bigger",
+                &[("size", &size_name(self.bigger))],
+            ));
         }
         if self.older > 0 {
-            parts.push(format!("older than {}", AGES[self.older].0));
+            parts.push(strings::fill("filter.summary.older", &[("age", &age_name(self.older))]));
         }
         Some(parts.join(" · "))
     }
@@ -184,8 +188,8 @@ impl Filter {
             self.bad.push(bad.0);
         }
         let (keep, hide) = (keep.ok().flatten(), hide.ok().flatten());
-        let min = SIZES[self.bigger].1;
-        let before = DEMO_NOW - AGES[self.older].1 * 86_400;
+        let min = SIZES[self.bigger];
+        let before = DEMO_NOW - AGES[self.older] * 86_400;
         let mut lit = HashSet::new();
         for n in 0..t.len() as NodeId {
             if !t.is_present(n) || t.is_dir(n) {
@@ -221,9 +225,12 @@ impl Filter {
     /// The value shown for a picked row.
     fn value(&self, r: Row) -> &'static str {
         match r {
-            Row::Type => self.types.first().map_or("any", |c| c.label()),
-            Row::Bigger => SIZES[self.bigger].0,
-            Row::Older => AGES[self.older].0,
+            Row::Type => self
+                .types
+                .first()
+                .map_or(strings::s("filter.any"), |&c| strings::class(c)),
+            Row::Bigger => size_name(self.bigger),
+            Row::Older => age_name(self.older),
             _ => "",
         }
     }
@@ -232,8 +239,8 @@ impl Filter {
     fn choices(&self, r: Row) -> (Vec<&'static str>, usize) {
         match r {
             Row::Type => {
-                let mut all = vec!["any"];
-                all.extend(FileClass::FILES.map(|c| c.label()));
+                let mut all = vec![strings::s("filter.any")];
+                all.extend(FileClass::FILES.map(strings::class));
                 let at = self
                     .types
                     .first()
@@ -241,8 +248,8 @@ impl Filter {
                     .map_or(0, |i| i + 1);
                 (all, at)
             }
-            Row::Bigger => (SIZES.map(|s| s.0).to_vec(), self.bigger),
-            Row::Older => (AGES.map(|a| a.0).to_vec(), self.older),
+            Row::Bigger => (strings::list("filter.sizes"), self.bigger),
+            Row::Older => (strings::list("filter.ages"), self.older),
             _ => (Vec::new(), 0),
         }
     }
@@ -381,7 +388,7 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
     let all = rows(view);
     let row = row.min(all.len() - 1);
     let w = if view == View::Pills { 60 } else { 52 };
-    let inner = panes::styled_drawer(th, buf, area, w, "Filter", app.opts.shown.drawer);
+    let inner = panes::styled_drawer(th, buf, area, w, strings::s("filter.title"), app.opts.shown.drawer);
     let mut y = inner.y + 1;
     if view == View::Summary {
         y = summary(app, buf, inner, y) + 1;
@@ -396,7 +403,7 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
             y += 1;
         }
         if r == Row::Class(FileClass::FILES[0]) {
-            panes::section(th, buf, inner.x, y, "Type", inner.width);
+            panes::section(th, buf, inner.x, y, strings::s("filter.type"), inner.width);
             y += 1;
         }
         let on = i == row;
@@ -409,24 +416,22 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
         let passes = passing(&app.filter);
         ui::put(buf, inner.x, y + 1, &passes, inner.width, Ink::new(th.dim, th.panel));
     }
-    let keys = if all[row].typed() {
-        "type a pattern  ↑↓ choose  esc close"
+    let keys = strings::s(if all[row].typed() {
+        "filter.keys.typing"
     } else {
-        "↑↓ choose  ←→ change  ⌫ clear  esc close"
-    };
+        "filter.keys"
+    });
     panes::foot(th, buf, inner, all[row].about(), keys);
 }
 
 /// "1,204 files · 38.2 GiB", or that nothing is set.
 fn passing(f: &Filter) -> String {
     if !f.active() {
-        return "Nothing set: everything shows.".into();
+        return strings::s("filter.nothing_set").into();
     }
-    format!(
-        "{} file{} · {}",
-        text::count(f.files),
-        if f.files == 1 { "" } else { "s" },
-        text::size(f.bytes)
+    strings::fill(
+        "filter.passing",
+        &[("count", &text::count(f.files)), ("size", &text::size(f.bytes))],
     )
 }
 
@@ -438,7 +443,11 @@ fn field(app: &App, buf: &mut Buffer, at: Rect, r: Row, on: bool, bg: Rgb) {
     let text = if r == Row::Include { &f.include } else { &f.exclude };
     let ink = if f.bad.contains(&r) { th.error } else { th.text };
     let x = if text.is_empty() && !on {
-        let eg = if r == Row::Include { "*.mkv, *.mp4" } else { "*.part" };
+        let eg = strings::s(if r == Row::Include {
+            "filter.include.example"
+        } else {
+            "filter.exclude.example"
+        });
         ui::put(buf, x, y, eg, w, Ink::new(th.faint.mix(bg, 0.3), bg))
     } else {
         ui::put(buf, x, y, text, w, Ink::new(ink, bg))
@@ -484,7 +493,7 @@ fn stepper(app: &App, buf: &mut Buffer, inner: Rect, y: u16, r: Row, on: bool) -
             let v = f.value(r);
             if on {
                 ui::put(buf, vx, y, &format!("‹ {v} ›"), vw, Ink::new(th.accent, bg).bold());
-            } else if v == "any" {
+            } else if v == strings::s("filter.any") {
                 ui::put(buf, vx + 2, y, v, vw, Ink::new(th.faint, bg));
             } else {
                 ui::put(buf, vx + 2, y, v, vw, Ink::new(th.text, bg));

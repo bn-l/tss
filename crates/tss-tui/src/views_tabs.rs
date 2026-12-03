@@ -1,4 +1,4 @@
-//! Tabs 3 and 4: Smart (dfdu's cleanup view, plus goal mode) and Duplicates.
+//! Tabs 3 and 4: Smart and Duplicates.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
@@ -6,12 +6,10 @@ use ratatui::layout::Rect;
 use tss_model::analysis::{CleanAction, DupeKind, DupeProgress, Safety, SmartMatch, Verdict};
 use tss_model::{NodeId, TreeRead};
 
-use crate::app::{App, Tab};
-use crate::text;
+use crate::app::App;
 use crate::ui::{self, Ink};
 use crate::views::relative_path;
-
-const GIB: u64 = 1 << 30;
+use crate::{strings, text};
 
 /// A row of the Smart tab.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,8 +17,6 @@ enum Row {
     Section(Safety),
     Group(&'static str, Safety),
     Item(usize),
-    /// Goal mode: the line between what may be ticked and what needs review.
-    Divider,
 }
 
 /// Matches below the current folder, as indices into the report.
@@ -39,27 +35,9 @@ fn size_of(app: &App, m: &SmartMatch) -> u64 {
     app.demo.tree.disk(m.node)
 }
 
-/// GreedyDual-Size shaped priority: cost to get it back per byte freed,
-/// raised by recent use. Lower goes first.
-fn priority(app: &App, m: &SmartMatch) -> f64 {
-    let recent = 1.0 + 12.0 * (-(m.idle_days as f64) / 7.0).exp();
-    m.cost_secs * recent / (size_of(app, m).max(1) as f64 / GIB as f64)
-}
-
 fn rows(app: &App) -> Vec<Row> {
     let ms = &app.smart_report.matches;
     let scope = in_scope(app);
-    if app.smart.goal.is_some() {
-        let mut ranked: Vec<usize> = scope.clone();
-        ranked.sort_by(|&a, &b| priority(app, &ms[a]).total_cmp(&priority(app, &ms[b])));
-        let (ok, review): (Vec<usize>, Vec<usize>) = ranked.into_iter().partition(|&i| ms[i].safety < Safety::Review);
-        let mut out: Vec<Row> = ok.into_iter().map(Row::Item).collect();
-        if !review.is_empty() {
-            out.push(Row::Divider);
-            out.extend(review.into_iter().map(Row::Item));
-        }
-        return out;
-    }
     let mut groups: Vec<((&'static str, Safety), u64)> = Vec::new();
     for &i in &scope {
         let m = &ms[i];
@@ -97,15 +75,20 @@ fn rows(app: &App) -> Vec<Row> {
 
 fn verdict_text(v: &Verdict) -> String {
     match v {
-        Verdict::Safe { idle_days } | Verdict::Stale { idle_days } => format!("idle {}", text::age(*idle_days as i64)),
-        Verdict::Level(Safety::Review) => "look before deleting".into(),
-        Verdict::Level(s) => format!("{} only", s.label().to_lowercase()),
-        Verdict::InUse(p) => format!("in use by {p}"),
-        Verdict::Tracked => "tracked by git".into(),
-        Verdict::Scanning => "still scanning".into(),
-        Verdict::Newer { idle_days: 0 } => "changed today".into(),
-        Verdict::Newer { idle_days } => format!("changed {} ago", text::age(*idle_days as i64)),
-        Verdict::Below(min) => format!("below {}", text::size(*min)),
+        Verdict::Safe { idle_days } | Verdict::Stale { idle_days } => {
+            strings::fill("verdict.idle", &[("age", &text::age(*idle_days as i64))])
+        }
+        Verdict::Level(Safety::Review) => strings::s("verdict.review").into(),
+        Verdict::Level(s) => {
+            let level = strings::safety(*s).to_lowercase();
+            strings::fill("verdict.level", &[("level", &level)])
+        }
+        Verdict::InUse(p) => strings::fill("verdict.in_use", &[("process", p)]),
+        Verdict::Tracked => strings::s("verdict.tracked").into(),
+        Verdict::Scanning => strings::s("verdict.scanning").into(),
+        Verdict::Newer { idle_days: 0 } => strings::s("verdict.changed_today").into(),
+        Verdict::Newer { idle_days } => strings::fill("verdict.changed", &[("age", &text::age(*idle_days as i64))]),
+        Verdict::Below(min) => strings::fill("verdict.below", &[("size", &text::size(*min))]),
     }
 }
 
@@ -125,29 +108,10 @@ pub fn smart_preselect(app: &mut App) {
     let n = picks.len();
     let size: u64 = picks.iter().map(|p| p.1).sum();
     app.smart.ticked.extend(picks.into_iter().map(|p| p.0));
-    app.say(format!(
-        "Ticked {n} suggested item{} ({}) · X unticks all",
-        if n == 1 { "" } else { "s" },
-        text::size(size)
+    app.say(strings::fill(
+        "smart.preselected",
+        &[("count", &n), ("size", &text::size(size))],
     ));
-}
-
-fn goal_fill(app: &mut App, goal: u64) {
-    let ms = app.smart_report.matches.clone();
-    let mut order: Vec<usize> = in_scope(app);
-    order.sort_by(|&a, &b| priority(app, &ms[a]).total_cmp(&priority(app, &ms[b])));
-    app.smart.ticked.clear();
-    let mut sum = 0;
-    for i in order {
-        if sum >= goal {
-            break;
-        }
-        let m = &ms[i];
-        if m.verdict.suggested() {
-            app.smart.ticked.insert(m.node);
-            sum += app.demo.tree.disk(m.node);
-        }
-    }
 }
 
 pub fn draw_smart(app: &mut App, buf: &mut Buffer, r: Rect) {
@@ -167,63 +131,31 @@ pub fn draw_smart(app: &mut App, buf: &mut Buffer, r: Rect) {
     // Header.
     let hy = r.y;
     ui::fill(buf, Rect::new(r.x, hy, r.width, 2), th.panel);
-    if let Some(goal) = app.smart.goal {
-        let mut x = ui::put(buf, r.x + 2, hy, "Goal  ", 6, Ink::new(th.faint, th.panel));
-        x = ui::put(
-            buf,
-            x,
-            hy,
-            &format!("free {}", text::size(goal)),
-            16,
-            Ink::new(th.text, th.panel).bold(),
-        ) + 2;
-        ui::bar(buf, x, hy, 24, ticked_bytes as f64 / goal.max(1) as f64, th.good, th.bg);
-        x += 26;
-        let note = if ticked_bytes >= goal {
-            format!("{} ticked, all low regret", text::size(ticked_bytes))
-        } else {
-            format!(
-                "{} of {} ticked: short by {}",
-                text::size(ticked_bytes),
-                text::size(goal),
-                text::size(goal - ticked_bytes)
-            )
-        };
-        ui::put(
-            buf,
-            x,
-            hy,
-            &note,
-            r.right().saturating_sub(x + 1),
-            Ink::new(th.dim, th.panel),
-        );
-    } else {
-        let n = ms
-            .iter()
-            .filter(|m| app.smart.ticked.contains(&m.node) && t.is_within(m.node, app.cwd))
-            .count();
-        let s = format!("{n} ticked · {}", text::size(ticked_bytes));
-        let x = ui::put(buf, r.x + 2, hy, &s, r.width / 2, Ink::new(th.text, th.panel).bold());
-        let levels = match app.smart.filter {
-            None => "all levels",
-            Some(Safety::Safe) => "safe only",
-            Some(Safety::Regenerable) => "safe and regenerable",
-            Some(_) => "up to review",
-        };
-        ui::put(
-            buf,
-            x + 3,
-            hy,
-            &format!("showing {levels}"),
-            30,
-            Ink::new(th.faint, th.panel),
-        );
-    }
+    let n = ms
+        .iter()
+        .filter(|m| app.smart.ticked.contains(&m.node) && t.is_within(m.node, app.cwd))
+        .count();
+    let s = strings::fill("smart.ticked", &[("count", &n), ("size", &text::size(ticked_bytes))]);
+    let x = ui::put(buf, r.x + 2, hy, &s, r.width / 2, Ink::new(th.text, th.panel).bold());
+    let levels = strings::s(match app.smart.filter {
+        None => "smart.levels.all",
+        Some(Safety::Safe) => "smart.levels.safe",
+        Some(Safety::Regenerable) => "smart.levels.regenerable",
+        Some(_) => "smart.levels.review",
+    });
+    ui::put(
+        buf,
+        x + 3,
+        hy,
+        &strings::fill("smart.showing", &[("levels", &levels)]),
+        30,
+        Ink::new(th.faint, th.panel),
+    );
     if let Some(p) = app.smart_report.purgeable {
-        let s = format!("purgeable {}: macOS frees this itself ", text::size(p));
+        let s = format!("{} ", strings::fill("smart.purgeable", &[("size", &text::size(p))]));
         ui::put_right(buf, r.right() - 1, hy, &s, Ink::new(th.faint, th.panel));
     }
-    let sub = "dfdu's rules and verdicts · d cleans what is ticked · c runs the tool's own command";
+    let sub = strings::s("smart.keys");
     ui::put(
         buf,
         r.x + 2,
@@ -245,11 +177,11 @@ pub fn draw_smart(app: &mut App, buf: &mut Buffer, r: Rect) {
     let scroll = app.smart.scroll;
     app.regions.rows = Some((body, scroll));
     if rows.is_empty() {
-        let msg = if app.scanning() {
-            "Looking for things to clean up as the scan finds them…"
+        let msg = strings::s(if app.scanning() {
+            "smart.looking"
         } else {
-            "Nothing to clean up below this folder."
-        };
+            "smart.nothing"
+        });
         ui::put(
             buf,
             r.x + 4,
@@ -260,7 +192,6 @@ pub fn draw_smart(app: &mut App, buf: &mut Buffer, r: Rect) {
         );
         return;
     }
-    let goal_mode = app.smart.goal.is_some();
     for (i, row) in rows.iter().enumerate().skip(scroll).take(h) {
         let y = body.y + (i - scroll) as u16;
         let sel = i == cur;
@@ -278,7 +209,7 @@ pub fn draw_smart(app: &mut App, buf: &mut Buffer, r: Rect) {
                     .map(|m| t.disk(m.node))
                     .sum();
                 let x = ui::put(buf, r.x + 2, y, if open { "▾ " } else { "▸ " }, 2, Ink::new(th.dim, bg));
-                ui::put(buf, x, y, s.label(), 20, Ink::new(th.safety_rgb(s), bg).bold());
+                ui::put(buf, x, y, strings::safety(s), 20, Ink::new(th.safety_rgb(s), bg).bold());
                 ui::put_right(buf, r.right() - 2, y, &text::size(total), Ink::new(th.text, bg).bold());
             }
             Row::Group(cat, s) => {
@@ -312,23 +243,15 @@ pub fn draw_smart(app: &mut App, buf: &mut Buffer, r: Rect) {
                     buf,
                     x,
                     y,
-                    &format!("{} item{}", items.len(), if items.len() == 1 { "" } else { "s" }),
+                    &strings::fill("smart.items", &[("count", &items.len())]),
                     12,
                     Ink::new(th.faint, bg),
                 );
             }
-            Row::Divider => {
-                let s = "── needs review: never ticked by the goal ";
-                let x = ui::put(buf, r.x + 2, y, s, r.width, Ink::new(th.warn, bg));
-                for xx in x..r.right().saturating_sub(2) {
-                    ui::put(buf, xx, y, "─", 1, Ink::new(th.warn, bg));
-                }
-            }
             Row::Item(idx) => {
                 let m = &ms[idx];
                 let ticked = app.smart.ticked.contains(&m.node);
-                let indent = if goal_mode { 2 } else { 8 };
-                let mut x = r.x + indent;
+                let mut x = r.x + 8;
                 let tick_ink = if m.safety == Safety::Protected {
                     Ink::new(th.faint, bg)
                 } else {
@@ -356,50 +279,31 @@ pub fn draw_smart(app: &mut App, buf: &mut Buffer, r: Rect) {
                     9,
                     Ink::new(th.text, bg).bold(),
                 ) + 2;
-                if goal_mode {
-                    x = ui::put(
-                        buf,
-                        x,
-                        y,
-                        &format!("{:<12}", m.safety.label().to_lowercase()),
-                        12,
-                        Ink::new(th.safety_rgb(m.safety), bg),
-                    );
-                }
-                let path_w = if goal_mode { 40 } else { 34 }.min(r.width.saturating_sub(x - r.x + 40));
+                let path_w = 34.min(r.width.saturating_sub(x - r.x + 40));
                 let path = relative_path(t, m.node, app.cwd);
                 let path = text::truncate_middle(&path, path_w as usize);
                 ui::put(buf, x, y, &path, path_w, Ink::new(th.text, bg));
                 x += path_w + 2;
-                let (note, ink) = if goal_mode {
-                    (m.why.clone(), Ink::new(th.dim, bg))
+                let ink = if m.verdict.suggested() {
+                    Ink::new(th.good, bg)
+                } else if matches!(m.verdict, Verdict::Tracked | Verdict::InUse(_)) {
+                    Ink::new(th.error, bg)
                 } else {
-                    let ink = if m.verdict.suggested() {
-                        Ink::new(th.good, bg)
-                    } else if matches!(m.verdict, Verdict::Tracked | Verdict::InUse(_)) {
-                        Ink::new(th.error, bg)
-                    } else {
-                        Ink::new(th.faint, bg)
-                    };
-                    (verdict_text(&m.verdict), ink)
+                    Ink::new(th.faint, bg)
                 };
-                let note_w = if goal_mode { r.right().saturating_sub(x + 2) } else { 22 };
+                let note = verdict_text(&m.verdict);
+                let note_w = 22;
                 let nx = ui::put(buf, x, y, &text::truncate_end(&note, note_w as usize), note_w, ink);
-                if !goal_mode {
-                    let action = match &m.action {
-                        CleanAction::Native(cmd) => cmd.clone(),
-                        a => a.label().to_string(),
-                    };
-                    let ax = nx.max(x + note_w + 1);
-                    ui::put(
-                        buf,
-                        ax,
-                        y,
-                        &action,
-                        r.right().saturating_sub(ax + 1),
-                        Ink::new(th.faint, bg),
-                    );
-                }
+                let action = strings::action(&m.action);
+                let ax = nx.max(x + note_w + 1);
+                ui::put(
+                    buf,
+                    ax,
+                    y,
+                    &action,
+                    r.right().saturating_sub(ax + 1),
+                    Ink::new(th.faint, bg),
+                );
             }
         }
     }
@@ -413,22 +317,11 @@ pub fn smart_key(app: &mut App, k: KeyEvent) {
         KeyCode::Down | KeyCode::Char('j') => app.smart.cursor = (cur + 1).min(rows.len().saturating_sub(1)),
         KeyCode::Up | KeyCode::Char('k') => app.smart.cursor = cur.saturating_sub(1),
         KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => match rows.get(cur) {
-            Some(Row::Section(s)) => {
-                if !app.smart.closed.remove(s) {
-                    app.smart.closed.insert(*s);
-                }
+            Some(Row::Section(s)) if !app.smart.closed.remove(s) => {
+                app.smart.closed.insert(*s);
             }
-            Some(Row::Group(c, s)) => {
-                if !app.smart.open.remove(&(*c, *s)) {
-                    app.smart.open.insert((*c, *s));
-                }
-            }
-            Some(Row::Item(i)) => {
-                let n = ms[*i].node;
-                if let Some(p) = app.demo.tree.parent(n) {
-                    app.tab = Tab::Tree;
-                    app.set_cwd(p, Some(n));
-                }
+            Some(Row::Group(c, s)) if !app.smart.open.remove(&(*c, *s)) => {
+                app.smart.open.insert((*c, *s));
             }
             _ => {}
         },
@@ -471,7 +364,7 @@ pub fn smart_key(app: &mut App, k: KeyEvent) {
                 .filter(|n| ms.iter().any(|m| m.node == *n && m.safety < Safety::Protected))
                 .collect();
             if picks.is_empty() {
-                app.say("protected: cannot be ticked");
+                app.say(strings::s("smart.protected"));
                 return;
             }
             let on = !picks.iter().all(|n| app.smart.ticked.contains(n));
@@ -490,12 +383,12 @@ pub fn smart_key(app: &mut App, k: KeyEvent) {
             let before = app.smart.ticked.len();
             smart_preselect(app);
             if app.smart.ticked.len() == before {
-                app.say("every suggested item is ticked already");
+                app.say(strings::s("smart.all_ticked"));
             }
         }
         KeyCode::Char('X') => {
             app.smart.ticked.clear();
-            app.say("unticked everything");
+            app.say(strings::s("smart.unticked"));
         }
         KeyCode::Char('s') => {
             app.smart.filter = match app.smart.filter {
@@ -506,27 +399,6 @@ pub fn smart_key(app: &mut App, k: KeyEvent) {
             };
             app.smart.cursor = 0;
         }
-        KeyCode::Char('g') => {
-            if app.smart.goal.is_some() {
-                app.smart.goal = None;
-                app.say("goal mode off");
-            } else {
-                app.smart.goal = Some(20 * GIB);
-                goal_fill(app, 20 * GIB);
-                app.smart.cursor = 0;
-            }
-        }
-        KeyCode::Char('+') | KeyCode::Char('=') if app.smart.goal.is_some() => {
-            let g = app.smart.goal.unwrap_or(0) + 5 * GIB;
-            app.smart.goal = Some(g);
-            goal_fill(app, g);
-        }
-        KeyCode::Char('-') if app.smart.goal.is_some() => {
-            let g = app.smart.goal.unwrap_or(0).saturating_sub(5 * GIB).max(5 * GIB);
-            app.smart.goal = Some(g);
-            goal_fill(app, g);
-        }
-        KeyCode::Esc if app.smart.goal.is_some() => app.smart.goal = None,
         KeyCode::Char('d') => {
             let nodes: Vec<NodeId> = ms
                 .iter()
@@ -534,7 +406,7 @@ pub fn smart_key(app: &mut App, k: KeyEvent) {
                 .map(|m| m.node)
                 .collect();
             if nodes.is_empty() {
-                app.say("nothing ticked");
+                app.say(strings::s("smart.nothing_ticked"));
             } else {
                 app.confirm_delete(nodes);
             }
@@ -542,8 +414,8 @@ pub fn smart_key(app: &mut App, k: KeyEvent) {
         KeyCode::Char('c') => {
             if let Some(Row::Item(i)) = rows.get(cur) {
                 match &ms[*i].action {
-                    CleanAction::Native(cmd) => app.say(format!("would run `{cmd}`, dry run first (demo)")),
-                    _ => app.say("no tool command for this item; d deletes it"),
+                    CleanAction::Native(cmd) => app.say(strings::fill("smart.would_run", &[("command", cmd)])),
+                    _ => app.say(strings::s("smart.no_command")),
                 }
             }
         }
@@ -585,10 +457,7 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
     ui::fill(buf, Rect::new(r.x, r.y, r.width, 2), th.panel);
     let (head, ink) = match d.progress {
         DupeProgress::WaitingForScan => (
-            format!(
-                "≤ {} could be duplicates, from sizes alone · waiting for the scan to finish",
-                text::size(d.upper_bound)
-            ),
+            strings::fill("dupes.estimate", &[("size", &text::size(d.upper_bound))]),
             Ink::new(th.warn, th.panel).bold(),
         ),
         DupeProgress::Hashing {
@@ -596,22 +465,26 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
             bytes_total,
             bytes_read,
         } => (
-            format!(
-                "{}–{} in duplicates · {} candidates · {} of {} read · each file read once",
-                text::size(d.range.0),
-                text::size(d.range.1),
-                text::count(candidates),
-                text::size(bytes_read),
-                text::size(bytes_total)
+            strings::fill(
+                "dupes.hashing",
+                &[
+                    ("low", &text::size(d.range.0)),
+                    ("high", &text::size(d.range.1)),
+                    ("candidates", &text::count(candidates)),
+                    ("read", &text::size(bytes_read)),
+                    ("total", &text::size(bytes_total)),
+                ],
             ),
             Ink::new(th.text, th.panel).bold(),
         ),
         DupeProgress::Done { bytes_read } => (
-            format!(
-                "{} in duplicates · {} groups · read {} once",
-                text::size(d.range.0),
-                d.groups.len(),
-                text::size(bytes_read)
+            strings::fill(
+                "dupes.done",
+                &[
+                    ("size", &text::size(d.range.0)),
+                    ("groups", &d.groups.len()),
+                    ("read", &text::size(bytes_read)),
+                ],
             ),
             Ink::new(th.good, th.panel).bold(),
         ),
@@ -636,7 +509,7 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
             buf,
             r.x + 34,
             r.y + 1,
-            "lockstep hashing: groups split the moment copies differ",
+            strings::s("dupes.lockstep"),
             r.width.saturating_sub(36),
             Ink::new(th.faint, th.panel),
         );
@@ -645,7 +518,7 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
             buf,
             r.x + 2,
             r.y + 1,
-            "↵ open a group · ★ proposed original · R mark a reference folder · d replace copies with clones",
+            strings::s("dupes.keys"),
             r.width.saturating_sub(4),
             Ink::new(th.faint, th.panel),
         );
@@ -667,10 +540,10 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
     let scroll = app.dupes.scroll;
     app.regions.rows = Some((body, scroll));
     if rows.is_empty() {
-        let msg = match d.progress {
-            DupeProgress::Done { .. } => "No duplicates below this folder.",
-            _ => "Groups appear here as hashing confirms them.",
-        };
+        let msg = strings::s(match d.progress {
+            DupeProgress::Done { .. } => "dupes.none",
+            _ => "dupes.waiting",
+        });
         ui::put(
             buf,
             r.x + 4,
@@ -702,7 +575,11 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
                 x = ui::put(buf, x, y, &format!("{:>9}", text::size(g.reclaimable)), 9, size_ink) + 3;
                 let kind = format!(
                     "{} ×{}",
-                    if g.kind == DupeKind::Folder { "folder" } else { "file" },
+                    strings::s(if g.kind == DupeKind::Folder {
+                        "dupes.folder"
+                    } else {
+                        "dupes.file"
+                    }),
                     g.members.len()
                 );
                 let kind_ink = if g.kind == DupeKind::Folder {
@@ -722,9 +599,9 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
                     Ink::new(th.text, bg),
                 );
                 let note = if g.already_clones {
-                    "already clones, frees nothing".to_string()
+                    strings::s("dupes.clones").to_string()
                 } else {
-                    format!("{} each", text::size(g.size))
+                    strings::fill("dupes.each", &[("size", &text::size(g.size))])
                 };
                 ui::put_right(buf, r.right() - 2, y, &note, Ink::new(th.faint, bg));
             }
@@ -749,7 +626,7 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
                     buf,
                     r.right() - 2,
                     y,
-                    &format!("modified {}", text::age(days)),
+                    &strings::fill("dupes.modified", &[("age", &text::age(days))]),
                     Ink::new(th.faint, bg),
                 );
             }
@@ -773,17 +650,10 @@ pub fn dupes_key(app: &mut App, k: KeyEvent) {
                     app.dupes.open.insert(first);
                 }
             }
-            Some(DRow::Member(gi, mi)) => {
-                let n = app.dupe_report.groups[*gi].members[*mi];
-                if let Some(p) = app.demo.tree.parent(n) {
-                    app.tab = Tab::Tree;
-                    app.set_cwd(p, Some(n));
-                }
-            }
-            None => {}
+            Some(DRow::Member(..)) | None => {}
         },
-        KeyCode::Char('R') => app.say("reference folders: phase 7"),
-        KeyCode::Char('d') => app.say("replace copies with clones: phase 7 (demo shows the layout only)"),
+        KeyCode::Char('R') => app.say(strings::s("dupes.reference")),
+        KeyCode::Char('d') => app.say(strings::s("dupes.replace")),
         _ => {}
     }
 }

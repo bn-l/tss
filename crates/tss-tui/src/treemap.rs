@@ -1986,9 +1986,9 @@ impl<T: TreeRead> Painter<'_, T> {
                 let mut size = text::size(d.weight);
                 let f = self.tree.flags(n);
                 if f.contains(Flags::UNREADABLE) {
-                    size = "unreadable".into();
+                    size = crate::strings::s("map.unreadable").into();
                 } else if f.contains(Flags::FOLDED) {
-                    size.push_str(" · folded");
+                    size = format!("{size} · {}", crate::strings::s("map.folded"));
                 }
                 let mut bold = d.is_dir() || st.bold_names;
                 let mut size_bold = false;
@@ -2083,7 +2083,7 @@ impl<T: TreeRead> Painter<'_, T> {
                         }
                     }
                 }
-                let label = format!("{} smaller", text::count(*count as u64));
+                let label = crate::strings::fill("map.smaller", &[("count", &text::count(*count as u64))]);
                 if text::width(&label) + 2 <= r.w as usize {
                     let mid = (first_row + last_row) / 2;
                     let lx = r.x + (r.w - text::width(&label) as i32) / 2;

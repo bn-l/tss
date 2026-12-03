@@ -6,12 +6,12 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tss_model::{FileClass, Flags, NodeId, TreeRead};
 
-use crate::app::{App, Graph, Overlay, SortBy, Tab};
+use crate::app::{App, Overlay, SortBy, Tab};
 use crate::color::Rgb;
-use crate::text;
 use crate::theme::{Badges, Bars, Small, Theme};
 use crate::treemap::PaintCtx;
 use crate::ui::{self, Ink};
+use crate::{strings, text};
 
 pub use crate::views_tabs::{dupes_key, smart_key, smart_preselect};
 
@@ -31,7 +31,14 @@ fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
     let th = app.theme.clone();
     ui::fill(buf, area, th.bg);
     if area.height < 6 || area.width < 30 {
-        ui::put(buf, 0, 0, "tss: window too small", area.width, Ink::new(th.text, th.bg));
+        ui::put(
+            buf,
+            0,
+            0,
+            strings::s("message.too_small"),
+            area.width,
+            Ink::new(th.text, th.bg),
+        );
         return;
     }
     app.regions.map = None;
@@ -177,13 +184,14 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
         app.regions.tabs.push((start, end, tab));
         x = end;
     }
+    let layout = strings::s(match app.opts.map.algorithm {
+        tss_layout::Algorithm::Squarified => "layout.squarified",
+        tss_layout::Algorithm::SpaceMonger => "layout.spacemonger",
+    });
+    let size_mode = strings::size_mode(app.size_mode());
     let mode = format!(
-        "{} · {} ",
-        app.size_mode().label(),
-        match app.opts.map.algorithm {
-            tss_layout::Algorithm::Squarified => "squarified",
-            tss_layout::Algorithm::SpaceMonger => "SpaceMonger",
-        },
+        "{} ",
+        strings::fill("tab.summary", &[("size_mode", &size_mode), ("layout", &layout)])
     );
     if th.style.badges == Badges::BarRight {
         // The sizes at the right end of the bar, where they push nothing.
@@ -277,14 +285,18 @@ fn breadcrumb(app: &App, buf: &mut Buffer, r: Rect) {
     let mode = app.size_mode();
     let here = t.size(app.cwd, mode);
     let root = t.size(t.root(), mode).max(1);
-    let mut right = format!("{} · {} items", text::size(here), text::count(t.items(app.cwd)));
+    let (size, items) = (text::size(here), text::count(t.items(app.cwd)));
+    let mut right = strings::fill("breadcrumb.here", &[("size", &size), ("items", &items)]);
     if app.cwd != t.root() {
-        right = format!(
-            "{} of {} · {:.1}% · {} items",
-            text::size(here),
-            text::size(root),
-            100.0 * here as f64 / root as f64,
-            text::count(t.items(app.cwd))
+        let (total, percent) = (text::size(root), format!("{:.1}", 100.0 * here as f64 / root as f64));
+        right = strings::fill(
+            "breadcrumb.below_root",
+            &[
+                ("size", &size),
+                ("total", &total),
+                ("percent", &percent),
+                ("items", &items),
+            ],
         );
     }
     if t.flags(app.cwd).contains(Flags::ERROR_BELOW) {
@@ -294,7 +306,7 @@ fn breadcrumb(app: &App, buf: &mut Buffer, r: Rect) {
     // The drawer says it all while it's open.
     let drawer = matches!(app.overlay, Some(Overlay::Filter { .. }));
     if let Some(what) = app.filter.summary().filter(|_| !drawer) {
-        let what = format!("filter: {what}");
+        let what = strings::fill("breadcrumb.filter", &[("filter", &what)]);
         ui::put_right(buf, x.saturating_sub(3), r.y, &what, Ink::new(th.accent, th.bg));
     }
 }
@@ -305,19 +317,21 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
     let t = &app.demo.tree;
     let mut x = r.x + 1;
     if app.scanning() {
-        let s = format!(
-            "⟳ scanning {:.0}% · {}/s · {} items",
-            app.demo.tree.progress() * 100.0,
-            text::count(app.demo.rate() as u64),
-            text::count(app.demo.tree.revealed() as u64)
+        let percent = format!("{:.0}", app.demo.tree.progress() * 100.0);
+        let rate = text::count(app.demo.rate() as u64);
+        let items = text::count(app.demo.tree.revealed() as u64);
+        let s = strings::fill(
+            "status.scanning",
+            &[("percent", &percent), ("rate", &rate), ("items", &items)],
         );
         x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.warn, th.chrome).bold());
     } else {
-        let s = format!("{} items", text::count(t.items(t.root())));
+        let s = strings::fill("status.items", &[("count", &text::count(t.items(t.root())))]);
         x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.dim, th.chrome));
     }
     if app.demo.hashing() {
-        x = ui::put(buf, x, r.y, " · hashing duplicates", 22, Ink::new(th.dim, th.chrome));
+        let s = format!(" · {}", strings::s("status.hashing"));
+        x = ui::put(buf, x, r.y, &s, 30, Ink::new(th.dim, th.chrome));
     }
     if th.style.badges == Badges::Status {
         for (tab, badge) in [(Tab::Smart, smart_badge(app)), (Tab::Dupes, dupe_badge(app))] {
@@ -335,8 +349,9 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
         }
     }
     if t.flags(t.root()).contains(Flags::ERROR_BELOW) {
-        let s = format!("  ! {} unreadable", crate::errors::unreadable(t).len());
-        x = ui::put(buf, x, r.y, &s, 20, Ink::new(th.error.mix(th.chrome, 0.3), th.chrome));
+        let count = crate::errors::unreadable(t).len();
+        let s = format!("  {}", strings::fill("status.unreadable", &[("count", &count)]));
+        x = ui::put(buf, x, r.y, &s, 30, Ink::new(th.error.mix(th.chrome, 0.3), th.chrome));
     }
     if let Some(msg) = app.status() {
         x = ui::put(
@@ -348,26 +363,12 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
             Ink::new(th.accent, th.chrome),
         );
     }
-    let hints: &[(&str, &str)] = match app.tab {
-        Tab::Tree => &[("↵", "zoom"), ("⌫", "up"), ("?", "help")],
-        Tab::Ncdu => &[
-            ("↵", "open"),
-            ("←", "up"),
-            ("s n C M", "sort"),
-            ("F", "largest"),
-            ("?", "help"),
-        ],
-        Tab::Smart => &[
-            ("␣", "tick"),
-            ("S", "suggest"),
-            ("X", "untick"),
-            ("s", "levels"),
-            ("g", "goal"),
-            ("↵", "show"),
-            ("?", "help"),
-        ],
-        Tab::Dupes => &[("↵", "expand"), ("R", "reference"), ("?", "help")],
-    };
+    let hints = strings::keys(match app.tab {
+        Tab::Tree => "hints.tree",
+        Tab::Ncdu => "hints.ncdu",
+        Tab::Smart => "hints.smart",
+        Tab::Dupes => "hints.dupes",
+    });
     let chips = th.style.hints == crate::theme::Hints::Chips;
     let width: usize = hints
         .iter()
@@ -445,7 +446,7 @@ fn draw_key(app: &App, buf: &mut Buffer, r: Rect) {
     ui::fill(buf, r, th.bg);
     let x = r.x + 2;
     let w = r.width.saturating_sub(3);
-    ui::put(buf, x, r.y, "Too small to name", w, Ink::new(th.faint, th.bg));
+    ui::put(buf, x, r.y, strings::s("map.too_small"), w, Ink::new(th.faint, th.bg));
     for (i, &(tag, n)) in app
         .map
         .tags()
@@ -543,8 +544,8 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
     // The row and underline styles draw their bar across the whole row, with
     // no graph column; some styles write the percentage inside the bar.
     let bar_w = bars.width();
-    let show_bar = app.list.graph != Graph::Percent && bar_w > 0;
-    let show_pct = app.list.graph != Graph::Bar && !(bars.has_percent() && show_bar);
+    let show_bar = bar_w > 0;
+    let show_pct = !(bars.has_percent() && show_bar);
     // Bytes in the rows above each row, for bars that slice the folder.
     let before: Vec<u64> = rows
         .iter()
@@ -557,25 +558,21 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
     // Column header.
     let mut hx = r.x + 2;
     let head = Ink::new(th.faint, th.bg);
-    hx = ui::put(buf, hx, r.y, &format!("{:>10}", "Size"), 10, head) + 1;
+    hx = ui::put(buf, hx, r.y, &format!("{:>10}", strings::s("ncdu.size")), 10, head) + 1;
     if show_bar {
-        ui::put(buf, hx, r.y, "Graph", bar_w, head);
+        ui::put(buf, hx, r.y, strings::s("ncdu.graph"), bar_w, head);
         hx += bar_w + 1;
     }
     if show_pct {
         hx = ui::put(buf, hx, r.y, &format!("{:>6}", "%"), 6, head) + 1;
     }
     if app.list.show_count {
-        hx = ui::put(buf, hx, r.y, &format!("{:>9}", "Items"), 9, head) + 1;
+        hx = ui::put(buf, hx, r.y, &format!("{:>9}", strings::s("ncdu.items")), 9, head) + 1;
     }
     if app.list.show_mtime {
-        hx = ui::put(buf, hx, r.y, &format!("{:>11}", "Modified"), 11, head) + 1;
+        hx = ui::put(buf, hx, r.y, &format!("{:>11}", strings::s("ncdu.modified")), 11, head) + 1;
     }
-    let title = if app.list.largest {
-        "Largest files below here"
-    } else {
-        "Name"
-    };
+    let title = strings::s(if app.list.largest { "ncdu.largest" } else { "ncdu.name" });
     ui::put(buf, hx + 2, r.y, title, r.right().saturating_sub(hx + 2), head);
     app.regions.list = Some((Rect::new(r.x, r.y + 1, r.width, body_h as u16), scroll));
     for (i, &n) in rows.iter().enumerate().skip(scroll).take(body_h) {
@@ -686,7 +683,7 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
             let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][((app.now * 12.0) as usize) % 10];
             ui::put(buf, r.right() - 2, y, spin, 1, Ink::new(th.warn, bg));
         }
-        if bars == Bars::Row && app.list.graph != Graph::Percent {
+        if bars == Bars::Row {
             // The bar is the row: tint its background behind the text.
             let tint = fill.mix(bg, 0.68).to_color();
             let end = r.x + (frac * r.width as f64).round() as u16;
@@ -694,7 +691,7 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
                 buf[(cx, y)].set_bg(tint);
             }
         }
-        if bars == Bars::Underline && app.list.graph != Graph::Percent {
+        if bars == Bars::Underline {
             // The bar is a line under the row, in the row's type colour.
             let span = r.width.saturating_sub(3) as f64;
             let end = r.x + 2 + (frac * span).round().max(1.0) as u16;
@@ -708,12 +705,13 @@ fn draw_list(app: &mut App, buf: &mut Buffer, r: Rect) {
     // Footer, as in ncdu.
     let fy = r.bottom() - 1;
     ui::fill(buf, Rect::new(r.x, fy, r.width, 1), th.panel);
-    let foot = format!(
-        " Total disk usage: {}   Apparent size: {}   Items: {}",
-        text::size(t.disk(app.cwd)),
-        text::size(t.apparent(app.cwd)),
-        text::count(t.items(app.cwd))
+    let (disk, apparent) = (text::size(t.disk(app.cwd)), text::size(t.apparent(app.cwd)));
+    let items = text::count(t.items(app.cwd));
+    let totals = strings::fill(
+        "ncdu.totals",
+        &[("disk", &disk), ("apparent", &apparent), ("items", &items)],
     );
+    let foot = format!(" {totals}");
     ui::put(buf, r.x, fy, &foot, r.width, Ink::new(th.dim, th.panel));
 }
 
@@ -1226,30 +1224,23 @@ pub fn list_key(app: &mut App, k: KeyEvent) {
         KeyCode::Char('t') => app.list.dirs_first = !app.list.dirs_first,
         KeyCode::Char('c') => app.list.show_count = !app.list.show_count,
         KeyCode::Char('m') => app.list.show_mtime = !app.list.show_mtime,
-        KeyCode::Char('g') => {
-            app.list.graph = match app.list.graph {
-                Graph::Both => Graph::Bar,
-                Graph::Bar => Graph::Percent,
-                Graph::Percent => Graph::Both,
-            }
-        }
         KeyCode::Char('F') => {
             app.list.largest = !app.list.largest;
             app.list.scroll = 0;
-            let what = if app.list.largest {
-                "largest files below here"
+            let what = strings::s(if app.list.largest {
+                "message.largest"
             } else {
-                "folder contents"
-            };
-            app.say(format!("showing {what}"));
+                "message.folder_contents"
+            });
+            app.say(strings::fill("message.showing", &[("what", &what)]));
         }
         KeyCode::Char('d') => {
             if let Some(&n) = rows.get(cur) {
                 app.confirm_delete(vec![n]);
             }
         }
-        KeyCode::Char('e') => app.say("hidden files are always shown in the demo"),
-        KeyCode::Char('b') => app.say("shell: not in demo mode"),
+        KeyCode::Char('e') => app.say(strings::s("message.hidden")),
+        KeyCode::Char('b') => app.say(strings::s("message.shell")),
         KeyCode::Char('r') => app.restart(),
         _ => {}
     }
@@ -1281,7 +1272,7 @@ fn info_panel(app: &App, buf: &mut Buffer, r: Rect) {
     ui::panel(
         buf,
         r,
-        "Info",
+        strings::s("info.title"),
         th.chrome_hi,
         th.panel,
         Ink::new(th.text, th.panel).bold(),
@@ -1293,7 +1284,12 @@ fn info_panel(app: &App, buf: &mut Buffer, r: Rect) {
         if *y + 1 >= r.bottom() {
             return;
         }
-        let lx = ui::put(buf, x, *y, label, w, Ink::new(th.faint, th.panel));
+        let label = if label.is_empty() || label == "• " {
+            label.to_string()
+        } else {
+            format!("{label:<15}")
+        };
+        let lx = ui::put(buf, x, *y, &label, w, Ink::new(th.faint, th.panel));
         ui::put(buf, lx, *y, &value, w.saturating_sub(lx - x), ink);
         *y += 1;
     };
@@ -1313,32 +1309,33 @@ fn info_panel(app: &App, buf: &mut Buffer, r: Rect) {
     );
     y += 1;
     let normal = Ink::new(th.text, th.panel);
-    line("Disk usage     ", text::size(t.disk(n)), normal, &mut y);
-    line("Apparent size  ", text::size(t.apparent(n)), normal, &mut y);
+    line(strings::s("info.disk"), text::size(t.disk(n)), normal, &mut y);
+    line(strings::s("info.apparent"), text::size(t.apparent(n)), normal, &mut y);
     if t.is_dir(n) {
-        line("Items          ", text::count(t.items(n)), normal, &mut y);
+        line(strings::s("info.items"), text::count(t.items(n)), normal, &mut y);
     }
     let days = (tss_demo::DEMO_NOW - t.mtime(n)) / 86_400;
     line(
-        if t.is_dir(n) {
-            "Newest change  "
-        } else {
-            "Modified       "
-        },
+        strings::s(if t.is_dir(n) { "info.newest" } else { "info.modified" }),
         text::age(days),
         normal,
         &mut y,
     );
-    line("Type           ", t.class(n).label().to_string(), normal, &mut y);
+    line(
+        strings::s("info.type"),
+        strings::class(t.class(n)).to_string(),
+        normal,
+        &mut y,
+    );
     let f = t.flags(n);
     let notes: [(Flags, &str); 7] = [
-        (Flags::UNREADABLE, "could not be read: permission denied"),
-        (Flags::ERROR_BELOW, "something below could not be read"),
-        (Flags::HARDLINK, "hard-linked: counted once"),
-        (Flags::COMPRESSED, "stored compressed: uses less disk"),
-        (Flags::DATALESS, "in iCloud only: uses no disk here"),
-        (Flags::FOLDED, "folded by the memory limit: open to rescan"),
-        (Flags::SCANNING, "still being scanned"),
+        (Flags::UNREADABLE, strings::s("info.unreadable")),
+        (Flags::ERROR_BELOW, strings::s("info.error_below")),
+        (Flags::HARDLINK, strings::s("info.hardlink")),
+        (Flags::COMPRESSED, strings::s("info.compressed")),
+        (Flags::DATALESS, strings::s("info.dataless")),
+        (Flags::FOLDED, strings::s("info.folded")),
+        (Flags::SCANNING, strings::s("info.scanning")),
     ];
     let mut first = true;
     for (flag, note) in notes {
@@ -1357,7 +1354,7 @@ fn info_panel(app: &App, buf: &mut Buffer, r: Rect) {
     }
     if t.is_dir(n) && y + 4 < r.bottom() {
         y += 1;
-        ui::put(buf, x, y, "By type", w, Ink::new(th.faint, th.panel));
+        ui::put(buf, x, y, strings::s("info.by_type"), w, Ink::new(th.faint, th.panel));
         y += 1;
         let mut by: Vec<(FileClass, u64)> = FileClass::FILES.iter().map(|&c| (c, 0)).collect();
         let mut stack = vec![n];
@@ -1381,7 +1378,14 @@ fn info_panel(app: &App, buf: &mut Buffer, r: Rect) {
             if y + 1 >= r.bottom() {
                 break;
             }
-            let lx = ui::put(buf, x, y, &format!("{:<10}", c.label()), 10, Ink::new(th.dim, th.panel));
+            let lx = ui::put(
+                buf,
+                x,
+                y,
+                &format!("{:<10}", strings::class(c)),
+                10,
+                Ink::new(th.dim, th.panel),
+            );
             let bw = w.saturating_sub(22).min(16);
             ui::bar(buf, lx, y, bw, b as f64 / total as f64, th.class_lch(c).to_rgb(), th.bg);
             ui::put(
@@ -1397,63 +1401,11 @@ fn info_panel(app: &App, buf: &mut Buffer, r: Rect) {
     }
 }
 
-/// The keys the help lists, under headings (a heading has no text). Only
-/// keys that do something are listed.
-pub const HELP: &[(&str, &str)] = &[
-    ("All tabs", ""),
-    ("1 2 3 4", "switch to the Tree, ncdu, Smart or Duplicates tab"),
-    ("o", "options"),
-    ("f", "filter what the tabs show"),
-    ("!", "errors and warnings"),
-    ("i", "show or hide the info panel"),
-    ("a", "switch between disk usage and apparent size"),
-    ("r", "rescan"),
-    ("ctrl-r or ⌘r", "reveal the selected item in Finder"),
-    ("?", "show or hide this help"),
-    ("q", "quit"),
-    ("", ""),
-    ("Tree", ""),
-    ("arrows, h j k l", "select the next tile in that direction"),
-    ("Enter, double-click", "zoom into the selected folder"),
-    ("Backspace, u, right-click", "zoom out to the folder above"),
-    ("[  ]", "go back or forward through the folders you visited"),
-    ("g", "go to the top folder"),
-    ("Space", "open the selected folder without zooming in"),
-    ("+  -", "show more or fewer levels of folders"),
-    ("d", "move the selected item to the Trash"),
-    ("", ""),
-    ("ncdu", ""),
-    ("↑ ↓, j k", "move up and down"),
-    ("Enter, →, l", "open the selected folder"),
-    ("←, h, Backspace", "go up to the folder above"),
-    ("s", "sort by size; again to reverse"),
-    ("n", "sort by name; again to reverse"),
-    ("C", "sort by number of items; again to reverse"),
-    ("M", "sort by date modified; again to reverse"),
-    ("t", "folders first, or mixed in with files"),
-    ("c", "show or hide the number of items"),
-    ("m", "show or hide the date modified"),
-    ("g", "graph: bar and percentage, bar, or percentage"),
-    ("F", "list the largest files in and below this folder"),
-    ("d", "move the selected item to the Trash"),
-    ("", ""),
-    ("Smart", ""),
-    ("↑ ↓, j k", "move up and down"),
-    ("Enter, →, l", "open a group, or show an item on the Tree tab"),
-    ("←, h", "close the group"),
-    ("Space", "tick or untick the selected item or group"),
-    ("S", "tick everything suggested"),
-    ("X", "untick everything"),
-    ("s", "show safe, regenerable or review items, or all"),
-    ("g", "goal mode on or off: tick until 20 GiB is freed"),
-    ("+  -", "in goal mode, raise or lower the goal by 5 GiB"),
-    ("c", "show the command that would clean the item"),
-    ("d", "move the ticked items to the Trash"),
-    ("", ""),
-    ("Duplicates", ""),
-    ("↑ ↓, j k", "move up and down"),
-    ("Enter, Space, →", "show or hide a group's copies"),
-];
+/// The keys the help lists: `(key, what it does)`, a group's title as
+/// `(title, "")` and a blank `("", "")` between groups.
+pub fn help_lines() -> Vec<(&'static str, &'static str)> {
+    strings::keys("help")
+}
 
 /// The tallest the help's box grows, in rows.
 const HELP_MAX_H: u16 = 24;
@@ -1462,8 +1414,9 @@ const HELP_MAX_H: u16 = 24;
 /// lines, with a bar on its right edge showing where.
 fn help(app: &mut App, buf: &mut Buffer, area: Rect, scroll: usize) {
     let th = app.theme.clone();
+    let lines = help_lines();
     let w = 84.min(area.width.saturating_sub(4));
-    let h = (HELP.len() as u16 + 4)
+    let h = (lines.len() as u16 + 4)
         .min(HELP_MAX_H)
         .min(area.height.saturating_sub(2));
     let r = crate::panes::centred(area, w, h);
@@ -1473,15 +1426,15 @@ fn help(app: &mut App, buf: &mut Buffer, area: Rect, scroll: usize) {
     ui::panel(
         buf,
         r,
-        "Keys",
+        strings::s("help.title"),
         th.accent,
         th.panel,
         Ink::new(th.accent, th.panel).bold(),
     );
     let rows = r.height.saturating_sub(4);
     app.regions.help_rows = rows;
-    let scroll = scroll.min(HELP.len().saturating_sub(rows as usize));
-    for (i, (k, v)) in HELP.iter().enumerate().skip(scroll).take(rows as usize) {
+    let scroll = scroll.min(lines.len().saturating_sub(rows as usize));
+    for (i, (k, v)) in lines.iter().enumerate().skip(scroll).take(rows as usize) {
         let y = r.y + 2 + (i - scroll) as u16;
         if v.is_empty() && !k.is_empty() {
             ui::put(
@@ -1497,11 +1450,11 @@ fn help(app: &mut App, buf: &mut Buffer, area: Rect, scroll: usize) {
         ui::put(buf, r.x + 3, y, k, 26, Ink::new(th.accent, th.panel));
         ui::put(buf, r.x + 30, y, v, w.saturating_sub(33), Ink::new(th.dim, th.panel));
     }
-    let hidden = HELP.len().saturating_sub(rows as usize);
+    let hidden = lines.len().saturating_sub(rows as usize);
     if hidden > 0 && rows > 0 {
         // The bar: its length the share in view, its place how far down.
         let track = r.height.saturating_sub(2);
-        let len = ((rows as f64 / HELP.len() as f64) * track as f64).round().max(1.0) as u16;
+        let len = ((rows as f64 / lines.len() as f64) * track as f64).round().max(1.0) as u16;
         let top = ((scroll as f64 / hidden as f64) * (track - len.min(track)) as f64).round() as u16;
         for k in 0..len.min(track) {
             ui::put(
@@ -1514,10 +1467,15 @@ fn help(app: &mut App, buf: &mut Buffer, area: Rect, scroll: usize) {
             );
         }
         let at = format!(
-            " lines {}–{} of {}, ↑↓ to scroll ",
-            scroll + 1,
-            scroll + rows as usize,
-            HELP.len()
+            " {} ",
+            strings::fill(
+                "help.position",
+                &[
+                    ("from", &(scroll + 1)),
+                    ("to", &(scroll + rows as usize)),
+                    ("total", &lines.len())
+                ]
+            )
         );
         ui::put_right(
             buf,
@@ -1541,16 +1499,12 @@ fn confirm(app: &App, buf: &mut Buffer, area: Rect, n: usize, bytes: u64) -> Opt
     ui::panel(
         buf,
         r,
-        "Move to Trash",
+        strings::s("delete.title"),
         th.warn,
         th.panel,
         Ink::new(th.warn, th.panel).bold(),
     );
-    let s = format!(
-        "Move {n} item{} ({}) to the Trash?",
-        if n == 1 { "" } else { "s" },
-        text::size(bytes)
-    );
+    let s = strings::fill("delete.question", &[("count", &n), ("size", &text::size(bytes))]);
     ui::put(
         buf,
         r.x + 3,
@@ -1563,20 +1517,20 @@ fn confirm(app: &App, buf: &mut Buffer, area: Rect, n: usize, bytes: u64) -> Opt
         buf,
         r.x + 3,
         r.y + 3,
-        "Demo mode: this only changes memory.",
+        strings::s("delete.demo"),
         w.saturating_sub(6),
         Ink::new(th.dim, th.panel),
     );
-    let x = ui::put(
-        buf,
-        r.x + 3,
-        r.y + 5,
-        " y ",
-        3,
-        Ink::new(th.accent_text, th.accent).bold(),
-    );
-    let x = ui::put(buf, x, r.y + 5, " move  ", 7, Ink::new(th.dim, th.panel));
-    let x = ui::put(buf, x, r.y + 5, " n ", 3, Ink::new(th.text, th.chrome_hi).bold());
-    ui::put(buf, x, r.y + 5, " keep", 5, Ink::new(th.dim, th.panel));
+    let keys = strings::keys("delete.keys");
+    let mut x = r.x + 3;
+    for (i, (key, what)) in keys.iter().enumerate() {
+        let ink = if i == 0 {
+            Ink::new(th.accent_text, th.accent).bold()
+        } else {
+            Ink::new(th.text, th.chrome_hi).bold()
+        };
+        x = ui::put(buf, x, r.y + 5, &format!(" {key} "), 8, ink);
+        x = ui::put(buf, x, r.y + 5, &format!(" {what}  "), 20, Ink::new(th.dim, th.panel));
+    }
     Some(r)
 }
