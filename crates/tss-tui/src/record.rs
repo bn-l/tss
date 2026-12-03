@@ -39,6 +39,9 @@ pub struct RecordSpec {
     pub final_only: bool,
 }
 
+/// The longest wait a script may ask for, in seconds.
+const MAX_WAIT: f64 = 600.0;
+
 /// Parses `wait:1.5 key:Enter key:j click:40,12 dblclick:40,12 hover:10,5 shot`.
 /// Steps are separated by spaces or commas between steps.
 pub fn parse_script(s: &str) -> Result<Vec<Step>, String> {
@@ -53,7 +56,12 @@ pub fn parse_script(s: &str) -> Result<Vec<Step>, String> {
             ))
         };
         out.push(match op {
-            "wait" => Step::Wait(arg.parse().map_err(|_| format!("bad seconds in {tok}"))?),
+            "wait" => Step::Wait(
+                arg.parse()
+                    .ok()
+                    .filter(|w: &f64| (0.0..=MAX_WAIT).contains(w))
+                    .ok_or_else(|| format!("bad seconds in {tok}: 0 to {MAX_WAIT}"))?,
+            ),
             "key" => Step::Key(parse_key(arg).ok_or_else(|| format!("unknown key in {tok}"))?),
             "click" => {
                 let (x, y) = xy(arg)?;
@@ -67,7 +75,7 @@ pub fn parse_script(s: &str) -> Result<Vec<Step>, String> {
                 let (x, y) = xy(arg)?;
                 Step::Hover(x, y)
             }
-            "shot" => Step::Shot,
+            "shot" if arg.is_empty() && !tok.contains(':') => Step::Shot,
             _ => return Err(format!("unknown step {tok}")),
         });
     }
@@ -293,14 +301,48 @@ mod tests {
     }
 
     #[test]
-    fn bad_steps_are_reported_not_skipped() {
+    fn bad_steps_are_reported_not_run() {
+        // Arrange: steps that can't be run, or would never end.
+        let bad = [
+            "wait:abc",
+            "wait:",
+            "wait:inf",
+            "wait:-inf",
+            "wait:NaN",
+            "wait:1e400",
+            "wait:-1",
+            "wait:1e9",
+            "shot:extra",
+            "key:",
+            "key:NoSuchKey",
+            "click:1",
+            "click:a,b",
+            "click:99999,1",
+            "hover:",
+            "frobnicate",
+        ];
+
+        for step in bad {
+            // Act
+            let got = parse_script(&format!("wait:1 {step} key:q"));
+
+            // Assert
+            let err = got.expect_err(step);
+            assert!(err.contains(step), "{step}: the error doesn't say which step: {err}");
+        }
+    }
+
+    #[test]
+    fn good_steps_are_read_as_written() {
         // Arrange
-        let s = "wait:abc";
+        let s = "wait:0 wait:1.5 key:Enter click:40,12 dblclick:3,4 hover:0,0 shot";
 
         // Act
-        let err = parse_script(s).expect_err("must fail");
+        let steps = parse_script(s).expect("all good");
 
         // Assert
-        assert!(err.contains("wait:abc"), "{err}");
+        assert_eq!(steps.len(), 7);
+        assert!(matches!(steps[1], Step::Wait(w) if w == 1.5));
+        assert!(matches!(steps[3], Step::Click(40, 12)));
     }
 }

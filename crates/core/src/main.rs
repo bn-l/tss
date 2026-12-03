@@ -35,7 +35,7 @@ struct Cli {
     #[arg(long, default_value_t = 50_000)]
     entries: u64,
     /// Entries per second revealed by the simulated scan (0 = all at once)
-    #[arg(long, default_value_t = 12_000.0)]
+    #[arg(long, default_value_t = 12_000.0, value_parser = entries_a_second)]
     rate: f64,
     /// Turn off the demo's live size changes after the scan
     #[arg(long)]
@@ -245,6 +245,14 @@ fn options(cli: &Cli) -> Options {
         }),
         ..Options::default()
     }
+}
+
+/// A rate for the demo's scan: a number, 0 or more.
+fn entries_a_second(s: &str) -> std::result::Result<f64, String> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|r| r.is_finite() && *r >= 0.0)
+        .ok_or_else(|| format!("expected entries a second, 0 or more, not {s:?}"))
 }
 
 fn parse_size(s: &str) -> Result<(u16, u16)> {
