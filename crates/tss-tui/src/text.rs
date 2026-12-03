@@ -245,14 +245,15 @@ mod tests {
 
     #[test]
     fn wide_characters_are_measured_by_columns() {
-        // Arrange
+        // Arrange: two columns a character.
         let name = "日本語のファイル名.pdf";
 
         // Act
         let out = truncate_end(name, 9);
 
-        // Assert
-        assert!(width(&out) <= 9, "{out} is {} wide", width(&out));
+        // Assert: four characters fill eight columns, the ellipsis the ninth.
+        assert_eq!(out, "日本語の…");
+        assert_eq!(width(&out), 9);
     }
 
     #[test]

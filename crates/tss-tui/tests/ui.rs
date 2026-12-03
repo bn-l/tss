@@ -61,28 +61,46 @@ fn run_for(app: &mut App, secs: f64, w: u16, h: u16) -> Buffer {
 
 #[test]
 fn no_tab_ever_prints_a_control_character() {
-    // Arrange: the demo plants names with escape sequences, newlines and bidi overrides.
+    // Arrange: in Downloads, where the demo plants names with escape
+    // sequences, a newline and a right-to-left override.
     let mut a = app(0.0);
+    let t = &a.demo.tree;
+    let downloads = t
+        .children(t.root())
+        .iter()
+        .copied()
+        .find(|&c| t.name(c) == b"Downloads")
+        .expect("Downloads");
+    a.set_cwd(downloads, None);
     let mut screens = Vec::new();
 
-    // Act: visit every tab, the info panel and the help.
-    for k in ['1', '2', '3', '4'] {
+    // Act: every tab, the ncdu list by name and its largest files, the info
+    // panel and the help.
+    for k in ['1', '3', '4', '2', 'n'] {
         key(&mut a, KeyCode::Char(k));
-        screens.push(run_for(&mut a, 0.5, 200, 60));
+        screens.push(screen_text(&run_for(&mut a, 0.3, 200, 80)));
     }
-    key(&mut a, KeyCode::Char('2'));
-    key(&mut a, KeyCode::Char('F'));
-    screens.push(run_for(&mut a, 0.2, 200, 60));
-    key(&mut a, KeyCode::Char('i'));
-    screens.push(run_for(&mut a, 0.5, 200, 60));
-    key(&mut a, KeyCode::Char('?'));
-    screens.push(run_for(&mut a, 0.1, 200, 60));
+    let by_name = screens.len() - 1;
+    for k in ['F', 'i', '?'] {
+        key(&mut a, KeyCode::Char(k));
+        screens.push(screen_text(&run_for(&mut a, 0.3, 200, 80)));
+    }
 
-    // Assert
+    // Assert: the odd names are on screen, escaped, and nothing that steers
+    // the terminal or the text's direction is.
+    for planted in [
+        "\\e[31mred-alert\\e[0m.txt",
+        "line\\nbreak.txt",
+        "right-to-left \\u{202e}fdp.exe",
+    ] {
+        assert!(screens[by_name].contains(planted), "{planted} isn't shown escaped");
+    }
+    let steering = |c: &char| {
+        c.is_control() && *c != '\n' || ('\u{202a}'..='\u{202e}').contains(c) || ('\u{2066}'..='\u{2069}').contains(c)
+    };
     for (i, s) in screens.iter().enumerate() {
-        let text = screen_text(s);
-        let bad: Vec<char> = text.chars().filter(|c| c.is_control() && *c != '\n').collect();
-        assert!(bad.is_empty(), "screen {i} has control characters: {bad:?}");
+        let bad: Vec<char> = s.chars().filter(steering).collect();
+        assert!(bad.is_empty(), "screen {i} has {bad:?}");
     }
 }
 
@@ -382,13 +400,24 @@ fn during_a_scan_the_map_animates_and_after_it_settles() {
     // Arrange
     let mut a = app(5_000.0);
 
-    // Act
-    run_for(&mut a, 0.5, 160, 44);
-    let scanning = a.scanning();
-    run_for(&mut a, 3.0, 160, 44);
+    // Act: frame by frame through the scan, noting whether tiles were moving.
+    let mut moving_while_scanning = 0;
+    let mut t = 0.0;
+    while t < 3.5 {
+        t += 1.0 / 30.0;
+        a.tick(t);
+        draw(&mut a, 160, 44);
+        if a.scanning() && a.map.animating(a.now) {
+            moving_while_scanning += 1;
+        }
+    }
+    run_for(&mut a, 1.0, 160, 44);
 
     // Assert
-    assert!(scanning, "should still be scanning after half a second");
+    assert!(
+        moving_while_scanning > 10,
+        "tiles moved in only {moving_while_scanning} frames of the scan"
+    );
     assert!(
         !a.scanning(),
         "about 8,000 entries at 5,000 a second should be done in 3.5 s"
@@ -667,6 +696,15 @@ fn every_ncdu_bar_stays_in_its_column_so_names_line_up() {
         Bars::Slice,
         Bars::Cache,
         Bars::Underline,
+        Bars::BrailleMatrix,
+        Bars::BrailleMiddle,
+        Bars::BrailleRibbon,
+        Bars::Checker,
+        Bars::Led,
+        Bars::Segments,
+        Bars::Ncdu2Braille,
+        Bars::HashBraille,
+        Bars::BraillePercent,
     ];
     for bars in all {
         // Arrange

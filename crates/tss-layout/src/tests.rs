@@ -175,22 +175,32 @@ fn chains_of_single_folders_merge_into_one_tile() {
 
 #[test]
 fn headers_start_on_a_whole_row() {
-    // Arrange: a folder that starts on an odd subcell.
+    // Arrange: a file 39 subcells tall above a folder, so the folder starts
+    // on an odd subcell, half way down a cell.
     let mut m = HashMap::new();
     m.insert(0, (2000, vec![1, 2]));
-    m.insert(1, (1000, vec![3, 4]));
-    m.insert(2, (1000, vec![]));
-    m.insert(3, (500, vec![]));
-    m.insert(4, (500, vec![]));
+    m.insert(1, (1300, vec![]));
+    m.insert(2, (700, vec![3, 4]));
+    m.insert(3, (350, vec![]));
+    m.insert(4, (350, vec![]));
     let tree = Tree(m);
 
     // Act
-    let tiles = layout(&tree, 0, 2000, Rect::new(0, 0, 60, 41), &Params::default());
+    let tiles = layout(&tree, 0, 2000, Rect::new(0, 0, 40, 60), &Params::default());
 
     // Assert
-    for t in &tiles {
-        if let TileKind::Dir { header: Some(h), .. } = t.kind {
-            assert_eq!(h.y % 2, 0, "header of {:?} starts mid-cell", t.key);
-        }
-    }
+    let folder = tiles
+        .iter()
+        .find(|t| t.key == TileKey::Node(2))
+        .expect("the folder's tile");
+    assert_eq!(
+        folder.rect.y % 2,
+        1,
+        "the folder should start on an odd subcell: {:?}",
+        folder.rect
+    );
+    let TileKind::Dir { header: Some(h), .. } = &folder.kind else {
+        panic!("the folder should open with a header: {:?}", folder.kind);
+    };
+    assert_eq!(h.y % 2, 0, "its header starts mid-cell: {h:?}");
 }

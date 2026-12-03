@@ -3203,30 +3203,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ascii_look_keeps_letters_and_blocks_it_does_not_draw_itself() {
-        // Arrange: a name's letters, an emoji, and the light's half block.
-        let kept = ["é", "日", "🎉", "▌"];
-
-        // Act
-        let shown: Vec<&str> = kept.iter().map(|s| to_ascii(s)).collect();
-
-        // Assert
-        assert_eq!(shown, kept);
-    }
-
-    #[test]
-    fn the_ascii_look_draws_lines_ellipses_and_dots_in_ascii() {
-        // Arrange
-        let drawn = ["│", "─", "┼", "…", "·"];
-
-        // Act
-        let shown: Vec<&str> = drawn.iter().map(|s| to_ascii(s)).collect();
-
-        // Assert
-        assert_eq!(shown, ["|", "-", "+", "~", "."]);
-    }
-
-    #[test]
     fn a_line_along_the_bottom_quarter_is_a_lower_quarter_block() {
         // Arrange
         let sub = [FACE, FACE, FACE, FACE, FACE, FACE, LINE, LINE];

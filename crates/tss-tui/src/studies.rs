@@ -3022,15 +3022,23 @@ mod tests {
 
     #[test]
     fn a_page_and_letter_open_that_variant_full_screen() {
-        // Arrange
-        let start = "looks-2:F";
+        // Arrange: a page whose letters start after A.
+        let page = Studies::new(None)
+            .expect("index")
+            .pages
+            .into_iter()
+            .find(|p| p.first > 0)
+            .expect("a second page");
+        let letter = char::from(LETTERS[page.first + 1]);
 
         // Act
-        let s = Studies::new(Some(start)).expect("page exists");
+        let s = Studies::new(Some(&format!("{}:{letter}", page.id))).expect("page exists");
 
-        // Assert
+        // Assert: that page, full screen, on its second variant.
         assert!(s.full);
-        assert_eq!(s.pages[s.at.unwrap()].variants[s.focus].name, "Neon");
+        assert_eq!(s.pages[s.at.unwrap()].id, page.id);
+        assert_eq!(s.focus, 1);
+        assert_eq!(s.pages[s.at.unwrap()].variants[1].name, page.variants[1].name);
     }
 
     #[test]
