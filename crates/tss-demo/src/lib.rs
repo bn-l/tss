@@ -27,6 +27,9 @@ pub struct DemoConfig {
     pub rate: f64,
     /// After the scan, change a file's size now and then, so tiles flash.
     pub live_changes: bool,
+    /// Also lock the folders macOS keeps private without Full Disk Access,
+    /// so the scan has many unreadable folders, as a real one would.
+    pub private_folders: bool,
 }
 
 impl Default for DemoConfig {
@@ -36,6 +39,7 @@ impl Default for DemoConfig {
             entries: 50_000,
             rate: 12_000.0,
             live_changes: true,
+            private_folders: false,
         }
     }
 }
@@ -55,7 +59,10 @@ pub struct Demo {
 
 impl Demo {
     pub fn new(cfg: DemoConfig) -> Demo {
-        let bp = blueprint::generate(cfg.seed, cfg.entries);
+        let mut bp = blueprint::generate(cfg.seed, cfg.entries);
+        if cfg.private_folders {
+            blueprint::lock_private_folders(&mut bp);
+        }
         let smart = smart::SmartIndex::build(&bp);
         let mut tree = DemoTree::new(bp, cfg.seed);
         let mut scan_done_at = None;

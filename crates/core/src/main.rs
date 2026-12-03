@@ -194,6 +194,7 @@ fn options(cli: &Cli) -> Options {
             entries: cli.entries,
             rate: cli.rate,
             live_changes: !cli.no_live,
+            ..DemoConfig::default()
         },
         tab: match cli.tab {
             TabArg::Tree => Tab::Tree,

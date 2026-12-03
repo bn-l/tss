@@ -16,6 +16,7 @@ fn app(rate: f64) -> App {
             entries: 8_000,
             rate,
             live_changes: false,
+            ..DemoConfig::default()
         },
         ..Options::default()
     };
@@ -415,6 +416,7 @@ fn the_ascii_map_draws_its_lines_and_dots_in_ascii() {
             entries: 8_000,
             rate: 5_000.0,
             live_changes: true,
+            ..DemoConfig::default()
         },
         custom: Some(theme),
         bare: true,
@@ -464,6 +466,7 @@ fn overline_lines_use_no_blocks_keep_text_off_them_and_meet_the_lines_down() {
             entries: 8_000,
             rate: 50_000.0,
             live_changes: false,
+            ..DemoConfig::default()
         },
         custom: Some(theme),
         bare: true,
@@ -534,6 +537,7 @@ fn settled_h(f: impl Fn(&mut tss_tui::theme::Theme), tab: Tab, w: u16, h: u16) -
             entries: 8_000,
             rate: 50_000.0,
             live_changes: false,
+            ..DemoConfig::default()
         },
         custom: Some(theme),
         tab,
@@ -570,6 +574,7 @@ fn a_folder_asked_for_opens_once_the_scan_finds_it_and_a_missing_one_leaves_the_
                 entries: 8_000,
                 rate: 5_000.0,
                 live_changes: false,
+                ..DemoConfig::default()
             },
             open: Some(open),
             ..Options::default()

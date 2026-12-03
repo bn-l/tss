@@ -541,6 +541,71 @@ pub fn generate(seed: u64, entries: u64) -> Blueprint {
     Blueprint { nodes: b.nodes, dupes }
 }
 
+/// Folders under `~/Library` that macOS keeps private from programs without
+/// Full Disk Access, whatever their permissions say.
+pub const PRIVATE_FOLDERS: [&str; 12] = [
+    "Mail",
+    "Messages",
+    "Safari",
+    "Cookies",
+    "Suggestions",
+    "HomeKit",
+    "IdentityServices",
+    "Metadata/CoreSpotlight",
+    "Application Support/AddressBook",
+    "Application Support/CallHistoryDB",
+    "Application Support/com.apple.TCC",
+    "Containers/com.apple.Safari",
+];
+
+/// Adds [`PRIVATE_FOLDERS`] to `~/Library`, unreadable and empty, after
+/// everything else, so the rest of the tree is the same as without them.
+pub fn lock_private_folders(bp: &mut Blueprint) {
+    let child = |bp: &Blueprint, parent: NodeId, name: &str| {
+        bp.nodes[parent as usize]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| &*bp.nodes[c as usize].name == name.as_bytes())
+    };
+    let Some(library) = child(bp, 0, "Library") else {
+        return;
+    };
+    for path in PRIVATE_FOLDERS {
+        let mut at = library;
+        for part in path.split('/') {
+            at = match child(bp, at, part) {
+                Some(c) => c,
+                None => {
+                    let id = bp.nodes.len() as NodeId;
+                    let depth = bp.nodes[at as usize].depth + 1;
+                    bp.nodes.push(BpNode {
+                        name: part.as_bytes().into(),
+                        parent: Some(at),
+                        kind: Kind::Dir,
+                        depth,
+                        disk: 0,
+                        apparent: 0,
+                        own_items: 0,
+                        mtime: DEMO_NOW - 3 * DAY,
+                        flags: Flags::NONE,
+                        children: Vec::new(),
+                    });
+                    bp.nodes[at as usize].children.push(id);
+                    id
+                }
+            };
+        }
+        bp.nodes[at as usize].flags = Flags::UNREADABLE;
+        let mut up = bp.nodes[at as usize].parent;
+        while let Some(p) = up {
+            let node = &mut bp.nodes[p as usize];
+            node.flags = node.flags | Flags::ERROR_BELOW;
+            up = node.parent;
+        }
+    }
+}
+
 fn hash_suffix(r: &mut Rng) -> String {
     const A: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
     (0..28).map(|_| A[r.range(0, 26) as usize] as char).collect()
@@ -677,6 +742,49 @@ fn mark_flags(b: &mut Builder) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locking_the_private_folders_adds_them_and_changes_nothing_else() {
+        // Arrange
+        let plain = generate(4, 6_000);
+        let mut locked = generate(4, 6_000);
+
+        // Act
+        lock_private_folders(&mut locked);
+
+        // Assert: every node that was there is as it was, but for the flags
+        // of the folders above the locked ones.
+        for (i, (a, b)) in plain.nodes.iter().zip(&locked.nodes).enumerate() {
+            assert_eq!(
+                (&a.name, a.parent, a.kind, a.disk, a.apparent, a.mtime),
+                (&b.name, b.parent, b.kind, b.disk, b.apparent, b.mtime),
+                "node {i} changed"
+            );
+        }
+        let path = |n: usize| {
+            let mut parts = Vec::new();
+            let mut at = Some(n as NodeId);
+            while let Some(x) = at.filter(|&x| x != 0) {
+                parts.push(String::from_utf8_lossy(&locked.nodes[x as usize].name).into_owned());
+                at = locked.nodes[x as usize].parent;
+            }
+            parts.reverse();
+            parts.join("/")
+        };
+        let unreadable: Vec<String> = (0..locked.nodes.len())
+            .filter(|&n| locked.nodes[n].flags.contains(Flags::UNREADABLE))
+            .map(path)
+            .collect();
+        for folder in PRIVATE_FOLDERS {
+            let want = format!("Library/{folder}");
+            assert!(unreadable.contains(&want), "{want} isn't locked: {unreadable:?}");
+        }
+        assert_eq!(
+            unreadable.len(),
+            PRIVATE_FOLDERS.len() + 1,
+            "plus the demo's own locked folder"
+        );
+    }
 
     #[test]
     fn same_seed_gives_the_same_tree() {
