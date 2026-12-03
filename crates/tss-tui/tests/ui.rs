@@ -182,7 +182,12 @@ fn the_tab_keys_switch_tabs_with_the_settings_open() {
 
     // Act
     let mut tabs = Vec::new();
-    for k in [KeyCode::Char('2'), KeyCode::Tab, KeyCode::Char('4'), KeyCode::BackTab] {
+    for k in [
+        KeyCode::Char('2'),
+        KeyCode::Char('3'),
+        KeyCode::Char('4'),
+        KeyCode::Char('3'),
+    ] {
         key(&mut a, k);
         run_for(&mut a, 0.1, 160, 44);
         tabs.push(a.tab);
@@ -431,7 +436,8 @@ fn r_after_the_scan_starts_the_demo_scan_again() {
     let mut a = app(40_000.0);
     run_for(&mut a, 1.0, 160, 44);
     assert!(!a.scanning(), "the scan should have finished");
-    key(&mut a, KeyCode::Char('c'));
+    let detail = a.opts.map.detail;
+    key(&mut a, KeyCode::Char('+'));
 
     // Act
     key(&mut a, KeyCode::Char('r'));
@@ -440,7 +446,7 @@ fn r_after_the_scan_starts_the_demo_scan_again() {
     // Assert: scanning from the start, settings kept, still on the Tree tab.
     assert!(a.scanning(), "r should restart the scan");
     assert!(a.demo.tree.progress() < 0.5, "progress {}", a.demo.tree.progress());
-    assert_eq!(a.opts.color_by, tss_tui::treemap::ColorBy::Age);
+    assert_eq!(a.opts.map.detail, detail + 1, "the detail level is kept");
     assert!(screen_text(&buf).contains("scanning"));
 }
 

@@ -78,7 +78,7 @@ fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
         crate::panes::dim(buf, tab, th.bg, 0.5);
     }
     match app.overlay.clone() {
-        Some(Overlay::Help) => help(app, buf, area),
+        Some(Overlay::Help { scroll }) => help(app, buf, area, scroll),
         Some(Overlay::Confirm { nodes, bytes }) => app.regions.dialog = confirm(app, buf, area, nodes.len(), bytes),
         Some(Overlay::Settings { row, filter }) => crate::settings::draw(app, buf, area, row, &filter),
         Some(Overlay::Errors { row }) => crate::errors::draw(app, buf, area, row),
@@ -178,13 +178,12 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
         x = end;
     }
     let mode = format!(
-        "{} · {} · colour by {} ",
+        "{} · {} ",
         app.size_mode().label(),
         match app.opts.map.algorithm {
             tss_layout::Algorithm::Squarified => "squarified",
             tss_layout::Algorithm::SpaceMonger => "SpaceMonger",
         },
-        app.opts.color_by.label(),
     );
     if th.style.badges == Badges::BarRight {
         // The sizes at the right end of the bar, where they push nothing.
@@ -350,14 +349,7 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
         );
     }
     let hints: &[(&str, &str)] = match app.tab {
-        Tab::Tree => &[
-            ("↵", "zoom"),
-            ("⌫", "up"),
-            ("␣", "expand"),
-            ("c", "colour"),
-            ("L", "layout"),
-            ("?", "help"),
-        ],
+        Tab::Tree => &[("↵", "zoom"), ("⌫", "up"), ("?", "help")],
         Tab::Ncdu => &[
             ("↵", "open"),
             ("←", "up"),
@@ -1405,46 +1397,79 @@ fn info_panel(app: &App, buf: &mut Buffer, r: Rect) {
     }
 }
 
-fn help(app: &App, buf: &mut Buffer, area: Rect) {
-    let th = &app.theme;
-    let lines: &[(&str, &str)] = &[
-        ("1 2 3 4", "Tree · ncdu · Smart · Duplicates"),
-        ("Tab", "next tab"),
-        ("i", "info panel"),
-        ("o", "options"),
-        ("f", "filter"),
-        ("!", "errors and warnings"),
-        ("a", "disk usage ↔ apparent size"),
-        ("r", "rescan (demo: the scan starts again)"),
-        ("ctrl-r  ⌘r", "reveal in Finder"),
-        ("", ""),
-        ("Tree", ""),
-        ("arrows hjkl", "move to the next tile on screen"),
-        ("↵ / double-click", "zoom into a folder"),
-        ("⌫ u / right-click", "zoom out"),
-        ("[ ]", "back · forward"),
-        ("g", "to the top"),
-        ("space", "show more of a folder in place"),
-        ("+ -", "detail level"),
-        ("c", "colour by type · age · depth · smart · duplicates"),
-        ("L", "squarified ↔ SpaceMonger layout"),
-        ("d", "delete (demo: in memory only)"),
-        ("", ""),
-        ("ncdu", ""),
-        ("j k ↵ ←", "move · open · up"),
-        ("s n C M", "sort by size · name · count · time"),
-        ("g c m t", "graph · counts · times · folders first"),
-        ("F", "largest files below here"),
-        ("", ""),
-        ("Smart", ""),
-        ("space S X", "tick · tick suggestions · untick all"),
-        ("s g", "which levels · goal mode"),
-        ("", ""),
-        ("q", "quit"),
-    ];
-    let w = 80.min(area.width.saturating_sub(4));
-    let h = (lines.len() as u16 + 4).min(area.height.saturating_sub(2));
-    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+/// The keys the help lists, under headings (a heading has no text). Only
+/// keys that do something are listed.
+pub const HELP: &[(&str, &str)] = &[
+    ("All tabs", ""),
+    ("1 2 3 4", "switch to the Tree, ncdu, Smart or Duplicates tab"),
+    ("o", "options"),
+    ("f", "filter what the tabs show"),
+    ("!", "errors and warnings"),
+    ("i", "show or hide the info panel"),
+    ("a", "switch between disk usage and apparent size"),
+    ("r", "rescan"),
+    ("ctrl-r or ⌘r", "reveal the selected item in Finder"),
+    ("?", "show or hide this help"),
+    ("q", "quit"),
+    ("", ""),
+    ("Tree", ""),
+    ("arrows, h j k l", "select the next tile in that direction"),
+    ("Enter, double-click", "zoom into the selected folder"),
+    ("Backspace, u, right-click", "zoom out to the folder above"),
+    ("[  ]", "go back or forward through the folders you visited"),
+    ("g", "go to the top folder"),
+    ("Space", "open the selected folder without zooming in"),
+    ("+  -", "show more or fewer levels of folders"),
+    ("d", "move the selected item to the Trash"),
+    ("", ""),
+    ("ncdu", ""),
+    ("↑ ↓, j k", "move up and down"),
+    ("Enter, →, l", "open the selected folder"),
+    ("←, h, Backspace", "go up to the folder above"),
+    ("s", "sort by size; again to reverse"),
+    ("n", "sort by name; again to reverse"),
+    ("C", "sort by number of items; again to reverse"),
+    ("M", "sort by date modified; again to reverse"),
+    ("t", "folders first, or mixed in with files"),
+    ("c", "show or hide the number of items"),
+    ("m", "show or hide the date modified"),
+    ("g", "graph: bar and percentage, bar, or percentage"),
+    ("F", "list the largest files in and below this folder"),
+    ("d", "move the selected item to the Trash"),
+    ("", ""),
+    ("Smart", ""),
+    ("↑ ↓, j k", "move up and down"),
+    ("Enter, →, l", "open a group, or show an item on the Tree tab"),
+    ("←, h", "close the group"),
+    ("Space", "tick or untick the selected item or group"),
+    ("S", "tick everything suggested"),
+    ("X", "untick everything"),
+    ("s", "show safe, regenerable or review items, or all"),
+    ("g", "goal mode on or off: tick until 20 GiB is freed"),
+    ("+  -", "in goal mode, raise or lower the goal by 5 GiB"),
+    ("c", "show the command that would clean the item"),
+    ("d", "move the ticked items to the Trash"),
+    ("", ""),
+    ("Duplicates", ""),
+    ("↑ ↓, j k", "move up and down"),
+    ("Enter, Space, →", "show or hide a group's copies"),
+];
+
+/// The tallest the help's box grows, in rows.
+const HELP_MAX_H: u16 = 24;
+
+/// The keys, in a box no taller than `HELP_MAX_H`, scrolled down `scroll`
+/// lines, with a bar on its right edge showing where.
+fn help(app: &mut App, buf: &mut Buffer, area: Rect, scroll: usize) {
+    let th = app.theme.clone();
+    let w = 84.min(area.width.saturating_sub(4));
+    let h = (HELP.len() as u16 + 4)
+        .min(HELP_MAX_H)
+        .min(area.height.saturating_sub(2));
+    let r = crate::panes::centred(area, w, h);
+    if r.width < 4 || r.height < 3 {
+        return;
+    }
     ui::panel(
         buf,
         r,
@@ -1453,17 +1478,54 @@ fn help(app: &App, buf: &mut Buffer, area: Rect) {
         th.panel,
         Ink::new(th.accent, th.panel).bold(),
     );
-    for (i, (k, v)) in lines.iter().enumerate() {
-        let y = r.y + 2 + i as u16;
-        if y + 1 >= r.bottom() {
-            break;
-        }
+    let rows = r.height.saturating_sub(4);
+    app.regions.help_rows = rows;
+    let scroll = scroll.min(HELP.len().saturating_sub(rows as usize));
+    for (i, (k, v)) in HELP.iter().enumerate().skip(scroll).take(rows as usize) {
+        let y = r.y + 2 + (i - scroll) as u16;
         if v.is_empty() && !k.is_empty() {
-            ui::put(buf, r.x + 3, y, k, w - 6, Ink::new(th.text, th.panel).bold());
+            ui::put(
+                buf,
+                r.x + 3,
+                y,
+                k,
+                w.saturating_sub(6),
+                Ink::new(th.text, th.panel).bold(),
+            );
             continue;
         }
-        ui::put(buf, r.x + 3, y, k, 20, Ink::new(th.accent, th.panel));
-        ui::put(buf, r.x + 24, y, v, w.saturating_sub(27), Ink::new(th.dim, th.panel));
+        ui::put(buf, r.x + 3, y, k, 26, Ink::new(th.accent, th.panel));
+        ui::put(buf, r.x + 30, y, v, w.saturating_sub(33), Ink::new(th.dim, th.panel));
+    }
+    let hidden = HELP.len().saturating_sub(rows as usize);
+    if hidden > 0 && rows > 0 {
+        // The bar: its length the share in view, its place how far down.
+        let track = r.height.saturating_sub(2);
+        let len = ((rows as f64 / HELP.len() as f64) * track as f64).round().max(1.0) as u16;
+        let top = ((scroll as f64 / hidden as f64) * (track - len.min(track)) as f64).round() as u16;
+        for k in 0..len.min(track) {
+            ui::put(
+                buf,
+                r.right() - 1,
+                r.y + 1 + top + k,
+                "┃",
+                1,
+                Ink::new(th.accent, th.panel),
+            );
+        }
+        let at = format!(
+            " lines {}–{} of {}, ↑↓ to scroll ",
+            scroll + 1,
+            scroll + rows as usize,
+            HELP.len()
+        );
+        ui::put_right(
+            buf,
+            r.right().saturating_sub(2),
+            r.bottom() - 1,
+            &at,
+            Ink::new(th.dim, th.panel),
+        );
     }
 }
 

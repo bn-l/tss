@@ -663,7 +663,7 @@ pub fn catalogue() -> Vec<Page> {
     out.extend(fresh(study(
         "accepted",
         "Everything accepted so far",
-        "The app as it now draws: the purple look (tree, braille bars, lavender accent), the options and filter drawers as floating cards over the dimmed tab with the chosen row on a band, the errors box and the filter's steppers. Full screen, 1 to 4 switch tabs; o, ! and f open the rest.",
+        "The app as it now draws: the purple look (tree, braille bars, lavender accent), the options and filter drawers as floating cards over the dimmed tab with a ❯ before the chosen row, the errors box and the filter's steppers. No colour or layout keys, and Tab doesn't change tabs; ? scrolls. Full screen, 1 to 4 switch tabs; o, ! and f open the rest.",
         2,
         4,
         vec![

@@ -33,9 +33,6 @@ impl Tab {
             Tab::Dupes => "Duplicates",
         }
     }
-    fn index(self) -> usize {
-        Tab::ALL.iter().position(|&t| t == self).unwrap_or(0)
-    }
 }
 
 /// Everything set on the command line.
@@ -142,7 +139,10 @@ pub struct DupesState {
 /// A modal layer on top of the tabs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Overlay {
-    Help,
+    /// The keys, scrolled down this many lines.
+    Help {
+        scroll: usize,
+    },
     Confirm {
         nodes: Vec<NodeId>,
         bytes: u64,
@@ -173,6 +173,8 @@ pub struct Regions {
     /// The delete dialog, when the last frame showed it: it can be answered
     /// only then, never before it is seen or when there's no room for it.
     pub dialog: Option<ratatui::layout::Rect>,
+    /// How many lines of the help the last frame's box showed.
+    pub help_rows: u16,
 }
 
 pub struct App {
@@ -511,7 +513,7 @@ impl App {
         match k.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('i') => self.info = !self.info,
-            KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
+            KeyCode::Char('?') => self.overlay = Some(Overlay::Help { scroll: 0 }),
             KeyCode::Char('a') if self.tab != Tab::Smart => {
                 let m = &mut self.opts.map.size_mode;
                 *m = if *m == SizeMode::Disk {
@@ -539,13 +541,10 @@ impl App {
         }
     }
 
-    /// Switches tab on 1 to 4, Tab and Shift-Tab. Returns whether `code` was
-    /// one of those.
+    /// Switches tab on 1 to 4. Returns whether `code` was one of those.
     pub fn tab_key(&mut self, code: KeyCode) -> bool {
         let tab = match code {
             KeyCode::Char(c @ '1'..='4') => Tab::ALL[c as usize - '1' as usize],
-            KeyCode::Tab => Tab::ALL[(self.tab.index() + 1) % 4],
-            KeyCode::BackTab => Tab::ALL[(self.tab.index() + 3) % 4],
             _ => return false,
         };
         self.switch(tab);
@@ -561,13 +560,26 @@ impl App {
 
     fn overlay_key(&mut self, o: Overlay, k: KeyEvent) {
         match o {
-            Overlay::Help => {
-                if matches!(
-                    k.code,
-                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
-                ) {
-                    self.overlay = None;
-                }
+            Overlay::Help { scroll } => {
+                // As far down as the last frame's box lets the last line show.
+                let last = crate::views::HELP.len().saturating_sub(self.regions.help_rows as usize);
+                let page = (self.regions.help_rows as usize).max(1);
+                let scroll = match k.code {
+                    KeyCode::Esc | KeyCode::Char('?' | 'q') | KeyCode::Enter => {
+                        self.overlay = None;
+                        return;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => scroll + 1,
+                    KeyCode::PageUp => scroll.saturating_sub(page),
+                    KeyCode::PageDown | KeyCode::Char(' ') => scroll + page,
+                    KeyCode::Home => 0,
+                    KeyCode::End => last,
+                    _ => scroll,
+                };
+                self.overlay = Some(Overlay::Help {
+                    scroll: scroll.min(last),
+                });
             }
             Overlay::Confirm { nodes, bytes } => match k.code {
                 KeyCode::Char('y') | KeyCode::Enter if self.regions.dialog.is_some() => {
@@ -671,26 +683,6 @@ impl App {
                 self.opts.map.detail = self.opts.map.detail.saturating_sub(1).max(1);
                 let d = self.opts.map.detail;
                 self.say(format!("detail: {d} levels"));
-            }
-            KeyCode::Char('c') => {
-                self.opts.color_by = self.opts.color_by.next();
-                let l = self.opts.color_by.label();
-                self.say(format!("colour by {l}"));
-            }
-            KeyCode::Char('L') => {
-                use tss_layout::Algorithm;
-                let a = &mut self.opts.map.algorithm;
-                *a = if *a == Algorithm::Squarified {
-                    Algorithm::SpaceMonger
-                } else {
-                    Algorithm::Squarified
-                };
-                let name = if *a == Algorithm::Squarified {
-                    "squarified"
-                } else {
-                    "SpaceMonger"
-                };
-                self.say(format!("layout: {name}"));
             }
             KeyCode::Char('d') => {
                 if let Some(s) = sel {

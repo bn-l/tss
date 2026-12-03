@@ -29,28 +29,6 @@ pub enum ColorBy {
     Dupes,
 }
 
-impl ColorBy {
-    pub fn label(self) -> &'static str {
-        match self {
-            ColorBy::Type => "type",
-            ColorBy::Age => "age",
-            ColorBy::Depth => "depth",
-            ColorBy::Smart => "smart",
-            ColorBy::Dupes => "duplicates",
-        }
-    }
-
-    pub fn next(self) -> ColorBy {
-        match self {
-            ColorBy::Type => ColorBy::Age,
-            ColorBy::Age => ColorBy::Depth,
-            ColorBy::Depth => ColorBy::Smart,
-            ColorBy::Smart => ColorBy::Dupes,
-            ColorBy::Dupes => ColorBy::Type,
-        }
-    }
-}
-
 /// Settings that change the layout.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MapSettings {
