@@ -7,7 +7,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect as CellRect;
 use ratatui::style::{Color, Modifier, Style};
 use tss_layout::{Algorithm, Child, Params, Rect, Source, Tile, TileKey, TileKind};
-use tss_model::analysis::Safety;
 use tss_model::{FileClass, Flags, NodeId, SizeMode, TreeRead};
 
 use crate::anim::{Camera, Fr, Motion, ease_out_cubic};
@@ -25,7 +24,6 @@ pub enum ColorBy {
     Type,
     Age,
     Depth,
-    Smart,
     Dupes,
 }
 
@@ -75,8 +73,6 @@ pub struct PaintCtx<'a> {
     /// "Now" for ages, in seconds since 1970.
     pub epoch_now: i64,
     pub size_mode: SizeMode,
-    /// Matches of the Smart tab: safety, and whether ticked.
-    pub smart: &'a HashMap<NodeId, (Safety, bool)>,
     /// Members of duplicate groups: true for the proposed original.
     pub dupes: &'a HashMap<NodeId, bool>,
     /// Nodes that a filter or search lights; everything else dims. None
@@ -889,30 +885,10 @@ impl<T: TreeRead> Painter<'_, T> {
                 th.age_lch((days + 1.0).log10() / 3.2)
             }
             ColorBy::Depth => th.depth_lch(d.depth.max(0) as u16),
-            ColorBy::Smart => match self.smart_of(n) {
-                Some((s, ticked)) => {
-                    let c = th.safety_lch(s);
-                    if ticked {
-                        c.with_l(c.l + 0.06).with_c(c.c + 0.03)
-                    } else {
-                        c.with_c(c.c * 0.7)
-                    }
-                }
-                None => th.dimmed(),
-            },
             ColorBy::Dupes => match self.dupe_of(n) {
                 Some(_) => Lch::new(th.tile_l, 0.15, 330.0),
                 None => th.dimmed(),
             },
-        }
-    }
-
-    fn smart_of(&self, mut n: NodeId) -> Option<(Safety, bool)> {
-        loop {
-            if let Some(&v) = self.ctx.smart.get(&n) {
-                return Some(v);
-            }
-            n = self.tree.parent(n)?;
         }
     }
 

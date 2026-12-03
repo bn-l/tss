@@ -24,7 +24,7 @@ slow *ARGS:
 big *ARGS:
     cargo run --release -p tss -- --demo --entries 300000 {{ARGS}}
 
-# Demo opening on one tab: tree, ncdu, smart or dupes
+# Demo opening on one tab: tree, ncdu or dupes
 tab NAME *ARGS:
     cargo run --release -p tss -- --demo --tab {{NAME}} {{ARGS}}
 

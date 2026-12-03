@@ -21,9 +21,6 @@ Tree
 ## tab.ncdu
 ncdu
 
-## tab.smart
-Smart
-
 ## tab.dupes
 Duplicates
 
@@ -82,14 +79,6 @@ hashing duplicates
 - `F` largest
 - `?` help
 
-## hints.smart
-- `␣` tick
-- `S` suggest
-- `X` untick
-- `s` levels
-- `↵` open
-- `?` help
-
 ## hints.dupes
 - `↵` expand
 - `R` reference
@@ -143,7 +132,7 @@ lines {from}–{to} of {total}, ↑↓ to scroll
 
 ## help
 ### All tabs
-- `1 2 3 4` switch to the Tree, ncdu, Smart or Duplicates tab
+- `1 2 3` switch to the Tree, ncdu or Duplicates tab
 - `o` options
 - `f` filter what the tabs show
 - `!` errors and warnings
@@ -174,16 +163,6 @@ lines {from}–{to} of {total}, ↑↓ to scroll
 - `m` show or hide the date modified
 - `F` list the largest files in and below this folder
 - `d` move the selected item to the Trash
-### Smart
-- `↑ ↓, j k` navigate
-- `Enter, →, l` open a group
-- `←, h` close the group
-- `Space` tick or untick the selected item or group
-- `S` tick everything suggested
-- `X` untick everything
-- `s` show safe, regenerable or review items, or all
-- `c` show the command that would clean the item
-- `d` move the ticked items to the Trash
 ### Duplicates
 - `↑ ↓, j k` navigate
 - `Enter, Space, →` show or hide a group's copies
@@ -471,116 +450,6 @@ The scan cache was written by an older tss and was rebuilt
 ## errors.demo.hardlinks
 3 hard-linked files are counted once
 
-# Smart tab
-
-## smart.ticked
-{count} ticked · {size}
-
-## smart.showing
-showing {levels}
-
-## smart.levels.all
-all levels
-
-## smart.levels.safe
-safe only
-
-## smart.levels.regenerable
-safe and regenerable
-
-## smart.levels.review
-up to review
-
-## smart.purgeable
-purgeable {size}: macOS frees this itself
-
-## smart.keys
-d trash · c runs the tool's own command
-
-## smart.looking
-Looking for things to clean up as the scan finds them…
-
-## smart.nothing
-Nothing to clean up below this folder.
-
-## smart.items
-{count} item{s}
-
-## smart.preselected
-Ticked {count} suggested item{s} ({size}) · X unticks all
-
-## smart.protected
-protected: cannot be ticked
-
-## smart.all_ticked
-every suggested item is ticked already
-
-## smart.unticked
-unticked everything
-
-## smart.nothing_ticked
-nothing ticked
-
-## smart.would_run
-would run `{command}`, dry run first (demo)
-
-## smart.no_command
-no tool command for this item; d deletes it
-
-## smart.safe
-Safe
-
-## smart.regenerable
-Regenerable
-
-## smart.review
-Review
-
-## smart.manual
-Manual
-
-## smart.protected_level
-Protected
-
-## verdict.idle
-idle {age}
-
-## verdict.review
-look before deleting
-
-## verdict.level
-{level} only
-
-## verdict.in_use
-in use by {process}
-
-## verdict.tracked
-tracked by git
-
-## verdict.scanning
-still scanning
-
-## verdict.changed_today
-changed today
-
-## verdict.changed
-changed {age} ago
-
-## verdict.below
-below {size}
-
-## action.trash
-trash
-
-## action.delete
-delete
-
-## action.evict
-evict
-
-## action.report
-report
-
 # Duplicates tab
 
 ## dupes.estimate
@@ -620,10 +489,10 @@ already clones, frees nothing
 modified {age}
 
 ## dupes.reference
-reference folders: phase 7
+reference folders: phase 6
 
 ## dupes.replace
-replace copies with clones: phase 7 (demo shows the layout only)
+replace copies with clones: phase 6 (demo shows the layout only)
 
 # File types
 

@@ -13,7 +13,7 @@ use crate::treemap::PaintCtx;
 use crate::ui::{self, Ink};
 use crate::{strings, text};
 
-pub use crate::views_tabs::{dupes_key, smart_key, smart_preselect};
+pub use crate::views_tabs::dupes_key;
 
 /// Draws the whole screen.
 pub fn render(app: &mut App, buf: &mut Buffer, area: Rect) {
@@ -49,7 +49,6 @@ fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
         match app.tab {
             Tab::Tree => draw_map(app, buf, area),
             Tab::Ncdu => draw_list(app, buf, area),
-            Tab::Smart => crate::views_tabs::draw_smart(app, buf, area),
             Tab::Dupes => crate::views_tabs::draw_dupes(app, buf, area),
         }
         return;
@@ -72,7 +71,6 @@ fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
     match app.tab {
         Tab::Tree => draw_map(app, buf, body),
         Tab::Ncdu => draw_list(app, buf, body),
-        Tab::Smart => crate::views_tabs::draw_smart(app, buf, body),
         Tab::Dupes => crate::views_tabs::draw_dupes(app, buf, body),
     }
     // Every overlay dims the tab behind it, so it stands forward; only the
@@ -111,17 +109,16 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
     app.regions.tabs.clear();
     for (i, &tab) in Tab::ALL.iter().enumerate() {
         let active = tab == app.tab;
-        let badge = match tab {
-            Tab::Smart => smart_badge(app),
-            Tab::Dupes => dupe_badge(app),
-            _ => String::new(),
+        let badge = if tab == Tab::Dupes {
+            dupe_badge(app)
+        } else {
+            String::new()
         };
         let name = match th.style.badges {
             Badges::InTab if !badge.is_empty() => format!("{}  {}", tab.label(), badge),
-            // Every tab the same width, room kept for a size, so nothing moves.
-            Badges::Fixed if matches!(tab, Tab::Smart | Tab::Dupes) => format!("{:<10} {:>10}", tab.label(), badge),
+            // Room kept for the size, so the tab never changes width.
+            Badges::Fixed if tab == Tab::Dupes => format!("{:<10} {:>10}", tab.label(), badge),
             Badges::Dot if !badge.is_empty() => format!("{} •", tab.label()),
-            Badges::DupesOnly if tab == Tab::Dupes && !badge.is_empty() => format!("{}  {}", tab.label(), badge),
             _ => tab.label().to_string(),
         };
         let room = |x: u16| r.right().saturating_sub(x);
@@ -194,61 +191,39 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
         strings::fill("tab.summary", &[("size_mode", &size_mode), ("layout", &layout)])
     );
     if th.style.badges == Badges::BarRight {
-        // The sizes at the right end of the bar, where they push nothing.
-        let mut rx = r.right().saturating_sub(1);
-        for (tab, badge) in [(Tab::Dupes, dupe_badge(app)), (Tab::Smart, smart_badge(app))] {
-            if badge.is_empty() {
-                continue;
-            }
-            let start = rx.saturating_sub(text::width(&badge) as u16);
-            if start <= x + 2 {
-                break;
-            }
+        // The size at the right end of the bar, where it pushes nothing.
+        let badge = dupe_badge(app);
+        let start = r.right().saturating_sub(1 + text::width(&badge) as u16);
+        if !badge.is_empty() && start > x + 2 {
             ui::put(buf, start, r.y, &badge, 12, Ink::new(th.text, bar_bg).bold());
-            let label = format!("{} ", tab.label());
+            let label = format!("{} ", Tab::Dupes.label());
             let ls = start.saturating_sub(text::width(&label) as u16);
             ui::put(buf, ls, r.y, &label, 12, Ink::new(th.faint, bar_bg));
-            rx = ls.saturating_sub(3);
         }
     } else if x as usize + text::width(&mode) + 2 < r.right() as usize {
         ui::put_right(buf, r.right(), r.y, &mode, Ink::new(th.faint, bar_bg));
     }
 }
 
-/// The Smart and Duplicates sizes on their own row, each under its tab.
+/// The Duplicates size on a row of its own, under its tab.
 fn badge_row(app: &App, buf: &mut Buffer, r: Rect) {
     let th = &app.theme;
     ui::fill(buf, r, th.bg);
-    for &(start, end, tab) in &app.regions.tabs {
-        let badge = match tab {
-            Tab::Smart => smart_badge(app),
-            Tab::Dupes => dupe_badge(app),
-            _ => continue,
-        };
-        if badge.is_empty() {
-            continue;
-        }
-        let w = text::width(&badge) as u16;
-        let x = start + (end.saturating_sub(start)).saturating_sub(w) / 2;
-        let ink = if tab == app.tab {
-            Ink::new(th.accent, th.bg).bold()
-        } else {
-            Ink::new(th.dim, th.bg)
-        };
-        ui::put(buf, x, r.y, &badge, w, ink);
+    let badge = dupe_badge(app);
+    let Some(&(start, end, tab)) = app.regions.tabs.iter().find(|t| t.2 == Tab::Dupes) else {
+        return;
+    };
+    if badge.is_empty() {
+        return;
     }
-}
-
-fn smart_badge(app: &App) -> String {
-    let t = &app.demo.tree;
-    let total: u64 = app
-        .smart_report
-        .matches
-        .iter()
-        .filter(|m| m.safety < tss_model::analysis::Safety::Protected && t.is_within(m.node, app.cwd))
-        .map(|m| t.disk(m.node))
-        .sum();
-    if total == 0 { String::new() } else { text::size(total) }
+    let w = text::width(&badge) as u16;
+    let x = start + (end.saturating_sub(start)).saturating_sub(w) / 2;
+    let ink = if tab == app.tab {
+        Ink::new(th.accent, th.bg).bold()
+    } else {
+        Ink::new(th.dim, th.bg)
+    };
+    ui::put(buf, x, r.y, &badge, w, ink);
 }
 
 fn dupe_badge(app: &App) -> String {
@@ -333,20 +308,11 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
         let s = format!(" · {}", strings::s("status.hashing"));
         x = ui::put(buf, x, r.y, &s, 30, Ink::new(th.dim, th.chrome));
     }
-    if th.style.badges == Badges::Status {
-        for (tab, badge) in [(Tab::Smart, smart_badge(app)), (Tab::Dupes, dupe_badge(app))] {
-            if !badge.is_empty() {
-                x = ui::put(
-                    buf,
-                    x,
-                    r.y,
-                    &format!(" · {} ", tab.label()),
-                    14,
-                    Ink::new(th.dim, th.chrome),
-                );
-                x = ui::put(buf, x, r.y, &badge, 12, Ink::new(th.text, th.chrome).bold());
-            }
-        }
+    let badge = dupe_badge(app);
+    if th.style.badges == Badges::Status && !badge.is_empty() {
+        let label = format!(" · {} ", Tab::Dupes.label());
+        x = ui::put(buf, x, r.y, &label, 14, Ink::new(th.dim, th.chrome));
+        x = ui::put(buf, x, r.y, &badge, 12, Ink::new(th.text, th.chrome).bold());
     }
     if t.flags(t.root()).contains(Flags::ERROR_BELOW) {
         let count = crate::errors::unreadable(t).len();
@@ -366,7 +332,6 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
     let hints = strings::keys(match app.tab {
         Tab::Tree => "hints.tree",
         Tab::Ncdu => "hints.ncdu",
-        Tab::Smart => "hints.smart",
         Tab::Dupes => "hints.dupes",
     });
     let chips = th.style.hints == crate::theme::Hints::Chips;
@@ -401,7 +366,7 @@ fn draw_map(app: &mut App, buf: &mut Buffer, area: Rect) {
     let r = Rect::new(area.x, area.y, area.width - key_w, area.height);
     app.regions.map = Some(r);
     let forced = app.forced_open();
-    let (smart, dupes) = app.colour_maps();
+    let dupes = app.dupe_colours();
     let mut settings = app.opts.map;
     settings.snap_rows = app.theme.style.snap_rows();
     settings.framed = app.theme.style.framed();
@@ -425,7 +390,6 @@ fn draw_map(app: &mut App, buf: &mut Buffer, area: Rect) {
         now: app.now,
         epoch_now: tss_demo::DEMO_NOW,
         size_mode: app.opts.map.size_mode,
-        smart: &smart,
         dupes: &dupes,
         lit: app.filter.lit(),
     };

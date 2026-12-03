@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::LazyLock;
 
-use tss_model::analysis::{CleanAction, Safety};
 use tss_model::{FileClass, SizeMode};
 
 const SOURCE: &str = include_str!("../strings.md");
@@ -137,26 +136,4 @@ pub fn class(c: FileClass) -> &'static str {
         FileClass::Other => "class.other",
         FileClass::Folder => "class.folders",
     })
-}
-
-/// What a safety level is called.
-pub fn safety(level: Safety) -> &'static str {
-    s(match level {
-        Safety::Safe => "smart.safe",
-        Safety::Regenerable => "smart.regenerable",
-        Safety::Review => "smart.review",
-        Safety::Manual => "smart.manual",
-        Safety::Protected => "smart.protected_level",
-    })
-}
-
-/// What a cleanup does, or the tool's own command.
-pub fn action(a: &CleanAction) -> String {
-    match a {
-        CleanAction::Trash => s("action.trash").into(),
-        CleanAction::Delete => s("action.delete").into(),
-        CleanAction::Native(cmd) => cmd.clone(),
-        CleanAction::Evict => s("action.evict").into(),
-        CleanAction::Report => s("action.report").into(),
-    }
 }

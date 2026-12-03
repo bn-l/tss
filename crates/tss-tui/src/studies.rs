@@ -663,13 +663,13 @@ pub fn catalogue() -> Vec<Page> {
     out.extend(fresh(study(
         "accepted",
         "Everything accepted so far",
-        "The app as it now draws: the purple look (tree, braille bars, lavender accent), the options and filter drawers as floating cards over the dimmed tab with a ❯ before the chosen row, the errors box and the filter's steppers. No colour or layout keys, and Tab doesn't change tabs; ? scrolls. Full screen, 1 to 4 switch tabs; o, ! and f open the rest.",
+        "The app as it now draws: the purple look (tree, braille bars, lavender accent), the options and filter drawers as floating cards over the dimmed tab with a ❯ before the chosen row, the errors box and the filter's steppers. No colour or layout keys, and Tab doesn't change tabs; ? scrolls. Full screen, 1 to 3 switch tabs; o, ! and f open the rest.",
         2,
         4,
         vec![
             accepted(
                 "The app",
-                "As tss opens: the Tree tab, in purple and lavender. 2 shows the ncdu tab's lavender braille bars, 3 and 4 Smart and Duplicates.",
+                "As tss opens: the Tree tab, in purple and lavender. 2 shows the ncdu tab's lavender braille bars, 3 Duplicates.",
                 Tab::Tree,
                 &|_| {},
                 &[],
@@ -708,7 +708,7 @@ pub fn catalogue() -> Vec<Page> {
     out.extend(study(
         "settings",
         "The settings screen",
-        "Ways of showing the settings, opened with o. Every change shows at once behind it, and 1 to 4 and Tab change tabs with it open. B, the drawer, is picked and is the app's settings screen.",
+        "Ways of showing the settings, opened with o. Every change shows at once behind it, and 1 to 3 change tabs with it open. B, the drawer, is picked and is the app's settings screen.",
         2,
         2,
         vec![
@@ -737,7 +737,7 @@ pub fn catalogue() -> Vec<Page> {
     out.extend(study(
         "purple-app-middle",
         "The app in purple and lavender, braille tip from the middle out",
-        "purple-app with the bar's last cell filled from the middle out (⠂ ⠆ ⠇ ⡇ ⡗ ⡷ ⡿ ⣿), not from the bottom up. Opens on ncdu; full screen, 1 to 4 switch tabs.",
+        "purple-app with the bar's last cell filled from the middle out (⠂ ⠆ ⠇ ⡇ ⡗ ⡷ ⡿ ⣿), not from the bottom up. Opens on ncdu; full screen, 1 to 3 switch tabs.",
         2,
         4,
         purple_apps(Bars::BrailleMiddle),
@@ -745,7 +745,7 @@ pub fn catalogue() -> Vec<Page> {
     out.extend(study(
         "purple-app",
         "The app in purple and lavender, with bars-hybrid A",
-        "H with bars-hybrid A in the ncdu list, and purple-grey-titles C's purple and lavender in a little more of it each time. Opens on ncdu; full screen, 1 to 4 switch tabs.",
+        "H with bars-hybrid A in the ncdu list, and purple-grey-titles C's purple and lavender in a little more of it each time. Opens on ncdu; full screen, 1 to 3 switch tabs.",
         2,
         4,
         purple_apps(Bars::BrailleMatrix),
@@ -1407,11 +1407,11 @@ pub fn catalogue() -> Vec<Page> {
     ));
 
     // Round 4.
-    // Everything picked so far, on all four tabs.
+    // Everything picked so far, on every tab.
     let picked = |name: &str, notes: &str, tab: Tab| {
         let mut v = Variant::new(name, notes, Theme::picks()).tab(tab);
         v.opts.map.zoom_anim = false;
-        if matches!(tab, Tab::Smart | Tab::Dupes) {
+        if tab == Tab::Dupes {
             v.opts.demo.rate = 0.0;
         }
         v
@@ -1425,7 +1425,6 @@ pub fn catalogue() -> Vec<Page> {
         vec![
             picked("Tree", "The map; arrows move the Spotlight, ↵ zooms without animation.", Tab::Tree),
             picked("ncdu", "Classic [#####     ] bars.", Tab::Ncdu),
-            picked("Smart", "No size in the Smart tab.", Tab::Smart),
             picked("Duplicates", "The list, with the size in its tab.", Tab::Dupes),
         ],
     ));
@@ -1818,7 +1817,7 @@ pub fn catalogue() -> Vec<Page> {
         ],
     ));
 
-    // Where the Smart and Duplicates sizes go, so they do not push the tabs.
+    // Where the Duplicates size goes, so it does not push the tabs.
     let sizes = |b: Badges| {
         let mut t = Theme::terminal_chrome();
         t.style.badges = b;
@@ -1838,22 +1837,22 @@ pub fn catalogue() -> Vec<Page> {
             ),
             v(
                 "Below the tab",
-                "A row under the tabs, each size under its own tab.",
+                "A row under the tabs, the size under its tab.",
                 Badges::Below,
             ),
             v(
                 "Right of the bar",
-                "Both sizes at the right end of the tab bar.",
+                "The size at the right end of the tab bar.",
                 Badges::BarRight,
             ),
             v(
                 "Status bar",
-                "Both sizes in the status bar at the bottom.",
+                "The size in the status bar at the bottom.",
                 Badges::Status,
             ),
             v(
                 "Fixed tabs",
-                "Smart and Duplicates keep a fixed width with room for a size, so nothing moves.",
+                "Duplicates keeps a fixed width with room for its size, so nothing moves.",
                 Badges::Fixed,
             ),
             v(
@@ -1864,17 +1863,9 @@ pub fn catalogue() -> Vec<Page> {
         ]
     };
     out.extend(study(
-        "sizes-smart",
-        "Tab sizes: Smart",
-        "A Current in your terminal's colours, pills as before; only where the sizes show changes.",
-        2,
-        6,
-        size_variants(Tab::Smart),
-    ));
-    out.extend(study(
         "sizes-dupes",
         "Tab sizes: Duplicates",
-        "The same placements on the Duplicates tab.",
+        "A Current in your terminal's colours, pills as before; only where the size shows changes.",
         2,
         6,
         size_variants(Tab::Dupes),
@@ -2153,14 +2144,6 @@ pub fn catalogue() -> Vec<Page> {
         2,
         4,
         looks(Tab::Ncdu),
-    ));
-    out.extend(study(
-        "looks-smart",
-        "Complete looks: Smart",
-        "The same eight looks on the Smart tab.",
-        2,
-        4,
-        looks(Tab::Smart),
     ));
     out.extend(study(
         "looks-dupes",

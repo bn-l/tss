@@ -101,7 +101,6 @@ struct Cli {
 enum TabArg {
     Tree,
     Ncdu,
-    Smart,
     Dupes,
 }
 
@@ -116,7 +115,6 @@ enum ColorArg {
     Type,
     Age,
     Depth,
-    Smart,
     Dupes,
 }
 
@@ -199,7 +197,6 @@ fn options(cli: &Cli) -> Options {
         tab: match cli.tab {
             TabArg::Tree => Tab::Tree,
             TabArg::Ncdu => Tab::Ncdu,
-            TabArg::Smart => Tab::Smart,
             TabArg::Dupes => Tab::Dupes,
         },
         motion: match cli.motion {
@@ -227,7 +224,6 @@ fn options(cli: &Cli) -> Options {
             ColorArg::Type => ColorBy::Type,
             ColorArg::Age => ColorBy::Age,
             ColorArg::Depth => ColorBy::Depth,
-            ColorArg::Smart => ColorBy::Smart,
             ColorArg::Dupes => ColorBy::Dupes,
         },
         fps: cli.fps.clamp(5, 240),

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use tss_demo::{Demo, DemoConfig};
-use tss_model::analysis::{DupeReport, Safety, SmartReport};
+use tss_model::analysis::DupeReport;
 use tss_model::{NodeId, SizeMode, TreeRead};
 
 use crate::anim::Motion;
@@ -13,23 +13,21 @@ use crate::theme::{LookChoice, Theme};
 use crate::treemap::{ColorBy, Dir, MapSettings, Treemap};
 use crate::{errors, filter, settings, strings};
 
-/// The four tabs.
+/// The three tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
     Tree,
     Ncdu,
-    Smart,
     Dupes,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Tree, Tab::Ncdu, Tab::Smart, Tab::Dupes];
+    pub const ALL: [Tab; 3] = [Tab::Tree, Tab::Ncdu, Tab::Dupes];
     pub fn label(self) -> &'static str {
         strings::s(match self {
             Tab::Tree => "tab.tree",
             Tab::Ncdu => "tab.ncdu",
-            Tab::Smart => "tab.smart",
             Tab::Dupes => "tab.dupes",
         })
     }
@@ -109,17 +107,6 @@ pub struct ListState {
 }
 
 #[derive(Debug, Default)]
-pub struct SmartState {
-    pub open: HashSet<(&'static str, Safety)>,
-    pub closed: HashSet<Safety>,
-    pub ticked: HashSet<NodeId>,
-    pub preselected: bool,
-    pub filter: Option<Safety>,
-    pub cursor: usize,
-    pub scroll: usize,
-}
-
-#[derive(Debug, Default)]
 pub struct DupesState {
     pub open: HashSet<NodeId>,
     pub cursor: usize,
@@ -159,6 +146,7 @@ pub struct Regions {
     pub tabs: Vec<(u16, u16, Tab)>,
     pub map: Option<ratatui::layout::Rect>,
     pub list: Option<(ratatui::layout::Rect, usize)>,
+    /// The Duplicates list's rows, and the first one shown.
     pub rows: Option<(ratatui::layout::Rect, usize)>,
     /// The delete dialog, when the last frame showed it: it can be answered
     /// only then, never before it is seen or when there's no room for it.
@@ -178,7 +166,6 @@ pub struct App {
     fwd: Vec<NodeId>,
     pub map: Treemap,
     pub list: ListState,
-    pub smart: SmartState,
     pub dupes: DupesState,
     pub info: bool,
     pub overlay: Option<Overlay>,
@@ -189,7 +176,6 @@ pub struct App {
     status: Option<(String, f64)>,
     pub quit: bool,
     pub dirty: bool,
-    pub smart_report: SmartReport,
     pub dupe_report: DupeReport,
     reports_at: (u64, f64),
     pub regions: Regions,
@@ -213,7 +199,6 @@ impl App {
             fwd: Vec::new(),
             map: Treemap::new(),
             list: ListState::default(),
-            smart: SmartState::default(),
             dupes: DupesState::default(),
             info: false,
             overlay: None,
@@ -223,7 +208,6 @@ impl App {
             status: None,
             quit: false,
             dirty: true,
-            smart_report: SmartReport::default(),
             dupe_report: DupeReport::default(),
             reports_at: (0, -1.0),
             regions: Regions::default(),
@@ -315,7 +299,6 @@ impl App {
         let v = self.demo.tree.version();
         let due = self.now - self.reports_at.1 >= 0.2;
         if force || (due && (v != self.reports_at.0 || self.demo.hashing())) {
-            self.smart_report = self.demo.smart();
             self.dupe_report = self.demo.dupes();
             self.reports_at = (v, self.now);
             self.dirty = true;
@@ -367,7 +350,6 @@ impl App {
         self.cwd = dir;
         self.selected = select;
         self.list.scroll = 0;
-        self.smart.cursor = 0;
         self.dupes.cursor = 0;
         self.dirty = true;
     }
@@ -500,7 +482,7 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('i') => self.info = !self.info,
             KeyCode::Char('?') => self.overlay = Some(Overlay::Help { scroll: 0 }),
-            KeyCode::Char('a') if self.tab != Tab::Smart => {
+            KeyCode::Char('a') => {
                 let m = &mut self.opts.map.size_mode;
                 *m = if *m == SizeMode::Disk {
                     SizeMode::Apparent
@@ -521,27 +503,19 @@ impl App {
             _ => match self.tab {
                 Tab::Tree => self.map_key(k),
                 Tab::Ncdu => self.list_key(k),
-                Tab::Smart => crate::views::smart_key(self, k),
                 Tab::Dupes => crate::views::dupes_key(self, k),
             },
         }
     }
 
-    /// Switches tab on 1 to 4. Returns whether `code` was one of those.
+    /// Switches tab on 1 to 3. Returns whether `code` was one of those.
     pub fn tab_key(&mut self, code: KeyCode) -> bool {
         let tab = match code {
-            KeyCode::Char(c @ '1'..='4') => Tab::ALL[c as usize - '1' as usize],
+            KeyCode::Char(c @ '1'..='3') => Tab::ALL[c as usize - '1' as usize],
             _ => return false,
         };
-        self.switch(tab);
-        true
-    }
-
-    fn switch(&mut self, tab: Tab) {
-        if tab == Tab::Smart && !self.smart.preselected {
-            crate::views::smart_preselect(self);
-        }
         self.tab = tab;
+        true
     }
 
     fn overlay_key(&mut self, o: Overlay, k: KeyEvent) {
@@ -576,7 +550,6 @@ impl App {
                         self.map.dissolve_hint(n);
                         self.demo.delete(n);
                     }
-                    self.smart.ticked.retain(|t| !nodes.contains(t));
                     let n = nodes.len();
                     let size = crate::text::size(bytes);
                     self.say(strings::fill("message.moved", &[("count", &n), ("size", &size)]));
@@ -699,7 +672,7 @@ impl App {
                     .iter()
                     .find(|(a, b, _)| row == 0 && col >= *a && col < *b)
                 {
-                    self.switch(tab);
+                    self.tab = tab;
                     return;
                 }
                 if let Some(r) = self.regions.map
@@ -725,12 +698,7 @@ impl App {
                 if let Some((r, first)) = self.regions.rows
                     && r.contains((col, row).into())
                 {
-                    let i = first + (row - r.y) as usize;
-                    match self.tab {
-                        Tab::Smart => self.smart.cursor = i,
-                        Tab::Dupes => self.dupes.cursor = i,
-                        _ => {}
-                    }
+                    self.dupes.cursor = first + (row - r.y) as usize;
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => self.zoom_out(),
@@ -752,20 +720,13 @@ impl App {
         }
     }
 
-    /// The Smart matches and duplicates for the tree's colour modes.
-    pub fn colour_maps(&self) -> (HashMap<NodeId, (Safety, bool)>, HashMap<NodeId, bool>) {
-        let smart = self
-            .smart_report
-            .matches
+    /// The duplicates for the tree's colour mode: whether each copy is the
+    /// proposed original.
+    pub fn dupe_colours(&self) -> HashMap<NodeId, bool> {
+        self.dupe_report
+            .groups
             .iter()
-            .map(|m| (m.node, (m.safety, self.smart.ticked.contains(&m.node))))
-            .collect();
-        let mut dupes = HashMap::new();
-        for g in &self.dupe_report.groups {
-            for (i, &m) in g.members.iter().enumerate() {
-                dupes.insert(m, i == g.original);
-            }
-        }
-        (smart, dupes)
+            .flat_map(|g| g.members.iter().enumerate().map(|(i, &m)| (m, i == g.original)))
+            .collect()
     }
 }

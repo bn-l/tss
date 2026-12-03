@@ -185,7 +185,7 @@ fn the_tab_keys_switch_tabs_with_the_settings_open() {
     for k in [
         KeyCode::Char('2'),
         KeyCode::Char('3'),
-        KeyCode::Char('4'),
+        KeyCode::Char('1'),
         KeyCode::Char('3'),
     ] {
         key(&mut a, k);
@@ -194,7 +194,7 @@ fn the_tab_keys_switch_tabs_with_the_settings_open() {
     }
 
     // Assert
-    assert_eq!(tabs, [Tab::Ncdu, Tab::Smart, Tab::Dupes, Tab::Smart]);
+    assert_eq!(tabs, [Tab::Ncdu, Tab::Dupes, Tab::Tree, Tab::Dupes]);
     assert!(
         matches!(a.overlay, Some(Overlay::Settings { .. })),
         "the settings should stay open while tabs change, got {:?}",
@@ -337,26 +337,6 @@ fn ctrl_y_does_not_confirm_a_delete() {
         a.demo.tree.children(a.cwd).contains(&selected),
         "the folder was deleted"
     );
-}
-
-#[test]
-fn opening_smart_ticks_only_suggested_items() {
-    // Arrange
-    let mut a = app(0.0);
-    run_for(&mut a, 0.3, 160, 44);
-
-    // Act
-    key(&mut a, KeyCode::Char('3'));
-    run_for(&mut a, 0.1, 160, 44);
-
-    // Assert
-    let r = &a.smart_report;
-    assert!(!a.smart.ticked.is_empty(), "something should be suggested");
-    for m in &r.matches {
-        if a.smart.ticked.contains(&m.node) {
-            assert!(m.verdict.suggested(), "{} ticked but not suggested", m.rule);
-        }
-    }
 }
 
 #[test]

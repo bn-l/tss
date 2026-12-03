@@ -2,18 +2,17 @@
 //!
 //! Nothing here reads or writes files. A seeded generator builds a home-like
 //! tree with random names ([`blueprint`]); a simulated scan reveals it over time
-//! ([`live`]); stand-in engines give the Smart and Duplicates tabs something to
-//! show ([`smart`], [`dupes`]). [`Demo`] drives all of it from a clock.
+//! ([`live`]); a stand-in engine gives the Duplicates tab something to show
+//! ([`dupes`]). [`Demo`] drives all of it from a clock.
 
 pub mod blueprint;
 pub mod dupes;
 pub mod live;
 pub mod rng;
-pub mod smart;
 mod words;
 
 use tss_model::NodeId;
-use tss_model::analysis::{DupeReport, SmartReport};
+use tss_model::analysis::DupeReport;
 
 pub use blueprint::DEMO_NOW;
 pub use live::DemoTree;
@@ -49,7 +48,6 @@ impl Default for DemoConfig {
 pub struct Demo {
     pub tree: DemoTree,
     cfg: DemoConfig,
-    smart: smart::SmartIndex,
     rng: rng::Rng,
     carry: f64,
     clock: f64,
@@ -63,7 +61,6 @@ impl Demo {
         if cfg.private_folders {
             blueprint::lock_private_folders(&mut bp);
         }
-        let smart = smart::SmartIndex::build(&bp);
         let mut tree = DemoTree::new(bp, cfg.seed);
         let mut scan_done_at = None;
         if cfg.rate <= 0.0 {
@@ -73,7 +70,6 @@ impl Demo {
         Demo {
             tree,
             cfg,
-            smart,
             rng: rng::Rng::new(cfg.seed ^ 0xC4A7),
             carry: 0.0,
             clock: 0.0,
@@ -130,10 +126,6 @@ impl Demo {
     fn tree_version(&self) -> u64 {
         use tss_model::TreeRead;
         self.tree.version()
-    }
-
-    pub fn smart(&self) -> SmartReport {
-        self.smart.report(&self.tree)
     }
 
     /// Duplicates as found so far. Hashing starts when the scan has finished.

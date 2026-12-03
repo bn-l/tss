@@ -3,7 +3,6 @@
 //! the studies (`tss --studies`) show them side by side.
 
 use tss_model::FileClass;
-use tss_model::analysis::Safety;
 
 use crate::color::{Lch, Rgb};
 
@@ -335,7 +334,7 @@ pub struct Style {
     pub round: bool,
     /// How the sweep surface shifts hue and darkens.
     pub sweep: Sweep,
-    /// Where the Smart and Duplicates sizes show.
+    /// Where the Duplicates size shows.
     pub badges: Badges,
     /// How the Duplicates tab presents the groups.
     pub dupes: DupesView,
@@ -567,7 +566,7 @@ impl Sweep {
     };
 }
 
-/// Where the Smart and Duplicates sizes show, so they need not push the tabs.
+/// Where the Duplicates size shows, so it need not push the tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Badges {
     /// Inside the tab, which grows to fit.
@@ -578,12 +577,10 @@ pub enum Badges {
     BarRight,
     /// In the status bar.
     Status,
-    /// Inside tabs of a fixed width, so nothing moves.
+    /// Inside a tab of a fixed width, so nothing moves.
     Fixed,
     /// A dot on the tab; the size only on the tab itself.
     Dot,
-    /// In the tab, for Duplicates only; Smart shows no size.
-    DupesOnly,
 }
 
 /// How the Duplicates tab lays out the groups.
@@ -1096,8 +1093,7 @@ impl Theme {
 
     /// Everything picked in the studies so far: the interface in Sonokai with a
     /// yellow accent, the Current look's tiles, Spotlight selection, name and
-    /// size labels, pill tabs, classic ncdu bars, the size only on the
-    /// Duplicates tab, and the Duplicates list.
+    /// size labels, pill tabs, classic ncdu bars and the Duplicates list.
     pub fn picks() -> Theme {
         let mut t = Theme::terminal_chrome();
         t.accent = sonokai::YELLOW;
@@ -1106,7 +1102,6 @@ impl Theme {
         t.style.label = Label::TwoLine;
         t.style.tabs = Tabs::Filled;
         t.style.bars = Bars::Hash;
-        t.style.badges = Badges::DupesOnly;
         t.style.dupes = DupesView::List;
         t
     }
@@ -1659,21 +1654,6 @@ impl Theme {
         } else {
             self.ink_light.mix(bg, 0.25)
         }
-    }
-
-    pub fn safety_lch(&self, s: Safety) -> Lch {
-        let l = self.tile_l;
-        match s {
-            Safety::Safe => Lch::new(l, 0.13, 150.0),
-            Safety::Regenerable => Lch::new(l, 0.11, 200.0),
-            Safety::Review => Lch::new(l, 0.13, 75.0),
-            Safety::Manual => Lch::new(l, 0.08, 290.0),
-            Safety::Protected => Lch::new(l - 0.1, 0.01, 262.0),
-        }
-    }
-
-    pub fn safety_rgb(&self, s: Safety) -> Rgb {
-        self.safety_lch(s).with_l(if self.dark { 0.80 } else { 0.55 }).to_rgb()
     }
 
     /// A tile pushed into the background by a filter or colour mode.
