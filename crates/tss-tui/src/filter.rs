@@ -37,8 +37,8 @@ pub enum View {
 /// One line of the drawer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
-    Name,
-    LeaveOut,
+    Include,
+    Exclude,
     /// The type, one at a time.
     Type,
     /// One type to tick, in the swatches view.
@@ -50,8 +50,8 @@ pub enum Row {
 impl Row {
     fn label(self) -> &'static str {
         match self {
-            Row::Name => "Name",
-            Row::LeaveOut => "Leave out",
+            Row::Include => "Include",
+            Row::Exclude => "Exclude",
             Row::Type => "Type",
             Row::Class(c) => c.label(),
             Row::Bigger => "Bigger than",
@@ -61,26 +61,24 @@ impl Row {
 
     /// Typed into, rather than picked.
     fn typed(self) -> bool {
-        matches!(self, Row::Name | Row::LeaveOut)
+        matches!(self, Row::Include | Row::Exclude)
     }
 
+    /// What the row is for, where it needs saying.
     fn about(self) -> &'static str {
         match self {
-            Row::Name => {
-                "Only names like these, * standing for any letters: *.mkv, *.mp4. A name ending in / is a folder and everything in it: node_modules/."
+            Row::Include => {
+                "Separate these filters with a comma. A `*` is a wildcard for any letters, e.g `*.mp4`. A filter ending in a `/` is considered a folder, e.g `node_modules/`."
             }
-            Row::LeaveOut => "Hide names like these, as Name takes them: *.part, .git/.",
-            Row::Type => "Only files of this type.",
             Row::Class(_) => "Space ticks the types to keep. With none ticked, every type is kept.",
-            Row::Bigger => "Only files at least this big.",
-            Row::Older => "Only files not changed for at least this long.",
+            _ => "",
         }
     }
 }
 
 /// The rows of `view`, top to bottom.
 fn rows(view: View) -> Vec<Row> {
-    let mut out = vec![Row::Name, Row::LeaveOut];
+    let mut out = vec![Row::Include, Row::Exclude];
     if view == View::Swatches {
         out.extend(FileClass::FILES.map(Row::Class));
     } else {
@@ -115,9 +113,9 @@ pub const AGES: [(&str, i64); 7] = [
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filter {
     /// Comma-separated patterns a name must match one of.
-    pub name: String,
+    pub include: String,
     /// Comma-separated patterns no name may match.
-    pub leave_out: String,
+    pub exclude: String,
     /// The types to keep; none keeps every type.
     pub types: Vec<FileClass>,
     /// Places in `SIZES` and `AGES`.
@@ -134,8 +132,8 @@ pub struct Filter {
 
 impl Filter {
     pub fn active(&self) -> bool {
-        !self.name.trim().is_empty()
-            || !self.leave_out.trim().is_empty()
+        !self.include.trim().is_empty()
+            || !self.exclude.trim().is_empty()
             || !self.types.is_empty()
             || self.bigger > 0
             || self.older > 0
@@ -152,11 +150,11 @@ impl Filter {
             return None;
         }
         let mut parts = Vec::new();
-        if !self.name.trim().is_empty() {
-            parts.push(self.name.trim().to_string());
+        if !self.include.trim().is_empty() {
+            parts.push(self.include.trim().to_string());
         }
-        if !self.leave_out.trim().is_empty() {
-            parts.push(format!("not {}", self.leave_out.trim()));
+        if !self.exclude.trim().is_empty() {
+            parts.push(format!("not {}", self.exclude.trim()));
         }
         if !self.types.is_empty() {
             parts.push(self.types.iter().map(|c| c.label()).collect::<Vec<_>>().join(" + "));
@@ -179,8 +177,8 @@ impl Filter {
             self.lit = None;
             return;
         }
-        let keep = Patterns::parse(&self.name).map_err(|e| (Row::Name, e));
-        let hide = Patterns::parse(&self.leave_out).map_err(|e| (Row::LeaveOut, e));
+        let keep = Patterns::parse(&self.include).map_err(|e| (Row::Include, e));
+        let hide = Patterns::parse(&self.exclude).map_err(|e| (Row::Exclude, e));
         for bad in [&keep, &hide].into_iter().filter_map(|r| r.as_ref().err()) {
             tracing::debug!(row = ?bad.0, error = %bad.1, "filter pattern");
             self.bad.push(bad.0);
@@ -214,8 +212,8 @@ impl Filter {
     /// The text of a typed row.
     fn field(&mut self, r: Row) -> Option<&mut String> {
         match r {
-            Row::Name => Some(&mut self.name),
-            Row::LeaveOut => Some(&mut self.leave_out),
+            Row::Include => Some(&mut self.include),
+            Row::Exclude => Some(&mut self.exclude),
             _ => None,
         }
     }
@@ -383,7 +381,7 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
     let all = rows(view);
     let row = row.min(all.len() - 1);
     let w = if view == View::Pills { 60 } else { 52 };
-    let inner = panes::drawer(th, buf, area, w, "Filter");
+    let inner = panes::styled_drawer(th, buf, area, w, "Filter", app.opts.shown.drawer);
     let mut y = inner.y + 1;
     if view == View::Summary {
         y = summary(app, buf, inner, y) + 1;
@@ -419,31 +417,17 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
     panes::foot(th, buf, inner, all[row].about(), keys);
 }
 
-/// "1,204 files pass · 38.2 GiB", or that nothing is set.
+/// "1,204 files · 38.2 GiB", or that nothing is set.
 fn passing(f: &Filter) -> String {
     if !f.active() {
         return "Nothing set: everything shows.".into();
     }
     format!(
-        "{} file{} pass · {}",
+        "{} file{} · {}",
         text::count(f.files),
         if f.files == 1 { "" } else { "s" },
         text::size(f.bytes)
     )
-}
-
-/// The cursor's mark down the left of the drawer.
-fn mark(th: &Theme, buf: &mut Buffer, inner: Rect, y: u16, rows: u16) {
-    for k in 0..rows {
-        ui::put(
-            buf,
-            inner.x.saturating_sub(2),
-            y + k,
-            "▌",
-            1,
-            Ink::new(th.accent, th.panel),
-        );
-    }
 }
 
 /// A typed row's text with a cursor, or a faint example when empty.
@@ -451,10 +435,10 @@ fn field(app: &App, buf: &mut Buffer, at: Rect, r: Row, on: bool, bg: Rgb) {
     let (x, y, w) = (at.x, at.y, at.width);
     let th = &app.theme;
     let f = &app.filter;
-    let text = if r == Row::Name { &f.name } else { &f.leave_out };
+    let text = if r == Row::Include { &f.include } else { &f.exclude };
     let ink = if f.bad.contains(&r) { th.error } else { th.text };
     let x = if text.is_empty() && !on {
-        let eg = if r == Row::Name { "*.mkv, *.mp4" } else { "*.part" };
+        let eg = if r == Row::Include { "*.mkv, *.mp4" } else { "*.part" };
         ui::put(buf, x, y, eg, w, Ink::new(th.faint.mix(bg, 0.3), bg))
     } else {
         ui::put(buf, x, y, text, w, Ink::new(ink, bg))
@@ -468,15 +452,17 @@ fn field(app: &App, buf: &mut Buffer, at: Rect, r: Row, on: bool, bg: Rgb) {
 fn stepper(app: &App, buf: &mut Buffer, inner: Rect, y: u16, r: Row, on: bool) -> u16 {
     let th = &app.theme;
     let f = &app.filter;
-    if on {
-        mark(th, buf, inner, y, 1);
-    }
+    let bg = if on {
+        panes::mark_rows(th, buf, inner, y, 1, app.opts.shown.drawer.mark)
+    } else {
+        th.panel
+    };
     let vx = inner.x + 14;
     let vw = inner.right().saturating_sub(vx);
     let label = if on {
-        Ink::new(th.text, th.panel).bold()
+        Ink::new(th.text, bg).bold()
     } else {
-        Ink::new(th.text, th.panel)
+        Ink::new(th.text, bg)
     };
     match r {
         Row::Class(c) => {
@@ -488,31 +474,24 @@ fn stepper(app: &App, buf: &mut Buffer, inner: Rect, y: u16, r: Row, on: bool) -
                 y,
                 if ticked { "[x]" } else { "[ ]" },
                 3,
-                Ink::new(th.dim, th.panel),
+                Ink::new(th.dim, bg),
             );
-            ui::put(buf, inner.x + 4, y, "■", 1, Ink::new(swatch, th.panel));
+            ui::put(buf, inner.x + 4, y, "■", 1, Ink::new(swatch, bg));
             ui::put(buf, inner.x + 6, y, r.label(), inner.width.saturating_sub(6), label);
         }
         _ if r.typed() => {
             ui::put(buf, inner.x, y, r.label(), 13, label);
-            field(app, buf, Rect::new(vx, y, vw, 1), r, on, th.panel);
+            field(app, buf, Rect::new(vx, y, vw, 1), r, on, bg);
         }
         _ => {
             ui::put(buf, inner.x, y, r.label(), 13, label);
             let v = f.value(r);
             if on {
-                ui::put(
-                    buf,
-                    vx,
-                    y,
-                    &format!("‹ {v} ›"),
-                    vw,
-                    Ink::new(th.accent, th.panel).bold(),
-                );
+                ui::put(buf, vx, y, &format!("‹ {v} ›"), vw, Ink::new(th.accent, bg).bold());
             } else if v == "any" {
-                ui::put(buf, vx + 2, y, v, vw, Ink::new(th.faint, th.panel));
+                ui::put(buf, vx + 2, y, v, vw, Ink::new(th.faint, bg));
             } else {
-                ui::put(buf, vx + 2, y, v, vw, Ink::new(th.text, th.panel));
+                ui::put(buf, vx + 2, y, v, vw, Ink::new(th.text, bg));
             }
         }
     }
@@ -542,7 +521,7 @@ fn pills(app: &App, buf: &mut Buffer, inner: Rect, y: u16, r: Row, on: bool) -> 
             bg,
         );
         if on {
-            mark(th, buf, inner, y - 1, 2);
+            panes::mark_rows(th, buf, inner, y - 1, 2, panes::Mark::Bar);
         }
         return y + 2;
     }
@@ -564,7 +543,7 @@ fn pills(app: &App, buf: &mut Buffer, inner: Rect, y: u16, r: Row, on: bool) -> 
         x = ui::put(buf, x, y, &pill, w, ink) + 1;
     }
     if on {
-        mark(th, buf, inner, top - 1, y - top + 2);
+        panes::mark_rows(th, buf, inner, top - 1, y - top + 2, panes::Mark::Bar);
     }
     y + 2
 }

@@ -1,8 +1,6 @@
 //! Drawing: the frame (tab bar, breadcrumb, status bar), the Tree and ncdu
 //! tabs, the info panel and the overlays.
 
-use std::collections::HashSet;
-
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -75,8 +73,6 @@ fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
         Some(Overlay::Confirm { nodes, bytes }) => app.regions.dialog = confirm(app, buf, area, nodes.len(), bytes),
         Some(Overlay::Settings { row, filter }) => crate::settings::draw(app, buf, area, row, &filter),
         Some(Overlay::Errors { row }) => crate::errors::draw(app, buf, area, row),
-        Some(Overlay::Disks { row }) => crate::disks::draw(app, buf, area, row),
-        Some(Overlay::Search(s)) => crate::search::draw(app, buf, area, &s),
         Some(Overlay::Filter { row }) => crate::filter::draw(app, buf, area, row),
         None => {}
     }
@@ -429,7 +425,7 @@ fn draw_map(app: &mut App, buf: &mut Buffer, area: Rect) {
         size_mode: app.opts.map.size_mode,
         smart: &smart,
         dupes: &dupes,
-        lit: lit(&app.overlay, &app.filter),
+        lit: app.filter.lit(),
     };
     app.map.render(buf, &app.demo.tree, &ctx);
     if key_w > 0 {
@@ -487,7 +483,7 @@ pub fn list_rows(app: &App) -> Vec<NodeId> {
                 }
             }
         }
-        if let Some(lit) = lit(&app.overlay, &app.filter) {
+        if let Some(lit) = app.filter.lit() {
             files.retain(|f| lit.contains(f));
         }
         files.sort_by_key(|&f| std::cmp::Reverse(t.size(f, mode)));
@@ -495,7 +491,7 @@ pub fn list_rows(app: &App) -> Vec<NodeId> {
         return files;
     }
     let mut rows: Vec<NodeId> = t.children(app.cwd).to_vec();
-    if let Some(lit) = lit(&app.overlay, &app.filter) {
+    if let Some(lit) = app.filter.lit() {
         rows.retain(|r| lit.contains(r));
     }
     let l = &app.list;
@@ -777,15 +773,6 @@ pub(crate) struct BarFacts<'a> {
     /// What the row holds by type, largest first (for the stack and cache
     /// styles only).
     pub(crate) stack: &'a [(FileClass, f64)],
-}
-
-/// What a search or the filter lights: the search's matches while it is
-/// open and has been typed in, otherwise the filter's. None lights all.
-pub(crate) fn lit<'a>(overlay: &'a Option<Overlay>, filter: &'a crate::filter::Filter) -> Option<&'a HashSet<NodeId>> {
-    match overlay {
-        Some(Overlay::Search(s)) if !s.query.is_empty() => Some(&s.lit),
-        _ => filter.lit(),
-    }
 }
 
 /// A bar across `at`'s first row, in the theme's bar style where it has one:
@@ -1416,10 +1403,8 @@ fn help(app: &App, buf: &mut Buffer, area: Rect) {
         ("Tab", "next tab"),
         ("i", "info panel"),
         ("o", "options"),
-        ("/", "search by name"),
         ("f", "filter"),
         ("!", "errors and warnings"),
-        ("D", "mounted disks"),
         ("a", "disk usage ↔ apparent size"),
         ("r", "rescan (demo: the scan starts again)"),
         ("ctrl-r  ⌘r", "reveal in Finder"),

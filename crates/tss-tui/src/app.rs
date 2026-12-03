@@ -11,7 +11,7 @@ use tss_model::{NodeId, SizeMode, TreeRead};
 use crate::anim::Motion;
 use crate::theme::{LookChoice, Theme};
 use crate::treemap::{ColorBy, Dir, MapSettings, Treemap};
-use crate::{disks, errors, filter, search, settings};
+use crate::{errors, filter, settings};
 
 /// The four tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -65,9 +65,9 @@ pub struct Options {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Shown {
     pub settings: settings::View,
+    /// How the options drawer looks.
+    pub drawer: crate::panes::DrawerStyle,
     pub errors: errors::View,
-    pub disks: disks::View,
-    pub search: search::View,
     pub filter: filter::View,
 }
 
@@ -157,12 +157,6 @@ pub enum Overlay {
     Errors {
         row: usize,
     },
-    /// Mounted disks: the one the cursor is on.
-    Disks {
-        row: usize,
-    },
-    /// Search by name, as typed so far.
-    Search(Box<search::Search>),
     /// The filter's conditions: the row the cursor is on.
     Filter {
         row: usize,
@@ -374,14 +368,6 @@ impl App {
 
     // ----- navigation -----
 
-    /// Opens `n`'s folder with `n` selected.
-    pub fn show(&mut self, n: NodeId) {
-        if let Some(p) = self.demo.tree.parent(n) {
-            self.set_cwd(p, Some(n));
-            self.selected = Some(n);
-        }
-    }
-
     pub fn set_cwd(&mut self, dir: NodeId, select: Option<NodeId>) {
         if dir == self.cwd {
             return;
@@ -543,8 +529,6 @@ impl App {
                 })
             }
             KeyCode::Char('!') => self.overlay = Some(Overlay::Errors { row: 0 }),
-            KeyCode::Char('D') => self.overlay = Some(Overlay::Disks { row: 0 }),
-            KeyCode::Char('/') => self.overlay = Some(Overlay::Search(Box::default())),
             KeyCode::Char('f') => self.overlay = Some(Overlay::Filter { row: 0 }),
             _ => match self.tab {
                 Tab::Tree => self.map_key(k),
@@ -607,8 +591,6 @@ impl App {
             },
             Overlay::Settings { row, filter } => settings::key(self, row, filter, k),
             Overlay::Errors { row } => errors::key(self, row, k),
-            Overlay::Disks { row } => disks::key(self, row, k),
-            Overlay::Search(s) => search::key(self, *s, k),
             Overlay::Filter { row } => filter::key(self, row, k),
         }
     }

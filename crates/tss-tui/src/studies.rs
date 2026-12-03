@@ -12,6 +12,7 @@ use tss_model::FileClass;
 
 use crate::anim::Motion;
 use crate::app::{App, Options, Tab};
+use crate::panes::{DrawerStyle, Mark, Shape};
 use crate::screen::Screen;
 use crate::text;
 use crate::theme::{self, Bars, Header, Hints, Label, Look, Select, Style, Surface, Tabs, Theme};
@@ -504,6 +505,61 @@ pub fn catalogue() -> Vec<Page> {
             ),
         ]
     };
+    // Round 13: the options drawer, its mark for the chosen setting and its
+    // frame, with the cursor on the second setting.
+    let drawer = |name: &str, notes: &str, style: DrawerStyle| {
+        let mut v = hv(name, notes, Theme::chosen(theme::LookChoice::default())).tab(Tab::Ncdu);
+        v.opts.shown.drawer = style;
+        v.keys.extend([(1.0, KeyCode::Char('o')), (1.3, KeyCode::Down)]);
+        v
+    };
+    let edge = |mark| DrawerStyle {
+        mark,
+        ..DrawerStyle::FIRST
+    };
+    let shaped = |shape, dim| DrawerStyle {
+        shape,
+        dim,
+        ..DrawerStyle::FIRST
+    };
+    out.extend(study(
+        "drawer-marks",
+        "The drawer, marking the chosen setting without the bar",
+        "settings-1 B's drawer, with something other than the bar on the left to show which setting the cursor is on (here ncdu bars). Full screen, ↑↓ move it.",
+        2,
+        4,
+        vec![
+            drawer("Band", "A lighter band behind the chosen setting, its name and choices.", edge(Mark::Band)),
+            drawer("Accent name", "The chosen setting's name in the accent; nothing else marks it.", edge(Mark::Accent)),
+            drawer("Pointer", "A heavy ❯ in the accent before the chosen setting's name, the names indented to make room.", edge(Mark::Pointer)),
+            drawer("Frame", "A thin frame in the accent around the chosen setting.", edge(Mark::Outline)),
+        ],
+    ));
+    out.extend(study(
+        "drawers",
+        "Other takes on the side drawer",
+        "Different drawers for the options, each keeping today's bar mark so only the drawer changes. Full screen, ↑↓ move, ←→ change.",
+        2,
+        4,
+        vec![
+            drawer("Floating card", "A card with rounded corners, clear of the screen's edges, over the tab.", shaped(Shape::Floating, false)),
+            drawer(
+                "Title band",
+                "The title on a band of the accent across the top; a quiet edge instead of the accent's line.",
+                shaped(Shape::TitleBand, false),
+            ),
+            drawer(
+                "Accordion",
+                "One line a setting, its value on the right; only the chosen one opens to show its choices.",
+                shaped(Shape::Accordion, false),
+            ),
+            drawer(
+                "Dimmed tab",
+                "Today's drawer with the tab beside it dimmed, so the drawer stands forward.",
+                shaped(Shape::Edge, true),
+            ),
+        ],
+    ));
     // Round 12: the overlays still to settle, on the chosen look (purple).
     let overlay = |name: &str, notes: &str, tab: Tab, set: &dyn Fn(&mut Options), keys: &[(f64, KeyCode)]| {
         let mut v = hv(name, notes, Theme::chosen(theme::LookChoice::default())).tab(tab);
@@ -527,10 +583,10 @@ pub fn catalogue() -> Vec<Page> {
         };
         overlay(name, notes, Tab::Ncdu, &set, &errors_keys)
     };
-    out.extend(fresh(study(
+    out.extend(study(
         "errors",
         "Errors and warnings",
-        "Opened with ! (or by clicking the unreadable count in the status bar). The demo locks the folders macOS keeps private without Full Disk Access, and adds a network mount that stopped answering, two files that changed during the scan and three warnings from the log. ↑↓ choose, ↵ shows the folder, r retries; in B and C the tab follows the cursor.",
+        "Opened with ! (or by clicking the unreadable count in the status bar). The demo locks the folders macOS keeps private without Full Disk Access, and adds a network share that timed out and three warnings from the log. Unreadable folders are grouped by their error's identifier (EPERM, EACCES). ↑↓ choose, r retries. A is picked.",
         2,
         4,
         vec![
@@ -541,12 +597,12 @@ pub fn catalogue() -> Vec<Page> {
             ),
             errors(
                 "Drawer",
-                "A drawer down the right, two lines a problem; the tab beside it shows the chosen folder.",
+                "A drawer down the right, two lines a problem.",
                 crate::errors::View::Drawer,
             ),
             errors(
                 "Sheet",
-                "A sheet along the bottom, one line a problem, like a list of compiler errors; the tab above shows the chosen folder.",
+                "A sheet along the bottom, one line a problem, like a list of compiler errors.",
                 crate::errors::View::Sheet,
             ),
             errors(
@@ -555,77 +611,7 @@ pub fn catalogue() -> Vec<Page> {
                 crate::errors::View::Grouped,
             ),
         ],
-    )));
-    let disks_keys = typed(1.0, 0.3, &[Char('D'), Down]);
-    let disks = |name: &str, notes: &str, view: crate::disks::View| {
-        overlay(
-            name,
-            notes,
-            Tab::Ncdu,
-            &|o: &mut Options| o.shown.disks = view,
-            &disks_keys,
-        )
-    };
-    out.extend(fresh(study(
-        "disks",
-        "Mounted disks",
-        "Opened with D, and where tss --disks would start: each mounted file system and how full it is, to pick one to scan. The bars are the chosen ncdu bars; with less than a tenth free they turn amber.",
-        2,
-        4,
-        vec![
-            disks("Table", "A table in a box, as df and gdu -d print it.", crate::disks::View::Table),
-            disks("Cards", "A card for each disk.", crate::disks::View::Cards),
-            disks(
-                "Drawer",
-                "A drawer down the right, three lines a disk; the tab stays in view beside it.",
-                crate::disks::View::Drawer,
-            ),
-            disks(
-                "Start",
-                "Over the whole tab, as tss --disks would open: where to scan, with long bars.",
-                crate::disks::View::Start,
-            ),
-        ],
-    )));
-    let search_keys = typed(4.0, 0.2, &[Char('/'), Char('m'), Char('k'), Char('v'), Down]);
-    let search = |name: &str, notes: &str, view: crate::search::View| {
-        overlay(
-            name,
-            notes,
-            Tab::Tree,
-            &|o: &mut Options| o.shown.search = view,
-            &search_keys,
-        )
-    };
-    out.extend(fresh(study(
-        "search",
-        "Search by name",
-        "Opened with /: every name in the tree, fuzzy matched as you type (here \"mkv\"), the matched letters in the accent. The tab lights what matches and dims the rest. ↑↓ choose, ↵ goes there.",
-        2,
-        4,
-        vec![
-            search(
-                "Palette",
-                "A box in the middle: what you type above the best matches, with their folders and sizes.",
-                crate::search::View::Palette,
-            ),
-            search(
-                "Find bar",
-                "One line under the tab bar, as a browser's find bar; ↑↓ step through the matches on the tab itself.",
-                crate::search::View::FindBar,
-            ),
-            search(
-                "Drawer",
-                "A drawer down the right, two lines a match; the tab beside it shows the chosen one.",
-                crate::search::View::Drawer,
-            ),
-            search(
-                "Prompt",
-                "A prompt along the bottom with the matches above it, best nearest, as fzf lays them out.",
-                crate::search::View::Prompt,
-            ),
-        ],
-    )));
+    ));
     // Videos of 100 MiB or more: the type one step right, the size three.
     let rows_keys = typed(4.0, 0.15, &[Char('f'), Down, Down, Right, Down, Right, Right, Right]);
     let mut ticks = vec![Char('f'), Down, Down, Char(' ')];
@@ -638,12 +624,16 @@ pub fn catalogue() -> Vec<Page> {
         } else {
             &rows_keys
         };
-        overlay(name, notes, Tab::Tree, &|o: &mut Options| o.shown.filter = view, keys)
+        let set = |o: &mut Options| {
+            o.shown.filter = view;
+            o.shown.drawer = DrawerStyle::FIRST;
+        };
+        overlay(name, notes, Tab::Tree, &set, keys)
     };
-    out.extend(fresh(study(
+    out.extend(study(
         "filter",
         "The filter drawer",
-        "Opened with f: a drawer like the options, with no language to learn. Names take * patterns, as in a shell; everything else is picked. Here: videos of 100 MiB or more. The tab lights what passes and the ncdu list hides the rest (the map isn't re-measured yet), and the filter shows in the breadcrumb bar.",
+        "Opened with f: a drawer like the options, with no language to learn. Include and Exclude take * patterns, separated by commas; everything else is picked. Here: videos of 100 MiB or more. The tab lights what passes and the ncdu list hides the rest (the map isn't re-measured yet), and the filter shows in the breadcrumb bar once the drawer closes. A is picked.",
         2,
         4,
         vec![
@@ -664,11 +654,53 @@ pub fn catalogue() -> Vec<Page> {
                 crate::filter::View::Swatches,
             ),
         ],
+    ));
+    // Round 14: everything accepted so far, as the app now draws it.
+    let accepted = |name: &str, notes: &str, tab: Tab, set: &dyn Fn(&mut Options), keys: &[(f64, KeyCode)]| {
+        overlay(name, notes, tab, set, keys)
+    };
+    out.extend(fresh(study(
+        "accepted",
+        "Everything accepted so far",
+        "The app as it now draws: the purple look (tree, braille bars, lavender accent), the options and filter drawers as floating cards over the dimmed tab with the chosen row on a band, the errors box and the filter's steppers. Full screen, 1 to 4 switch tabs; o, ! and f open the rest.",
+        2,
+        4,
+        vec![
+            accepted(
+                "The app",
+                "As tss opens: the ncdu tab, purple braille bars filling from the middle out. 1 to 4 show the Tree, Smart and Duplicates tabs.",
+                Tab::Ncdu,
+                &|_| {},
+                &[],
+            ),
+            accepted(
+                "Options",
+                "o: a card floating over the dimmed tab (drawers A with D's dimming), the chosen setting on a band (drawer-marks A).",
+                Tab::Ncdu,
+                &|_| {},
+                &typed(1.0, 0.3, &[Char('o'), Down]),
+            ),
+            accepted(
+                "Errors",
+                "!: the box in the middle, unreadable folders under their error's identifier, then timeouts and warnings (errors A).",
+                Tab::Ncdu,
+                &|o: &mut Options| o.demo.private_folders = true,
+                &errors_keys,
+            ),
+            accepted(
+                "Filter",
+                "f: the steppers (filter A) in the same floating card, here videos of 100 MiB or more; the tree lights what passes.",
+                Tab::Tree,
+                &|_| {},
+                &rows_keys,
+            ),
+        ],
     )));
     // Round 11: ways of showing the settings, on the chosen look (purple).
     let settings_view = |name: &str, notes: &str, view: crate::settings::View| {
         let mut v = hv(name, notes, Theme::chosen(theme::LookChoice::default())).tab(Tab::Ncdu);
         v.opts.shown.settings = view;
+        v.opts.shown.drawer = DrawerStyle::FIRST;
         v.keys.push((1.0, KeyCode::Char('o')));
         v
     };

@@ -5,9 +5,9 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tss_demo::DemoConfig;
+use tss_demo::blueprint::PRIVATE_FOLDERS;
 use tss_model::TreeRead;
 use tss_tui::app::{App, Options, Overlay, Tab};
-use tss_tui::errors::Group;
 use tss_tui::theme::{NcduBars, Theme, TreeColours};
 
 fn app(rate: f64) -> App {
@@ -755,39 +755,6 @@ fn listed_names(screen: &str) -> Vec<String> {
 }
 
 #[test]
-fn searching_a_whole_name_and_pressing_enter_opens_its_folder_with_it_selected() {
-    // Arrange: a file deep in the tree whose name is in no other name.
-    let mut a = app(0.0);
-    run_for(&mut a, 0.2, 160, 44);
-    let t = &a.demo.tree;
-    let names: Vec<(u32, String)> = (1..t.len() as u32)
-        .map(|n| (n, String::from_utf8_lossy(t.name(n)).into_owned()))
-        .collect();
-    let (target, name) = names
-        .iter()
-        .find(|(n, name)| {
-            !t.is_dir(*n)
-                && t.path_ids(*n).len() > 3
-                && name.len() > 12
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-                && names.iter().filter(|(_, other)| other.contains(name.as_str())).count() == 1
-        })
-        .cloned()
-        .expect("a uniquely named file");
-    let folder = t.parent(target);
-
-    // Act
-    key(&mut a, KeyCode::Char('/'));
-    type_text(&mut a, &name);
-    run_for(&mut a, 0.1, 160, 44);
-    key(&mut a, KeyCode::Enter);
-
-    // Assert
-    assert_eq!(a.overlay, None, "↵ closes the search");
-    assert_eq!((Some(a.cwd), a.selected), (folder, Some(target)), "{name} wasn't shown");
-}
-
-#[test]
 fn a_filter_keeps_only_matching_rows_in_the_ncdu_list_after_its_drawer_closes() {
     // Arrange
     let mut a = app(0.0);
@@ -856,22 +823,22 @@ fn a_pattern_ending_in_a_slash_keeps_everything_inside_folders_of_that_name() {
 }
 
 #[test]
-fn digits_type_into_a_filter_name_but_switch_tabs_from_its_other_rows() {
-    // Arrange: on the Tree tab, the drawer open on its Name row.
+fn digits_type_into_the_filters_include_row_but_switch_tabs_from_its_other_rows() {
+    // Arrange: on the Tree tab, the drawer open on its Include row.
     let mut a = app(0.0);
     run_for(&mut a, 0.2, 160, 44);
     key(&mut a, KeyCode::Char('f'));
 
     // Act
     key(&mut a, KeyCode::Char('2'));
-    let on_name = (a.tab, a.filter.name.clone());
+    let on_include = (a.tab, a.filter.include.clone());
     key(&mut a, KeyCode::Down);
     key(&mut a, KeyCode::Down);
     key(&mut a, KeyCode::Char('2'));
     let on_type = a.tab;
 
     // Assert
-    assert_eq!(on_name, (Tab::Tree, "2".to_string()), "on Name, 2 is typed");
+    assert_eq!(on_include, (Tab::Tree, "2".to_string()), "on Include, 2 is typed");
     assert_eq!(on_type, Tab::Ncdu, "on Type, 2 switches to ncdu");
     assert!(
         matches!(a.overlay, Some(Overlay::Filter { .. })),
@@ -880,8 +847,9 @@ fn digits_type_into_a_filter_name_but_switch_tabs_from_its_other_rows() {
 }
 
 #[test]
-fn the_errors_overlay_lists_every_unreadable_folder_and_enter_opens_the_chosen_one() {
-    // Arrange: the demo with the folders macOS keeps private locked.
+fn the_errors_overlay_lists_each_unreadable_folder_under_its_errors_identifier() {
+    // Arrange: the demo with the folders macOS keeps private locked; they
+    // fail with EPERM, the demo's own locked folder with EACCES.
     let mut a = App::new(Options {
         demo: DemoConfig {
             seed: 3,
@@ -892,31 +860,58 @@ fn the_errors_overlay_lists_every_unreadable_folder_and_enter_opens_the_chosen_o
         },
         ..Options::default()
     });
-    let screen = screen_text(&run_for(&mut a, 0.2, 160, 44));
-    let unreadable = tss_tui::errors::unreadable(&a.demo.tree);
+    run_for(&mut a, 0.2, 200, 60);
+    let t = &a.demo.tree;
+    let root = t.root();
+    let path = |n: u32| {
+        let names: Vec<String> = t.path_ids(n)[1..]
+            .iter()
+            .map(|&x| String::from_utf8_lossy(t.name(x)).into_owned())
+            .collect();
+        names.join("/")
+    };
+    let expected: Vec<(String, &str)> = tss_tui::errors::unreadable(t)
+        .into_iter()
+        .map(|n| {
+            let p = path(n);
+            let private = PRIVATE_FOLDERS.iter().any(|f| p == format!("Library/{f}"));
+            (format!("~/{p}"), if private { "EPERM" } else { "EACCES" })
+        })
+        .collect();
+    assert!(root == 0 && expected.len() == PRIVATE_FOLDERS.len() + 1);
 
     // Act
     key(&mut a, KeyCode::Char('!'));
-    let listed = tss_tui::errors::problems(&a);
-    key(&mut a, KeyCode::Down);
-    key(&mut a, KeyCode::Enter);
+    let screen = screen_text(&run_for(&mut a, 0.1, 200, 60));
 
-    // Assert
-    let shown: Vec<u32> = listed
-        .iter()
-        .filter(|p| matches!(p.group, Group::Private | Group::Denied))
-        .filter_map(|p| p.node)
-        .collect();
-    assert_eq!(shown.len(), unreadable.len(), "every unreadable folder is listed once");
-    assert!(unreadable.iter().all(|n| shown.contains(n)));
+    // Assert: each folder's line comes under its identifier's heading, the
+    // nearest heading above it.
+    let lines: Vec<&str> = screen.lines().collect();
+    let headings = ["EPERM", "EACCES", "TIMED OUT", "WARNINGS"];
+    // What is inside the box's borders, the map showing either side of it.
+    let inside = |l: &str| {
+        l.split('│')
+            .nth(1)
+            .unwrap_or("")
+            .trim_start_matches([' ', '▌'])
+            .to_string()
+    };
+    for (folder, id) in &expected {
+        let at = lines
+            .iter()
+            .position(|l| inside(l).starts_with(&format!("{folder} ")))
+            .unwrap_or_else(|| panic!("{folder} isn't listed:\n{screen}"));
+        let above = lines[..at]
+            .iter()
+            .rev()
+            .find_map(|l| headings.iter().find(|h| inside(l).starts_with(*h)))
+            .unwrap_or_else(|| panic!("no heading above {folder}:\n{screen}"));
+        assert_eq!(above, id, "{folder} is under {above}");
+    }
     assert!(
-        screen.contains(&format!("! {} unreadable", unreadable.len())),
+        screen.contains(&format!("! {} unreadable", expected.len())),
         "the status bar counts them all"
     );
-    let second = listed[1].node.expect("a folder");
-    assert_eq!(a.overlay, None, "↵ closes the overlay");
-    assert_eq!(a.selected, Some(second), "↵ shows the chosen folder");
-    assert_eq!(Some(a.cwd), a.demo.tree.parent(second));
 }
 
 #[test]

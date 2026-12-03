@@ -22,56 +22,54 @@ pub enum View {
     /// about the chosen one at the foot.
     #[default]
     Panel,
-    /// A drawer down the right, two lines a problem; the tab beside it shows
-    /// the chosen one.
+    /// A drawer down the right, two lines a problem.
     Drawer,
     /// A sheet along the bottom, one line a problem, like a list of compiler
-    /// errors; the tab above shows the chosen one.
+    /// errors.
     Sheet,
     /// A box in the middle with each group's advice under its name.
     Grouped,
 }
 
-impl View {
-    /// The tab follows the cursor, showing the chosen problem's folder.
-    fn follows(self) -> bool {
-        matches!(self, View::Drawer | View::Sheet)
-    }
-}
-
-/// What went wrong, in the order the overlay lists them.
+/// What went wrong, in the order the overlay lists them: unreadable
+/// folders by their error's identifier, then timeouts, then warnings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
-    Private,
-    Denied,
-    Mount,
-    Changed,
+    Eperm,
+    Eacces,
+    TimedOut,
     Warning,
 }
 
 impl Group {
+    /// The error's identifier, or what happened.
     pub fn title(self) -> &'static str {
         match self {
-            Group::Private => "Kept private by macOS",
-            Group::Denied => "Permission denied",
-            Group::Mount => "Not answering",
-            Group::Changed => "Changed during the scan",
+            Group::Eperm => "EPERM",
+            Group::Eacces => "EACCES",
+            Group::TimedOut => "Timed out",
             Group::Warning => "Warnings",
+        }
+    }
+
+    /// What the identifier stands for.
+    pub fn meaning(self) -> &'static str {
+        match self {
+            Group::Eperm => "operation not permitted",
+            Group::Eacces => "permission denied",
+            Group::TimedOut | Group::Warning => "",
         }
     }
 
     /// What it means and what to do.
     pub fn advice(self) -> &'static str {
         match self {
-            Group::Private => {
+            Group::Eperm => {
                 "macOS lets only apps with Full Disk Access read these, whatever their permissions say. Give your terminal Full Disk Access in System Settings › Privacy & Security, then press r."
             }
-            Group::Denied => "Their permissions don't let you in, so their sizes are missing from the totals.",
-            Group::Mount => {
+            Group::Eacces => "Their permissions don't let you in, so their sizes are missing from the totals.",
+            Group::TimedOut => {
                 "The network share stopped answering, so tss skipped it rather than wait. Press r to try again."
-            }
-            Group::Changed => {
-                "These went away or changed while tss read them; the totals use what was there afterwards."
             }
             Group::Warning => "From the log: nothing is missing, but worth knowing.",
         }
@@ -79,8 +77,8 @@ impl Group {
 
     fn ink(self, th: &Theme) -> Rgb {
         match self {
-            Group::Private | Group::Denied | Group::Mount => th.error,
-            Group::Changed | Group::Warning => th.warn,
+            Group::Eperm | Group::Eacces | Group::TimedOut => th.error,
+            Group::Warning => th.warn,
         }
     }
 }
@@ -105,7 +103,7 @@ pub fn unreadable(t: &DemoTree) -> Vec<NodeId> {
 }
 
 /// Everything the overlay lists, grouped. Beside the tree's unreadable
-/// folders, the demo adds a stalled mount, two changes and three warnings.
+/// folders, the demo adds a network share that timed out and three warnings.
 pub fn problems(app: &App) -> Vec<Problem> {
     let t = &app.demo.tree;
     let mut out: Vec<Problem> = unreadable(t)
@@ -115,16 +113,11 @@ pub fn problems(app: &App) -> Vec<Problem> {
             let private = PRIVATE_FOLDERS
                 .iter()
                 .any(|p| path.strip_prefix("Library/") == Some(*p));
-            let (group, said) = if private {
-                (Group::Private, "operation not permitted (EPERM)")
-            } else {
-                (Group::Denied, "permission denied (EACCES)")
-            };
             Problem {
-                group,
+                group: if private { Group::Eperm } else { Group::Eacces },
                 node: Some(n),
                 what: format!("~/{path}"),
-                detail: format!("list folder · {said}"),
+                detail: "list folder".into(),
             }
         })
         .collect();
@@ -136,19 +129,9 @@ pub fn problems(app: &App) -> Vec<Problem> {
     };
     out.extend([
         made(
-            Group::Mount,
+            Group::TimedOut,
             "/Volumes/media",
             "list folder · no answer for 30 s, skipped",
-        ),
-        made(
-            Group::Changed,
-            "~/Downloads/ubuntu-24.04-desktop-amd64.iso.part",
-            "read size · no such file (ENOENT)",
-        ),
-        made(
-            Group::Changed,
-            "~/Library/Caches/com.apple.Safari/fsCachedData",
-            "list folder · changed while read, listed again",
         ),
         made(
             Group::Warning,
@@ -182,21 +165,9 @@ pub fn key(app: &mut App, row: usize, k: KeyEvent) {
         KeyCode::Up | KeyCode::Char('k') => row = row.saturating_sub(1),
         KeyCode::Down | KeyCode::Char('j') => row = (row + 1).min(last),
         KeyCode::Char('r') => app.say("retried: demo, so nothing is read again"),
-        KeyCode::Enter => {
-            if let Some(n) = all.get(row).and_then(|p| p.node) {
-                app.show(n);
-                app.overlay = None;
-                return;
-            }
-        }
         _ => {}
     }
     app.overlay = Some(Overlay::Errors { row });
-    if app.opts.shown.errors.follows()
-        && let Some(n) = all.get(row).and_then(|p| p.node)
-    {
-        app.show(n);
-    }
 }
 
 /// Draws the overlay in the app's chosen view, `row` being the cursor's.
@@ -212,7 +183,7 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
 }
 
 const TITLE: &str = "Errors and warnings";
-const KEYS: &str = "↑↓ choose  ↵ show  r retry  esc close";
+const KEYS: &str = "↑↓ choose  r retry  esc close";
 
 /// One line of a list: a gap, a group's heading, its advice, or a problem.
 #[derive(Clone, Copy, PartialEq)]
@@ -254,16 +225,22 @@ fn scroll(lines: &[Line], row: usize, height: usize, each: usize) -> usize {
         .min(lines.len().saturating_sub(fit))
 }
 
+/// A group's identifier, what it stands for, and how many it holds.
 fn heading(th: &Theme, buf: &mut Buffer, x: u16, y: u16, w: u16, g: Group, n: usize) {
-    let x2 = ui::put(
-        buf,
-        x,
-        y,
-        &g.title().to_uppercase(),
-        w,
-        Ink::new(g.ink(th), th.panel).bold(),
-    );
-    ui::put(buf, x2 + 2, y, &n.to_string(), 6, Ink::new(th.dim, th.panel));
+    let end = x + w;
+    let title = Ink::new(g.ink(th), th.panel).bold();
+    let mut x = ui::put(buf, x, y, &g.title().to_uppercase(), w, title);
+    if !g.meaning().is_empty() {
+        x = ui::put(
+            buf,
+            x + 2,
+            y,
+            g.meaning(),
+            end.saturating_sub(x + 2),
+            Ink::new(th.dim, th.panel),
+        );
+    }
+    ui::put(buf, x + 2, y, &n.to_string(), 6, Ink::new(th.faint, th.panel));
 }
 
 /// A: a box in the middle, one row per problem, the chosen one's advice at
@@ -357,10 +334,9 @@ fn sheet(app: &App, buf: &mut Buffer, area: Rect, all: &[Problem], row: usize) {
     let th = &app.theme;
     let count = |g: Group| all.iter().filter(|p| p.group == g).count();
     let title = format!(
-        "{TITLE}   {} unreadable · {} not answering · {} changed · {} warnings",
-        count(Group::Private) + count(Group::Denied),
-        count(Group::Mount),
-        count(Group::Changed),
+        "{TITLE}   {} unreadable · {} timed out · {} warnings",
+        count(Group::Eperm) + count(Group::Eacces),
+        count(Group::TimedOut),
         count(Group::Warning)
     );
     let inner = panes::sheet(th, buf, area, 15, &title);
@@ -377,10 +353,9 @@ fn sheet(app: &App, buf: &mut Buffer, area: Rect, all: &[Problem], row: usize) {
         let mark = if p.group == Group::Warning { "·" } else { "!" };
         ui::put(buf, list.x + 2, y, mark, 1, Ink::new(p.group.ink(th), bg).bold());
         let tag = match p.group {
-            Group::Private => "private",
-            Group::Denied => "denied",
-            Group::Mount => "mount",
-            Group::Changed => "changed",
+            Group::Eperm => "EPERM",
+            Group::Eacces => "EACCES",
+            Group::TimedOut => "timed out",
             Group::Warning => "warning",
         };
         ui::put(buf, list.x + 4, y, tag, tag_w, Ink::new(th.faint, bg));

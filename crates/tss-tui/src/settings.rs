@@ -9,7 +9,7 @@ use tss_model::FileClass;
 
 use crate::app::{App, Overlay};
 use crate::color::Rgb;
-use crate::panes;
+use crate::panes::{self, Mark, Shape};
 use crate::theme::{LookChoice, NcduBars, Theme, TreeColours};
 use crate::ui::{self, Ink};
 use crate::views::{BarFacts, size_bar};
@@ -254,51 +254,159 @@ fn panel(app: &App, buf: &mut Buffer, area: Rect, cursor: usize) {
 }
 
 /// B: a drawer down the right, each setting's choices side by side, the one
-/// in force on a pill.
+/// in force on a pill, drawn in the app's drawer style.
 fn drawer(app: &App, buf: &mut Buffer, area: Rect, cursor: usize) {
     let th = &app.theme;
-    let inner = panes::drawer(th, buf, area, 48, "Options");
-    let mut y = inner.y;
-    let mut section = "";
-    for (i, &s) in Setting::ALL.iter().enumerate() {
-        if s.section() != section {
-            section = s.section();
-            y += 1;
-            let caps = section.to_uppercase();
-            ui::put(buf, inner.x, y, &caps, inner.width, Ink::new(th.faint, th.panel).bold());
-            y += 1;
-        }
-        let on = i == cursor;
-        if on {
-            ui::put(buf, inner.x - 2, y, "▌", 1, Ink::new(th.accent, th.panel));
-        }
-        let label = if on {
-            Ink::new(th.text, th.panel).bold()
-        } else {
-            Ink::new(th.text, th.panel)
-        };
-        ui::put(buf, inner.x, y, s.label(), inner.width, label);
-        y += 1;
-        let current = s.current(app);
-        let mut x = inner.x;
-        for (j, c) in s.choices().iter().enumerate() {
-            let pill = format!(" {c} ");
-            let ink = match (j == current, on) {
-                (true, true) => Ink::new(th.accent_text, th.accent).bold(),
-                (true, false) => Ink::new(th.text, th.chrome_hi),
-                (false, _) => Ink::new(th.dim, th.panel),
-            };
-            x = ui::put(buf, x, y, &pill, inner.right().saturating_sub(x), ink) + 1;
-        }
-        y += 2;
+    let style = app.opts.shown.drawer;
+    let inner = panes::styled_drawer(th, buf, area, 48, "Options", style);
+    if style.shape == Shape::Accordion {
+        accordion(app, buf, inner, cursor);
+    } else {
+        drawer_rows(app, buf, inner, cursor, style.mark);
     }
     panes::foot(
-        &app.theme,
+        th,
         buf,
         inner,
         Setting::ALL[cursor].about(),
         "↑↓ choose  ←→ change  esc close",
     );
+}
+
+/// The drawer's settings under their sections, each a name over its choices
+/// on pills, the chosen setting marked in `mark`'s way.
+fn drawer_rows(app: &App, buf: &mut Buffer, inner: Rect, cursor: usize, mark: Mark) {
+    let th = &app.theme;
+    // The pointer needs a column before the names; the frame a row above
+    // and below each setting.
+    let x0 = if mark == Mark::Pointer { inner.x + 2 } else { inner.x };
+    let framed = mark == Mark::Outline;
+    let limit = panes::foot_top(inner, Setting::ALL[cursor].about());
+    // Rows each setting moves down: its name and choices, the frame's two
+    // rows, and a gap after, which may run into the foot's gap.
+    let advance = if framed { 5 } else { 3 };
+    let first = first_shown(cursor, limit.saturating_sub(inner.y) + 1, |_| advance);
+    let mut y = inner.y;
+    let mut section = "";
+    for (i, &s) in Setting::ALL.iter().enumerate().skip(first) {
+        let heading = if s.section() != section { 2 } else { 0 };
+        if y + heading + advance - 1 > limit {
+            break;
+        }
+        if s.section() != section {
+            section = s.section();
+            y += 1;
+            panes::section(th, buf, inner.x, y, section, inner.width);
+            y += 1;
+        }
+        let on = i == cursor;
+        if framed {
+            y += 1;
+        }
+        let bg = if on {
+            panes::mark_rows(th, buf, inner, y, 2, mark)
+        } else {
+            th.panel
+        };
+        if on {
+            match mark {
+                Mark::Pointer => {
+                    ui::put(buf, inner.x, y, "❯", 1, Ink::new(th.accent, bg).bold());
+                }
+                Mark::Outline => {
+                    let r = Rect::new(inner.x - 2, y - 1, inner.width + 4, 4);
+                    panes::frame(buf, r, th.accent, th.panel);
+                }
+                Mark::Bar | Mark::Band | Mark::Accent => {}
+            }
+        }
+        let label = match (on, mark) {
+            (true, Mark::Accent) => Ink::new(th.accent, bg).bold(),
+            (true, _) => Ink::new(th.text, bg).bold(),
+            (false, _) => Ink::new(th.text, bg),
+        };
+        ui::put(buf, x0, y, s.label(), inner.right().saturating_sub(x0), label);
+        y += 1;
+        let along = Rect::new(x0, y, inner.right().saturating_sub(x0), 1);
+        pills(app, buf, along, s, on, bg);
+        y += if framed { 3 } else { 2 };
+    }
+}
+
+/// The first setting to show so that the cursor's fits in `room` rows, each
+/// setting taking `rows(i)` and a section's heading two more.
+fn first_shown(cursor: usize, room: u16, rows: impl Fn(usize) -> u16) -> usize {
+    let height = |first: usize| -> u16 {
+        (first..=cursor)
+            .map(|i| {
+                let new_section = i == first || Setting::ALL[i - 1].section() != Setting::ALL[i].section();
+                rows(i) + if new_section { 2 } else { 0 }
+            })
+            .sum()
+    };
+    (0..=cursor).find(|&f| height(f) <= room).unwrap_or(cursor)
+}
+
+/// A setting's choices on pills along `r`, the one in force lit.
+fn pills(app: &App, buf: &mut Buffer, r: Rect, s: Setting, on: bool, bg: Rgb) {
+    let th = &app.theme;
+    let current = s.current(app);
+    let mut x = r.x;
+    for (j, c) in s.choices().iter().enumerate() {
+        let pill = format!(" {c} ");
+        let ink = match (j == current, on) {
+            (true, true) => Ink::new(th.accent_text, th.accent).bold(),
+            (true, false) => Ink::new(th.text, th.chrome_hi),
+            (false, _) => Ink::new(th.dim, bg),
+        };
+        x = ui::put(buf, x, r.y, &pill, r.right().saturating_sub(x), ink) + 1;
+    }
+}
+
+/// One line a setting, its value on the right; only the chosen setting
+/// opens to show its choices.
+fn accordion(app: &App, buf: &mut Buffer, inner: Rect, cursor: usize) {
+    let th = &app.theme;
+    let limit = panes::foot_top(inner, Setting::ALL[cursor].about());
+    let rows = |i: usize| if i == cursor { 4 } else { 1 };
+    let first = first_shown(cursor, limit.saturating_sub(inner.y), rows);
+    let mut y = inner.y;
+    let mut section = "";
+    for (i, &s) in Setting::ALL.iter().enumerate().skip(first) {
+        let heading = if s.section() != section { 2 } else { 0 };
+        if y + heading + rows(i) > limit {
+            break;
+        }
+        if s.section() != section {
+            section = s.section();
+            y += 1;
+            panes::section(th, buf, inner.x, y, section, inner.width);
+            y += 1;
+        }
+        let on = i == cursor;
+        let bg = if on { th.chrome_hi } else { th.panel };
+        ui::fill(buf, Rect::new(inner.x - 1, y, inner.width + 2, 1), bg);
+        let label = if on {
+            Ink::new(th.text, bg).bold()
+        } else {
+            Ink::new(th.text, bg)
+        };
+        ui::put(buf, inner.x, y, s.label(), inner.width, label);
+        let value = s.choices()[s.current(app)];
+        let (arrow, ink) = if on {
+            ("▾", Ink::new(th.accent, bg).bold())
+        } else {
+            ("▸", Ink::new(th.dim, bg))
+        };
+        ui::put_right(buf, inner.right().saturating_sub(2), y, value, ink);
+        ui::put(buf, inner.right().saturating_sub(1), y, arrow, 1, ink);
+        y += 1;
+        if on {
+            let along = Rect::new(inner.x + 2, y + 1, inner.width.saturating_sub(2), 1);
+            pills(app, buf, along, s, true, th.panel);
+            y += 3;
+        }
+    }
 }
 
 /// C: a panel with cards previewing each look, the other settings below.
