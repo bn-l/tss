@@ -1101,6 +1101,22 @@ fn options_changed_in_a_fallback_keep_it_and_offer_only_what_it_can_show() {
 }
 
 #[test]
+fn enter_in_the_options_changes_nothing() {
+    // Arrange: the options open on their first setting, the tree's colours.
+    let mut a = app(0.0);
+    run_for(&mut a, 0.2, 160, 44);
+    key(&mut a, KeyCode::Char('o'));
+    let (look, overlay) = (a.opts.look, a.overlay.clone());
+
+    // Act
+    key(&mut a, KeyCode::Enter);
+
+    // Assert
+    assert_eq!(a.opts.look, look, "↵ changed a setting");
+    assert_eq!(a.overlay, overlay, "↵ moved or closed the options");
+}
+
+#[test]
 fn without_colour_there_is_no_tree_and_nothing_to_set() {
     // Arrange
     let mut a = app_on(Terminal {

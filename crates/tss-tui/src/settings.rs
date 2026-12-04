@@ -124,7 +124,7 @@ impl Setting {
         }
     }
 
-    /// The next or previous choice: ← and → stop at the ends, ↵ and space go
+    /// The next or previous choice: ← and → stop at the ends, space goes
     /// round from the last to the first.
     fn step(self, app: &mut App, forward: bool, round: bool) {
         let (i, n) = (self.current(app), self.choices().len());
@@ -193,7 +193,7 @@ pub fn key(app: &mut App, row: usize, mut filter: String, k: KeyEvent) {
         KeyCode::Char('j') => row = (row + 1).min(last),
         KeyCode::Left | KeyCode::Char('h') => shown[row].step(app, false, false),
         KeyCode::Right | KeyCode::Char('l') => shown[row].step(app, true, false),
-        KeyCode::Enter | KeyCode::Char(' ') => shown[row].step(app, true, true),
+        KeyCode::Char(' ') => shown[row].step(app, true, true),
         _ => {}
     }
     app.overlay = Some(Overlay::Settings { row, filter });
