@@ -38,6 +38,18 @@ impl Terminal {
     pub fn tree(self) -> bool {
         self.palette != Palette::None
     }
+
+    /// What the screen shows in `mode`: Simple sends no colour, whatever the
+    /// terminal can show.
+    pub fn in_mode(self, mode: Mode) -> Terminal {
+        match mode {
+            Mode::Simple => Terminal {
+                palette: Palette::None,
+                ..self
+            },
+            Mode::Flashy => self,
+        }
+    }
 }
 
 /// How a tile's surface is shaded.
@@ -328,9 +340,21 @@ pub enum NcduBars {
     Type,
 }
 
+/// How much the app shows: a setting the user chooses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// No colour and no Tree: the ncdu and Duplicates tabs only, as in a
+    /// terminal without colour.
+    Simple,
+    /// The Tree and colour, as far as the terminal can show them.
+    #[default]
+    Flashy,
+}
+
 /// The look the user chose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct LookChoice {
+    pub mode: Mode,
     pub tree: TreeColours,
     pub ncdu: NcduBars,
 }
@@ -1189,14 +1213,16 @@ impl Theme {
         t
     }
 
-    /// The chosen look as `term` can show it. In 256 colours it stays as it
-    /// is, its colours sent as the nearest palette numbers. Where the bevel's
-    /// shades or blocks can't be drawn (ASCII, 16 colours), the tree is
-    /// ascii-edge A: ASCII lines between the tiles. Without colour there is
-    /// no tree. Braille bars need braille and colour, so without either they
+    /// The chosen look as `term` can show it, in the chosen mode. In 256
+    /// colours it stays as it is, its colours sent as the nearest palette
+    /// numbers. Where the bevel's shades or blocks can't be drawn (ASCII, 16
+    /// colours), the tree is ascii-edge A: ASCII lines between the tiles.
+    /// Without colour (Simple mode, or a terminal without it) there is no
+    /// tree. Braille bars need braille and colour, so without either they
     /// are Classic.
     pub fn for_terminal(look: LookChoice, term: Terminal) -> Theme {
         let mut t = Theme::chosen(look);
+        let term = term.in_mode(look.mode);
         let palette = term.palette;
         let few = matches!(palette, Palette::Ansi16 | Palette::Mono | Palette::None);
         if term.ascii || few {

@@ -116,7 +116,7 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
         _ => ui::put(buf, x, r.y, " ◆ tss ", 8, Ink::new(th.accent, bar_bg).bold()),
     };
     app.regions.tabs.clear();
-    for (i, &tab) in Tab::shown(app.opts.terminal).iter().enumerate() {
+    for (i, &tab) in Tab::shown(app.terminal()).iter().enumerate() {
         let active = tab == app.tab;
         let badge = if tab == Tab::Dupes {
             dupe_badge(app)
@@ -198,7 +198,7 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
     });
     let size_mode = strings::size_mode(app.size_mode());
     // The layout is the tree's, so without a tree it isn't named.
-    let summary = if app.opts.terminal.tree() {
+    let summary = if app.terminal().tree() {
         "tab.summary"
     } else {
         "tab.summary.no_tree"
@@ -1382,16 +1382,22 @@ fn info_panel(app: &App, buf: &mut Buffer, r: Rect) {
     }
 }
 
-/// The keys the help lists on `term`: `(key, what it does)`, a group's
-/// title as `(title, "")` and a blank `("", "")` between groups.
-pub fn help_lines(term: crate::theme::Terminal) -> Vec<(&'static str, &'static str)> {
-    let parts = if term.tree() {
-        ["help.tabs", "help.all", "help.tree", "help.ncdu", "help.dupes"].as_slice()
-    } else {
-        ["help.tabs.no_tree", "help.all", "help.ncdu", "help.dupes"].as_slice()
-    };
+/// The keys the help lists: `(key, what it does)`, a group's title as
+/// `(title, "")` and a blank `("", "")` between groups. Without a tree its
+/// keys are left out, and `o` when there is nothing to set.
+pub fn help_lines(app: &App) -> Vec<(&'static str, &'static str)> {
+    let tree = app.terminal().tree();
+    let options = !crate::settings::Setting::shown(app).is_empty();
+    let parts = [
+        Some(if tree { "help.tabs" } else { "help.tabs.no_tree" }),
+        options.then_some("help.options"),
+        Some("help.all"),
+        tree.then_some("help.tree"),
+        Some("help.ncdu"),
+        Some("help.dupes"),
+    ];
     let mut out = Vec::new();
-    for line in parts.iter().flat_map(|&p| strings::keys(p)) {
+    for line in parts.into_iter().flatten().flat_map(strings::keys) {
         // A group's title after another group: a blank between them.
         if !out.is_empty() && line.1.is_empty() {
             out.push(("", ""));
@@ -1408,7 +1414,7 @@ const HELP_MAX_H: u16 = 24;
 /// lines, with a bar on its right edge showing where.
 fn help(app: &mut App, buf: &mut Buffer, area: Rect, scroll: usize) {
     let th = app.theme.clone();
-    let lines = help_lines(app.opts.terminal);
+    let lines = help_lines(app);
     let w = 84.min(area.width.saturating_sub(4));
     let h = (lines.len() as u16 + 4)
         .min(HELP_MAX_H)

@@ -205,10 +205,7 @@ impl App {
                 .custom
                 .clone()
                 .unwrap_or_else(|| Theme::for_terminal(opts.look, opts.terminal)),
-            // Where the tab asked for isn't shown, the first that is.
-            tab: Some(opts.tab)
-                .filter(|t| Tab::shown(opts.terminal).contains(t))
-                .unwrap_or(Tab::shown(opts.terminal)[0]),
+            tab: opts.tab,
             cwd: root,
             selected: None,
             back: Vec::new(),
@@ -233,8 +230,23 @@ impl App {
             demo,
             opts,
         };
+        app.keep_tab_shown();
         app.refresh_reports(true);
         app
+    }
+
+    /// What the screen shows: the terminal, in the chosen mode.
+    pub fn terminal(&self) -> Terminal {
+        self.opts.terminal.in_mode(self.opts.look.mode)
+    }
+
+    /// Where the tab on screen isn't shown (the Tree, without colour), the
+    /// first tab that is.
+    fn keep_tab_shown(&mut self) {
+        let shown = Tab::shown(self.terminal());
+        if !shown.contains(&self.tab) {
+            self.tab = shown[0];
+        }
     }
 
     pub fn size_mode(&self) -> SizeMode {
@@ -528,7 +540,7 @@ impl App {
     /// Switches to the tab a digit numbers. Returns whether `code` was one.
     pub fn tab_key(&mut self, code: KeyCode) -> bool {
         let tab = match code {
-            KeyCode::Char(c @ '1'..='9') => Tab::shown(self.opts.terminal).get(c as usize - '1' as usize),
+            KeyCode::Char(c @ '1'..='9') => Tab::shown(self.terminal()).get(c as usize - '1' as usize),
             _ => None,
         };
         tab.inspect(|&&t| self.tab = t).is_some()
@@ -538,7 +550,7 @@ impl App {
         match o {
             Overlay::Help { scroll } => {
                 // As far down as the last frame's box lets the last line show.
-                let last = crate::views::help_lines(self.opts.terminal)
+                let last = crate::views::help_lines(self)
                     .len()
                     .saturating_sub(self.regions.help_rows as usize);
                 let page = (self.regions.help_rows as usize).max(1);
@@ -585,6 +597,7 @@ impl App {
     pub fn set_look(&mut self, look: LookChoice) {
         self.opts.look = look;
         self.theme = Theme::for_terminal(look, self.opts.terminal);
+        self.keep_tab_shown();
     }
 
     /// Asks to delete `nodes`.

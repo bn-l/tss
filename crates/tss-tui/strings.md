@@ -127,10 +127,11 @@ shell: not in demo mode
 
 # Help
 
-The help shows these lists in this order: help.tabs, help.all, help.tree,
-help.ncdu, help.dupes. Without colour there is no Tree tab and nothing to
-set in the options, so help.tabs.no_tree replaces help.tabs and help.tree is
-left out.
+The help shows these lists in this order: help.tabs, help.options,
+help.all, help.tree, help.ncdu, help.dupes. In Simple mode, or in a
+terminal without colour, there is no Tree tab, so help.tabs.no_tree
+replaces help.tabs and help.tree is left out. A terminal without colour has
+nothing to set either, so help.options is left out too.
 
 ## help.title
 Keys
@@ -141,11 +142,13 @@ lines {from}–{to} of {total}, ↑↓ to scroll
 ## help.tabs
 ### All tabs
 - `1 2 3` switch to the Tree, ncdu or Duplicates tab
-- `o` options
 
 ## help.tabs.no_tree
 ### All tabs
 - `1 2` switch to the ncdu or Duplicates tab
+
+## help.options
+- `o` options
 
 ## help.all
 - `f` filter what the tabs show
@@ -299,6 +302,17 @@ Style
 
 ## options.tree
 Tree
+
+## options.mode
+Mode
+
+## options.mode.choices
+- Simple
+- Flashy
+
+## options.mode.about
+Simple: no colour, and only the ncdu and Duplicates tabs. Flashy: colour,
+and the Tree as well.
 
 ## options.tree_colours
 Tree colours

@@ -673,7 +673,7 @@ pub fn catalogue() -> Vec<Page> {
     out.extend(fresh(study(
         "accepted-fallbacks",
         "Everything accepted, in terminals that show less",
-        "The accepted app as tss would draw it where the terminal has fewer colours or no braille. Each variant is the whole app: full screen, the number keys switch tabs, and o, f, !, i, d and ? open the rest. Changing the options keeps the variant's fallback.",
+        "The accepted app as tss would draw it where the terminal has fewer colours or no braille. Each variant is the whole app: full screen, the number keys switch tabs, and o, f, !, i, d and ? open the rest. Mode, first in the options, is Flashy (the variant's look) or Simple (C's look). Changing the options keeps the variant's fallback.",
         2,
         4,
         vec![
@@ -689,7 +689,7 @@ pub fn catalogue() -> Vec<Page> {
             ),
             fallback(
                 "No colour",
-                "No colour at all, as when NO_COLOR is set. There is no Tree: ncdu and Duplicates are tabs 1 and 2, and tss opens on ncdu. The bars are Classic, since a braille bar needs colour to show its length, so there is nothing to set and o does nothing. The chosen row is in reverse video.",
+                "No colour at all, as when NO_COLOR is set, and what Simple mode shows in any terminal. There is no Tree: ncdu and Duplicates are tabs 1 and 2, and tss opens on ncdu. The bars are Classic, since a braille bar needs colour to show its length. This terminal can't show Flashy, so there is nothing to set and o does nothing. The chosen row is in reverse video.",
                 palette(theme::Palette::None),
             ),
             fallback(
@@ -702,10 +702,10 @@ pub fn catalogue() -> Vec<Page> {
             ),
         ],
     )));
-    out.extend(study(
+    out.extend(fresh(study(
         "accepted",
         "Everything accepted so far",
-        "The app as it now draws: the purple look (tree, braille bars, lavender accent), the options and filter drawers as floating cards over the dimmed tab with a ❯ before the chosen row, the errors box and the filter's steppers. No colour or layout keys, and Tab doesn't change tabs; ? scrolls. Full screen, 1 to 3 switch tabs; o, ! and f open the rest.",
+        "The app as it now draws: the purple look (tree, braille bars, lavender accent), the options and filter drawers as floating cards over the dimmed tab with a ❯ before the chosen row, the errors box and the filter's steppers. No colour or layout keys, and Tab doesn't change tabs; ? scrolls. Full screen, 1 to 3 switch tabs; o, ! and f open the rest. Mode, first in the options, switches between Flashy and Simple (no colour, no Tree).",
         2,
         4,
         vec![
@@ -738,7 +738,7 @@ pub fn catalogue() -> Vec<Page> {
                 &rows_keys,
             ),
         ],
-    ));
+    )));
     // Round 11: ways of showing the settings, on the chosen look (purple).
     let settings_view = |name: &str, notes: &str, view: crate::settings::View| {
         let mut v = hv(name, notes, Theme::chosen(theme::LookChoice::default())).tab(Tab::Ncdu);

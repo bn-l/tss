@@ -11,7 +11,7 @@ use crate::app::{App, Overlay};
 use crate::color::Rgb;
 use crate::panes::{self, Mark, Shape};
 use crate::strings;
-use crate::theme::{LookChoice, NcduBars, Palette, Theme, TreeColours};
+use crate::theme::{LookChoice, Mode, NcduBars, Palette, Theme, TreeColours};
 use crate::ui::{self, Ink};
 use crate::views::{BarFacts, size_bar};
 
@@ -33,12 +33,14 @@ pub enum View {
 /// together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
+    Mode,
     TreeColours,
     NcduBars,
     Layout,
     Detail,
 }
 
+const MODES: [Mode; 2] = [Mode::Simple, Mode::Flashy];
 const TREES: [TreeColours; 2] = [TreeColours::Purple, TreeColours::Type];
 const BARS: [NcduBars; 3] = [NcduBars::Classic, NcduBars::Purple, NcduBars::Type];
 const LAYOUTS: [Algorithm; 2] = [Algorithm::Squarified, Algorithm::SpaceMonger];
@@ -49,21 +51,24 @@ fn index_of<T: PartialEq>(all: &[T], v: &T) -> usize {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 4] = [
+    pub const ALL: [Setting; 5] = [
+        Setting::Mode,
         Setting::TreeColours,
         Setting::NcduBars,
         Setting::Layout,
         Setting::Detail,
     ];
 
-    /// The settings that change something in this terminal: without braille
-    /// the bars are always Classic, and without colour they are Classic and
-    /// there is no tree, so nothing is left to set.
+    /// The settings that change something on this screen. A terminal
+    /// without colour can't show Flashy, so the mode is fixed. Without colour
+    /// (Simple, or such a terminal) there is no tree and the bars are
+    /// Classic; without braille the bars are Classic too.
     pub fn shown(app: &App) -> Vec<Setting> {
-        let term = app.opts.terminal;
+        let term = app.terminal();
         Setting::ALL
             .into_iter()
             .filter(|s| match s {
+                Setting::Mode => app.opts.terminal.palette != Palette::None,
                 Setting::TreeColours | Setting::Layout | Setting::Detail => term.tree(),
                 Setting::NcduBars => term.palette != Palette::None && !term.ascii,
             })
@@ -72,7 +77,7 @@ impl Setting {
 
     fn section(self) -> &'static str {
         strings::s(match self {
-            Setting::TreeColours | Setting::NcduBars => "options.style",
+            Setting::Mode | Setting::TreeColours | Setting::NcduBars => "options.style",
             Setting::Layout | Setting::Detail => "options.tree",
         })
     }
@@ -81,6 +86,7 @@ impl Setting {
     /// description are found.
     fn key(self) -> &'static str {
         match self {
+            Setting::Mode => "options.mode",
             Setting::TreeColours => "options.tree_colours",
             Setting::NcduBars => "options.ncdu_bars",
             Setting::Layout => "options.layout",
@@ -106,6 +112,7 @@ impl Setting {
     /// The index of the choice in force.
     pub fn current(self, app: &App) -> usize {
         match self {
+            Setting::Mode => index_of(&MODES, &app.opts.look.mode),
             Setting::TreeColours => index_of(&TREES, &app.opts.look.tree),
             Setting::NcduBars => index_of(&BARS, &app.opts.look.ncdu),
             Setting::Layout => index_of(&LAYOUTS, &app.opts.map.algorithm),
@@ -117,6 +124,7 @@ impl Setting {
     pub fn set(self, app: &mut App, i: usize) {
         let look = app.opts.look;
         match self {
+            Setting::Mode => app.set_look(LookChoice { mode: MODES[i], ..look }),
             Setting::TreeColours => app.set_look(LookChoice { tree: TREES[i], ..look }),
             Setting::NcduBars => app.set_look(LookChoice { ncdu: BARS[i], ..look }),
             Setting::Layout => app.opts.map.algorithm = LAYOUTS[i],
@@ -202,24 +210,28 @@ pub fn key(app: &mut App, row: usize, mut filter: String, k: KeyEvent) {
 /// Draws the options screen in the app's chosen view, `row` being the
 /// cursor's row.
 pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize, filter: &str) {
+    // A change of mode can leave fewer settings than the row the cursor was on.
+    let setting = row.min(Setting::shown(app).len().saturating_sub(1));
     match app.opts.shown.settings {
-        View::Panel => panel(app, buf, area, row),
-        View::Drawer => drawer(app, buf, area, row),
-        View::Cards => cards(app, buf, area, row),
+        View::Panel => panel(app, buf, area, setting),
+        View::Drawer => drawer(app, buf, area, setting),
+        View::Cards => cards(app, buf, area, setting),
         View::Palette => palette(app, buf, area, row, filter),
     }
 }
 
 const KEYS: &str = "↑↓ choose   ←→ change   esc close";
 
-/// The settings from `first` on, one row each under their section names, the
-/// cursor's row lit with its value between arrows. Returns the row below.
-fn rows(app: &App, buf: &mut Buffer, r: Rect, cursor: usize, first: usize) -> u16 {
+/// The settings shown, but those in `skip`, one row each under their section
+/// names, the cursor's row lit with its value between arrows. Returns the
+/// row below.
+fn rows(app: &App, buf: &mut Buffer, r: Rect, cursor: usize, skip: &[Setting]) -> u16 {
     let th = &app.theme;
     let value_x = r.x + 26;
     let mut y = r.y;
     let mut section = "";
-    for (i, &s) in Setting::ALL.iter().enumerate().skip(first) {
+    let shown = Setting::shown(app);
+    for (i, &s) in shown.iter().enumerate().filter(|(_, s)| !skip.contains(s)) {
         if s.section() != section {
             section = s.section();
             y += 1;
@@ -256,8 +268,8 @@ fn rows(app: &App, buf: &mut Buffer, r: Rect, cursor: usize, first: usize) -> u1
 fn panel(app: &App, buf: &mut Buffer, area: Rect, cursor: usize) {
     let r = panes::centred(area, 62, 26);
     let inner = panes::boxed(&app.theme, buf, r, strings::s("options.title"), app.theme.accent);
-    rows(app, buf, inner, cursor, 0);
-    panes::foot(&app.theme, buf, inner, Setting::ALL[cursor].about(), KEYS);
+    rows(app, buf, inner, cursor, &[]);
+    panes::foot(&app.theme, buf, inner, Setting::shown(app)[cursor].about(), KEYS);
 }
 
 /// B: a drawer down the right, each setting's choices side by side, the one
@@ -416,8 +428,10 @@ fn cards(app: &App, buf: &mut Buffer, area: Rect, cursor: usize) {
     let gap = 2;
     let card_w = inner.width.saturating_sub(2 * gap) / 3;
     let mut y = inner.y + 1;
-    for (i, s) in [Setting::TreeColours, Setting::NcduBars].into_iter().enumerate() {
-        let on = i == cursor;
+    let shown = Setting::shown(app);
+    const CARDED: [Setting; 2] = [Setting::TreeColours, Setting::NcduBars];
+    for s in CARDED {
+        let on = shown.get(cursor) == Some(&s);
         if on {
             ui::put(buf, inner.x, y, "▌", 1, Ink::new(th.accent, th.panel));
         }
@@ -474,9 +488,9 @@ fn cards(app: &App, buf: &mut Buffer, area: Rect, cursor: usize) {
         buf,
         Rect::new(inner.x, y - 1, inner.width, inner.height),
         cursor,
-        2,
+        &CARDED,
     );
-    panes::foot(&app.theme, buf, inner, Setting::ALL[cursor].about(), KEYS);
+    panes::foot(&app.theme, buf, inner, shown[cursor].about(), KEYS);
 }
 
 /// A small map in `th`'s colours: a folder's title bar over five tiles, each

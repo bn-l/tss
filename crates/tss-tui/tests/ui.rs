@@ -8,7 +8,7 @@ use tss_demo::DemoConfig;
 use tss_demo::blueprint::PRIVATE_FOLDERS;
 use tss_model::TreeRead;
 use tss_tui::app::{App, Options, Overlay, Tab};
-use tss_tui::theme::{NcduBars, Palette, Terminal, Theme, TreeColours};
+use tss_tui::theme::{Mode, NcduBars, Palette, Terminal, Theme, TreeColours};
 
 fn opts(rate: f64) -> Options {
     Options {
@@ -212,6 +212,7 @@ fn the_app_is_purple_only_while_the_tree_and_the_bars_both_are() {
     let lavender = Theme::purple_pair().1.to_rgb();
     let purple_at_start = a.theme.accent == lavender;
     key(&mut a, KeyCode::Char('o'));
+    key(&mut a, KeyCode::Down);
 
     // Act: tree colours to Type colouring and back, then the bars to Type
     // coloured and to Classic.
@@ -1076,7 +1077,8 @@ fn options_changed_in_a_fallback_keep_it_and_offer_only_what_it_can_show() {
     key(&mut a, KeyCode::Char('o'));
     let drawer = screen_text(&draw(&mut a, 160, 44));
 
-    // Act: the first setting, the tree's colours, to Type colouring.
+    // Act: the tree's colours, under the mode, to Type colouring.
+    key(&mut a, KeyCode::Down);
     key(&mut a, KeyCode::Right);
     key(&mut a, KeyCode::Esc);
     let after = draw(&mut a, 160, 44);
@@ -1148,4 +1150,45 @@ fn without_colour_there_is_no_tree_and_nothing_to_set() {
         "the help lists the Tree's keys:\n{screen}"
     );
     assert!(!screen.contains("options"), "the help lists o:\n{screen}");
+}
+
+#[test]
+fn simple_mode_is_the_app_without_colour_and_flashy_brings_it_back() {
+    // Arrange: Flashy, the default, on the Tree; the options open on Mode.
+    let mut a = app(0.0);
+    run_for(&mut a, 0.2, 160, 44);
+    let flashy_by_default = a.opts.look.mode;
+    key(&mut a, KeyCode::Char('o'));
+
+    // Act: Mode to Simple, then the help, then back to Flashy.
+    key(&mut a, KeyCode::Left);
+    let simple = draw(&mut a, 160, 44);
+    let (simple_tab, simple_mode) = (a.tab, a.opts.look.mode);
+    key(&mut a, KeyCode::Esc);
+    key(&mut a, KeyCode::Char('?'));
+    let help = screen_text(&draw(&mut a, 160, 60));
+    key(&mut a, KeyCode::Esc);
+    key(&mut a, KeyCode::Char('o'));
+    key(&mut a, KeyCode::Right);
+    key(&mut a, KeyCode::Esc);
+    key(&mut a, KeyCode::Char('1'));
+    let flashy = draw(&mut a, 160, 44);
+
+    // Assert
+    use ratatui::style::Color;
+    assert_eq!(flashy_by_default, Mode::Flashy);
+    assert_eq!(simple_mode, Mode::Simple, "← on Mode chose Simple");
+    assert_eq!(simple_tab, Tab::Ncdu, "Simple left the Tree on screen");
+    let coloured = |b: &Buffer| b.content.iter().any(|c| c.fg != Color::Reset || c.bg != Color::Reset);
+    assert!(!coloured(&simple), "Simple sent colour:\n{}", screen_text(&simple));
+    assert!(
+        screen_text(&simple).contains("Mode"),
+        "the options lost Mode, so Flashy can't come back"
+    );
+    assert!(
+        help.contains("options") && !help.contains("zoom into"),
+        "Simple's help:\n{help}"
+    );
+    assert_eq!(a.tab, Tab::Tree, "1 in Flashy is the Tree again");
+    assert!(coloured(&flashy), "Flashy came back without colour");
 }
