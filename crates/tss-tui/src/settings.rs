@@ -11,7 +11,7 @@ use crate::app::{App, Overlay};
 use crate::color::Rgb;
 use crate::panes::{self, Mark, Shape};
 use crate::strings;
-use crate::theme::{LookChoice, NcduBars, Theme, TreeColours};
+use crate::theme::{LookChoice, NcduBars, Palette, Theme, TreeColours};
 use crate::ui::{self, Ink};
 use crate::views::{BarFacts, size_bar};
 
@@ -55,6 +55,20 @@ impl Setting {
         Setting::Layout,
         Setting::Detail,
     ];
+
+    /// The settings that change something in this terminal: without braille
+    /// the bars are always Classic, and without colour they are Classic and
+    /// there is no tree, so nothing is left to set.
+    pub fn shown(app: &App) -> Vec<Setting> {
+        let term = app.opts.terminal;
+        Setting::ALL
+            .into_iter()
+            .filter(|s| match s {
+                Setting::TreeColours | Setting::Layout | Setting::Detail => term.tree(),
+                Setting::NcduBars => term.palette != Palette::None && !term.ascii,
+            })
+            .collect()
+    }
 
     fn section(self) -> &'static str {
         strings::s(match self {
@@ -139,11 +153,8 @@ fn entries(filter: &str) -> Vec<(Setting, usize)> {
 /// Keys while the options screen is open.
 pub fn key(app: &mut App, row: usize, mut filter: String, k: KeyEvent) {
     let palette = app.opts.shown.settings == View::Palette;
-    let rows = if palette {
-        entries(&filter).len()
-    } else {
-        Setting::ALL.len()
-    };
+    let shown = Setting::shown(app);
+    let rows = if palette { entries(&filter).len() } else { shown.len() };
     let last = rows.saturating_sub(1);
     let mut row = row.min(last);
     // The tab keys work as usual and the options stay open; in the palette
@@ -180,9 +191,9 @@ pub fn key(app: &mut App, row: usize, mut filter: String, k: KeyEvent) {
         }
         KeyCode::Char('k') => row = row.saturating_sub(1),
         KeyCode::Char('j') => row = (row + 1).min(last),
-        KeyCode::Left | KeyCode::Char('h') => Setting::ALL[row].step(app, false, false),
-        KeyCode::Right | KeyCode::Char('l') => Setting::ALL[row].step(app, true, false),
-        KeyCode::Enter | KeyCode::Char(' ') => Setting::ALL[row].step(app, true, true),
+        KeyCode::Left | KeyCode::Char('h') => shown[row].step(app, false, false),
+        KeyCode::Right | KeyCode::Char('l') => shown[row].step(app, true, false),
+        KeyCode::Enter | KeyCode::Char(' ') => shown[row].step(app, true, true),
         _ => {}
     }
     app.overlay = Some(Overlay::Settings { row, filter });
@@ -254,31 +265,32 @@ fn panel(app: &App, buf: &mut Buffer, area: Rect, cursor: usize) {
 fn drawer(app: &App, buf: &mut Buffer, area: Rect, cursor: usize) {
     let th = &app.theme;
     let style = app.opts.shown.drawer;
+    let shown = Setting::shown(app);
     let inner = panes::styled_drawer(th, buf, area, 48, strings::s("options.title"), style);
     if style.shape == Shape::Accordion {
-        accordion(app, buf, inner, cursor);
+        accordion(app, buf, inner, &shown, cursor);
     } else {
-        drawer_rows(app, buf, inner, cursor, style.mark);
+        drawer_rows(app, buf, inner, &shown, cursor, style.mark);
     }
-    panes::foot(th, buf, inner, Setting::ALL[cursor].about(), strings::s("options.keys"));
+    panes::foot(th, buf, inner, shown[cursor].about(), strings::s("options.keys"));
 }
 
 /// The drawer's settings under their sections, each a name over its choices
 /// on pills, the chosen setting marked in `mark`'s way.
-fn drawer_rows(app: &App, buf: &mut Buffer, inner: Rect, cursor: usize, mark: Mark) {
+fn drawer_rows(app: &App, buf: &mut Buffer, inner: Rect, shown: &[Setting], cursor: usize, mark: Mark) {
     let th = &app.theme;
     // The pointer needs a column before the names; the frame a row above
     // and below each setting.
     let x0 = if mark == Mark::Pointer { inner.x + 2 } else { inner.x };
     let framed = mark == Mark::Outline;
-    let limit = panes::foot_top(inner, Setting::ALL[cursor].about());
+    let limit = panes::foot_top(inner, shown[cursor].about());
     // Rows each setting moves down: its name and choices, the frame's two
     // rows, and a gap after, which may run into the foot's gap.
     let advance = if framed { 5 } else { 3 };
-    let first = first_shown(cursor, limit.saturating_sub(inner.y) + 1, |_| advance);
+    let first = first_shown(shown, cursor, limit.saturating_sub(inner.y) + 1, |_| advance);
     let mut y = inner.y;
     let mut section = "";
-    for (i, &s) in Setting::ALL.iter().enumerate().skip(first) {
+    for (i, &s) in shown.iter().enumerate().skip(first) {
         let heading = if s.section() != section { 2 } else { 0 };
         if y + heading + advance - 1 > limit {
             break;
@@ -320,13 +332,13 @@ fn drawer_rows(app: &App, buf: &mut Buffer, inner: Rect, cursor: usize, mark: Ma
     }
 }
 
-/// The first setting to show so that the cursor's fits in `room` rows, each
-/// setting taking `rows(i)` and a section's heading two more.
-fn first_shown(cursor: usize, room: u16, rows: impl Fn(usize) -> u16) -> usize {
+/// The first of `shown` to show so that the cursor's fits in `room` rows,
+/// each setting taking `rows(i)` and a section's heading two more.
+fn first_shown(shown: &[Setting], cursor: usize, room: u16, rows: impl Fn(usize) -> u16) -> usize {
     let height = |first: usize| -> u16 {
         (first..=cursor)
             .map(|i| {
-                let new_section = i == first || Setting::ALL[i - 1].section() != Setting::ALL[i].section();
+                let new_section = i == first || shown[i - 1].section() != shown[i].section();
                 rows(i) + if new_section { 2 } else { 0 }
             })
             .sum()
@@ -352,14 +364,14 @@ fn pills(app: &App, buf: &mut Buffer, r: Rect, s: Setting, on: bool, bg: Rgb) {
 
 /// One line a setting, its value on the right; only the chosen setting
 /// opens to show its choices.
-fn accordion(app: &App, buf: &mut Buffer, inner: Rect, cursor: usize) {
+fn accordion(app: &App, buf: &mut Buffer, inner: Rect, shown: &[Setting], cursor: usize) {
     let th = &app.theme;
-    let limit = panes::foot_top(inner, Setting::ALL[cursor].about());
+    let limit = panes::foot_top(inner, shown[cursor].about());
     let rows = |i: usize| if i == cursor { 4 } else { 1 };
-    let first = first_shown(cursor, limit.saturating_sub(inner.y), rows);
+    let first = first_shown(shown, cursor, limit.saturating_sub(inner.y), rows);
     let mut y = inner.y;
     let mut section = "";
-    for (i, &s) in Setting::ALL.iter().enumerate().skip(first) {
+    for (i, &s) in shown.iter().enumerate().skip(first) {
         let heading = if s.section() != section { 2 } else { 0 };
         if y + heading + rows(i) > limit {
             break;

@@ -9,7 +9,7 @@ use tss_model::analysis::DupeReport;
 use tss_model::{NodeId, SizeMode, TreeRead};
 
 use crate::anim::Motion;
-use crate::theme::{LookChoice, Theme};
+use crate::theme::{LookChoice, Terminal, Theme};
 use crate::treemap::{ColorBy, Dir, MapSettings, Treemap};
 use crate::{errors, filter, settings, strings};
 
@@ -24,6 +24,13 @@ pub enum Tab {
 
 impl Tab {
     pub const ALL: [Tab; 3] = [Tab::Tree, Tab::Ncdu, Tab::Dupes];
+    const WITHOUT_TREE: [Tab; 2] = [Tab::Ncdu, Tab::Dupes];
+
+    /// The tabs `term` shows, numbered from 1 in this order.
+    pub fn shown(term: Terminal) -> &'static [Tab] {
+        if term.tree() { &Tab::ALL } else { &Tab::WITHOUT_TREE }
+    }
+
     pub fn label(self) -> &'static str {
         strings::s(match self {
             Tab::Tree => "tab.tree",
@@ -52,6 +59,8 @@ pub struct Options {
     pub open: Option<&'static str>,
     /// The tree's colours and the ncdu bars the user chose.
     pub look: LookChoice,
+    /// What the terminal can show; the look falls back to fit it.
+    pub terminal: Terminal,
     /// How each overlay is shown.
     pub shown: Shown,
 }
@@ -79,6 +88,7 @@ impl Default for Options {
             bare: false,
             open: None,
             look: LookChoice::default(),
+            terminal: Terminal::default(),
             shown: Shown::default(),
         }
     }
@@ -191,8 +201,14 @@ impl App {
         let root = demo.tree.root();
         tracing::info!(entries = demo.tree.len(), seed = opts.demo.seed, "demo tree generated");
         let mut app = App {
-            theme: opts.custom.clone().unwrap_or_else(|| Theme::chosen(opts.look)),
-            tab: opts.tab,
+            theme: opts
+                .custom
+                .clone()
+                .unwrap_or_else(|| Theme::for_terminal(opts.look, opts.terminal)),
+            // Where the tab asked for isn't shown, the first that is.
+            tab: Some(opts.tab)
+                .filter(|t| Tab::shown(opts.terminal).contains(t))
+                .unwrap_or(Tab::shown(opts.terminal)[0]),
             cwd: root,
             selected: None,
             back: Vec::new(),
@@ -492,7 +508,8 @@ impl App {
                 let mode = strings::size_mode(self.opts.map.size_mode);
                 self.say(strings::fill("message.size_mode", &[("size_mode", &mode)]));
             }
-            KeyCode::Char('o') => {
+            // Without colour there is nothing to choose.
+            KeyCode::Char('o') if !settings::Setting::shown(self).is_empty() => {
                 self.overlay = Some(Overlay::Settings {
                     row: 0,
                     filter: String::new(),
@@ -508,21 +525,20 @@ impl App {
         }
     }
 
-    /// Switches tab on 1 to 3. Returns whether `code` was one of those.
+    /// Switches to the tab a digit numbers. Returns whether `code` was one.
     pub fn tab_key(&mut self, code: KeyCode) -> bool {
         let tab = match code {
-            KeyCode::Char(c @ '1'..='3') => Tab::ALL[c as usize - '1' as usize],
-            _ => return false,
+            KeyCode::Char(c @ '1'..='9') => Tab::shown(self.opts.terminal).get(c as usize - '1' as usize),
+            _ => None,
         };
-        self.tab = tab;
-        true
+        tab.inspect(|&&t| self.tab = t).is_some()
     }
 
     fn overlay_key(&mut self, o: Overlay, k: KeyEvent) {
         match o {
             Overlay::Help { scroll } => {
                 // As far down as the last frame's box lets the last line show.
-                let last = crate::views::help_lines()
+                let last = crate::views::help_lines(self.opts.terminal)
                     .len()
                     .saturating_sub(self.regions.help_rows as usize);
                 let page = (self.regions.help_rows as usize).max(1);
@@ -564,10 +580,11 @@ impl App {
         }
     }
 
-    /// Sets the look the user chose, and the theme with it.
+    /// Sets the look the user chose, and the theme with it, as the terminal
+    /// can show it.
     pub fn set_look(&mut self, look: LookChoice) {
         self.opts.look = look;
-        self.theme = Theme::chosen(look);
+        self.theme = Theme::for_terminal(look, self.opts.terminal);
     }
 
     /// Asks to delete `nodes`.

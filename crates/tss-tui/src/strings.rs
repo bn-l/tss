@@ -6,6 +6,7 @@
 //! of keys is its ``- `key` text`` lines, `### Title` starting a group; a
 //! list of choices is its `- ` lines.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::LazyLock;
@@ -20,6 +21,30 @@ struct Entry {
 }
 
 static ENTRIES: LazyLock<HashMap<&'static str, Entry>> = LazyLock::new(|| parse(SOURCE));
+
+/// The same words with their symbols spelt out, for the ASCII fallback.
+static ASCII_SOURCE: LazyLock<String> = LazyLock::new(|| crate::ascii::words(SOURCE));
+static ASCII_ENTRIES: LazyLock<HashMap<&'static str, Entry>> = LazyLock::new(|| parse(&ASCII_SOURCE));
+
+thread_local! {
+    /// Whether the frame being drawn is for an ASCII-only terminal.
+    static ASCII: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Words come in ASCII, with `on`, until the returned guard is dropped: the
+/// frame of a screen drawn for an ASCII-only terminal.
+pub fn ascii(on: bool) -> AsciiWords {
+    AsciiWords(ASCII.replace(on))
+}
+
+/// Restores the words in force before `ascii`.
+pub struct AsciiWords(bool);
+
+impl Drop for AsciiWords {
+    fn drop(&mut self) {
+        ASCII.set(self.0);
+    }
+}
 
 fn parse(src: &'static str) -> HashMap<&'static str, Entry> {
     let mut out = HashMap::new();
@@ -59,7 +84,8 @@ fn parse(src: &'static str) -> HashMap<&'static str, Entry> {
 }
 
 fn entry(name: &str) -> &'static Entry {
-    ENTRIES
+    let entries = if ASCII.get() { &ASCII_ENTRIES } else { &ENTRIES };
+    entries
         .get(name)
         .unwrap_or_else(|| panic!("strings.md has no `## {name}`"))
 }

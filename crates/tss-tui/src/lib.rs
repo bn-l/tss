@@ -4,6 +4,7 @@
 pub mod anim;
 pub mod ansi;
 pub mod app;
+pub mod ascii;
 pub mod color;
 pub mod errors;
 pub mod filter;

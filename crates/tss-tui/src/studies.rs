@@ -660,7 +660,49 @@ pub fn catalogue() -> Vec<Page> {
     let accepted = |name: &str, notes: &str, tab: Tab, set: &dyn Fn(&mut Options), keys: &[(f64, KeyCode)]| {
         overlay(name, notes, tab, set, keys)
     };
+    // Round 19: the accepted app in terminals that show less (plan 6.4).
+    let fallback = |name: &str, notes: &str, terminal: theme::Terminal| {
+        let set = |o: &mut Options| {
+            o.custom = None;
+            o.terminal = terminal;
+        };
+        let tab = if terminal.tree() { Tab::Tree } else { Tab::Ncdu };
+        accepted(name, notes, tab, &set, &[])
+    };
+    let palette = |palette: theme::Palette| theme::Terminal { palette, ascii: false };
     out.extend(fresh(study(
+        "accepted-fallbacks",
+        "Everything accepted, in terminals that show less",
+        "The accepted app as tss would draw it where the terminal has fewer colours or no braille. Each variant is the whole app: full screen, the number keys switch tabs, and o, f, !, i, d and ? open the rest. Changing the options keeps the variant's fallback.",
+        2,
+        4,
+        vec![
+            fallback(
+                "256 colours",
+                "The accepted look, each colour sent as the nearest of the 256-colour palette's fixed colours. A bevel edge that would land on its tile's colour takes the next lighter or darker one, so it still shows.",
+                palette(theme::Palette::Fixed256),
+            ),
+            fallback(
+                "16 colours",
+                "The terminal's own 16 colours, so no bevel: the tree is drawn as in D, ASCII lines between the tiles. Purple folders are its magenta and files its white (in your theme bright magenta is the same as magenta).",
+                palette(theme::Palette::Ansi16),
+            ),
+            fallback(
+                "No colour",
+                "No colour at all, as when NO_COLOR is set. There is no Tree: ncdu and Duplicates are tabs 1 and 2, and tss opens on ncdu. The bars are Classic, since a braille bar needs colour to show its length, so there is nothing to set and o does nothing. The chosen row is in reverse video.",
+                palette(theme::Palette::None),
+            ),
+            fallback(
+                "ASCII",
+                "No braille or box lines: the tree's lines in ASCII as on ascii-edge A, small items as dots, Classic ncdu bars, and symbols as words or look-alikes (enter, backspace, >). Half blocks stay. The options lose the ncdu bars, which are always Classic here.",
+                theme::Terminal {
+                    palette: theme::Palette::Rgb,
+                    ascii: true,
+                },
+            ),
+        ],
+    )));
+    out.extend(study(
         "accepted",
         "Everything accepted so far",
         "The app as it now draws: the purple look (tree, braille bars, lavender accent), the options and filter drawers as floating cards over the dimmed tab with a ❯ before the chosen row, the errors box and the filter's steppers. No colour or layout keys, and Tab doesn't change tabs; ? scrolls. Full screen, 1 to 3 switch tabs; o, ! and f open the rest.",
@@ -696,7 +738,7 @@ pub fn catalogue() -> Vec<Page> {
                 &rows_keys,
             ),
         ],
-    )));
+    ));
     // Round 11: ways of showing the settings, on the chosen look (purple).
     let settings_view = |name: &str, notes: &str, view: crate::settings::View| {
         let mut v = hv(name, notes, Theme::chosen(theme::LookChoice::default())).tab(Tab::Ncdu);

@@ -1673,7 +1673,11 @@ impl<T: TreeRead> Painter<'_, T> {
         let on = |c: i32, r: i32| at(&h, c, r) || at(&v, c, r);
         let grid = self.ctx.theme.style.grid;
         let over = self.ctx.theme.style.overline_across && !ascii;
-        let line_colour = |under: Rgb| under.lighten(if self.ctx.theme.is_dark() { -0.16 } else { -0.12 });
+        // In 16 colours a darker shade would land on the tile's own colour.
+        let line_colour = |under: Rgb| match self.ctx.theme.ansi_on() {
+            true => crate::theme::sonokai::BLACK,
+            false => under.lighten(if self.ctx.theme.is_dark() { -0.16 } else { -0.12 }),
+        };
         for row in 0..ch {
             for col in 0..cw {
                 if !on(col, row) {

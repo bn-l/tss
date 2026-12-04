@@ -8,10 +8,10 @@ use tss_demo::DemoConfig;
 use tss_demo::blueprint::PRIVATE_FOLDERS;
 use tss_model::TreeRead;
 use tss_tui::app::{App, Options, Overlay, Tab};
-use tss_tui::theme::{NcduBars, Theme, TreeColours};
+use tss_tui::theme::{NcduBars, Palette, Terminal, Theme, TreeColours};
 
-fn app(rate: f64) -> App {
-    let opts = Options {
+fn opts(rate: f64) -> Options {
+    Options {
         demo: DemoConfig {
             seed: 3,
             entries: 8_000,
@@ -20,8 +20,11 @@ fn app(rate: f64) -> App {
             ..DemoConfig::default()
         },
         ..Options::default()
-    };
-    App::new(opts)
+    }
+}
+
+fn app(rate: f64) -> App {
+    App::new(opts(rate))
 }
 
 fn draw(app: &mut App, w: u16, h: u16) -> Buffer {
@@ -983,4 +986,150 @@ fn keys_typed_before_the_delete_dialog_is_drawn_dont_answer_it() {
         matches!(a.overlay, Some(Overlay::Confirm { .. })),
         "the dialog waits on screen"
     );
+}
+
+/// The demo app on a terminal that shows only `terminal`, settled.
+fn app_on(terminal: Terminal) -> App {
+    let mut a = App::new(Options { terminal, ..opts(0.0) });
+    run_for(&mut a, 0.2, 160, 44);
+    a
+}
+
+/// Every screen the app can show: each tab, then each overlay over the first.
+fn every_screen(a: &mut App) -> Vec<(String, Buffer)> {
+    let mut out = Vec::new();
+    for tab in ['1', '2', '3'] {
+        key(a, KeyCode::Char(tab));
+        key(a, KeyCode::Down);
+        out.push((format!("tab {tab}"), draw(a, 160, 44)));
+    }
+    key(a, KeyCode::Char('1'));
+    for overlay in ['o', 'f', '!', '?', 'i'] {
+        key(a, KeyCode::Char(overlay));
+        out.push((format!("{overlay} over the first tab"), draw(a, 160, 44)));
+        key(a, KeyCode::Esc);
+        if overlay == 'i' {
+            key(a, KeyCode::Char('i'));
+        }
+    }
+    key(a, KeyCode::Char('d'));
+    out.push(("the delete dialog".into(), draw(a, 160, 44)));
+    out
+}
+
+/// Whether a terminal can show a colour sent to it.
+type Shows = fn(ratatui::style::Color) -> bool;
+
+#[test]
+fn each_fallback_sends_only_what_its_terminal_can_show() {
+    use ratatui::style::Color;
+    let fallbacks: [(Palette, Shows); 3] = [
+        (Palette::Fixed256, |c| matches!(c, Color::Reset | Color::Indexed(16..))),
+        (Palette::Ansi16, |c| matches!(c, Color::Reset | Color::Indexed(0..16))),
+        (Palette::None, |c| c == Color::Reset),
+    ];
+    for (palette, shows) in fallbacks {
+        // Arrange
+        let mut a = app_on(Terminal { palette, ascii: false });
+
+        // Act
+        let screens = every_screen(&mut a);
+
+        // Assert
+        for (name, buf) in &screens {
+            if let Some(c) = buf.content.iter().flat_map(|c| [c.fg, c.bg]).find(|&c| !shows(c)) {
+                panic!("{palette:?}, {name}: sent {c:?}\n{}", screen_text(buf));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_ascii_fallback_draws_no_braille_box_lines_or_symbols() {
+    // Arrange: names at the top of the demo tree are plain ASCII, so anything
+    // else on screen was drawn by tss. The half and full blocks and shades
+    // stay: every console font has them.
+    let kept = |c: char| c.is_ascii() || "▀▄▌▐█░▒▓".contains(c);
+    let mut a = app_on(Terminal {
+        palette: Palette::Rgb,
+        ascii: true,
+    });
+
+    // Act
+    let screens = every_screen(&mut a);
+
+    // Assert
+    for (name, buf) in &screens {
+        let screen = screen_text(buf);
+        let other: String = screen.chars().filter(|&c| !kept(c)).collect();
+        assert!(other.is_empty(), "{name}: drew {other:?}\n{screen}");
+    }
+}
+
+#[test]
+fn options_changed_in_a_fallback_keep_it_and_offer_only_what_it_can_show() {
+    // Arrange: 16 colours and ASCII, so the ncdu bars are always Classic.
+    let mut a = app_on(Terminal {
+        palette: Palette::Ansi16,
+        ascii: true,
+    });
+    key(&mut a, KeyCode::Char('o'));
+    let drawer = screen_text(&draw(&mut a, 160, 44));
+
+    // Act: the first setting, the tree's colours, to Type colouring.
+    key(&mut a, KeyCode::Right);
+    key(&mut a, KeyCode::Esc);
+    let after = draw(&mut a, 160, 44);
+
+    // Assert
+    assert!(
+        drawer.contains("Type colouring"),
+        "the tree's colours are offered:\n{drawer}"
+    );
+    assert!(
+        !drawer.contains("Type coloured"),
+        "bars that can only be Classic are offered:\n{drawer}"
+    );
+    assert_eq!(a.opts.look.tree, TreeColours::Type, "→ changed the tree's colours");
+    assert_eq!(a.theme.palette, Palette::Ansi16, "the change dropped the 16 colours");
+    assert!(a.theme.ascii, "the change dropped ASCII");
+    let sent_rgb = after
+        .content
+        .iter()
+        .any(|c| matches!(c.fg, ratatui::style::Color::Rgb(..)));
+    assert!(!sent_rgb, "RGB colours reached the screen after the change");
+}
+
+#[test]
+fn without_colour_there_is_no_tree_and_nothing_to_set() {
+    // Arrange
+    let mut a = app_on(Terminal {
+        palette: Palette::None,
+        ascii: false,
+    });
+    let opened_on = a.tab;
+
+    // Act
+    key(&mut a, KeyCode::Char('2'));
+    let two = a.tab;
+    key(&mut a, KeyCode::Char('3'));
+    let three = a.tab;
+    key(&mut a, KeyCode::Char('1'));
+    let one = a.tab;
+    key(&mut a, KeyCode::Char('o'));
+    let options = a.overlay.clone();
+    key(&mut a, KeyCode::Char('?'));
+    let screen = screen_text(&draw(&mut a, 160, 60));
+
+    // Assert
+    assert_eq!(opened_on, Tab::Ncdu, "tss opened on {opened_on:?}");
+    assert_eq!((one, two, three), (Tab::Ncdu, Tab::Dupes, Tab::Dupes), "1, 2 and 3");
+    assert_eq!(options, None, "o opened the options with nothing in them");
+    let tabs = screen.lines().next().unwrap_or_default();
+    assert!(!tabs.contains("Tree") && tabs.contains("1 ncdu"), "the tab bar: {tabs}");
+    assert!(
+        !screen.contains("zoom into"),
+        "the help lists the Tree's keys:\n{screen}"
+    );
+    assert!(!screen.contains("options"), "the help lists o:\n{screen}");
 }

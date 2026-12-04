@@ -6,15 +6,38 @@ use tss_model::FileClass;
 
 use crate::color::{Lch, Rgb};
 
-/// Which palette colours the screen is limited to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ansi16 {
+/// The colours the screen is sent in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Palette {
     /// Any colour, sent as RGB.
-    Off,
+    #[default]
+    Rgb,
+    /// The nearest of the 256-colour palette's fixed colours (16 to 255).
+    Fixed256,
     /// The terminal's 16 colours.
-    Colour,
+    Ansi16,
     /// Black, white, grey and the terminal's background only.
     Mono,
+    /// No colour: the terminal's own text and background, with what is
+    /// highlighted in reverse video.
+    None,
+}
+
+/// What the terminal can show (plan 6.4). tss draws the chosen look in
+/// whatever of it the terminal can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Terminal {
+    pub palette: Palette,
+    /// No braille, box lines or symbols: ASCII, and the half and full blocks
+    /// every console font has.
+    pub ascii: bool,
+}
+
+impl Terminal {
+    /// Whether the Tree is shown: without colour its tiles can't be told apart.
+    pub fn tree(self) -> bool {
+        self.palette != Palette::None
+    }
 }
 
 /// How a tile's surface is shaded.
@@ -765,8 +788,9 @@ pub struct Theme {
     pub ink_dark: Rgb,
     pub ink_light: Rgb,
     pub style: Style,
-    /// Send only the terminal's palette colours, as palette numbers.
-    pub ansi: Ansi16,
+    pub palette: Palette,
+    /// Everything on screen in ASCII look-alikes (`Terminal::ascii`).
+    pub ascii: bool,
     dark: bool,
 }
 
@@ -1059,7 +1083,7 @@ impl Theme {
         t.header_l = c(GREY).l;
         t.header_step = 0.0;
         t.folder_c = 0.0;
-        t.ansi = Ansi16::Colour;
+        t.palette = Palette::Ansi16;
         t.style.surface = surface;
         t.style.select = Select::Brackets;
         t
@@ -1162,6 +1186,56 @@ impl Theme {
             t.accent = lavender.to_rgb();
             t.accent_text = sonokai::BLACK;
         }
+        t
+    }
+
+    /// The chosen look as `term` can show it. In 256 colours it stays as it
+    /// is, its colours sent as the nearest palette numbers. Where the bevel's
+    /// shades or blocks can't be drawn (ASCII, 16 colours), the tree is
+    /// ascii-edge A: ASCII lines between the tiles. Without colour there is
+    /// no tree. Braille bars need braille and colour, so without either they
+    /// are Classic.
+    pub fn for_terminal(look: LookChoice, term: Terminal) -> Theme {
+        let mut t = Theme::chosen(look);
+        let palette = term.palette;
+        let few = matches!(palette, Palette::Ansi16 | Palette::Mono | Palette::None);
+        if term.ascii || few {
+            let st = &mut t.style;
+            st.border = Border::None;
+            st.quarter_rows = false;
+            st.ink = Ink::Fill;
+            (st.glyphs, st.grid, st.mark) = (Glyphs::Ascii, Grid::Floors, Mark::Edge);
+        }
+        if term.ascii || palette == Palette::None {
+            t.style.bars = Bars::Hash;
+        }
+        if few {
+            // Stand-ins for the terminal's own colours, which go out as
+            // palette numbers. Sonokai's bright magenta is its magenta, so
+            // purple files are the terminal's white, not bright magenta.
+            // There is one grey, for secondary text, so the bars are the
+            // terminal's background and pills and chosen rows black.
+            use sonokai::*;
+            let c = Lch::from_rgb;
+            let both = look.tree == TreeColours::Purple && look.ncdu == NcduBars::Purple;
+            let ansi = Theme::ansi(Surface::Flat);
+            (t.panel, t.chrome, t.chrome_hi, t.dim, t.faint) = (BG0, BG0, BLACK, GREY, GREY);
+            (t.header_l, t.header_step, t.folder_step, t.folder_c) = (ansi.header_l, 0.0, 0.0, 0.0);
+            t.style.level_contrast = 0.0;
+            t.classes = match look.tree {
+                TreeColours::Purple => [c(FG); 11],
+                TreeColours::Type => ansi.classes,
+            };
+            if look.tree == TreeColours::Purple {
+                t.kind_folder = Some(c(PURPLE));
+            }
+            if look.ncdu == NcduBars::Purple {
+                t.list_kind = Some((c(PURPLE), c(PURPLE)));
+            }
+            t.accent = if both { PURPLE } else { YELLOW };
+        }
+        t.palette = palette;
+        t.ascii = term.ascii;
         t
     }
 
@@ -1282,7 +1356,8 @@ impl Theme {
             ink_dark: Lch::new(0.18, 0.02, 265.0).to_rgb(),
             ink_light: Lch::new(0.95, 0.01, 265.0).to_rgb(),
             style: Style::default(),
-            ansi: Ansi16::Off,
+            palette: Palette::Rgb,
+            ascii: false,
             dark: true,
         }
     }
@@ -1556,9 +1631,9 @@ impl Theme {
         }
     }
 
-    /// True when output is limited to the terminal's palette.
+    /// True when output is limited to the terminal's 16 colours.
     pub fn ansi_on(&self) -> bool {
-        self.ansi != Ansi16::Off
+        matches!(self.palette, Palette::Ansi16 | Palette::Mono)
     }
 
     /// Black and white from the terminal's palette: white tiles, grey for
@@ -1572,7 +1647,7 @@ impl Theme {
         t.good = FG;
         t.warn = FG;
         t.error = FG;
-        t.ansi = Ansi16::Mono;
+        t.palette = Palette::Mono;
         t
     }
 

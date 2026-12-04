@@ -15,11 +15,20 @@ use crate::{strings, text};
 
 pub use crate::views_tabs::dupes_key;
 
-/// Draws the whole screen.
+/// Draws the whole screen, in the colours and characters the terminal shows.
 pub fn render(app: &mut App, buf: &mut Buffer, area: Rect) {
+    use crate::theme::Palette;
+    let _words = strings::ascii(app.theme.ascii);
     draw_screen(app, buf, area);
-    if app.theme.ansi_on() {
-        crate::ansi::quantise(buf, area, app.theme.ansi == crate::theme::Ansi16::Mono);
+    match app.theme.palette {
+        Palette::Rgb => {}
+        Palette::Fixed256 => crate::ansi::quantise_256(buf, area),
+        Palette::Ansi16 => crate::ansi::quantise(buf, area, false),
+        Palette::Mono => crate::ansi::quantise(buf, area, true),
+        Palette::None => crate::ansi::strip(buf, area, &app.theme),
+    }
+    if app.theme.ascii {
+        crate::ascii::pass(buf, area);
     }
 }
 
@@ -107,7 +116,7 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
         _ => ui::put(buf, x, r.y, " ◆ tss ", 8, Ink::new(th.accent, bar_bg).bold()),
     };
     app.regions.tabs.clear();
-    for (i, &tab) in Tab::ALL.iter().enumerate() {
+    for (i, &tab) in Tab::shown(app.opts.terminal).iter().enumerate() {
         let active = tab == app.tab;
         let badge = if tab == Tab::Dupes {
             dupe_badge(app)
@@ -125,10 +134,12 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
         let start = x + 1;
         let end = match style {
             Tabs::Filled => {
-                let (fg, bg) = if active {
-                    (th.accent_text, th.accent)
-                } else {
-                    (th.dim, th.chrome_hi)
+                // Without colour only the current tab's pill shows (in
+                // reverse video), so the others sit on the bar.
+                let (fg, bg) = match (active, th.palette) {
+                    (true, _) => (th.accent_text, th.accent),
+                    (false, crate::theme::Palette::None) => (th.dim, bar_bg),
+                    (false, _) => (th.dim, th.chrome_hi),
                 };
                 let label = format!(" {} {} ", i + 1, name);
                 ui::put(buf, start, r.y, &label, room(start), Ink::new(fg, bg).bold())
@@ -186,9 +197,15 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
         tss_layout::Algorithm::SpaceMonger => "layout.spacemonger",
     });
     let size_mode = strings::size_mode(app.size_mode());
+    // The layout is the tree's, so without a tree it isn't named.
+    let summary = if app.opts.terminal.tree() {
+        "tab.summary"
+    } else {
+        "tab.summary.no_tree"
+    };
     let mode = format!(
         "{} ",
-        strings::fill("tab.summary", &[("size_mode", &size_mode), ("layout", &layout)])
+        strings::fill(summary, &[("size_mode", &size_mode), ("layout", &layout)])
     );
     if th.style.badges == Badges::BarRight {
         // The size at the right end of the bar, where it pushes nothing.
@@ -1365,10 +1382,23 @@ fn info_panel(app: &App, buf: &mut Buffer, r: Rect) {
     }
 }
 
-/// The keys the help lists: `(key, what it does)`, a group's title as
-/// `(title, "")` and a blank `("", "")` between groups.
-pub fn help_lines() -> Vec<(&'static str, &'static str)> {
-    strings::keys("help")
+/// The keys the help lists on `term`: `(key, what it does)`, a group's
+/// title as `(title, "")` and a blank `("", "")` between groups.
+pub fn help_lines(term: crate::theme::Terminal) -> Vec<(&'static str, &'static str)> {
+    let parts = if term.tree() {
+        ["help.tabs", "help.all", "help.tree", "help.ncdu", "help.dupes"].as_slice()
+    } else {
+        ["help.tabs.no_tree", "help.all", "help.ncdu", "help.dupes"].as_slice()
+    };
+    let mut out = Vec::new();
+    for line in parts.iter().flat_map(|&p| strings::keys(p)) {
+        // A group's title after another group: a blank between them.
+        if !out.is_empty() && line.1.is_empty() {
+            out.push(("", ""));
+        }
+        out.push(line);
+    }
+    out
 }
 
 /// The tallest the help's box grows, in rows.
@@ -1378,7 +1408,7 @@ const HELP_MAX_H: u16 = 24;
 /// lines, with a bar on its right edge showing where.
 fn help(app: &mut App, buf: &mut Buffer, area: Rect, scroll: usize) {
     let th = app.theme.clone();
-    let lines = help_lines();
+    let lines = help_lines(app.opts.terminal);
     let w = 84.min(area.width.saturating_sub(4));
     let h = (lines.len() as u16 + 4)
         .min(HELP_MAX_H)

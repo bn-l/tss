@@ -27,6 +27,9 @@ Duplicates
 ## tab.summary
 {size_mode} · {layout}
 
+## tab.summary.no_tree
+{size_mode}
+
 ## layout.squarified
 squarified
 
@@ -124,16 +127,27 @@ shell: not in demo mode
 
 # Help
 
+The help shows these lists in this order: help.tabs, help.all, help.tree,
+help.ncdu, help.dupes. Without colour there is no Tree tab and nothing to
+set in the options, so help.tabs.no_tree replaces help.tabs and help.tree is
+left out.
+
 ## help.title
 Keys
 
 ## help.position
 lines {from}–{to} of {total}, ↑↓ to scroll
 
-## help
+## help.tabs
 ### All tabs
 - `1 2 3` switch to the Tree, ncdu or Duplicates tab
 - `o` options
+
+## help.tabs.no_tree
+### All tabs
+- `1 2` switch to the ncdu or Duplicates tab
+
+## help.all
 - `f` filter what the tabs show
 - `!` errors and warnings
 - `i` show or hide the info panel
@@ -142,6 +156,8 @@ lines {from}–{to} of {total}, ↑↓ to scroll
 - `ctrl-r or ⌘r` reveal the selected item in Finder
 - `?` show or hide this help
 - `q` quit
+
+## help.tree
 ### Tree
 - `arrows, h j k l` select the next tile in that direction
 - `Enter, double-click` zoom into the selected folder
@@ -150,6 +166,8 @@ lines {from}–{to} of {total}, ↑↓ to scroll
 - `g` go to the top folder
 - `+  -` show more or fewer levels of folders
 - `d` move the selected item to the Trash
+
+## help.ncdu
 ### ncdu
 - `↑ ↓, j k` navigate
 - `Enter, →, l` open the selected folder
@@ -163,6 +181,8 @@ lines {from}–{to} of {total}, ↑↓ to scroll
 - `m` show or hide the date modified
 - `F` list the largest files in and below this folder
 - `d` move the selected item to the Trash
+
+## help.dupes
 ### Duplicates
 - `↑ ↓, j k` navigate
 - `Enter, Space, →` show or hide a group's copies
