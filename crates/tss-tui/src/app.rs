@@ -35,7 +35,7 @@ impl Tab {
         strings::s(match self {
             Tab::Tree => "tab.tree",
             Tab::Ncdu => "tab.ncdu",
-            Tab::Dupes => "tab.dupes",
+            Tab::Dupes => "tab.duplicates",
         })
     }
 }

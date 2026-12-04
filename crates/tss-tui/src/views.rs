@@ -349,7 +349,7 @@ fn status_bar(app: &App, buf: &mut Buffer, r: Rect) {
     let hints = strings::keys(match app.tab {
         Tab::Tree => "hints.tree",
         Tab::Ncdu => "hints.ncdu",
-        Tab::Dupes => "hints.dupes",
+        Tab::Dupes => "hints.duplicates",
     });
     let chips = th.style.hints == crate::theme::Hints::Chips;
     let width: usize = hints
@@ -1388,7 +1388,7 @@ pub fn help_lines(app: &App) -> Vec<(&'static str, &'static str)> {
         Some("help.all"),
         tree.then_some("help.tree"),
         Some("help.ncdu"),
-        Some("help.dupes"),
+        Some("help.duplicates"),
     ];
     let mut out = Vec::new();
     for line in parts.into_iter().flatten().flat_map(strings::keys) {

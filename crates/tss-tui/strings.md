@@ -21,7 +21,7 @@ Tree
 ## tab.ncdu
 ncdu
 
-## tab.dupes
+## tab.duplicates
 Duplicates
 
 ## tab.summary
@@ -82,7 +82,7 @@ hashing duplicates
 - `F` largest
 - `?` help
 
-## hints.dupes
+## hints.duplicates
 - `↵` expand
 - `?` help
 
@@ -118,7 +118,7 @@ folder contents
 # Help
 
 The help shows these lists in this order: help.tabs, help.options,
-help.all, help.tree, help.ncdu, help.dupes. In Simple mode, or in a
+help.all, help.tree, help.ncdu, help.duplicates. In Simple mode, or in a
 terminal without colour, there is no Tree tab, so help.tabs.no_tree
 replaces help.tabs and help.tree is left out. A terminal without colour has
 nothing to set either, so help.options is left out too.
@@ -174,7 +174,7 @@ lines {from}–{to} of {total}, ↑↓ to scroll
 - `F` list the largest files in and below this folder
 - `d` move the selected item to the Trash
 
-## help.dupes
+## help.duplicates
 ### Duplicates
 - `↑ ↓, j k` navigate
 - `Enter, Space, →` show or hide a group's copies
@@ -357,7 +357,7 @@ Include
 Exclude
 
 ## filter.bigger
-Bigger than
+Larger than
 
 ## filter.older
 Older than
@@ -475,40 +475,40 @@ The scan cache was written by an older tss and was rebuilt
 
 # Duplicates tab
 
-## dupes.estimate
+## duplicates.estimate
 ≤ {size} could be duplicates, from sizes alone · waiting for the scan to finish
 
-## dupes.hashing
+## duplicates.hashing
 {low}–{high} in duplicates · {candidates} candidates · {read} of {total} read · each file read once
 
-## dupes.done
+## duplicates.done
 {size} in duplicates · {groups} groups · read {read} once
 
-## dupes.lockstep
+## duplicates.lockstep
 lockstep hashing: groups split the moment copies differ
 
-## dupes.keys
+## duplicates.keys
 ↵ open a group · ★ proposed original
 
-## dupes.none
+## duplicates.none
 No duplicates below this folder.
 
-## dupes.waiting
+## duplicates.waiting
 Groups appear here as hashing confirms them.
 
-## dupes.folder
+## duplicates.folder
 folder
 
-## dupes.file
+## duplicates.file
 file
 
-## dupes.clones
+## duplicates.clones
 already clones, frees nothing
 
-## dupes.each
+## duplicates.each
 {size} each
 
-## dupes.modified
+## duplicates.modified
 modified {age}
 
 # File types

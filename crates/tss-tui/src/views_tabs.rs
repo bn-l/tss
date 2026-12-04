@@ -43,7 +43,7 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
     ui::fill(buf, Rect::new(r.x, r.y, r.width, 2), th.panel);
     let (head, ink) = match d.progress {
         DupeProgress::WaitingForScan => (
-            strings::fill("dupes.estimate", &[("size", &text::size(d.upper_bound))]),
+            strings::fill("duplicates.estimate", &[("size", &text::size(d.upper_bound))]),
             Ink::new(th.warn, th.panel).bold(),
         ),
         DupeProgress::Hashing {
@@ -52,7 +52,7 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
             bytes_read,
         } => (
             strings::fill(
-                "dupes.hashing",
+                "duplicates.hashing",
                 &[
                     ("low", &text::size(d.range.0)),
                     ("high", &text::size(d.range.1)),
@@ -65,7 +65,7 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
         ),
         DupeProgress::Done { bytes_read } => (
             strings::fill(
-                "dupes.done",
+                "duplicates.done",
                 &[
                     ("size", &text::size(d.range.0)),
                     ("groups", &d.groups.len()),
@@ -95,7 +95,7 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
             buf,
             r.x + 34,
             r.y + 1,
-            strings::s("dupes.lockstep"),
+            strings::s("duplicates.lockstep"),
             r.width.saturating_sub(36),
             Ink::new(th.faint, th.panel),
         );
@@ -104,7 +104,7 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
             buf,
             r.x + 2,
             r.y + 1,
-            strings::s("dupes.keys"),
+            strings::s("duplicates.keys"),
             r.width.saturating_sub(4),
             Ink::new(th.faint, th.panel),
         );
@@ -127,8 +127,8 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
     app.regions.rows = Some((body, scroll));
     if rows.is_empty() {
         let msg = strings::s(match d.progress {
-            DupeProgress::Done { .. } => "dupes.none",
-            _ => "dupes.waiting",
+            DupeProgress::Done { .. } => "duplicates.none",
+            _ => "duplicates.waiting",
         });
         ui::put(
             buf,
@@ -162,9 +162,9 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
                 let kind = format!(
                     "{} ×{}",
                     strings::s(if g.kind == DupeKind::Folder {
-                        "dupes.folder"
+                        "duplicates.folder"
                     } else {
-                        "dupes.file"
+                        "duplicates.file"
                     }),
                     g.members.len()
                 );
@@ -185,9 +185,9 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
                     Ink::new(th.text, bg),
                 );
                 let note = if g.already_clones {
-                    strings::s("dupes.clones").to_string()
+                    strings::s("duplicates.clones").to_string()
                 } else {
-                    strings::fill("dupes.each", &[("size", &text::size(g.size))])
+                    strings::fill("duplicates.each", &[("size", &text::size(g.size))])
                 };
                 ui::put_right(buf, r.right() - 2, y, &note, Ink::new(th.faint, bg));
             }
@@ -212,7 +212,7 @@ pub fn draw_dupes(app: &mut App, buf: &mut Buffer, r: Rect) {
                     buf,
                     r.right() - 2,
                     y,
-                    &strings::fill("dupes.modified", &[("age", &text::age(days))]),
+                    &strings::fill("duplicates.modified", &[("age", &text::age(days))]),
                     Ink::new(th.faint, bg),
                 );
             }

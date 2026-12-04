@@ -613,7 +613,7 @@ pub fn catalogue() -> Vec<Page> {
         ],
     ));
     // Videos of 100 MiB or more: the type one step right, the size three.
-    // Type first, then Include, Exclude, Bigger than and Older than.
+    // Type first, then Include, Exclude, Larger than and Older than.
     let rows_keys = typed(4.0, 0.15, &[Char('f'), Right, Down, Down, Down, Right, Right, Right]);
     let mut ticks = vec![Char('f'), Char(' ')];
     ticks.extend([Down; 13]);
@@ -1921,7 +1921,7 @@ pub fn catalogue() -> Vec<Page> {
         v
     };
     out.extend(study(
-        "dupes",
+        "duplicates",
         "Duplicates, presented differently",
         "Five ways to show the same groups. Hashing takes about 7 seconds; groups appear as it confirms them.",
         2,

@@ -90,7 +90,7 @@ struct Cli {
 enum TabArg {
     Tree,
     Ncdu,
-    Dupes,
+    Duplicates,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -171,7 +171,7 @@ fn options(cli: &Cli) -> Options {
         tab: match cli.tab {
             TabArg::Tree => Tab::Tree,
             TabArg::Ncdu => Tab::Ncdu,
-            TabArg::Dupes => Tab::Dupes,
+            TabArg::Duplicates => Tab::Dupes,
         },
         map: MapSettings {
             algorithm: match cli.layout {
