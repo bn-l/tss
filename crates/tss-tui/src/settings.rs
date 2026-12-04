@@ -25,8 +25,6 @@ pub enum View {
     Drawer,
     /// A panel with a card previewing each look, the other settings below.
     Cards,
-    /// A command palette: type to filter every choice of every setting.
-    Palette,
 }
 
 /// One thing the user can set, in screen order: settings of one section
@@ -145,30 +143,13 @@ impl Setting {
     }
 }
 
-/// Every choice of every setting whose text holds each word of `filter`.
-fn entries(filter: &str) -> Vec<(Setting, usize)> {
-    let words: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
-    Setting::ALL
-        .iter()
-        .flat_map(|&s| (0..s.choices().len()).map(move |i| (s, i)))
-        .filter(|&(s, i)| {
-            let text = format!("{} {}", s.label(), s.choices()[i]).to_lowercase();
-            words.iter().all(|w| text.contains(w.as_str()))
-        })
-        .collect()
-}
-
 /// Keys while the options screen is open.
-pub fn key(app: &mut App, row: usize, mut filter: String, k: KeyEvent) {
-    let palette = app.opts.shown.settings == View::Palette;
+pub fn key(app: &mut App, row: usize, k: KeyEvent) {
     let shown = Setting::shown(app);
-    let rows = if palette { entries(&filter).len() } else { shown.len() };
-    let last = rows.saturating_sub(1);
+    let last = shown.len().saturating_sub(1);
     let mut row = row.min(last);
-    // The tab keys work as usual and the options stay open; in the palette
-    // a digit is typed into the filter.
-    let typed = palette && matches!(k.code, KeyCode::Char(_));
-    if !typed && app.tab_key(k.code) {
+    // The tab keys work as usual and the options stay open.
+    if app.tab_key(k.code) {
         return;
     }
     match k.code {
@@ -178,21 +159,6 @@ pub fn key(app: &mut App, row: usize, mut filter: String, k: KeyEvent) {
         }
         KeyCode::Up => row = row.saturating_sub(1),
         KeyCode::Down => row = (row + 1).min(last),
-        KeyCode::Enter if palette => {
-            if let Some(&(s, i)) = entries(&filter).get(row) {
-                s.set(app, i);
-            }
-            app.overlay = None;
-            return;
-        }
-        KeyCode::Backspace if palette => {
-            filter.pop();
-            row = 0;
-        }
-        KeyCode::Char(c) if palette => {
-            filter.push(c);
-            row = 0;
-        }
         KeyCode::Char('q' | 'o') => {
             app.overlay = None;
             return;
@@ -204,19 +170,18 @@ pub fn key(app: &mut App, row: usize, mut filter: String, k: KeyEvent) {
         KeyCode::Char(' ') => shown[row].step(app, true, true),
         _ => {}
     }
-    app.overlay = Some(Overlay::Settings { row, filter });
+    app.overlay = Some(Overlay::Settings { row });
 }
 
 /// Draws the options screen in the app's chosen view, `row` being the
 /// cursor's row.
-pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize, filter: &str) {
+pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
     // A change of mode can leave fewer settings than the row the cursor was on.
     let setting = row.min(Setting::shown(app).len().saturating_sub(1));
     match app.opts.shown.settings {
         View::Panel => panel(app, buf, area, setting),
         View::Drawer => drawer(app, buf, area, setting),
         View::Cards => cards(app, buf, area, setting),
-        View::Palette => palette(app, buf, area, row, filter),
     }
 }
 
@@ -563,73 +528,4 @@ fn mini_bars(th: &Theme, buf: &mut Buffer, r: Rect, bg: Rgb) {
             size_bar(th, buf, x, y, &facts);
         }
     }
-}
-
-/// D: a command palette: type to filter every choice of every setting, ↵
-/// puts the chosen one in force.
-fn palette(app: &App, buf: &mut Buffer, area: Rect, cursor: usize, filter: &str) {
-    let th = &app.theme;
-    let list = entries(filter);
-    let shown = 14.min(list.len().max(1)) as u16;
-    let w = 64.min(area.width.saturating_sub(4));
-    let r = Rect::new(area.x + (area.width - w) / 2, area.y + 3, w, shown + 5);
-    let inner = panes::boxed(&app.theme, buf, r, "", th.accent);
-    let x = ui::put(buf, inner.x, inner.y, "› ", 2, Ink::new(th.accent, th.panel).bold());
-    if filter.is_empty() {
-        ui::put(buf, x, inner.y, "▏", 1, Ink::new(th.accent, th.panel));
-        let hint = "type to find a setting";
-        ui::put(buf, x + 1, inner.y, hint, inner.width, Ink::new(th.faint, th.panel));
-    } else {
-        let end = ui::put(buf, x, inner.y, filter, inner.width, Ink::new(th.text, th.panel));
-        ui::put(buf, end, inner.y, "▏", 1, Ink::new(th.accent, th.panel));
-    }
-    let rule = "─".repeat(inner.width as usize);
-    ui::put(
-        buf,
-        inner.x,
-        inner.y + 1,
-        &rule,
-        inner.width,
-        Ink::new(th.faint.mix(th.panel, 0.5), th.panel),
-    );
-    if list.is_empty() {
-        ui::put(
-            buf,
-            inner.x,
-            inner.y + 2,
-            "nothing matches",
-            inner.width,
-            Ink::new(th.faint, th.panel),
-        );
-    }
-    let first = cursor.saturating_sub(shown as usize - 1);
-    for (k, &(s, i)) in list.iter().enumerate().skip(first).take(shown as usize) {
-        let y = inner.y + 2 + (k - first) as u16;
-        let on = k == cursor;
-        let bg = if on { th.chrome_hi } else { th.panel };
-        ui::fill(buf, Rect::new(inner.x - 1, y, inner.width + 2, 1), bg);
-        if on {
-            ui::put(buf, inner.x - 1, y, "▌", 1, Ink::new(th.accent, bg));
-        }
-        let x = ui::put(buf, inner.x + 1, y, s.label(), inner.width, Ink::new(th.dim, bg));
-        let x = ui::put(buf, x, y, "  ›  ", 5, Ink::new(th.faint, bg));
-        let choice = if on {
-            Ink::new(th.text, bg).bold()
-        } else {
-            Ink::new(th.text, bg)
-        };
-        ui::put(buf, x, y, s.choices()[i], inner.right().saturating_sub(x), choice);
-        if i == s.current(app) {
-            ui::put(buf, inner.right() - 1, y, "✓", 1, Ink::new(th.accent, bg));
-        }
-    }
-    let keys = "↑↓ choose   ↵ set   esc close";
-    ui::put(
-        buf,
-        inner.x,
-        inner.bottom() - 1,
-        keys,
-        inner.width,
-        Ink::new(th.faint, th.panel),
-    );
 }

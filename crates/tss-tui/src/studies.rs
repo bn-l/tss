@@ -769,11 +769,6 @@ pub fn catalogue() -> Vec<Page> {
                 "Cards previewing each tree colouring and bar style, drawn as the app draws them; the other settings as rows below.",
                 crate::settings::View::Cards,
             ),
-            settings_view(
-                "Command palette",
-                "Type to find any choice of any setting (\"bars\", \"apparent\"), ↵ to put it in force.",
-                crate::settings::View::Palette,
-            ),
         ],
     ));
     out.extend(study(

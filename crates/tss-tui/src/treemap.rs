@@ -17,16 +17,6 @@ use crate::theme::{Border, Glyphs, Grid, Header, Ink, Label, Mark, Select, SizeM
 
 pub type Key = TileKey<NodeId>;
 
-/// What tile colours mean.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ColorBy {
-    #[default]
-    Type,
-    Age,
-    Depth,
-    Dupes,
-}
-
 /// Settings that change the layout.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MapSettings {
@@ -68,13 +58,8 @@ pub struct PaintCtx<'a> {
     pub theme: &'a Theme,
     pub selected: Option<NodeId>,
     pub hover: Option<NodeId>,
-    pub color_by: ColorBy,
     pub now: f64,
-    /// "Now" for ages, in seconds since 1970.
-    pub epoch_now: i64,
     pub size_mode: SizeMode,
-    /// Members of duplicate groups: true for the proposed original.
-    pub dupes: &'a HashMap<NodeId, bool>,
     /// Nodes that a filter or search lights; everything else dims. None
     /// lights all.
     pub lit: Option<&'a HashSet<NodeId>>,
@@ -857,11 +842,11 @@ impl<T: TreeRead> Painter<'_, T> {
         if self.ctx.lit.is_some_and(|lit| !lit.contains(&n)) {
             return th.dimmed();
         }
-        if th.style.surface == Surface::Thermal && self.ctx.color_by == ColorBy::Type {
+        if th.style.surface == Surface::Thermal {
             let share = d.weight as f64 / self.root_weight.max(1) as f64;
             return heat(((share.max(1e-6).log10() + 3.2) / 3.2).clamp(0.0, 1.0));
         }
-        if th.style.by_kind && self.ctx.color_by == ColorBy::Type {
+        if th.style.by_kind {
             let base = if d.is_dir() {
                 th.closed_folder()
             } else {
@@ -869,35 +854,17 @@ impl<T: TreeRead> Painter<'_, T> {
             };
             return base.with_l(base.l - th.style.level_contrast * d.depth.max(1) as f64);
         }
-        match self.ctx.color_by {
-            ColorBy::Type if d.is_dir() => match self.dominant.get(&n) {
-                // A closed folder takes the hue of what fills it, a little darker and
-                // quieter than a file, so folders and files stay distinguishable.
-                Some(&c) if c != FileClass::Other => {
-                    let base = th.class_lch(c);
-                    base.with_l(base.l - 0.07).with_c(base.c * 0.72)
-                }
-                _ => th.closed_folder(),
-            },
-            ColorBy::Type => th.class_lch(self.tree.class(n)),
-            ColorBy::Age => {
-                let days = ((self.ctx.epoch_now - self.tree.mtime(n)) as f64 / 86_400.0).max(0.0);
-                th.age_lch((days + 1.0).log10() / 3.2)
-            }
-            ColorBy::Depth => th.depth_lch(d.depth.max(0) as u16),
-            ColorBy::Dupes => match self.dupe_of(n) {
-                Some(_) => Lch::new(th.tile_l, 0.15, 330.0),
-                None => th.dimmed(),
-            },
+        if !d.is_dir() {
+            return th.class_lch(self.tree.class(n));
         }
-    }
-
-    fn dupe_of(&self, mut n: NodeId) -> Option<bool> {
-        loop {
-            if let Some(&v) = self.ctx.dupes.get(&n) {
-                return Some(v);
+        match self.dominant.get(&n) {
+            // A closed folder takes the hue of what fills it, a little darker and
+            // quieter than a file, so folders and files stay distinguishable.
+            Some(&c) if c != FileClass::Other => {
+                let base = th.class_lch(c);
+                base.with_l(base.l - 0.07).with_c(base.c * 0.72)
             }
-            n = self.tree.parent(n)?;
+            _ => th.closed_folder(),
         }
     }
 

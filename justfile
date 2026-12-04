@@ -6,7 +6,7 @@
 # Logs from development runs stay in the repo, not in ~/Library/Logs.
 export TSS_LOG := "target/dev-state/tss.log"
 
-tour_script := "wait:5 key:Down key:Right wait:1 key:Enter wait:1.5 key:Down key:Space wait:1.5 key:Backspace wait:1.5 key:d key:y wait:1.5 key:c wait:1 key:c wait:1 key:2 wait:1 key:j key:j wait:0.6 key:3 wait:1.5 key:4 wait:2 key:1 wait:1"
+tour_script := "wait:5 key:Down key:Right wait:1 key:Enter wait:1.5 key:Down wait:1.5 key:Backspace wait:1.5 key:d key:y wait:1.5 key:2 wait:1 key:j key:j wait:0.6 key:3 wait:2 key:1 wait:1"
 
 # List the recipes
 default:

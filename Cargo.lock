@@ -1993,7 +1993,6 @@ dependencies = [
  "tracing-subscriber",
  "tss-demo",
  "tss-layout",
- "tss-model",
  "tss-tui",
 ]
 

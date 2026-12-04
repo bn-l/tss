@@ -76,12 +76,7 @@ fn states() -> Vec<State> {
         );
     }
     add("ncdu's largest files".into(), &|_| {}, &[Char('2'), Char('F')]);
-    for view in [
-        settings::View::Panel,
-        settings::View::Drawer,
-        settings::View::Cards,
-        settings::View::Palette,
-    ] {
+    for view in [settings::View::Panel, settings::View::Drawer, settings::View::Cards] {
         add(format!("options {view:?}"), &|o| o.shown.settings = view, &[Char('o')]);
     }
     {

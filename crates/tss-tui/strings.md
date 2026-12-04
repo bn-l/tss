@@ -84,7 +84,6 @@ hashing duplicates
 
 ## hints.dupes
 - `↵` expand
-- `R` reference
 - `?` help
 
 # Messages
@@ -101,9 +100,6 @@ already at the top
 ## message.reveal
 reveal in Finder: not in demo mode
 
-## message.size_mode
-showing {size_mode}
-
 ## message.moved
 moved {count} item{s} ({size}) to the Trash · demo: nothing on disk was touched
 
@@ -118,12 +114,6 @@ largest files below here
 
 ## message.folder_contents
 folder contents
-
-## message.hidden
-hidden files are always shown in the demo
-
-## message.shell
-shell: not in demo mode
 
 # Help
 
@@ -154,7 +144,6 @@ lines {from}–{to} of {total}, ↑↓ to scroll
 - `f` filter what the tabs show
 - `!` errors and warnings
 - `i` show or hide the info panel
-- `a` switch between disk usage and apparent size
 - `r` rescan
 - `ctrl-r or ⌘r` reveal the selected item in Finder
 - `?` show or hide this help
@@ -499,7 +488,7 @@ The scan cache was written by an older tss and was rebuilt
 lockstep hashing: groups split the moment copies differ
 
 ## dupes.keys
-↵ open a group · ★ proposed original · R mark a reference folder · d replace copies with clones
+↵ open a group · ★ proposed original
 
 ## dupes.none
 No duplicates below this folder.
@@ -521,12 +510,6 @@ already clones, frees nothing
 
 ## dupes.modified
 modified {age}
-
-## dupes.reference
-reference folders: phase 6
-
-## dupes.replace
-replace copies with clones: phase 6 (demo shows the layout only)
 
 # File types
 

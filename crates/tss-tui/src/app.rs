@@ -1,7 +1,7 @@
 //! The application: state shared by every tab, the clock, and input handling.
 //! Drawing lives in `views`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use tss_demo::{Demo, DemoConfig};
@@ -10,7 +10,7 @@ use tss_model::{NodeId, SizeMode, TreeRead};
 
 use crate::anim::Motion;
 use crate::theme::{LookChoice, Terminal, Theme};
-use crate::treemap::{ColorBy, Dir, MapSettings, Treemap};
+use crate::treemap::{Dir, MapSettings, Treemap};
 use crate::{errors, filter, settings, strings};
 
 /// The three tabs.
@@ -47,7 +47,6 @@ pub struct Options {
     pub tab: Tab,
     pub motion: Motion,
     pub map: MapSettings,
-    pub color_by: ColorBy,
     pub fps: u32,
     /// A theme that replaces the chosen look: a named look, or a study's
     /// variant.
@@ -82,7 +81,6 @@ impl Default for Options {
             tab: Tab::Tree,
             motion: Motion::Full,
             map: MapSettings::default(),
-            color_by: ColorBy::Type,
             fps: 60,
             custom: None,
             bare: false,
@@ -134,11 +132,9 @@ pub enum Overlay {
         nodes: Vec<NodeId>,
         bytes: u64,
     },
-    /// The settings screen: the row the cursor is on, and in the palette
-    /// view what has been typed to filter it.
+    /// The settings screen: the row the cursor is on.
     Settings {
         row: usize,
-        filter: String,
     },
     /// What couldn't be read, and warnings: the problem the cursor is on.
     Errors {
@@ -510,22 +506,9 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('i') => self.info = !self.info,
             KeyCode::Char('?') => self.overlay = Some(Overlay::Help { scroll: 0 }),
-            KeyCode::Char('a') => {
-                let m = &mut self.opts.map.size_mode;
-                *m = if *m == SizeMode::Disk {
-                    SizeMode::Apparent
-                } else {
-                    SizeMode::Disk
-                };
-                let mode = strings::size_mode(self.opts.map.size_mode);
-                self.say(strings::fill("message.size_mode", &[("size_mode", &mode)]));
-            }
             // Without colour there is nothing to choose.
             KeyCode::Char('o') if !settings::Setting::shown(self).is_empty() => {
-                self.overlay = Some(Overlay::Settings {
-                    row: 0,
-                    filter: String::new(),
-                })
+                self.overlay = Some(Overlay::Settings { row: 0 })
             }
             KeyCode::Char('!') => self.overlay = Some(Overlay::Errors { row: 0 }),
             KeyCode::Char('f') => self.overlay = Some(Overlay::Filter { row: 0 }),
@@ -586,7 +569,7 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
                 _ => {}
             },
-            Overlay::Settings { row, filter } => settings::key(self, row, filter, k),
+            Overlay::Settings { row } => settings::key(self, row, k),
             Overlay::Errors { row } => errors::key(self, row, k),
             Overlay::Filter { row } => filter::key(self, row, k),
         }
@@ -748,15 +731,5 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    /// The duplicates for the tree's colour mode: whether each copy is the
-    /// proposed original.
-    pub fn dupe_colours(&self) -> HashMap<NodeId, bool> {
-        self.dupe_report
-            .groups
-            .iter()
-            .flat_map(|g| g.members.iter().enumerate().map(|(i, &m)| (m, i == g.original)))
-            .collect()
     }
 }

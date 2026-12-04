@@ -94,7 +94,7 @@ fn draw_screen(app: &mut App, buf: &mut Buffer, area: Rect) {
     match app.overlay.clone() {
         Some(Overlay::Help { scroll }) => help(app, buf, area, scroll),
         Some(Overlay::Confirm { nodes, bytes }) => app.regions.dialog = confirm(app, buf, area, nodes.len(), bytes),
-        Some(Overlay::Settings { row, filter }) => crate::settings::draw(app, buf, area, row, &filter),
+        Some(Overlay::Settings { row }) => crate::settings::draw(app, buf, area, row),
         Some(Overlay::Errors { row }) => crate::errors::draw(app, buf, area, row),
         Some(Overlay::Filter { row }) => crate::filter::draw(app, buf, area, row),
         None => {}
@@ -383,7 +383,6 @@ fn draw_map(app: &mut App, buf: &mut Buffer, area: Rect) {
     let r = Rect::new(area.x, area.y, area.width - key_w, area.height);
     app.regions.map = Some(r);
     let forced = app.forced_open();
-    let dupes = app.dupe_colours();
     let mut settings = app.opts.map;
     settings.snap_rows = app.theme.style.snap_rows();
     settings.framed = app.theme.style.framed();
@@ -403,11 +402,8 @@ fn draw_map(app: &mut App, buf: &mut Buffer, area: Rect) {
         theme: &app.theme,
         selected: app.selected,
         hover: app.hover,
-        color_by: app.opts.color_by,
         now: app.now,
-        epoch_now: tss_demo::DEMO_NOW,
         size_mode: app.opts.map.size_mode,
-        dupes: &dupes,
         lit: app.filter.lit(),
     };
     app.map.render(buf, &app.demo.tree, &ctx);
@@ -1220,8 +1216,6 @@ pub fn list_key(app: &mut App, k: KeyEvent) {
                 app.confirm_delete(vec![n]);
             }
         }
-        KeyCode::Char('e') => app.say(strings::s("message.hidden")),
-        KeyCode::Char('b') => app.say(strings::s("message.shell")),
         KeyCode::Char('r') => app.restart(),
         _ => {}
     }

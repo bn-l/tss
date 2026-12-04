@@ -7,13 +7,11 @@ use clap::{Parser, ValueEnum};
 use eyre::{Result, WrapErr, bail};
 use tss_demo::DemoConfig;
 use tss_layout::Algorithm;
-use tss_model::SizeMode;
-use tss_tui::anim::Motion;
 use tss_tui::app::{Options, Tab};
 use tss_tui::record::{self, RecordSpec};
 use tss_tui::studies::Studies;
 use tss_tui::theme::{Look, Theme};
-use tss_tui::treemap::{ColorBy, MapSettings};
+use tss_tui::treemap::MapSettings;
 
 /// A fast disk-usage analyser with an animated treemap.
 ///
@@ -47,18 +45,9 @@ struct Cli {
     /// Treemap layout
     #[arg(long, value_enum, default_value_t = LayoutArg::Squarified)]
     layout: LayoutArg,
-    /// What tile colours mean
-    #[arg(long, value_enum, default_value_t = ColorArg::Type)]
-    color_by: ColorArg,
     /// Treemap levels below the current folder
     #[arg(long, default_value_t = 3)]
     detail: u16,
-    /// Apparent size instead of disk usage
-    #[arg(long)]
-    apparent: bool,
-    /// How much animation
-    #[arg(long, value_enum, default_value_t = MotionArg::Full)]
-    motion: MotionArg,
     /// Animation frame cap
     #[arg(long, default_value_t = 60)]
     fps: u32,
@@ -108,21 +97,6 @@ enum TabArg {
 enum LayoutArg {
     Squarified,
     Spacemonger,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum ColorArg {
-    Type,
-    Age,
-    Depth,
-    Dupes,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum MotionArg {
-    Full,
-    Reduced,
-    None,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -199,32 +173,16 @@ fn options(cli: &Cli) -> Options {
             TabArg::Ncdu => Tab::Ncdu,
             TabArg::Dupes => Tab::Dupes,
         },
-        motion: match cli.motion {
-            MotionArg::Full => Motion::Full,
-            MotionArg::Reduced => Motion::Reduced,
-            MotionArg::None => Motion::None,
-        },
         map: MapSettings {
             algorithm: match cli.layout {
                 LayoutArg::Squarified => Algorithm::Squarified,
                 LayoutArg::Spacemonger => Algorithm::SpaceMonger,
             },
             detail: cli.detail.max(1),
-            size_mode: if cli.apparent {
-                SizeMode::Apparent
-            } else {
-                SizeMode::Disk
-            },
             aspect: cli.aspect.clamp(0.4, 3.0),
             // Picked in the studies: zooming jumps straight to the new view.
             zoom_anim: false,
             ..MapSettings::default()
-        },
-        color_by: match cli.color_by {
-            ColorArg::Type => ColorBy::Type,
-            ColorArg::Age => ColorBy::Age,
-            ColorArg::Depth => ColorBy::Depth,
-            ColorArg::Dupes => ColorBy::Dupes,
         },
         fps: cli.fps.clamp(5, 240),
         custom: cli.look.map(|l| {

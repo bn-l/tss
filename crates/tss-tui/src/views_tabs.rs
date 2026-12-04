@@ -238,8 +238,6 @@ pub fn dupes_key(app: &mut App, k: KeyEvent) {
             }
             Some(DRow::Member(..)) | None => {}
         },
-        KeyCode::Char('R') => app.say(strings::s("dupes.reference")),
-        KeyCode::Char('d') => app.say(strings::s("dupes.replace")),
         _ => {}
     }
 }

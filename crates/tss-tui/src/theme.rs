@@ -1757,25 +1757,12 @@ impl Theme {
         }
     }
 
-    /// A tile pushed into the background by a filter or colour mode.
+    /// A tile pushed into the background by a filter.
     pub fn dimmed(&self) -> Lch {
         if self.dark {
             Lch::new(0.30, 0.012, 262.0)
         } else {
             Lch::new(0.86, 0.01, 262.0)
         }
-    }
-
-    /// Age heat: 0 = changed today (warm), 1 = untouched for years (cold).
-    pub fn age_lch(&self, coldness: f64) -> Lch {
-        let t = coldness.clamp(0.0, 1.0);
-        let h = 70.0 + t * (250.0 - 70.0);
-        let c = 0.14 - 0.05 * t;
-        Lch::new(self.tile_l - 0.08 * t, c, h)
-    }
-
-    pub fn depth_lch(&self, depth: u16) -> Lch {
-        let d = depth.min(8) as f64;
-        Lch::new(self.tile_l - 0.045 * d, 0.09, 225.0 + 12.0 * d)
     }
 }
