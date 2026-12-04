@@ -7,3 +7,4 @@ Cargo.lock.bak
 
 # Generated fixture trees: never commit, never point tools at anything else
 /fixtures/
+/.DS_Store
