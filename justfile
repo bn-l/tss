@@ -84,8 +84,14 @@ clippy-windows:
     rustup target add x86_64-pc-windows-msvc
     PATH="$(dirname "$(rustup which rustc)"):$PATH" cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc --target-dir target/windows -- -D warnings
 
+# Check licences, advisories and sources, unused dependencies, and that no production crate uses the playground
+deps:
+    cargo deny check
+    cargo machete
+    cargo xtask check-playground
+
 # Everything checked locally on the Mac
-check: fmt-check clippy clippy-windows test
+check: fmt-check deps clippy clippy-windows test
 
 # Follow the playground's log
 log:
