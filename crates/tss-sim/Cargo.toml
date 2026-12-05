@@ -4,7 +4,6 @@ description = "Seeded file trees for tss's tests, demo mode, fixture and playgro
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 publish.workspace = true
 
 [dependencies]

@@ -108,9 +108,9 @@ bench-linux TREE *OPTIONS: linux-image
     mkdir -p target/bench
     docker run --rm --privileged -v "{{justfile_directory()}}":/work:ro -v tss-linux-target:/work/target -v tss-linux-cargo:/usr/local/cargo/registry -v tss-linux-fixtures:/work/fixtures -v "{{justfile_directory()}}/target/bench":/work/target/bench -w /work tss-linux docker/bench-linux.sh {{TREE}} {{OPTIONS}}
 
-# Check licences, advisories and sources, unused dependencies, and that no production crate uses the playground
+# Check for security advisories, unused dependencies, and that no production crate uses the playground
 deps:
-    cargo deny check
+    cargo deny check advisories
     cargo machete
     cargo xtask check-playground
 

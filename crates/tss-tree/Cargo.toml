@@ -4,7 +4,6 @@ description = "tss's scanned tree: arenas of compact records, totals, hard links
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 publish.workspace = true
 
 [dependencies]
