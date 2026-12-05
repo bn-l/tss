@@ -21,6 +21,7 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 tss-sim = { path = "crates/tss-sim" }
+tss-config = { path = "crates/tss-config" }
 tss-scan = { path = "crates/tss-scan" }
 
 # These three move fast and must agree with each other, so they are pinned
