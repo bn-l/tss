@@ -21,6 +21,7 @@ tss-model = { path = "crates/tss-model" }
 tss-layout = { path = "crates/tss-layout" }
 tss-demo = { path = "crates/tss-demo" }
 tss-tui = { path = "crates/tss-tui" }
+tss-scan = { path = "crates/tss-scan" }
 
 # These three move fast and must agree with each other, so they are pinned
 # exactly and upgraded together, on purpose.

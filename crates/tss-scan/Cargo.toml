@@ -1,0 +1,19 @@
+[package]
+name = "tss-scan"
+description = "tss's scanner: the backend interface, the per-OS backends, and the workers that run them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+crossbeam-deque = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
