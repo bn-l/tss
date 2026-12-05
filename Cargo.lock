@@ -409,6 +409,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "condtype"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baf0a07a401f374238ab8e2f11a104d2851bf9ce711ec69804834de8af45c7af"
+
+[[package]]
 name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -613,6 +619,31 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer",
  "crypto-common",
+]
+
+[[package]]
+name = "divan"
+version = "0.1.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a405457ec78b8fe08b0e32b4a3570ab5dff6dd16eb9e76a5ee0a9d9cbd898933"
+dependencies = [
+ "cfg-if",
+ "clap",
+ "condtype",
+ "divan-macros",
+ "libc",
+ "regex-lite",
+]
+
+[[package]]
+name = "divan-macros"
+version = "0.1.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9556bc800956545d6420a640173e5ba7dfa82f38d3ea5a167eb555bc69ac3323"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1684,6 +1715,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
+
+[[package]]
 name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2255,10 +2292,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "tss"
+version = "0.1.0"
+dependencies = [
+ "cap-std",
+ "clap",
+ "crossbeam-channel",
+ "eyre",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "tss-config",
+ "tss-engine",
+ "tss-scan",
+ "tss-tree",
+]
+
+[[package]]
 name = "tss-config"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "serde_json",
+ "strsim",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tss-engine"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "divan",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "tss-scan",
+ "tss-sim",
+ "tss-sys",
+ "tss-tree",
 ]
 
 [[package]]
@@ -2285,8 +2359,11 @@ version = "0.1.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
+ "crossbeam-channel",
  "crossbeam-deque",
+ "rustix",
  "tempfile",
+ "tss-sim",
 ]
 
 [[package]]
