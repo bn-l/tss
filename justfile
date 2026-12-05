@@ -114,8 +114,24 @@ deps:
     cargo machete
     cargo xtask check-playground
 
+# The simulator, release-built, over seeds 0 to SEEDS-1 (`just check` runs 5,000; before a phase's gate, 200,000)
+sim SEEDS="5000":
+    TSS_SIM_SEEDS={{SEEDS}} cargo test --release -p tss-engine --test sim
+
+# Replay one simulator seed, such as one a failure printed
+sim-seed SEED:
+    TSS_SIM_SEED={{SEED}} cargo test --release -p tss-engine --test sim
+
+# How fast the engine applies a scan's messages on one core (phase 3's gate: 3 million entries a second)
+bench-engine:
+    cargo bench -p tss-engine --bench apply
+
+# A scan's exact heap, at its peak and at the end, on a fixture: `just heap large`
+heap TREE THREADS="8":
+    cargo run --release -q -p tss-engine --example heap -- fixtures/{{TREE}} {{THREADS}}
+
 # Everything checked locally on the Mac; `just test-linux` checks Linux
-check: fmt-check deps clippy clippy-windows test
+check: fmt-check deps clippy clippy-windows test sim
 
 # Follow the playground's log
 log:
