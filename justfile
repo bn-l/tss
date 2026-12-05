@@ -84,13 +84,21 @@ clippy-windows:
     rustup target add x86_64-pc-windows-msvc
     PATH="$(dirname "$(rustup which rustc)"):$PATH" cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc --target-dir target/windows -- -D warnings
 
+# Build the Linux container's image: the pinned compiler and the benchmarked tools
+linux-image:
+    docker build --quiet -t tss-linux -f docker/linux.Dockerfile docker
+
+# Lint and run every test in the Linux container (Docker must be running)
+test-linux: linux-image
+    docker run --rm -v "{{justfile_directory()}}":/work:ro -v tss-linux-target:/work/target -v tss-linux-cargo:/usr/local/cargo/registry -w /work tss-linux sh -c "cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+
 # Check licences, advisories and sources, unused dependencies, and that no production crate uses the playground
 deps:
     cargo deny check
     cargo machete
     cargo xtask check-playground
 
-# Everything checked locally on the Mac
+# Everything checked locally on the Mac; `just test-linux` checks Linux
 check: fmt-check deps clippy clippy-windows test
 
 # Follow the playground's log
