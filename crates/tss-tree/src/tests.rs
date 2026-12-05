@@ -1,81 +1,41 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use tss_scan::{Backend, DirIds};
-use tss_sim::memfs::{MemDir, MemFs, MemListing};
-use tss_sim::{EntryId, Kind, Rng, Shape};
+use tss_scan::{DirIds, EntryKind, Message, Scan, ScanOptions};
+use tss_sim::memfs::MemFs;
+use tss_sim::{EntryId, Kind, Shape, run_scan};
 
 use super::*;
 
-/// Scans `sim` through the in-memory file system into a tree, the way
-/// workers would: every open folder reads its next batch in a random
-/// interleaving drawn from `seed`, and a folder that won't open or list
-/// closes with its error.
+/// Scans `sim` into a tree with the real workers on the in-memory file
+/// system, in an order drawn from `seed`. Returns the tree and each
+/// generated folder's id in it.
 fn scan(sim: &tss_sim::Tree, seed: u64) -> (Tree, HashMap<EntryId, DirId>) {
-    let fs = MemFs::new(Arc::new(sim.clone()));
-    let ids = DirIds::default();
-    let (root, root_entry) = fs.open_root(Path::new("/")).expect("the root opens");
-    let mut tree = Tree::new(b"root", &root_entry);
-    let mut of: HashMap<EntryId, DirId> = HashMap::from([(EntryId::ROOT, DirId::ROOT)]);
-    let mut open: Vec<(DirId, MemDir, MemListing)> = vec![(DirId::ROOT, root, fs.list(&root).expect("list"))];
-    let mut r = Rng::new(seed);
-    while !open.is_empty() {
-        let pick = r.range(0, open.len() as u64) as usize;
-        let (dir, mem, listing) = &mut open[pick];
-        let (dir, mem) = (*dir, *mem);
-        let mut batch = EntryBatch::default();
-        let read = fs.read_batch(listing, &mut batch);
-        let mut subdirs = Vec::new();
-        let mut refused = Vec::new();
-        let mut opened = Vec::new();
-        for (name, e) in batch.iter() {
-            if e.kind == EntryKind::Dir {
-                let id = ids.next();
-                subdirs.push(id);
-                match fs.open_child(&mem, name) {
-                    Ok(child) => {
-                        of.insert(child.0, id);
-                        opened.push((id, child));
-                    }
-                    Err(err) => refused.push((id, err.raw_os_error().unwrap_or(-1))),
-                }
+    let scan = Scan::new(
+        MemFs::new(Arc::new(sim.clone())),
+        PathBuf::from("/"),
+        ScanOptions::default(),
+    );
+    let mut tree = None;
+    let mut entry: HashMap<DirId, EntryId> = HashMap::from([(DirId::ROOT, EntryId::ROOT)]);
+    run_scan(&scan, 1 + (seed % 4) as usize, seed, |m| match m {
+        Message::Root { entry } => tree = Some(Tree::new(b"root", &entry)),
+        Message::Chunk { dir, batch, subdirs } => {
+            for ((name, _), &id) in batch.dirs().zip(&subdirs) {
+                let child = sim.children(entry[&dir]).iter().find(|&&c| &*sim.entry(c).name == name);
+                entry.insert(id, *child.expect("a generated name"));
             }
+            tree.as_mut()
+                .expect("the root came first")
+                .apply_chunk(dir, &batch, &subdirs);
         }
-        tree.apply_chunk(dir, &batch, &subdirs);
-        for (id, error) in refused {
-            tree.close_dir(
-                id,
-                DirStatus::Unreadable {
-                    error,
-                    operation: Operation::Open,
-                },
-            );
-        }
-        for (id, child) in opened {
-            open.push((id, child, fs.list(&child).expect("list")));
-        }
-        match read {
-            Ok(true) => {}
-            Ok(false) => {
-                tree.close_dir(dir, DirStatus::Listed);
-                open.swap_remove(open.iter().position(|o| o.0 == dir).expect("still open"));
-            }
-            Err(err) => {
-                let error = err.raw_os_error().unwrap_or(-1);
-                tree.close_dir(
-                    dir,
-                    DirStatus::Unreadable {
-                        error,
-                        operation: Operation::List,
-                    },
-                );
-                open.swap_remove(open.iter().position(|o| o.0 == dir).expect("still open"));
-            }
-        }
-    }
+        Message::Close { dir, status } => tree.as_mut().expect("the root came first").close_dir(dir, status),
+        Message::Stalled { .. } | Message::Resumed { .. } | Message::Total { .. } => {}
+    });
+    let mut tree = tree.expect("the root opened");
     tree.finish();
-    (tree, of)
+    (tree, entry.into_iter().map(|(d, e)| (e, d)).collect())
 }
 
 /// What a folder's totals must be, from the generated tree itself: every

@@ -10,6 +10,7 @@
 //! Only the engine writes to a tree. It applies the scanner's messages with
 //! [`Tree::apply_chunk`] and [`Tree::close_dir`].
 
+mod chunked;
 mod names;
 mod records;
 
@@ -17,14 +18,12 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
 pub use records::{DirFlags, FileFlags, FileKind};
-pub use tss_scan::DirId;
-use tss_scan::{EntryBatch, EntryFlags, EntryKind, RawEntry};
+pub use tss_scan::{DirId, DirStatus, Operation};
+use tss_scan::{EntryBatch, EntryFlags, RawEntry};
 
+use chunked::Chunked;
 use names::Names;
 use records::{DirRec, FileRec, NONE};
-
-/// `ENOENT`: the entry went between being listed and being read.
-const VANISHED: i32 = 2;
 
 /// Sizes and counts of a directory and everything below it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,26 +34,6 @@ pub struct Totals {
     pub items: u64,
     /// Newest modification time at or below it.
     pub newest: i64,
-}
-
-/// What a scan did when it tried to read a directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Operation {
-    Open,
-    List,
-}
-
-/// How a directory's listing ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DirStatus {
-    /// Read to the end.
-    Listed,
-    /// Couldn't be read, or reading failed part way.
-    Unreadable { error: i32, operation: Operation },
-    /// On another file system, so not entered.
-    OtherFs,
-    /// Matched an exclusion pattern, so not entered.
-    Excluded,
 }
 
 /// A file, as views see it.
@@ -79,16 +58,14 @@ struct Big {
 /// A directory's files while it is still being listed, in arrival order.
 #[derive(Debug, Default)]
 struct Staging {
-    names: Vec<u8>,
-    spans: Vec<(u32, u16)>,
-    recs: Vec<FileRec>,
+    names: Names,
+    recs: Chunked<FileRec, 65_536>,
     big: HashMap<u32, Big>,
 }
 
 impl Staging {
     fn name(&self, i: usize) -> &[u8] {
-        let (at, len) = self.spans[i];
-        &self.names[at as usize..at as usize + usize::from(len)]
+        self.names.get(i as u32)
     }
 
     fn sizes(&self, i: usize) -> (u64, u64, i64) {
@@ -99,7 +76,7 @@ impl Staging {
     }
 
     fn memory(&self) -> usize {
-        self.names.capacity() + self.spans.capacity() * 8 + self.recs.capacity() * 16 + self.big.capacity() * 40
+        self.names.memory() + self.recs.memory() + self.big.capacity() * 40
     }
 }
 
@@ -115,8 +92,10 @@ struct Link {
 /// A scanned tree.
 #[derive(Debug)]
 pub struct Tree {
-    dirs: Vec<DirRec>,
-    files: Vec<FileRec>,
+    /// Indexed by directory id: 16,384 records, about 1 MiB, to a chunk.
+    dirs: Chunked<DirRec, 16_384>,
+    /// 65,536 records, 1 MiB, to a chunk.
+    files: Chunked<FileRec, 65_536>,
     file_names: Names,
     dir_names: Names,
     big: HashMap<u32, Big>,
@@ -138,8 +117,8 @@ impl Tree {
     /// A tree holding only its root, `name`, whose own attributes are `root`.
     pub fn new(name: &[u8], root: &RawEntry) -> Tree {
         let mut tree = Tree {
-            dirs: Vec::new(),
-            files: Vec::new(),
+            dirs: Chunked::default(),
+            files: Chunked::default(),
             file_names: Names::default(),
             dir_names: Names::default(),
             big: HashMap::new(),
@@ -157,9 +136,7 @@ impl Tree {
     }
 
     fn make_dir(&mut self, id: DirId, parent: u32, name: &[u8], e: &RawEntry) {
-        if self.dirs.len() <= id.index() {
-            self.dirs.resize(id.index() + 1, DirRec::EMPTY);
-        }
+        self.dirs.grow_to(id.index() + 1, DirRec::EMPTY);
         let device = self.device(e.device);
         let name_at = self.dir_names.push(name);
         let mut flags = DirFlags::SCANNING;
@@ -193,7 +170,8 @@ impl Tree {
     }
 
     /// Applies one chunk of `dir`'s listing. `subdirs` holds the ids the
-    /// scanner gave its subdirectories, in the order they appear in `batch`.
+    /// scanner gave its subdirectories, one for each directory entry that
+    /// didn't vanish, in the order they appear in `batch`.
     ///
     /// # Panics
     ///
@@ -212,30 +190,25 @@ impl Tree {
         let mut add = Totals::default();
         let mut subdirs = subdirs.iter();
         for (name, e) in batch.iter() {
-            if e.error == VANISHED {
+            if e.vanished() {
                 self.vanished += 1;
                 continue;
             }
             add.items += 1;
             add.newest = add.newest.max(e.mtime);
-            if e.kind == EntryKind::Dir {
+            if e.is_dir() {
                 let id = *subdirs.next().expect("an id for every subdirectory");
                 self.make_dir(id, dir.0, name, e);
                 self.dirs[id.index()].next_sibling = self.dirs[d].first_child;
                 self.dirs[d].first_child = id.0;
                 *self.pending.get_mut(&dir).expect("an open directory is pending") += 1;
-                add.allocated += e.allocated;
-                add.apparent += e.apparent;
+                add.allocated = add.allocated.saturating_add(e.allocated);
+                add.apparent = add.apparent.saturating_add(e.apparent);
                 continue;
             }
-            if e.kind == EntryKind::File && e.links > 1 && e.flags.contains(EntryFlags::STATTED) {
-                if !self.another_name(dir, e) {
-                    add.allocated += e.allocated;
-                    add.apparent += e.apparent;
-                }
-            } else {
-                add.allocated += e.allocated;
-                add.apparent += e.apparent;
+            if !(e.has_other_names() && self.another_name(dir, e)) {
+                add.allocated = add.allocated.saturating_add(e.allocated);
+                add.apparent = add.apparent.saturating_add(e.apparent);
             }
             self.stage(dir, name, e);
         }
@@ -298,9 +271,7 @@ impl Tree {
             };
             staging.big.insert(staging.recs.len() as u32, big);
         }
-        let at = u32::try_from(staging.names.len()).expect("less than 4 GiB of names in one directory");
-        staging.names.extend_from_slice(name);
-        staging.spans.push((at, name.len() as u16));
+        staging.names.push(name);
         staging.recs.push(rec);
     }
 
@@ -328,15 +299,16 @@ impl Tree {
         let d = dir.index();
         assert!(!self.dirs[d].flags.contains(DirFlags::LISTED), "{dir:?} closed twice");
         if let Some(staging) = self.staging.remove(&dir) {
-            let mut order: Vec<usize> = (0..staging.recs.len()).collect();
-            order.sort_by_key(|&i| Reverse(staging.sizes(i)));
+            let count = u32::try_from(staging.recs.len()).expect("fewer than 2^32 files in one directory");
+            let mut order: Vec<u32> = (0..count).collect();
+            order.sort_by_key(|&i| Reverse(staging.sizes(i as usize)));
             let start = u32::try_from(self.files.len()).expect("fewer than 2^32 files");
             for &i in &order {
-                if let Some(big) = staging.big.get(&(i as u32)) {
+                if let Some(big) = staging.big.get(&i) {
                     self.big.insert(self.files.len() as u32, *big);
                 }
-                self.files.push(staging.recs[i]);
-                self.file_names.push(staging.name(i));
+                self.files.push(staging.recs[i as usize]);
+                self.file_names.push(staging.name(i as usize));
             }
             let rec = &mut self.dirs[d];
             rec.files_start = start;
@@ -430,6 +402,13 @@ impl Tree {
         self.dir_names.get(self.dirs[dir.index()].name_at)
     }
 
+    /// `dir`'s path: the root's name, then each directory's down to `dir`.
+    pub fn path(&self, dir: DirId) -> Vec<u8> {
+        let mut chain: Vec<DirId> = std::iter::successors(Some(dir), |&d| self.parent(d)).collect();
+        chain.reverse();
+        tss_scan::names::join(chain.into_iter().map(|d| self.name(d)))
+    }
+
     pub fn totals(&self, dir: DirId) -> Totals {
         let r = &self.dirs[dir.index()];
         Totals {
@@ -520,8 +499,8 @@ impl Tree {
 
     /// Bytes the tree holds, spare capacity included (plan, section 5.6).
     pub fn memory(&self) -> usize {
-        self.dirs.capacity() * size_of::<DirRec>()
-            + self.files.capacity() * size_of::<FileRec>()
+        self.dirs.memory()
+            + self.files.memory()
             + self.file_names.memory()
             + self.dir_names.memory()
             + self.staging.values().map(Staging::memory).sum::<usize>()
