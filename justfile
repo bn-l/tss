@@ -6,6 +6,9 @@
 # Logs from development runs stay in the repo, not in ~/Library/Logs.
 export TSS_LOG := "target/dev-state/tss.log"
 
+# The compiler rust-toolchain.toml pins.
+toolchain := `sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml`
+
 tour_script := "wait:5 key:Down key:Right wait:1 key:Enter wait:1.5 key:Down wait:1.5 key:Backspace wait:1.5 key:d key:y wait:1.5 key:2 wait:1 key:j key:j wait:0.6 key:3 wait:2 key:1 wait:1"
 
 # List the recipes
@@ -72,12 +75,18 @@ fmt:
 fmt-check:
     cargo fmt --all -- --check
 
+# Lint for Windows too, with the pinned compiler, so code for Windows compiles (it first runs in phase 9)
+clippy-windows:
+    rustup toolchain install
+    rustup target add x86_64-pc-windows-msvc
+    PATH="$(dirname "$(rustup which rustc)"):$PATH" cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc --target-dir target/windows -- -D warnings
+
 # Run the real terminal loop in a pseudo-terminal and check it exits cleanly
 smoke: build
     python3 -I scripts/pty-smoke.py target/release/tss
 
 # Everything CI will run: formatting, lints, tests, smoke test
-check: fmt-check clippy test smoke
+check: fmt-check clippy clippy-windows test smoke
 
 # Follow the development log
 log:

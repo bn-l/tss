@@ -22,8 +22,12 @@ tss-layout = { path = "crates/tss-layout" }
 tss-demo = { path = "crates/tss-demo" }
 tss-tui = { path = "crates/tss-tui" }
 
-ratatui = "0.30.2"
-crossterm = "0.29"
+# These three move fast and must agree with each other, so they are pinned
+# exactly and upgraded together, on purpose.
+ratatui = "=0.30.2"
+crossterm = "=0.29.0"
+tachyonfx = "=0.25.2"
+
 unicode-width = "0.2"
 unicode-segmentation = "1.13"
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
@@ -38,7 +42,7 @@ globset = "0.4.22"
 [profile.release]
 debug = "line-tables-only"
 
-# Distributed binaries (phase 10): slower to build, faster to run.
+# Distributed binaries (phase 9): slower to build, faster to run.
 [profile.dist]
 inherits = "release"
 lto = "fat"

@@ -1,0 +1,6 @@
+# The compiler CI builds and lints with. Upgrade it on purpose, with the lints
+# that a new release brings.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
