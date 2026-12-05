@@ -1,0 +1,32 @@
+[package]
+name = "xtask"
+description = "tss's development tasks: the fixture, and checks on the repo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tss-sim.workspace = true
+clap.workspace = true
+eyre.workspace = true
+cargo_metadata = "0.23.1"
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+flate2 = "1.1"
+libc = "0.2"
+reflink-copy = "0.1.34"
+xattr = "1.7"
+zstd = "0.14.5"
+
+# The download-origin attribute on macOS is a binary property list.
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

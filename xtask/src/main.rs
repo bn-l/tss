@@ -1,0 +1,131 @@
+//! tss's development tasks: `cargo xtask <task>`.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use eyre::Result;
+#[cfg(unix)]
+use xtask::fixture::Data;
+
+/// tss's development tasks.
+#[derive(Debug, Parser)]
+#[command(name = "cargo xtask")]
+enum Task {
+    /// Write a generated home-like tree into fixtures/, the one folder disk
+    /// tools may read during development, and check it against the tree it
+    /// came from. Replaces the fixture of that size. macOS and Linux only.
+    Fixture {
+        /// small: about 50,000 entries, for quick runs; large: about a
+        /// million, for scale.
+        #[arg(long, value_enum, default_value_t = xtask::Size::Small)]
+        size: xtask::Size,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+    },
+    /// Write a benchmark tree into fixtures/NAME: tss-sim's generator, with
+    /// every file a hole, so millions of files take almost no disk. Replaces
+    /// a tree of that name. macOS and Linux only.
+    Gen {
+        /// About how many entries the tree has.
+        #[arg(long)]
+        entries: u64,
+        /// Files in the one very wide folder [default: a twelfth of the
+        /// entries, at most 100,000].
+        #[arg(long)]
+        wide: Option<u64>,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// The folder's name in fixtures/ [default: gen-ENTRIES[-wide-WIDE]-seed-SEED].
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Print a tree on disk the way tss-sim lists a generated tree: one line
+    /// per entry, by path. macOS and Linux only.
+    List { path: PathBuf },
+    /// Fail if a crate under crates/ depends on the playground.
+    CheckPlayground,
+    /// Print a scripts/bench.sh result as the table BENCHMARKS.md shows.
+    BenchTable { json: PathBuf },
+    /// Measure how well real file names compress, on public collections of
+    /// them fetched into target/names (plan, section 5.4). macOS and Linux only.
+    Names {
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+    },
+}
+
+fn main() -> Result<ExitCode> {
+    match Task::parse() {
+        Task::BenchTable { json } => print!("{}", xtask::bench_table::table(&json)?),
+        Task::CheckPlayground => {
+            xtask::playground::check(&xtask::repo_root().join("Cargo.toml"))?;
+            println!("No crate under crates/ depends on {}.", xtask::playground::PACKAGE);
+        }
+        #[cfg(unix)]
+        Task::Fixture { size, seed } => {
+            let started = std::time::Instant::now();
+            let (path, written) = xtask::fixture::make(size.name(), &size.shape(seed), Data::Bytes)?;
+            report(&path, &written, started);
+        }
+        #[cfg(unix)]
+        Task::Gen {
+            entries,
+            wide,
+            seed,
+            name,
+        } => {
+            let started = std::time::Instant::now();
+            let name = name.unwrap_or_else(|| match wide {
+                Some(w) => format!("gen-{entries}-wide-{w}-seed-{seed}"),
+                None => format!("gen-{entries}-seed-{seed}"),
+            });
+            let shape = tss_sim::Shape {
+                wide,
+                names: tss_sim::NameRules::native(),
+                ..tss_sim::Shape::new(seed, entries)
+            };
+            let (path, written) = xtask::fixture::make(&name, &shape, Data::Holes)?;
+            report(&path, &written, started);
+        }
+        #[cfg(unix)]
+        Task::Names { seed } => {
+            for collection in xtask::names::collections(&xtask::names::folder())? {
+                println!("{}", xtask::names::measure(&collection, seed)?);
+            }
+        }
+        #[cfg(unix)]
+        Task::List { path } => {
+            print!("{}", tss_sim::listing::render(&xtask::disk::list(&path)?));
+        }
+        #[cfg(not(unix))]
+        Task::Fixture { .. } | Task::Gen { .. } | Task::List { .. } | Task::Names { .. } => {
+            eprintln!("This task runs on macOS and Linux only.");
+            return Ok(ExitCode::from(2));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Says what writing a tree did.
+#[cfg(unix)]
+fn report(path: &std::path::Path, written: &xtask::fixture::Written, started: std::time::Instant) {
+    println!(
+        "Wrote {} entries to {} in {:.1} s, and checked them.",
+        written.entries,
+        path.display(),
+        started.elapsed().as_secs_f64()
+    );
+    if written.clones_copied > 0 {
+        println!(
+            "This file system can't clone, so {} clones are plain copies.",
+            written.clones_copied
+        );
+    }
+    if written.origins_dropped > 0 {
+        println!(
+            "This file system keeps no extended attributes, so {} downloads have no origin.",
+            written.origins_dropped
+        );
+    }
+}

@@ -58,6 +58,10 @@ smoke:
     cargo build --release -p tss-playground
     python3 -I playground/scripts/pty-smoke.py target/release/tss-playground
 
+# Write the generated fixture tree to fixtures/SIZE (small: about 50,000 entries; large: about a million)
+fixture SIZE="small" SEED="1":
+    cargo xtask fixture --size {{SIZE}} --seed {{SEED}}
+
 # Run every test, the playground's included
 test:
     cargo nextest run --workspace
