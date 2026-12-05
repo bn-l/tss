@@ -3,7 +3,8 @@
 //! scheduler and engine run on it without a disk, in tests, in the simulator
 //! and in demo mode.
 //!
-//! [`Faults`] make parts of it fail the ways real disks do.
+//! [`Faults`] make parts of it fail the ways real disks do, and
+//! [`MemFs::mount`] puts a folder on a file system of its own.
 
 use std::collections::HashMap;
 use std::io;
@@ -15,14 +16,14 @@ use tss_scan::{Backend, EntryBatch, EntryFlags, EntryKind, RawEntry};
 use crate::tree::{EntryId, Kind, Tree};
 
 /// Entries one batch holds, as a backend's buffer would.
-const BATCH: usize = 256;
+pub const BATCH: usize = 256;
 
 pub const ENOENT: i32 = 2;
 pub const EIO: i32 = 5;
 pub const EACCES: i32 = 13;
 pub const ENOTDIR: i32 = 20;
 
-/// The device every entry is on.
+/// The device of every entry outside a mounted folder.
 pub const DEVICE: u64 = 1;
 
 /// A way for one entry to fail.
@@ -57,6 +58,8 @@ impl Faults {
 pub struct MemFs {
     tree: Arc<Tree>,
     faults: Faults,
+    /// Entries on a file system other than [`DEVICE`].
+    devices: HashMap<EntryId, u64>,
 }
 
 /// An open folder of a [`MemFs`].
@@ -76,7 +79,23 @@ impl MemFs {
     }
 
     pub fn with_faults(tree: Arc<Tree>, faults: Faults) -> MemFs {
-        MemFs { tree, faults }
+        MemFs {
+            tree,
+            faults,
+            devices: HashMap::new(),
+        }
+    }
+
+    /// Mounts another file system on folder `dir`: it and everything below
+    /// it report a device of their own.
+    pub fn mount(mut self, dir: EntryId) -> MemFs {
+        let device = DEVICE + 1 + self.devices.values().max().map_or(0, |d| d - DEVICE);
+        let mut stack = vec![dir];
+        while let Some(id) = stack.pop() {
+            self.devices.insert(id, device);
+            stack.extend_from_slice(self.tree.children(id));
+        }
+        self
     }
 
     pub fn tree(&self) -> &Tree {
@@ -86,54 +105,53 @@ impl MemFs {
     /// What `stat` reports for an entry: a hard link reports the file it
     /// names, a folder reports no size of its own.
     pub fn stat(&self, id: EntryId) -> RawEntry {
-        stat(&self.tree, id)
-    }
-}
-
-/// What `stat` reports for an entry of `tree`.
-pub fn stat(tree: &Tree, id: EntryId) -> RawEntry {
-    let entry = tree.entry(id);
-    let base = RawEntry {
-        flags: EntryFlags::STATTED,
-        mtime: entry.mtime,
-        device: DEVICE,
-        inode: id.index() as u64,
-        links: 1,
-        ..RawEntry::default()
-    };
-    match &entry.kind {
-        Kind::Dir(_) => RawEntry {
-            kind: EntryKind::Dir,
-            ..base
-        },
-        Kind::File(_) | Kind::HardLink(_) => {
-            let inode = match entry.kind {
-                Kind::HardLink(to) => to,
-                _ => id,
-            };
-            let file = tree.file(inode).expect("a file");
-            let mut flags = base.flags;
-            match file.storage {
-                crate::Storage::Compressed => flags.insert(EntryFlags::COMPRESSED),
-                crate::Storage::Dataless => flags.insert(EntryFlags::DATALESS),
-                _ => {}
-            }
-            RawEntry {
-                kind: EntryKind::File,
-                flags,
-                allocated: file.allocated(),
-                apparent: file.size,
-                links: file.links,
-                inode: inode.index() as u64,
-                mtime: tree.entry(inode).mtime,
+        let entry = self.tree.entry(id);
+        let base = RawEntry {
+            flags: EntryFlags::STATTED,
+            mtime: entry.mtime,
+            device: self.devices.get(&id).copied().unwrap_or(DEVICE),
+            inode: id.index() as u64,
+            links: 1,
+            ..RawEntry::default()
+        };
+        match &entry.kind {
+            Kind::Dir(_) => RawEntry {
+                kind: EntryKind::Dir,
                 ..base
+            },
+            Kind::File(_) | Kind::HardLink(_) => {
+                let inode = match entry.kind {
+                    Kind::HardLink(to) => to,
+                    _ => id,
+                };
+                let file = self.tree.file(inode).expect("a file");
+                let mut flags = base.flags;
+                match file.storage {
+                    crate::Storage::Compressed => flags.insert(EntryFlags::COMPRESSED),
+                    crate::Storage::Dataless => flags.insert(EntryFlags::DATALESS),
+                    _ => {}
+                }
+                // A file is one (device, inode) whatever name reaches it. A
+                // mount can't split a file's names on a real disk, but one
+                // here can, so every name reports the device its file is on.
+                RawEntry {
+                    kind: EntryKind::File,
+                    flags,
+                    allocated: file.allocated(),
+                    apparent: file.size,
+                    links: file.links,
+                    inode: inode.index() as u64,
+                    device: self.devices.get(&inode).copied().unwrap_or(DEVICE),
+                    mtime: self.tree.entry(inode).mtime,
+                    ..base
+                }
             }
+            Kind::Symlink(target) => RawEntry {
+                kind: EntryKind::Symlink,
+                apparent: target.len() as u64,
+                ..base
+            },
         }
-        Kind::Symlink(target) => RawEntry {
-            kind: EntryKind::Symlink,
-            apparent: target.len() as u64,
-            ..base
-        },
     }
 }
 
@@ -160,7 +178,8 @@ impl Backend for MemFs {
             .ok_or_else(|| error(ENOENT))?;
         match (&self.tree.entry(child).kind, self.faults.get(child)) {
             (_, Some(Fault::PanicOnOpen)) => panic!("opening {} panics, as planted", name.escape_ascii()),
-            (_, Some(Fault::DenyOpen) | Some(Fault::Vanish)) => Err(error(EACCES)),
+            (_, Some(Fault::DenyOpen)) => Err(error(EACCES)),
+            (_, Some(Fault::Vanish)) => Err(error(ENOENT)),
             (Kind::Dir(d), _) if d.unreadable => Err(error(EACCES)),
             (Kind::Dir(_), _) => Ok(MemDir(child)),
             _ => Err(error(ENOTDIR)),
@@ -181,11 +200,7 @@ impl Backend for MemFs {
             }
             let mut e = self.stat(child);
             if self.faults.get(child) == Some(Fault::Vanish) {
-                e = RawEntry {
-                    kind: e.kind,
-                    error: ENOENT,
-                    ..RawEntry::default()
-                };
+                e = RawEntry::failed(e.kind, &error(ENOENT));
             }
             out.push(&self.tree.entry(child).name, e);
         }

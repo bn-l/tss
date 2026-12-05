@@ -1,6 +1,8 @@
 //! What the scanner tells the engine (plan, section 3.1).
 
-use crate::{DirId, EntryBatch, RawEntry};
+use std::time::Duration;
+
+use crate::{DirId, EntryBatch, RawEntry, Total};
 
 /// What a scan was doing when a directory failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,6 +10,25 @@ pub enum Operation {
     Open,
     List,
     Stat,
+}
+
+impl Operation {
+    /// What the scan was doing, in words, to go before a path.
+    pub fn doing(self) -> &'static str {
+        match self {
+            Operation::Open => "opening",
+            Operation::List => "listing",
+            Operation::Stat => "reading the details of",
+        }
+    }
+}
+
+/// The error code of a [`DirStatus::Unreadable`], in words.
+pub fn error_text(code: i32) -> String {
+    match code {
+        -1 => "the scanner crashed reading it".to_owned(),
+        code => std::io::Error::from_raw_os_error(code).to_string(),
+    }
 }
 
 /// How a directory's listing ended.
@@ -24,23 +45,26 @@ pub enum DirStatus {
     Excluded,
 }
 
-/// One message from a worker.
-#[derive(Debug)]
+/// One message from the scan.
+#[derive(Clone, Debug)]
 pub enum Message {
     /// The root's own attributes, before anything from inside it.
     Root { entry: RawEntry },
     /// Entries read from `dir`. `subdirs` holds the ids given to its
-    /// subdirectories, in the order they appear in `batch`.
+    /// subdirectories, one for each directory entry that didn't vanish, in
+    /// the order they appear in `batch`.
     Chunk {
         dir: DirId,
-        generation: u32,
         batch: EntryBatch,
         subdirs: Vec<DirId>,
     },
     /// `dir`'s listing ended. It comes after every chunk of `dir`.
-    Close {
-        dir: DirId,
-        generation: u32,
-        status: DirStatus,
-    },
+    Close { dir: DirId, status: DirStatus },
+    /// A worker has been inside one call on `dir` since `since`, counted
+    /// from the start of the scan, for longer than the stall timeout.
+    Stalled { dir: DirId, since: Duration },
+    /// The call reported stalled on `dir` returned.
+    Resumed { dir: DirId },
+    /// A total to show progress against, found while the scan runs.
+    Total { total: Total },
 }

@@ -9,7 +9,7 @@ use std::path::Path;
 use cap_fs_ext::DirExt;
 use cap_std::fs::{Dir, Metadata, ReadDir};
 
-use crate::{Backend, EntryBatch, EntryFlags, EntryKind, RawEntry};
+use crate::{Backend, EntryBatch, EntryFlags, EntryKind, RawEntry, names};
 
 /// Entries read per batch.
 const BATCH: usize = 1024;
@@ -51,11 +51,7 @@ impl Backend for Portable {
                 // so it is counted rather than silently lost (section 4.6).
                 Err(e) => out.push(
                     &name,
-                    RawEntry {
-                        kind: entry.file_type().map_or(EntryKind::Other, |t| kind(&t)),
-                        error: e.raw_os_error().unwrap_or(-1),
-                        ..RawEntry::default()
-                    },
+                    RawEntry::failed(entry.file_type().map_or(EntryKind::Other, |t| kind(&t)), &e),
                 ),
             }
         }
@@ -113,38 +109,6 @@ fn raw(meta: &Metadata) -> RawEntry {
         allocated: meta.len().div_ceil(4096) * 4096,
         apparent: meta.len(),
         ..RawEntry::default()
-    }
-}
-
-/// Names as raw bytes (section 3.3): a Unix name's own bytes; on Windows,
-/// its UTF-16 code units, little-endian.
-mod names {
-    use std::borrow::Cow;
-    use std::ffi::{OsStr, OsString};
-
-    #[cfg(unix)]
-    pub fn to_bytes(name: &OsStr) -> Cow<'_, [u8]> {
-        use std::os::unix::ffi::OsStrExt;
-        Cow::Borrowed(name.as_bytes())
-    }
-
-    #[cfg(unix)]
-    pub fn to_os(name: &[u8]) -> OsString {
-        use std::os::unix::ffi::OsStrExt;
-        OsStr::from_bytes(name).to_os_string()
-    }
-
-    #[cfg(windows)]
-    pub fn to_bytes(name: &OsStr) -> Cow<'_, [u8]> {
-        use std::os::windows::ffi::OsStrExt;
-        Cow::Owned(name.encode_wide().flat_map(u16::to_le_bytes).collect())
-    }
-
-    #[cfg(windows)]
-    pub fn to_os(name: &[u8]) -> OsString {
-        use std::os::windows::ffi::OsStringExt;
-        let units: Vec<u16> = name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        OsString::from_wide(&units)
     }
 }
 

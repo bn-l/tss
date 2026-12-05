@@ -2,6 +2,8 @@
 //! names share one buffer, so a worker allocates almost nothing per file
 //! (plan, section 4.1).
 
+use std::io;
+
 /// What an entry is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum EntryKind {
@@ -27,6 +29,9 @@ impl EntryFlags {
     /// The sizes are filled in. A backend that lists names before it stats
     /// them (Linux) leaves this off until [`crate::Backend::stat_batch`].
     pub const STATTED: EntryFlags = EntryFlags(1 << 3);
+    /// The entry was gone by the time it was read: counted as vanished, not
+    /// as an error (plan, section 4.6).
+    pub const VANISHED: EntryFlags = EntryFlags(1 << 4);
 
     pub const fn contains(self, other: EntryFlags) -> bool {
         self.0 & other.0 == other.0
@@ -53,6 +58,39 @@ pub struct RawEntry {
     pub inode: u64,
     /// The device, or on Linux the mount id, the entry is on.
     pub device: u64,
+}
+
+impl RawEntry {
+    /// An entry of `kind` that couldn't be read because of `error`. One that
+    /// had gone is flagged as vanished.
+    pub fn failed(kind: EntryKind, error: &io::Error) -> RawEntry {
+        let mut flags = EntryFlags::default();
+        if error.kind() == io::ErrorKind::NotFound {
+            flags.insert(EntryFlags::VANISHED);
+        }
+        RawEntry {
+            kind,
+            flags,
+            error: error.raw_os_error().unwrap_or(-1),
+            ..RawEntry::default()
+        }
+    }
+
+    /// Gone between being listed and being read.
+    pub fn vanished(&self) -> bool {
+        self.flags.contains(EntryFlags::VANISHED)
+    }
+
+    /// A directory the scan gives an id: every one that didn't vanish.
+    pub fn is_dir(&self) -> bool {
+        self.kind == EntryKind::Dir && !self.vanished()
+    }
+
+    /// A file with other names (hard links), whose size must be counted
+    /// once however many of its names a scan meets.
+    pub fn has_other_names(&self) -> bool {
+        self.kind == EntryKind::File && self.links > 1 && self.flags.contains(EntryFlags::STATTED)
+    }
 }
 
 /// Entries read from one directory, their names back to back in one buffer.
@@ -95,6 +133,11 @@ impl EntryBatch {
     /// Each entry with its name.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &RawEntry)> {
         self.entries.iter().enumerate().map(|(i, e)| (self.name(i), e))
+    }
+
+    /// The directories the scan gives ids, in order, with their names.
+    pub fn dirs(&self) -> impl Iterator<Item = (&[u8], &RawEntry)> {
+        self.iter().filter(|(_, e)| e.is_dir())
     }
 
     pub fn len(&self) -> usize {

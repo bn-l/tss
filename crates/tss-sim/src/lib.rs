@@ -11,6 +11,7 @@
 
 mod content;
 mod generate;
+mod interleave;
 pub mod listing;
 pub mod memfs;
 mod names;
@@ -19,6 +20,7 @@ mod tree;
 
 pub use content::{Content, HEADER_LEN};
 pub use generate::{NOW, Shape, generate};
+pub use interleave::run_scan;
 pub use names::{NameRules, Needs};
 pub use rng::Rng;
 pub use tree::{BLOCK, Dir, Entry, EntryId, File, Kind, Planted, PlantedKind, Storage, Tree, blocks};
