@@ -92,6 +92,22 @@ linux-image:
 test-linux: linux-image
     docker run --rm -v "{{justfile_directory()}}":/work:ro -v tss-linux-target:/work/target -v tss-linux-cargo:/usr/local/cargo/registry -w /work tss-linux sh -c "cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
 
+# Benchmark the disk tools on a Mac fixture: `just bench large`, then bench.sh's options, e.g. --runs 5
+bench TREE *OPTIONS:
+    scripts/bench.sh fixtures/{{TREE}} {{OPTIONS}}
+
+# Measure peak memory while holding a Mac fixture's whole tree (ncdu, browsing it)
+mem TREE:
+    scripts/peak-mem.sh fixtures/{{TREE}}
+
+# Measure peak memory in the Linux container, on a tree it writes there once: small, large, 10m or 10m-wide
+mem-linux TREE: (bench-linux TREE "--memory")
+
+# Benchmark the disk tools in the Linux container, on a tree it writes there once: small, large, 10m or 10m-wide
+bench-linux TREE *OPTIONS: linux-image
+    mkdir -p target/bench
+    docker run --rm --privileged -v "{{justfile_directory()}}":/work:ro -v tss-linux-target:/work/target -v tss-linux-cargo:/usr/local/cargo/registry -v tss-linux-fixtures:/work/fixtures -v "{{justfile_directory()}}/target/bench":/work/target/bench -w /work tss-linux docker/bench-linux.sh {{TREE}} {{OPTIONS}}
+
 # Check licences, advisories and sources, unused dependencies, and that no production crate uses the playground
 deps:
     cargo deny check
