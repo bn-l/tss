@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "playground"]
+# Ordinary builds leave the playground out. Build it with `-p tss-playground`
+# or `--workspace`.
+default-members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,10 +20,6 @@ unused_must_use = "deny"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
-tss-model = { path = "crates/tss-model" }
-tss-layout = { path = "crates/tss-layout" }
-tss-demo = { path = "crates/tss-demo" }
-tss-tui = { path = "crates/tss-tui" }
 tss-sim = { path = "crates/tss-sim" }
 tss-scan = { path = "crates/tss-scan" }
 
