@@ -32,6 +32,12 @@ impl Progress {
         Progress { mode, shown: false }
     }
 
+    /// True when anything is shown, so a total to measure against is worth
+    /// finding.
+    pub fn is_shown(&self) -> bool {
+        self.mode != ProgressMode::None
+    }
+
     /// Shows how the scan is going, `elapsed` after it started.
     pub fn show(&mut self, engine: &Engine, elapsed: Duration) {
         let p = engine.progress();

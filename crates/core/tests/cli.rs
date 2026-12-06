@@ -189,6 +189,74 @@ fn a_tree_thousands_of_levels_deep_is_scanned_to_the_bottom() {
     remove_deep(&top);
 }
 
+/// A memory file system mounted over a folder, and unmounted with it.
+#[cfg(target_os = "linux")]
+struct Tmpfs(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Tmpfs {
+    /// Mounts a tmpfs with room for `inodes` entries at `at`; `None`, saying
+    /// so, where mounting isn't allowed. `just test-linux` runs privileged.
+    fn mount(at: &Path, inodes: u64) -> Option<Tmpfs> {
+        let mounted = Command::new("mount")
+            .args(["-t", "tmpfs", "-o", &format!("size=1g,nr_inodes={inodes}"), "tmpfs"])
+            .arg(at)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !mounted {
+            eprintln!("skipped: mounting a tmpfs isn't allowed here; `just test-linux` runs privileged");
+        }
+        mounted.then(|| Tmpfs(at.to_owned()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Tmpfs {
+    fn drop(&mut self) {
+        let _ = Command::new("umount").arg(&self.0).status();
+    }
+}
+
+/// A folder of a million files, which the scan splits into blocks for every
+/// worker to stat (plan, section 12.2). It runs on a tmpfs, in the Linux
+/// container only: a million files on the Mac's disk would be written there
+/// for nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_of_a_million_files_is_read_whole() {
+    // Arrange: every 1,000th file holds its own number of bytes.
+    const FILES: u64 = 1_000_000;
+    let s = Sandbox::new();
+    let tree = s.tree();
+    let Some(_tmpfs) = Tmpfs::mount(&tree, FILES + 1_000) else {
+        return;
+    };
+    let wide = tree.join("wide");
+    fs::create_dir(&wide).expect("the folder");
+    let mut bytes = 0;
+    for i in 0..FILES {
+        let size = if i % 1_000 == 0 { i } else { 0 };
+        fs::write(wide.join(format!("f{i:07}")), vec![b'x'; size as usize]).expect("a file");
+        bytes += size;
+    }
+
+    // Act
+    let out = s.tss([OsStr::new("-d1"), OsStr::new("--format=json"), tree.as_os_str()]);
+
+    // Assert: every file, and every byte, the folder's own included.
+    assert!(out.status.success(), "{}", stderr(&out));
+    let folder = json(&out)[0]["folders"][0].clone();
+    assert!(
+        folder["path"].as_str().is_some_and(|p| p.ends_with("/wide")),
+        "{folder}"
+    );
+    let own = fs::symlink_metadata(&wide).expect("the folder").len();
+    assert_eq!(
+        (&folder["items"], &folder["apparent"]),
+        (&Json::from(FILES), &Json::from(bytes + own))
+    );
+}
+
 /// Removes the chain of `d` folders under `top` from the top down, with one
 /// handle open at a time, where a recursive delete would hold one per level.
 fn remove_deep(top: &Dir) {
@@ -242,6 +310,74 @@ fn a_file_with_names_in_two_folders_counts_once_above_them_and_as_shared_in_each
     assert_eq!(root["allocated"], whole, "the file counts once above both folders");
     assert_eq!((&a["shared"], &b["shared"]), (&Json::from(file), &Json::from(file)));
     assert_eq!(root["shared"], file, "the third name is outside the tree");
+}
+
+/// The paths of every folder in a scan's JSON, at any depth.
+fn folder_paths(json: &Json, out: &mut Vec<String>) {
+    for f in json["folders"].as_array().into_iter().flatten() {
+        out.push(f["path"].as_str().expect("a path").to_owned());
+        folder_paths(f, out);
+    }
+}
+
+#[test]
+fn with_follow_symlinks_a_link_to_a_folder_is_entered_and_a_link_back_up_is_not() {
+    // Arrange: `real` holds a file and two links that loop, one to itself
+    // and one to the folder above; `link` leads to `real`.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    fs::create_dir(tree.join("real")).expect("real");
+    fs::write(tree.join("real/data.bin"), vec![3u8; 30_000]).expect("a file");
+    std::os::unix::fs::symlink("..", tree.join("real/up")).expect("a link up");
+    std::os::unix::fs::symlink(".", tree.join("real/me")).expect("a link to itself");
+    std::os::unix::fs::symlink("real", tree.join("link")).expect("a link to real");
+    let scan = |follow: bool| {
+        let mut args = vec![OsStr::new("-d9"), OsStr::new("--format=json")];
+        if follow {
+            args.push(OsStr::new("-L"));
+        }
+        args.push(tree.as_os_str());
+        s.tss(args)
+    };
+
+    // Act
+    let plain = scan(false);
+    let followed = scan(true);
+
+    // Assert: without -L, only `real` is a folder; with it, `link` is one
+    // too, as big as `real`, and neither loop is entered.
+    for out in [&plain, &followed] {
+        assert!(out.status.success(), "{}", stderr(out));
+    }
+    let folders = |out: &Output| {
+        let mut found = Vec::new();
+        folder_paths(&json(out)[0], &mut found);
+        found
+    };
+    let ends = |paths: &[String], tail: &str| paths.iter().filter(|p| p.ends_with(tail)).count();
+    assert_eq!(ends(&folders(&plain), "/link"), 0);
+    let with = folders(&followed);
+    assert_eq!((ends(&with, "/real"), ends(&with, "/link")), (1, 1), "{with:?}");
+    assert_eq!(
+        ends(&with, "/up") + ends(&with, "/me"),
+        0,
+        "a loop was entered: {with:?}"
+    );
+    let root = &json(&followed)[0];
+    let folder = |tail: &str| {
+        root["folders"]
+            .as_array()
+            .expect("folders")
+            .iter()
+            .find(|f| f["path"].as_str().is_some_and(|p| p.ends_with(tail)))
+            .cloned()
+            .expect("the folder")
+    };
+    let (real, link) = (folder("/real"), folder("/link"));
+    assert_eq!(
+        (&link["allocated"], &link["items"]),
+        (&real["allocated"], &real["items"])
+    );
 }
 
 #[test]
@@ -381,6 +517,54 @@ fn a_flag_beats_the_config_file_which_beats_the_default() {
 }
 
 #[test]
+fn a_switchs_no_flag_beats_the_config_file_and_the_last_of_its_two_flags_wins() {
+    // Arrange: the config file turns -L on; `link` leads to a folder.
+    let s = Sandbox::new();
+    fs::write(s.state("config.json"), r#"{ "scan": { "follow-symlinks": true } }"#).expect("config");
+    let tree = s.tree();
+    fs::create_dir(tree.join("real")).expect("real");
+    std::os::unix::fs::symlink("real", tree.join("link")).expect("a link");
+    let followed = |flags: &[&str]| {
+        let mut args: Vec<&OsStr> = vec![OsStr::new("-d1"), OsStr::new("--format=json")];
+        args.extend(flags.iter().map(OsStr::new));
+        args.push(tree.as_os_str());
+        let out = s.tss(args);
+        assert!(out.status.success(), "{flags:?}: {}", stderr(&out));
+        let mut found = Vec::new();
+        folder_paths(&json(&out)[0], &mut found);
+        found.iter().any(|p| p.ends_with("/link"))
+    };
+
+    // Act and assert
+    assert!(followed(&[]), "the config file's setting");
+    assert!(!followed(&["--no-follow-symlinks"]));
+    assert!(followed(&["--no-follow-symlinks", "--follow-symlinks"]));
+    assert!(!followed(&["-L", "--no-follow-symlinks"]));
+}
+
+#[test]
+fn help_offers_only_the_switches_for_this_os_and_the_no_flag_of_one_on_by_default() {
+    // Arrange
+    let s = Sandbox::new();
+    let (here, elsewhere) = if cfg!(target_os = "macos") {
+        ("scan-exclude-firmlinks", "scan-exclude-kernfs")
+    } else {
+        ("scan-exclude-kernfs", "scan-exclude-firmlinks")
+    };
+
+    // Act
+    let help = stdout(&s.tss(["--help"]));
+
+    // Assert: a switch on by default lists its --no- flag; one off by
+    // default doesn't, though it takes it.
+    assert!(help.contains(&format!("--{here}")), "{help}");
+    assert!(help.contains(&format!("--no-{here}")), "{help}");
+    assert!(!help.contains(elsewhere), "{help}");
+    assert!(help.contains("--follow-symlinks"), "{help}");
+    assert!(!help.contains("--no-follow-symlinks"), "{help}");
+}
+
+#[test]
 fn an_unknown_key_in_the_config_file_is_reported_with_the_nearest_one_and_ignored() {
     // Arrange
     let s = Sandbox::new();
@@ -517,5 +701,713 @@ fn totals_match_du_on_the_fixtures() {
     }
     if checked.is_empty() {
         eprintln!("skipped: no fixture to compare on; make one with `just fixture`");
+    }
+}
+
+#[test]
+fn a_filter_given_as_flags_sizes_every_folder_by_the_files_it_keeps_and_leaves_out_the_rest() {
+    // Arrange: code at the top and in src/, code under node_modules/ to
+    // exclude, a text file, and an old video.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    for dir in ["src", "node_modules/pkg", "media"] {
+        fs::create_dir_all(tree.join(dir)).expect("a folder");
+    }
+    let files = [
+        ("main.rs", 9_000),
+        ("src/lib.RS", 30_000),
+        ("node_modules/pkg/index.rs", 50_000),
+        ("notes.txt", 70_000),
+        ("media/old.mp4", 200_000),
+    ];
+    for (name, len) in files {
+        fs::write(tree.join(name), vec![1u8; len]).expect("a file");
+    }
+    let a_year_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 86_400);
+    File::options()
+        .write(true)
+        .open(tree.join("media/old.mp4"))
+        .and_then(|f| f.set_modified(a_year_ago))
+        .expect("an old video");
+    let size = |name: &str| fs::symlink_metadata(tree.join(name)).expect("stat").blocks() * 512;
+    let run = |flags: &[&str]| {
+        let mut args: Vec<&OsStr> = vec![OsStr::new("-d1"), OsStr::new("--format=json")];
+        args.extend(flags.iter().map(OsStr::new));
+        args.push(tree.as_os_str());
+        let out = s.tss(args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        json(&out)[0].clone()
+    };
+    let folders = |root: &Json| -> Vec<String> {
+        let mut out = Vec::new();
+        folder_paths(&root["folders"], &mut out);
+        out
+    };
+
+    // Act
+    let code = run(&["--include", "*.rs", "--exclude", "node_modules/"]);
+    let video = run(&["--type", "video", "--older-than", "1y"]);
+    let large = run(&["--larger-than", "60K"]);
+    let recent = run(&["--older-than", "2y"]);
+
+    // Assert
+    assert_eq!(code["allocated"], size("main.rs") + size("src/lib.RS"));
+    assert_eq!(code["items"], 2, "files kept");
+    assert_eq!(code["filtered"], true);
+    assert!(
+        folders(&code).iter().all(|p| p.ends_with("/src")),
+        "{:?}",
+        folders(&code)
+    );
+    assert_eq!(video["allocated"], size("media/old.mp4"));
+    assert_eq!(large["allocated"], size("notes.txt") + size("media/old.mp4"));
+    assert_eq!(recent["allocated"], 0, "nothing is two years old");
+    assert!(folders(&recent).is_empty());
+}
+
+#[test]
+fn a_filter_pattern_that_doesnt_compile_is_refused_before_anything_is_read() {
+    // Arrange
+    let s = Sandbox::new();
+
+    // Act
+    let out = s.tss([
+        OsStr::new("-n"),
+        OsStr::new("--include"),
+        OsStr::new("*.rs, [abc"),
+        s.tree().as_os_str(),
+    ]);
+    let bad_age = s.tss([
+        OsStr::new("-n"),
+        OsStr::new("--older-than"),
+        OsStr::new("30"),
+        s.tree().as_os_str(),
+    ]);
+    let bad_type = s.tss([
+        OsStr::new("-n"),
+        OsStr::new("--type"),
+        OsStr::new("films"),
+        s.tree().as_os_str(),
+    ]);
+
+    // Assert
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("include pattern \"[abc\""), "{}", stderr(&out));
+    assert!(out.stdout.is_empty());
+    assert_eq!(bad_age.status.code(), Some(2));
+    assert!(stderr(&bad_age).contains("needs a unit"), "{}", stderr(&bad_age));
+    assert_eq!(bad_type.status.code(), Some(2));
+    assert!(stderr(&bad_type).contains("video, images"), "{}", stderr(&bad_type));
+}
+
+#[test]
+fn with_a_filter_a_summary_prints_what_it_keeps() {
+    // Arrange
+    let s = Sandbox::new();
+    let tree = s.tree();
+    fs::write(tree.join("a.mkv"), vec![1u8; 40_000]).expect("a file");
+    fs::write(tree.join("b.txt"), vec![1u8; 40_000]).expect("a file");
+    let mkv = fs::symlink_metadata(tree.join("a.mkv")).expect("stat").blocks() * 512;
+
+    // Act
+    let out = s.tss([
+        OsStr::new("-s"),
+        OsStr::new("--format=json"),
+        OsStr::new("--type=video"),
+        tree.as_os_str(),
+    ]);
+
+    // Assert
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json(&out)[0]["allocated"], mkv);
+}
+
+#[test]
+fn duplicates_prints_copied_folders_then_files_each_original_first() {
+    // Arrange: two copies of a folder, two of a file, one file unlike them.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    let content = |seed: u8| {
+        (0..(2u32 << 20))
+            .map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed))
+            .collect::<Vec<u8>>()
+    };
+    for d in ["photos", "backup/photos"] {
+        fs::create_dir_all(tree.join(d)).expect("a folder");
+        fs::write(tree.join(d).join("trip.jpg"), content(1)).expect("a file");
+    }
+    fs::write(tree.join("a.iso"), content(2)).expect("a file");
+    fs::write(tree.join("b.iso"), content(2)).expect("a file");
+    fs::write(tree.join("c.iso"), content(3)).expect("a file");
+
+    // Act
+    let out = s.tss([
+        OsStr::new("--duplicates"),
+        OsStr::new("--format=json"),
+        tree.as_os_str(),
+    ]);
+
+    // Assert
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = &json(&out)[0];
+    let groups = report["groups"].as_array().expect("groups");
+    let kinds: Vec<(&str, usize)> = groups
+        .iter()
+        .map(|g| {
+            (
+                g["kind"].as_str().expect("a kind"),
+                g["copies"].as_array().expect("copies").len(),
+            )
+        })
+        .collect();
+    assert_eq!(kinds, [("folder", 2), ("file", 2)]);
+    for g in groups {
+        let originals = g["copies"]
+            .as_array()
+            .expect("copies")
+            .iter()
+            .filter(|c| c["original"] == true)
+            .count();
+        assert_eq!(originals, 1);
+    }
+    let files: Vec<&str> = groups[1]["copies"]
+        .as_array()
+        .expect("copies")
+        .iter()
+        .map(|c| c["path"].as_str().expect("a path"))
+        .collect();
+    assert!(
+        files.iter().all(|p| p.ends_with("a.iso") || p.ends_with("b.iso")),
+        "{files:?}"
+    );
+    assert!(report["read"].as_u64().expect("bytes read") >= 4 << 20);
+}
+
+#[test]
+fn recover_finishes_an_interrupted_delete_and_cleans_up_an_interrupted_replacement_then_finds_nothing() {
+    // Arrange: the journals as a crash leaves them. A deletion intended and
+    // never done, its file still there; a copy's replacement intended, its
+    // new file made beside the copy and never renamed over it.
+    let s = Sandbox::new();
+    let doomed = s.tree().join("doomed.txt");
+    fs::write(&doomed, b"twelve bytes").expect("a file");
+    let mtime = fs::metadata(&doomed).expect("the file").mtime();
+    let (copy, original) = (s.tree().join("copy.bin"), s.tree().join("original.bin"));
+    for f in [&copy, &original] {
+        fs::write(f, vec![9u8; 100_000]).expect("a file");
+    }
+    let temp = s.tree().join(".copy.bin.tss-1");
+    fs::hard_link(&original, &temp).expect("the new file");
+    let hex = |p: &Path| -> String { p.as_os_str().as_bytes().iter().map(|b| format!("{b:02x}")).collect() };
+    fs::create_dir_all(s.state("cache")).expect("the cache folder");
+    let deleting = serde_json::json!({
+        "intent": 1, "path": hex(&doomed), "kind": "file",
+        "expect": { "kind": "file", "size": 12, "mtime": mtime },
+        "mode": { "folder": hex(&s.state("trash")) },
+    });
+    let replacing = serde_json::json!({
+        "intent": 2, "replace": hex(&copy), "original": hex(&original), "temp": hex(&temp), "how": "link",
+    });
+    fs::write(s.state("cache/journal.jsonl"), format!("{deleting}\n")).expect("a journal");
+    fs::write(s.state("cache/replace-journal.jsonl"), format!("{replacing}\n")).expect("a journal");
+
+    // Act
+    let first = s.tss([OsStr::new("--recover"), s.tree().as_os_str()]);
+    let second = s.tss([OsStr::new("--recover"), s.tree().as_os_str()]);
+
+    // Assert: the deletion finished, into the stand-in Trash; the new file
+    // gone and the copy as it was; then nothing left to do.
+    let said = stdout(&first);
+    assert!(first.status.success(), "{said}{}", stderr(&first));
+    assert!(
+        said.contains("finished deleting") && said.contains("removed the unfinished replacement"),
+        "{said}"
+    );
+    assert!(!doomed.exists() && s.state("trash/doomed.txt").exists());
+    assert!(!temp.exists());
+    assert_eq!(fs::read(&copy).expect("the copy"), vec![9u8; 100_000]);
+    assert_ne!(
+        fs::metadata(&copy).expect("the copy").ino(),
+        fs::metadata(&original).expect("the original").ino()
+    );
+    assert_eq!(stdout(&second), "Nothing was interrupted.\n");
+}
+
+#[test]
+fn duplicates_remembers_hashes_so_a_second_look_reads_nothing_and_knows_clones() {
+    // Arrange: a.iso and its copy b.iso; on APFS, also c.iso and its
+    // clone d.iso.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    // Written twice: on APFS `fs::copy` clones.
+    for f in ["a.iso", "b.iso"] {
+        fs::write(tree.join(f), vec![4u8; 2 << 20]).expect("a file");
+    }
+    let apfs = cfg!(target_os = "macos");
+    if apfs {
+        fs::write(tree.join("c.iso"), vec![5u8; 3 << 20]).expect("a file");
+        let ok = Command::new("cp")
+            .arg("-c")
+            .args([tree.join("c.iso"), tree.join("d.iso")])
+            .status()
+            .expect("cp runs")
+            .success();
+        assert!(ok, "a clone");
+    }
+    let look = || {
+        let out = s.tss([
+            OsStr::new("--duplicates"),
+            OsStr::new("--format=json"),
+            tree.as_os_str(),
+        ]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        json(&out)[0].clone()
+    };
+
+    // Act
+    let (first, second) = (look(), look());
+
+    // Assert: the second look found the same, reading nothing; the clones
+    // free nothing.
+    assert!(first["read"].as_u64().expect("bytes read") >= 4 << 20, "{first}");
+    assert_eq!(second["read"], 0, "{second}");
+    assert_eq!(first["groups"], second["groups"]);
+    let mode = fs::metadata(s.state("cache/hashes.bin"))
+        .expect("the hash cache")
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    let groups = second["groups"].as_array().expect("groups");
+    let clones: Vec<(bool, u64)> = groups
+        .iter()
+        .map(|g| {
+            (
+                g["clones"].as_bool().expect("clones"),
+                g["waste"].as_u64().expect("waste"),
+            )
+        })
+        .collect();
+    let expected: Vec<(bool, u64)> = if apfs {
+        vec![(false, groups[0]["size"].as_u64().expect("a size")), (true, 0)]
+    } else {
+        vec![(false, groups[0]["size"].as_u64().expect("a size"))]
+    };
+    let mut clones = clones;
+    clones.sort_by_key(|c| c.0);
+    assert_eq!(clones, expected, "{second}");
+}
+
+/// The totals a printed scan's JSON gives: the root's, and each folder's
+/// at depth one, by name.
+fn totals(out: &Output) -> Json {
+    let scan = &json(out)[0];
+    serde_json::json!({
+        "allocated": scan["allocated"],
+        "apparent": scan["apparent"],
+        "items": scan["items"],
+        "folders": scan["folders"].as_array().map(|f| {
+            let mut f: Vec<(String, Json, Json)> = f
+                .iter()
+                .map(|d| (d["path"].as_str().unwrap_or_default().rsplit('/').next().unwrap_or_default().to_owned(), d["allocated"].clone(), d["items"].clone()))
+                .collect();
+            f.sort_by(|a, b| a.0.cmp(&b.0));
+            f
+        }),
+    })
+}
+
+#[test]
+fn a_scan_written_with_o_reads_back_with_f_as_the_scan_itself_whatever_the_format() {
+    // Arrange: a tree with folders, files and a hard link.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    for (d, n) in [("music", 3), ("video", 2), ("docs/old", 4)] {
+        fs::create_dir_all(tree.join(d)).expect("a folder");
+        for i in 0..n {
+            fs::write(tree.join(d).join(format!("f{i}.bin")), vec![1u8; 10_000 * (i + 1)]).expect("a file");
+        }
+    }
+    fs::hard_link(tree.join("music/f0.bin"), tree.join("video/linked.bin")).expect("a hard link");
+    let direct = s.tss([OsStr::new("-n"), OsStr::new("--format=json"), tree.as_os_str()]);
+    assert!(direct.status.success(), "{}", stderr(&direct));
+
+    for name in ["scan.json", "scan.json.zst", "scan.tss"] {
+        // Act
+        let file = s.state(name);
+        let written = s.tss([OsStr::new("-o"), file.as_os_str(), tree.as_os_str()]);
+        let read = s.tss([
+            OsStr::new("-f"),
+            file.as_os_str(),
+            OsStr::new("-n"),
+            OsStr::new("--format=json"),
+        ]);
+
+        // Assert
+        assert!(written.status.success(), "{name}: {}", stderr(&written));
+        assert!(written.stdout.is_empty(), "{name}: -o prints nothing");
+        assert!(read.status.success(), "{name}: {}", stderr(&read));
+        assert_eq!(totals(&read), totals(&direct), "{name}");
+    }
+}
+
+#[test]
+fn ncdu_reads_tss_s_export_and_tss_reads_ncdu_s_back() {
+    // Arrange: ncdu, if installed; it only reads a file here, no folder.
+    let has_ncdu = Command::new("ncdu")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_ncdu {
+        eprintln!("skipped: no ncdu here");
+        return;
+    }
+    let s = Sandbox::new();
+    let tree = s.tree();
+    fs::create_dir_all(tree.join("a/b")).expect("folders");
+    fs::write(tree.join("a/b/one.bin"), vec![3u8; 50_000]).expect("a file");
+    fs::write(tree.join("a/two \"quoted\".bin"), vec![4u8; 20_000]).expect("a file");
+    let ours = s.state("ours.json");
+    let theirs = s.state("theirs.json");
+    assert!(
+        s.tss([OsStr::new("-o"), ours.as_os_str(), tree.as_os_str()])
+            .status
+            .success()
+    );
+
+    // Act: ncdu imports tss's export and exports it again; tss reads that.
+    let ncdu = Command::new("ncdu")
+        .arg("-f")
+        .arg(&ours)
+        .arg("-o")
+        .arg(&theirs)
+        .output()
+        .expect("ncdu runs");
+    let direct = s.tss([OsStr::new("-n"), OsStr::new("--format=json"), tree.as_os_str()]);
+    let back = s.tss([
+        OsStr::new("-f"),
+        theirs.as_os_str(),
+        OsStr::new("-n"),
+        OsStr::new("--format=json"),
+    ]);
+
+    // Assert
+    assert!(ncdu.status.success(), "ncdu: {}", String::from_utf8_lossy(&ncdu.stderr));
+    assert!(back.status.success(), "{}", stderr(&back));
+    assert_eq!(totals(&back), totals(&direct));
+}
+
+#[test]
+fn format_ncdu_json_prints_an_export_and_refuses_what_it_can_t_hold() {
+    // Arrange
+    let s = Sandbox::new();
+    let tree = s.tree();
+    fs::write(tree.join("a.bin"), vec![1u8; 5_000]).expect("a file");
+
+    // Act
+    let out = s.tss([OsStr::new("-n"), OsStr::new("--format=ncdu-json"), tree.as_os_str()]);
+    let two = s.tss([
+        OsStr::new("-n"),
+        OsStr::new("--format=ncdu-json"),
+        tree.as_os_str(),
+        tree.as_os_str(),
+    ]);
+
+    // Assert: ncdu's layout, version 1, the file in the root's array.
+    assert!(out.status.success(), "{}", stderr(&out));
+    let export = json(&out);
+    assert_eq!(export[0], 1);
+    assert_eq!(export[3][1]["name"], "a.bin");
+    assert!(!two.status.success(), "two folders don't fit one export");
+}
+
+#[test]
+fn csv_quotes_what_it_must_and_folded_stacks_add_up_to_the_tree() {
+    // Arrange: names with a comma and a semicolon.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    fs::create_dir_all(tree.join("semi;colon")).expect("a folder");
+    fs::write(tree.join("semi;colon/a,b.bin"), vec![1u8; 40_000]).expect("a file");
+    fs::write(tree.join("top.bin"), vec![2u8; 9_000]).expect("a file");
+    let total = json(&s.tss([OsStr::new("-n"), OsStr::new("--format=json"), tree.as_os_str()]))[0]["allocated"]
+        .as_u64()
+        .expect("a total");
+
+    // Act
+    let csv = stdout(&s.tss([
+        OsStr::new("-n"),
+        OsStr::new("-t"),
+        OsStr::new("5"),
+        OsStr::new("--format=csv"),
+        tree.as_os_str(),
+    ]));
+    let folded = stdout(&s.tss([OsStr::new("-n"), OsStr::new("--format=folded"), tree.as_os_str()]));
+
+    // Assert: a header, the file with a comma quoted; every byte of the
+    // tree once in the stacks, `;` in a name shown as `:`.
+    let mut lines = csv.lines();
+    assert_eq!(lines.next(), Some("kind,allocated,apparent,items,path"));
+    assert!(
+        csv.lines().any(|l| l.starts_with("file,") && l.ends_with("a,b.bin\"")),
+        "{csv}"
+    );
+    let counted: u64 = folded
+        .lines()
+        .map(|l| l.rsplit_once(' ').expect("a count").1.parse::<u64>().expect("a number"))
+        .sum();
+    assert_eq!(counted, total, "{folded}");
+    assert!(folded.lines().any(|l| l.contains(";semi:colon;a,b.bin ")), "{folded}");
+}
+
+#[test]
+fn a_snapshot_write_killed_at_any_moment_leaves_the_snapshot_before_it_readable() {
+    // Arrange: a tree of some thousands of entries, and its snapshot.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    for d in 0..40 {
+        let folder = tree.join(format!("d{d}"));
+        fs::create_dir_all(&folder).expect("a folder");
+        for f in 0..60 {
+            fs::write(
+                folder.join(format!("file-with-a-longish-name-{f}.bin")),
+                vec![1u8; 100 + f],
+            )
+            .expect("a file");
+        }
+    }
+    let file = s.state("scan.tss");
+    let full = std::time::Instant::now();
+    assert!(
+        s.tss([OsStr::new("-o"), file.as_os_str(), tree.as_os_str()])
+            .status
+            .success()
+    );
+    let takes = full.elapsed();
+    let read = || {
+        s.tss([
+            OsStr::new("-f"),
+            file.as_os_str(),
+            OsStr::new("-n"),
+            OsStr::new("--format=json"),
+        ])
+    };
+    let before = read();
+    assert!(before.status.success());
+
+    // Act: writes killed at moments spread over a whole write's time.
+    let mut seed: u64 = 0x2545_f491;
+    let mut after = Vec::new();
+    for _ in 0..12 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let at = takes.mul_f64((seed >> 33) as f64 / (1u64 << 31) as f64);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tss"))
+            .args(["--progress", "none", "-o"])
+            .arg(&file)
+            .arg(&tree)
+            .env("TSS_CACHE_DIR", s.state("cache"))
+            .env("TSS_LOG", s.state("tss.log"))
+            .env("TSS_CONFIG_PATH", s.state("config.json"))
+            .spawn()
+            .expect("tss starts");
+        std::thread::sleep(at);
+        let _ = child.kill();
+        let _ = child.wait();
+        after.push(read());
+    }
+
+    // Assert: whatever moment it died, a snapshot reads, the same tree.
+    for (i, out) in after.iter().enumerate() {
+        assert!(out.status.success(), "kill {i}: {}", stderr(out));
+        assert_eq!(totals(out), totals(&before), "kill {i}");
+    }
+}
+
+#[test]
+fn a_small_memory_limit_folds_folders_and_every_total_printed_stays_the_same() {
+    // Arrange: some thousands of files in folders.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    for d in 0..30 {
+        let folder = tree.join(format!("d{d:02}/inner"));
+        fs::create_dir_all(&folder).expect("a folder");
+        for f in 0..100 {
+            fs::write(
+                folder.join(format!("a-rather-long-file-name-{f:03}.bin")),
+                vec![1u8; 1_000 + f],
+            )
+            .expect("a file");
+        }
+    }
+
+    // Act
+    let free = s.tss([
+        OsStr::new("-n"),
+        OsStr::new("--format=json"),
+        OsStr::new("-d"),
+        OsStr::new("3"),
+        tree.as_os_str(),
+    ]);
+    let limited = s.tss([
+        OsStr::new("-n"),
+        OsStr::new("--format=json"),
+        OsStr::new("-d"),
+        OsStr::new("3"),
+        // Well under the tree's 125 KiB or so, names packed.
+        OsStr::new("--memory-limit"),
+        OsStr::new("80K"),
+        tree.as_os_str(),
+    ]);
+
+    // Assert: the same totals, every folder's at depth one included; and
+    // it did fold.
+    assert!(limited.status.success(), "{}", stderr(&limited));
+    assert_eq!(totals(&limited), totals(&free));
+    assert!(
+        s.log().contains("folded folders to keep within the memory limit"),
+        "{}",
+        s.log()
+    );
+}
+
+/// Each file's size on disk below the sandbox's tree, by name, as
+/// `tss -t` lists them, with `extra` given.
+fn sizes_on_disk(s: &Sandbox, extra: &[&str]) -> std::collections::HashMap<String, u64> {
+    let tree = s.tree();
+    let mut args: Vec<&OsStr> = vec![OsStr::new("-t100"), OsStr::new("--format=json")];
+    args.extend(extra.iter().map(OsStr::new));
+    args.push(tree.as_os_str());
+    let out = s.tss(args);
+    assert!(out.status.success(), "{}", stderr(&out));
+    json(&out)[0]["largest_files"]
+        .as_array()
+        .expect("the largest files")
+        .iter()
+        .map(|f| {
+            let path = f["path"].as_str().expect("a path");
+            let name = path.rsplit('/').next().expect("a name").to_owned();
+            (name, f["allocated"].as_u64().expect("a size"))
+        })
+        .collect()
+}
+
+/// In `tree`: `original`, 1 MiB that doesn't compress; `clone`, sharing
+/// its data, made by the command `clone_with`; and `copy`, the same bytes
+/// written out.
+fn a_clone_and_a_copy(tree: &Path, clone_with: &[&str]) {
+    let data: Vec<u8> = (0..1u32 << 20)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    fs::write(tree.join("original"), &data).expect("a file");
+    fs::write(tree.join("copy"), &data).expect("a copy");
+    let cloned = Command::new(clone_with[0])
+        .args(&clone_with[1..])
+        .arg(tree.join("original"))
+        .arg(tree.join("clone"))
+        .status()
+        .expect("cp runs");
+    assert!(cloned.success(), "{clone_with:?} made no clone");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn exclusive_size_leaves_out_what_clones_share_and_counts_a_compressed_file_whole() {
+    // Arrange: on APFS, where the temporary folder is, a file and its clone,
+    // a copy written out, and a file the file system compresses, which APFS
+    // says holds nothing of its own.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    a_clone_and_a_copy(&tree, &["cp", "-c"]);
+    let text: String = (0..60_000)
+        .map(|i| format!("line {i} of {}\n", i * 7919 % 10_007))
+        .collect();
+    fs::write(s.state("plain.txt"), text).expect("a text file");
+    let compressed = Command::new("ditto")
+        .arg("--hfsCompression")
+        .arg(s.state("plain.txt"))
+        .arg(tree.join("compressed.txt"))
+        .status()
+        .expect("ditto runs");
+    assert!(compressed.success());
+    let flags = std::os::macos::fs::MetadataExt::st_flags(&fs::metadata(tree.join("compressed.txt")).expect("it"));
+    assert_ne!(flags & 0x20, 0, "UF_COMPRESSED: ditto compressed it");
+
+    // Act
+    let whole = sizes_on_disk(&s, &[]);
+    let own = sizes_on_disk(&s, &["--exclusive-size"]);
+
+    // Assert: the clone and its original each hold nothing alone; the copy
+    // and the compressed file count as without the flag.
+    assert!(whole["original"] >= 1 << 20 && whole["clone"] >= 1 << 20, "{whole:?}");
+    assert_eq!((own["original"], own["clone"]), (0, 0), "{own:?}");
+    assert_eq!(own["copy"], whole["copy"]);
+    assert!(whole["compressed.txt"] > 0);
+    assert_eq!(own["compressed.txt"], whole["compressed.txt"]);
+}
+
+/// A file system of `kind` in a sparse image, mounted at `at`, and
+/// unmounted with it.
+#[cfg(target_os = "linux")]
+struct Image(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Image {
+    /// `None`, saying so, where the tools or mounting aren't there; `just
+    /// test-linux` has both.
+    fn mount(kind: &str, image: &Path, at: &Path) -> Option<Image> {
+        File::create(image)
+            .and_then(|f| f.set_len(512 << 20))
+            .expect("an image");
+        let made = Command::new(format!("mkfs.{kind}"))
+            .args(if kind == "xfs" {
+                &["-q", "-m", "reflink=1"][..]
+            } else {
+                &["-q"][..]
+            })
+            .arg(image)
+            .status();
+        let mounted = made.is_ok_and(|s| s.success())
+            && Command::new("mount")
+                .args(["-o", "loop"])
+                .arg(image)
+                .arg(at)
+                .status()
+                .is_ok_and(|s| s.success());
+        if !mounted {
+            eprintln!("skipped: can't make and mount a {kind} image here; `just test-linux` can");
+        }
+        mounted.then(|| Image(at.to_owned()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Image {
+    fn drop(&mut self) {
+        let _ = Command::new("umount").arg(&self.0).status();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn exclusive_size_leaves_out_what_reflinked_copies_share() {
+    for kind in ["xfs", "btrfs"] {
+        // Arrange: the tree on a file system that shares data between files.
+        let s = Sandbox::new();
+        let Some(_mounted) = Image::mount(kind, &s.state("image"), &s.tree()) else {
+            continue;
+        };
+        a_clone_and_a_copy(&s.tree(), &["cp", "--reflink=always"]);
+        // Written out, so every extent is settled.
+        Command::new("sync").status().expect("sync runs");
+
+        // Act
+        let whole = sizes_on_disk(&s, &[]);
+        let own = sizes_on_disk(&s, &["--exclusive-size"]);
+
+        // Assert
+        assert!(
+            whole["original"] >= 1 << 20 && whole["clone"] >= 1 << 20,
+            "{kind}: {whole:?}"
+        );
+        assert_eq!((own["original"], own["clone"]), (0, 0), "{kind}: {own:?}");
+        assert_eq!(own["copy"], whole["copy"], "{kind}");
     }
 }

@@ -12,7 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-crossbeam-channel.workspace = true
 eyre.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
@@ -20,12 +19,26 @@ tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 tss-config.workspace = true
 tss-engine.workspace = true
+tss-store.workspace = true
+tss-watch.workspace = true
+# -o writes ncdu exports compressed when the name ends .zst.
+zstd.workspace = true
+tss-tui.workspace = true
+tss-filter.workspace = true
+tss-delete.workspace = true
+tss-duplicates.workspace = true
 tss-scan.workspace = true
+# Demo mode's tree and in-memory file system.
+tss-sim.workspace = true
+tss-sys.workspace = true
 tss-tree.workspace = true
 
 [dev-dependencies]
 cap-std.workspace = true
 tempfile = "3"
+# The interface driven in a pseudo-terminal, its screen parsed (plan, section 12.3).
+portable-pty = "0.9"
+vt100 = "0.18"
 
 [lints]
 workspace = true

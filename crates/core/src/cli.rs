@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use clap::{ArgMatches, Args, Command, FromArgMatches, ValueEnum};
 use tracing::level_filters::LevelFilter;
+use tss_config::{Size, Value};
+use tss_filter::{FileClass, Filter};
 
 /// The flags that describe one run.
 #[derive(Debug, Args)]
@@ -14,7 +16,7 @@ pub struct Cli {
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,
 
-    /// Print results instead of opening the interface (until it exists, every run prints)
+    /// Print results instead of opening the interface [the default when the output isn't a terminal]
     #[arg(short = 'n', long, help_heading = "Without the UI")]
     pub non_interactive: bool,
 
@@ -32,6 +34,18 @@ pub struct Cli {
 
     #[arg(long, value_enum, default_value_t = Format::Text, help_heading = "Without the UI")]
     pub format: Format,
+
+    /// Find duplicates and print the groups (reads file contents)
+    #[arg(long, help_heading = "Without the UI", conflicts_with = "summarize")]
+    pub duplicates: bool,
+
+    /// Write the scan to FILE instead of printing it: a snapshot (.tss) or an ncdu export (.json, or .json.zst compressed)
+    #[arg(short = 'o', long = "output", value_name = "FILE", help_heading = "Without the UI", conflicts_with_all = ["summarize", "duplicates"])]
+    pub output: Option<PathBuf>,
+
+    /// Open a snapshot or an ncdu or gdu export instead of scanning: view only
+    #[arg(short = 'f', long = "input", value_name = "FILE", help_heading = "Without the UI", conflicts_with_all = ["paths", "demo", "duplicates", "output"])]
+    pub input: Option<PathBuf>,
 
     /// How to show progress on stderr; auto shows a line when it is a terminal
     #[arg(long, value_enum, default_value_t = ProgressMode::Auto, help_heading = "Without the UI")]
@@ -52,12 +66,74 @@ pub struct Cli {
     /// off, error, warn, info, debug or trace
     #[arg(long, value_name = "LEVEL", default_value_t = LevelFilter::INFO, help_heading = "Other")]
     pub log_level: LevelFilter,
+
+    /// Finish or report deletions a crash interrupted
+    #[arg(long, help_heading = "Changes")]
+    pub recover: bool,
+
+    /// Don't open a folder from the scan cache, nor save its scan there
+    #[arg(long, help_heading = "Scanning", conflicts_with = "refresh")]
+    pub no_cache: bool,
+
+    /// Scan afresh this once, ignoring the scan cache, and save the result there
+    #[arg(long, help_heading = "Scanning")]
+    pub refresh: bool,
+
+    /// Don't follow changes after the scan
+    #[arg(long, help_heading = "Scanning")]
+    pub no_watch: bool,
+
+    /// Show the interface on generated data, without reading the disk
+    #[arg(long, help_heading = "Demo", conflicts_with = "paths")]
+    pub demo: bool,
+
+    /// The demo data's seed: the same seed, the same tree [default: 1]
+    #[arg(long, value_name = "N", requires = "demo", help_heading = "Demo")]
+    pub seed: Option<u64>,
+
+    /// About how many entries the demo data has [default: 300000]
+    #[arg(long, value_name = "N", requires = "demo", help_heading = "Demo")]
+    pub entries: Option<u64>,
+
+    /// Files in the demo's one very wide folder [default: a twelfth of the entries, at most 100000]
+    #[arg(long, value_name = "N", requires = "demo", help_heading = "Demo")]
+    pub wide: Option<u64>,
+
+    /// Entries per second the demo's scan reads, 0 for all at once [default: 150000]
+    #[arg(long, value_name = "N", requires = "demo", help_heading = "Demo")]
+    pub rate: Option<u64>,
+
+    /// video, images, audio, archives, code, documents, programs, data, caches, system or other
+    #[arg(long = "type", value_name = "TYPE", help_heading = "Filter")]
+    pub file_type: Option<FileClass>,
+
+    /// Only names matching one of these, separated by commas
+    #[arg(long, value_name = "PATTERNS", help_heading = "Filter")]
+    pub include: Option<String>,
+
+    /// Hide names matching any of these, separated by commas
+    #[arg(long, value_name = "PATTERNS", help_heading = "Filter")]
+    pub exclude: Option<String>,
+
+    /// For example 250M or 1G
+    #[arg(long, value_name = "SIZE", value_parser = |t: &str| Size::parse(t), help_heading = "Filter")]
+    pub larger_than: Option<Size>,
+
+    /// For example 30d, 6mo or 1y
+    #[arg(long, value_name = "AGE", value_parser = tss_filter::parse_age, help_heading = "Filter")]
+    pub older_than: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Format {
     Text,
     Json,
+    /// ncdu's export format, which ncdu, gdu and dfdu read
+    NcduJson,
+    /// The folders and files the text would show, as comma-separated values
+    Csv,
+    /// Folded stacks, for inferno or flamegraph.pl: an icicle chart of the tree
+    Folded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -80,6 +156,17 @@ pub struct View {
 }
 
 impl Cli {
+    /// True unless a flag asks for printed results.
+    pub fn interactive(&self) -> bool {
+        !(self.non_interactive
+            || self.duplicates
+            || self.output.is_some()
+            || self.summarize
+            || self.depth.is_some()
+            || self.top.is_some()
+            || self.format != Format::Text)
+    }
+
     pub fn view(&self) -> View {
         View {
             summary: self.summarize,
@@ -89,6 +176,17 @@ impl Cli {
                 (false, depth, _) => depth,
             },
             top: self.top,
+        }
+    }
+
+    /// The filter the flags give (plan, section 8.4).
+    pub fn filter(&self) -> Filter {
+        Filter {
+            include: self.include.clone().unwrap_or_default(),
+            exclude: self.exclude.clone().unwrap_or_default(),
+            class: self.file_type,
+            larger_than: self.larger_than.map_or(0, |s| s.0),
+            older_than: self.older_than.unwrap_or(0),
         }
     }
 
@@ -108,7 +206,9 @@ pub fn command() -> Command {
     let settings = Command::new("tss")
         .version(env!("CARGO_PKG_VERSION"))
         .about("A fast disk-usage analyser")
-        .args(tss_config::settings::args());
+        .args(tss_config::settings::args())
+        // One tab shown is the tab opened on.
+        .mut_arg("show-only", |a| a.conflicts_with("tab"));
     Cli::augment_args(settings)
 }
 

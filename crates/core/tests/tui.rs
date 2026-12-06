@@ -1,0 +1,699 @@
+//! The interface, used the way a person uses it (plan, section 12.3): the
+//! real tss in a pseudo-terminal, keys pressed, the screen read through a
+//! terminal emulator, and the terminal checked once tss has gone.
+#![cfg(unix)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
+
+const ROWS: u16 = 40;
+const COLS: u16 = 140;
+
+/// tss running in a pseudo-terminal, and what it has drawn.
+struct Session {
+    screen: Arc<Mutex<vt100::Parser>>,
+    raw: Arc<Mutex<Vec<u8>>>,
+    keys: Arc<Mutex<Box<dyn Write + Send>>>,
+    child: Box<dyn Child + Send + Sync>,
+    _dir: tempfile::TempDir,
+}
+
+impl Session {
+    /// Starts tss on a small tree of its own, with `env` set.
+    fn start(env: &[(&str, &str)]) -> Session {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let tree = dir.path().join("tree");
+        for d in ["music/live", "music/studio", "video", "docs"] {
+            fs::create_dir_all(tree.join(d)).expect("a folder");
+        }
+        for (i, f) in ["music/live/a.flac", "music/studio/b.flac", "video/c.mkv", "docs/d.pdf"]
+            .iter()
+            .enumerate()
+        {
+            fs::write(tree.join(f), vec![7u8; 40_000 * (i + 1)]).expect("a file");
+        }
+        let tree = tree.to_string_lossy().into_owned();
+        Session::run(dir, &[&tree], env)
+    }
+
+    /// Starts tss in demo mode, with `args` after `--demo`.
+    fn demo(args: &[&str]) -> Session {
+        Session::demo_with(args, &[])
+    }
+
+    /// The same, with `env` set.
+    fn demo_with(args: &[&str], env: &[(&str, &str)]) -> Session {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let args: Vec<&str> = std::iter::once("--demo").chain(args.iter().copied()).collect();
+        Session::run(dir, &args, env)
+    }
+
+    /// Starts tss with `args` and `env`, its own files in `dir`.
+    fn run(dir: tempfile::TempDir, args: &[&str], env: &[(&str, &str)]) -> Session {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: ROWS,
+                cols: COLS,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("a pseudo-terminal");
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_tss"));
+        cmd.args(args);
+        let state = |name: &str| dir.path().join(name);
+        cmd.env("TSS_CONFIG_PATH", state("config.json"));
+        cmd.env("TSS_CACHE_DIR", state("cache"));
+        cmd.env("TSS_LOG", state("tss.log"));
+        cmd.env("TSS_TRASH_DIR", state("trash"));
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env_remove("NO_COLOR");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let child = pair.slave.spawn_command(cmd).expect("tss starts");
+        drop(pair.slave);
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(
+            ROWS.try_into().expect("rows"),
+            COLS.try_into().expect("columns"),
+            0,
+        )));
+        let raw = Arc::new(Mutex::new(Vec::new()));
+        let keys = Arc::new(Mutex::new(pair.master.take_writer().expect("the keyboard")));
+        let mut reader = pair.master.try_clone_reader().expect("the screen");
+        let (screen2, raw2, keys2) = (Arc::clone(&screen), Arc::clone(&raw), Arc::clone(&keys));
+        std::thread::spawn(move || {
+            let _master = pair.master;
+            let mut buf = [0u8; 65_536];
+            let mut answered = false;
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                screen2.lock().expect("the screen").process(&buf[..n]);
+                let mut raw = raw2.lock().expect("the output");
+                raw.extend_from_slice(&buf[..n]);
+                // The keyboard protocol query, answered as a terminal
+                // without it would: with its device attributes alone.
+                if !answered && raw.windows(4).any(|w| w == b"\x1b[?u") {
+                    let _ = keys2.lock().expect("the keyboard").write_all(b"\x1b[?62;22c");
+                    answered = true;
+                }
+            }
+        });
+        Session {
+            screen,
+            raw,
+            keys,
+            child,
+            _dir: dir,
+        }
+    }
+
+    fn text(&self) -> String {
+        self.screen.lock().expect("the screen").screen().contents()
+    }
+
+    /// What tss has logged.
+    fn log(&self) -> String {
+        fs::read_to_string(self._dir.path().join("tss.log")).unwrap_or_default()
+    }
+
+    /// Waits up to 60 s for the screen to stop showing `what`.
+    fn wait_gone(&self, what: &str) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(60) {
+            if !self.text().contains(what) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{what:?} never went:\n{}", self.text());
+    }
+
+    /// Waits up to 10 s for the screen to show `what`.
+    fn wait_for(&self, what: &str) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if self.text().contains(what) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("{what:?} never showed:\n{}", self.text());
+    }
+
+    fn press(&self, keys: &[u8]) {
+        self.keys.lock().expect("the keyboard").write_all(keys).expect("a key");
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    /// Waits up to 5 s for tss to end; its exit code.
+    fn end(&mut self) -> u32 {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Some(status) = self.child.try_wait().expect("its status") {
+                std::thread::sleep(Duration::from_millis(100));
+                return status.exit_code();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        panic!("tss didn't end:\n{}", self.text());
+    }
+
+    /// The terminal as tss left it: back on the main screen, the cursor
+    /// showing, the mouse no longer reported.
+    fn assert_given_back(&self) {
+        let parser = self.screen.lock().expect("the screen");
+        let s = parser.screen();
+        assert!(!s.alternate_screen(), "still on the alternate screen");
+        assert!(!s.hide_cursor(), "the cursor is still hidden");
+        assert_eq!(
+            s.mouse_protocol_mode(),
+            vt100::MouseProtocolMode::None,
+            "the mouse is still reported"
+        );
+        let raw = self.raw.lock().expect("the output");
+        assert!(
+            raw.windows(8).any(|w| w == b"\x1b[?1049h"),
+            "never took the alternate screen"
+        );
+    }
+}
+
+#[test]
+fn a_session_browses_both_tabs_and_the_help_and_quits_leaving_the_terminal_as_it_was() {
+    // Arrange
+    let mut s = Session::start(&[]);
+    s.wait_for("items");
+    s.wait_for("music");
+
+    // Act and assert, a step at a time.
+    s.press(b"2");
+    s.wait_for("Size");
+    s.press(b"j");
+    s.press(b"?");
+    s.wait_for("Keys");
+    s.press(b"\x1b");
+    s.press(b"1");
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert
+    assert_eq!(code, 0, "{}", s.text());
+    s.assert_given_back();
+}
+
+#[test]
+fn after_a_panic_the_terminal_is_given_back_too() {
+    // Arrange: a debug build panics on its first frame when asked.
+    let mut s = Session::start(&[("TSS_TEST_PANIC", "1")]);
+
+    // Act
+    let code = s.end();
+
+    // Assert
+    assert_ne!(code, 0);
+    s.assert_given_back();
+}
+
+/// The figure logged as `name=VALUE` on the line holding `what`.
+fn logged(log: &str, what: &str, name: &str) -> Option<f64> {
+    let line = log.lines().rev().find(|l| l.contains(what))?;
+    let at = line.find(&format!(" {name}="))? + name.len() + 2;
+    line[at..].split_whitespace().next()?.parse().ok()
+}
+
+#[test]
+fn keys_are_answered_at_once_while_a_folder_too_big_to_sort_in_a_frame_closes() {
+    // Arrange: a demo tree with a folder of 200,000 files, read slowly
+    // enough to press keys all through it.
+    let mut s = Session::demo(&["--entries", "5000", "--wide", "200000", "--rate", "200000"]);
+    s.wait_for("scanning");
+
+    // Act: keys while it is read, closes and is sorted, until it is done.
+    let start = Instant::now();
+    while s.text().contains("scanning") && start.elapsed() < Duration::from_secs(60) {
+        s.press(b"l");
+        s.press(b"h");
+    }
+    s.wait_gone("scanning");
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert: the folder was sorted aside, its close held nothing up, and
+    // every key was answered, even in a debug build sharing the machine
+    // with every other test. Sorted in place, the close takes most of a
+    // second here.
+    let log = s.log();
+    assert_eq!(code, 0, "{}", s.text());
+    assert!(log.contains("sorted a big folder's files aside"), "{log}");
+    let slow_closes: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("held the keyboard up") && l.contains("kind=\"close\""))
+        .filter(|l| logged(l, "held the keyboard up", "ms").is_some_and(|ms| ms > 100.0))
+        .collect();
+    assert!(slow_closes.is_empty(), "{slow_closes:?}");
+    let worst = logged(&log, "key-to-frame times", "max_ms").expect("key-to-frame times logged");
+    assert!(worst < 1_000.0, "a key waited {worst} ms:\n{log}");
+}
+
+#[test]
+fn the_tree_alone_is_refused_without_colour_and_show_only_cant_go_with_tab() {
+    // Act
+    let mut simple = Session::demo(&["--show-only", "tree", "--mode", "simple"]);
+    let simple_code = simple.end();
+    let mut both = Session::demo(&["--show-only", "ncdu", "--tab", "tree"]);
+    let both_code = both.end();
+
+    // Assert
+    assert_eq!(simple_code, 2, "{}", simple.text());
+    assert!(simple.text().contains("needs colour"), "{}", simple.text());
+    assert_eq!(both_code, 2, "{}", both.text());
+    assert!(both.text().contains("--tab"), "{}", both.text());
+}
+
+#[test]
+fn a_folder_that_never_answers_is_skipped_the_rest_is_read_and_q_still_quits_at_once() {
+    // Arrange: a demo tree whose Music folder never opens, a call stuck for
+    // good; given up on at three stall timeouts, 3 s.
+    let mut s = Session::demo_with(
+        &["--entries", "3000", "--rate", "0", "--stall-timeout", "1"],
+        &[("TSS_TEST_HANG", "Music")],
+    );
+    s.wait_for("scanning");
+
+    // Act: the scan ends without Music; the errors say why.
+    s.wait_gone("scanning");
+    s.press(b"!");
+    s.wait_for("Timed out");
+    let errors = s.text();
+    s.press(b"\x1b");
+    let quitting = Instant::now();
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert: quitting didn't wait for the stuck call, and everything else
+    // was read.
+    let log = s.log();
+    assert_eq!(code, 0, "{}", s.text());
+    assert!(
+        quitting.elapsed() < Duration::from_secs(3),
+        "quitting took {:?}",
+        quitting.elapsed()
+    );
+    assert!(errors.contains("Music") && errors.contains("no answer"), "{errors}");
+    assert!(log.contains("a folder of the demo hangs"), "{log}");
+    assert!(log.contains("gave up on a stuck folder"), "{log}");
+    assert!(log.contains("the scan finished"), "{log}");
+    s.assert_given_back();
+}
+
+#[test]
+fn on_the_duplicates_tab_l_and_c_replace_copies_on_disk_through_the_dialog_and_the_hashes_are_kept() {
+    // Arrange: sub/c.bin and its copy sub/d.bin, the largest group; a.bin
+    // and its copy b.bin. The older of each is the original. Written twice,
+    // not copied: on APFS a copy is a clone. Linking in sub/ has it scanned
+    // again, so the tab must find its folders anew before c.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let tree = dir.path().join("tree");
+    fs::create_dir_all(tree.join("sub")).expect("the tree");
+    let day_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
+    for (name, byte, len) in [
+        ("a.bin", 1u8, 2 << 20),
+        ("b.bin", 1, 2 << 20),
+        ("sub/c.bin", 2, 3 << 20),
+        ("sub/d.bin", 2, 3 << 20),
+    ] {
+        fs::write(tree.join(name), vec![byte; len]).expect("a file");
+    }
+    for name in ["a.bin", "sub/c.bin"] {
+        fs::File::open(tree.join(name))
+            .and_then(|f| f.set_modified(day_ago))
+            .expect("older");
+    }
+    let inode = |name: &str| std::os::unix::fs::MetadataExt::ino(&fs::metadata(tree.join(name)).expect("a file"));
+    let state = dir.path().join("cache");
+    let path = tree.to_string_lossy().into_owned();
+    let mut s = Session::run(dir, &["--tab", "duplicates", &path], &[]);
+    // Done: hashing runs at background priority, slow on a busy machine.
+    let start = Instant::now();
+    while !s.text().contains("groups · read") && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Act: l on the first group, c.bin's; then c on what is first then,
+    // a.bin's.
+    s.press(b"l");
+    s.wait_for("Replace with hard links");
+    s.press(b"y");
+    s.wait_for("with hard links ·");
+    s.wait_gone("Updating after the change");
+    s.press(b"c");
+    s.wait_for("Replace with clones");
+    s.press(b"y");
+    let start = Instant::now();
+    while !(s.text().contains("with clones ·") || s.text().contains("can't clone"))
+        && start.elapsed() < Duration::from_secs(10)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after = s.text();
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert: d.bin is c.bin now; b.bin a clone of a.bin where the disk
+    // clones, a file of its own, its bytes as they were.
+    assert_eq!(code, 0, "{after}");
+    assert_eq!(inode("sub/d.bin"), inode("sub/c.bin"));
+    assert_ne!(inode("b.bin"), inode("a.bin"));
+    assert_eq!(fs::read(tree.join("b.bin")).expect("b.bin"), vec![1u8; 2 << 20]);
+    if cfg!(target_os = "macos") {
+        assert!(after.contains("already clones, frees nothing"), "{after}");
+    }
+    assert!(state.join("hashes.bin").exists(), "the hashes are kept for next time");
+    s.assert_given_back();
+}
+
+#[test]
+fn a_folder_opened_again_shows_its_cached_scan_at_once_then_the_fresh_one_with_what_changed() {
+    // Arrange: a tree, and a cache shared by the runs.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let tree = dir.path().join("tree");
+    for d in ["music", "video"] {
+        fs::create_dir_all(tree.join(d)).expect("a folder");
+        fs::write(tree.join(d).join("a.bin"), vec![1u8; 300_000]).expect("a file");
+    }
+    let cache = dir.path().join("cache");
+    let cache_env = cache.to_string_lossy().into_owned();
+    let path = tree.to_string_lossy().into_owned();
+    let run = |args: &[&str]| {
+        let s = Session::run(
+            tempfile::tempdir().expect("state"),
+            args,
+            &[("TSS_CACHE_DIR", &cache_env)],
+        );
+        let start = Instant::now();
+        while !s.log().contains("the scan finished") && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s
+    };
+    let snapshots = || {
+        fs::read_dir(cache.join("scans")).map_or(0, |d| {
+            d.filter_map(Result::ok)
+                .filter(|e| e.path().extension().is_some_and(|x| x == "tss"))
+                .count()
+        })
+    };
+
+    // Act: a first run, which saves its scan; a file added; a second run.
+    let mut first = run(&[&path]);
+    first.press(b"q");
+    assert_eq!(first.end(), 0);
+    let saved = snapshots();
+    fs::write(tree.join("video/new.bin"), vec![2u8; 2_000_000]).expect("a new file");
+    let mut second = Session::run(
+        tempfile::tempdir().expect("state"),
+        &[&path],
+        &[("TSS_CACHE_DIR", &cache_env)],
+    );
+    let start = Instant::now();
+    while !second.log().contains("took the cached tree's place") && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    second.press(b"2");
+    second.wait_for("video");
+    let fresh = second.text();
+    let log = second.log();
+    second.press(b"q");
+    let code = second.end();
+    let mut uncached = run(&["--no-cache", &path]);
+    uncached.press(b"q");
+    uncached.end();
+
+    // Assert: the second run opened from the cache, then took the fresh
+    // scan, with the new file; --no-cache left the cache as it was.
+    assert_eq!(code, 0, "{fresh}");
+    assert_eq!(saved, 1, "the first run saved its scan");
+    assert!(log.contains("scan cache hit"), "{log}");
+    assert!(log.contains("took the cached tree's place"), "{log}");
+    // The files, 2.49 MiB; folders' own blocks on top where the file
+    // system gives them some (ext4's 4 KiB each, APFS's none).
+    let total = fresh
+        .lines()
+        .find_map(|l| {
+            l.split_once(" MiB · 5 items")
+                .map(|(before, _)| before.rsplit(' ').next().unwrap_or(""))
+        })
+        .and_then(|n| n.parse::<f64>().ok());
+    assert!(
+        total.is_some_and(|t| (2.49..2.6).contains(&t)),
+        "the new file counted:\n{fresh}"
+    );
+    assert!(!uncached.log().contains("scan cache"), "--no-cache never looked");
+    assert_eq!(snapshots(), 1);
+    second.assert_given_back();
+}
+
+#[test]
+fn a_tree_opened_from_a_file_is_shown_but_nothing_in_it_is_changed_opened_or_scanned_again() {
+    // Arrange: an export of a small tree.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let tree = dir.path().join("tree");
+    fs::create_dir_all(tree.join("music")).expect("a folder");
+    fs::write(tree.join("music/a.flac"), vec![1u8; 300_000]).expect("a file");
+    let export = dir.path().join("scan.json");
+    let made = std::process::Command::new(env!("CARGO_BIN_EXE_tss"))
+        .args(["--progress", "none", "--no-config", "-o"])
+        .arg(&export)
+        .arg(&tree)
+        .env("TSS_CACHE_DIR", dir.path().join("cache"))
+        .env("TSS_LOG", dir.path().join("log"))
+        .status()
+        .expect("tss runs");
+    assert!(made.success());
+    let file = export.to_string_lossy().into_owned();
+
+    // Act: open it, then ask to delete, rescan and open a shell.
+    let mut s = Session::run(
+        tempfile::tempdir().expect("state"),
+        &["--tab", "ncdu", "-f", &file],
+        &[],
+    );
+    s.wait_for("music");
+    s.press(b"d");
+    let delete = s.text();
+    // Rescan before the shell, so each says view only on its own.
+    s.press(b"r");
+    let rescan = s.text();
+    s.press(b"b");
+    let shell = s.text();
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert
+    assert_eq!(code, 0, "{rescan}");
+    assert!(delete.contains("read-only"), "{delete}");
+    assert!(shell.contains("view only"), "{shell}");
+    assert!(rescan.contains("view only"), "{rescan}");
+    s.assert_given_back();
+}
+
+#[test]
+fn a_file_written_into_the_watched_folder_shows_on_screen_within_a_second() {
+    // Arrange: tss on a small tree, the scan done.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let tree = std::fs::canonicalize(dir.path()).expect("its real path").join("tree");
+    fs::create_dir_all(tree.join("music")).expect("a folder");
+    fs::write(tree.join("music/a.flac"), vec![1u8; 300_000]).expect("a file");
+    let path = tree.to_string_lossy().into_owned();
+    let mut s = Session::run(tempfile::tempdir().expect("state"), &["--no-cache", &path], &[]);
+    s.wait_for("2 items");
+    // The breadcrumb says the count too, and may be read before the status
+    // bar of the same frame has come.
+    s.wait_for("● live");
+    let live = s.text();
+
+    // Act: a file at the top; then a folder with a file in it.
+    let written = Instant::now();
+    fs::write(tree.join("new.bin"), vec![2u8; 3_000_000]).expect("a file");
+    let start = Instant::now();
+    while !s.text().contains("3 items") && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let shown = written.elapsed();
+    eprintln!("a change shown after {shown:?}");
+    fs::create_dir_all(tree.join("video")).expect("a folder");
+    fs::write(tree.join("video/clip.mkv"), vec![3u8; 1_000_000]).expect("a file");
+    let start = Instant::now();
+    while !s.text().contains("5 items") && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let after = s.text();
+    let log = s.log();
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert
+    assert_eq!(code, 0, "{after}");
+    assert!(live.contains("● live"), "{live}");
+    assert!(shown < Duration::from_secs(1), "shown after {shown:?}");
+    assert!(after.contains("5 items"), "the new folder scanned in:\n{after}");
+    assert!(log.contains("a folder listed again"), "{log}");
+    s.assert_given_back();
+}
+
+#[test]
+fn a_delete_killed_part_way_is_finished_by_recover_and_no_file_is_lost_or_kept_twice() {
+    for (round, delay_ms) in [0u64, 3, 8, 20].into_iter().enumerate() {
+        // Arrange: a folder of 60 files, all marked in the ncdu list.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(tree.join("big")).expect("a folder");
+        let names: Vec<String> = (0..60).map(|i| format!("f{i:02}.bin")).collect();
+        for n in &names {
+            fs::write(tree.join("big").join(n), vec![7u8; 10_000]).expect("a file");
+        }
+        let path = tree.join("big").to_string_lossy().into_owned();
+        let state = tempfile::tempdir().expect("state");
+        let state_path = state.path().to_owned();
+        let mut s = Session::run(state, &["--tab", "ncdu", "--no-cache", "--no-watch", &path], &[]);
+        s.wait_for("f00.bin");
+        s.press(&b" j".repeat(60));
+        s.press(b"d");
+        s.wait_for("Move 60 items");
+
+        // Act: confirmed, then killed a moment later; then recovered, twice.
+        s.keys.lock().expect("the keyboard").write_all(b"y").expect("a key");
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        let pid = s.child.process_id().expect("its id");
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+        let _ = s.child.wait();
+        let recover = || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_tss"))
+                .args(["--progress", "none", "--recover"])
+                .arg(&tree)
+                .env("TSS_CACHE_DIR", state_path.join("cache"))
+                .env("TSS_TRASH_DIR", state_path.join("trash"))
+                .env("TSS_LOG", state_path.join("recover.log"))
+                .env("TSS_CONFIG_PATH", state_path.join("config.json"))
+                .output()
+                .expect("tss runs")
+        };
+        let first = recover();
+        let second = recover();
+
+        // Assert: each file in the folder or in the Trash, once; recovering
+        // again finds nothing.
+        for n in &names {
+            let kept = tree.join("big").join(n).exists();
+            let trashed = state_path.join("trash").join(n).exists();
+            assert!(kept != trashed, "round {round}: {n} kept {kept}, trashed {trashed}");
+        }
+        let said = String::from_utf8_lossy(&first.stdout);
+        assert!(first.status.success(), "round {round}: {said}");
+        assert_eq!(
+            String::from_utf8_lossy(&second.stdout),
+            "Nothing was interrupted.\n",
+            "round {round}"
+        );
+    }
+}
+
+/// Every folder's totals as `tss -n --format json -d 64` prints them, by
+/// path: a scan of `path`, or with `-f`, a saved one.
+fn every_folder(args: &[&std::ffi::OsStr]) -> Vec<(String, serde_json::Value, serde_json::Value, serde_json::Value)> {
+    let dir = tempfile::tempdir().expect("state");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tss"))
+        .args(["--progress", "none", "--no-cache", "-n", "--format", "json", "-d", "64"])
+        .args(args)
+        .env("TSS_CACHE_DIR", dir.path().join("cache"))
+        .env("TSS_LOG", dir.path().join("log"))
+        .env("TSS_CONFIG_PATH", dir.path().join("config.json"))
+        .output()
+        .expect("tss runs");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    let mut out = Vec::new();
+    let mut stack = vec![json[0].clone()];
+    while let Some(f) = stack.pop() {
+        out.push((
+            f["path"].as_str().unwrap_or_default().to_owned(),
+            f["allocated"].clone(),
+            f["apparent"].clone(),
+            f["items"].clone(),
+        ));
+        stack.extend(f["folders"].as_array().cloned().unwrap_or_default());
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+#[test]
+fn a_folder_changed_during_the_scan_is_in_the_saved_scan_and_a_reopened_one_as_a_fresh_scan_has_it() {
+    // Arrange: a tree of some thousands of files.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let tree = std::fs::canonicalize(dir.path()).expect("its real path").join("tree");
+    for d in 0..30 {
+        let folder = tree.join(format!("d{d:02}"));
+        fs::create_dir_all(&folder).expect("a folder");
+        for f in 0..100 {
+            fs::write(folder.join(format!("f{f:03}.bin")), vec![1u8; 2_000]).expect("a file");
+        }
+    }
+    let cache = dir.path().join("cache");
+    let cache_env = cache.to_string_lossy().into_owned();
+    let path = tree.to_string_lossy().into_owned();
+    let saved = || {
+        let found = fs::read_dir(cache.join("scans"))
+            .expect("the cache")
+            .filter_map(Result::ok)
+            .find(|e| e.path().extension().is_some_and(|x| x == "tss"));
+        found.expect("a saved scan").path()
+    };
+
+    // Act: while the scan runs, d00 changes: files added and taken away.
+    let mut s = Session::run(
+        tempfile::tempdir().expect("state"),
+        &[&path],
+        &[("TSS_CACHE_DIR", &cache_env)],
+    );
+    for f in 0..20 {
+        fs::write(tree.join("d00").join(format!("new{f}.bin")), vec![2u8; 50_000]).expect("a file");
+        fs::remove_file(tree.join("d00").join(format!("f{f:03}.bin"))).expect("removed");
+    }
+    let start = Instant::now();
+    while !s.log().contains("the scan finished") && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The changes stop; they are read in.
+    std::thread::sleep(Duration::from_millis(1_500));
+    s.press(b"q");
+    assert_eq!(s.end(), 0);
+    let first = every_folder(&[std::ffi::OsStr::new("-f"), saved().as_os_str()]);
+    let fresh = every_folder(&[tree.as_os_str()]);
+    // Reopened from the cache, the fresh scan behind it takes over.
+    let mut again = Session::run(
+        tempfile::tempdir().expect("state"),
+        &[&path],
+        &[("TSS_CACHE_DIR", &cache_env)],
+    );
+    let start = Instant::now();
+    while !again.log().contains("took the cached tree's place") && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    again.press(b"q");
+    assert_eq!(again.end(), 0);
+    let reopened = every_folder(&[std::ffi::OsStr::new("-f"), saved().as_os_str()]);
+
+    // Assert: both saved scans as a fresh scan has every folder.
+    assert_eq!(first, fresh, "saved after the changes");
+    assert_eq!(reopened, fresh, "saved after reopening");
+}
