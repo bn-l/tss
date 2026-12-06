@@ -136,6 +136,10 @@ sim-seed SEED:
 bench-engine:
     {{guard}} cargo bench -p tss-engine --bench apply
 
+# How long a filter takes to work out what it keeps of ten million files
+bench-filter:
+    {{guard}} cargo bench -p tss-filter --bench filter
+
 # A scan's exact heap, at its peak and at the end, on a fixture: `just heap large`
 heap TREE THREADS="8":
     {{guard}} cargo run --release -q -p tss-engine --example heap -- fixtures/{{TREE}} {{THREADS}}

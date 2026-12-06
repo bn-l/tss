@@ -1,0 +1,27 @@
+[package]
+name = "tss-filter"
+description = "tss's filter: file classes, name patterns, sizes and ages, compiled into one matcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+globset.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+tss-tree.workspace = true
+
+[dev-dependencies]
+divan = "0.1.21"
+proptest.workspace = true
+tss-engine.workspace = true
+tss-scan.workspace = true
+tss-sim.workspace = true
+
+[[bench]]
+name = "filter"
+harness = false
+
+[lints]
+workspace = true

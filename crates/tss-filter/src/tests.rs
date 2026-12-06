@@ -1,0 +1,398 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use globset::{GlobBuilder, GlobMatcher};
+use proptest::prelude::*;
+use tss_engine::{Engine, Keep};
+use tss_scan::{Scan, ScanOptions};
+use tss_sim::memfs::MemFs;
+use tss_sim::{EntryId, Kind, NOW, Rng, Shape};
+use tss_tree::{DirId, File, FileFlags, FileKind, Tree};
+
+use super::*;
+
+fn file(name: &[u8], allocated: u64, mtime: i64) -> File<'_> {
+    File {
+        name: name.into(),
+        kind: FileKind::File,
+        flags: FileFlags::default(),
+        allocated,
+        apparent: allocated,
+        mtime,
+    }
+}
+
+fn keeps(filter: &Filter, name: &[u8], dir: &[u8]) -> bool {
+    let m = filter.compile(NOW).expect("valid patterns");
+    m.keeps(Within::default(), Some(dir), &file(name, 4096, NOW - 1))
+}
+
+#[test]
+fn plain_patterns_match_names_whatever_their_case() {
+    // Arrange
+    let f = Filter {
+        include: "*.mp4, *.MKV".into(),
+        ..Filter::default()
+    };
+
+    // Act
+    let got = [
+        keeps(&f, b"Holiday.MP4", b"videos"),
+        keeps(&f, b"x.mkv", b""),
+        keeps(&f, b"x.mp4.part", b"videos"),
+    ];
+
+    // Assert
+    assert_eq!(got, [true, true, false]);
+}
+
+#[test]
+fn a_star_stays_within_a_name_and_two_cross_folders() {
+    // Arrange
+    let one = Filter {
+        include: "src/*.rs".into(),
+        ..Filter::default()
+    };
+    let two = Filter {
+        include: "src/**/*.rs".into(),
+        ..Filter::default()
+    };
+
+    // Act
+    let got = [
+        keeps(&one, b"main.rs", b"src"),
+        keeps(&one, b"main.rs", b"src/bin"),
+        keeps(&two, b"main.rs", b"src/bin"),
+        keeps(&two, b"main.rs", b"lib/src"),
+    ];
+
+    // Assert
+    assert_eq!(got, [true, false, true, false]);
+}
+
+#[test]
+fn a_leading_slash_anchors_a_name_to_the_top_folder() {
+    // Arrange
+    let f = Filter {
+        exclude: "/notes.txt".into(),
+        ..Filter::default()
+    };
+
+    // Act
+    let got = [keeps(&f, b"notes.txt", b""), keeps(&f, b"notes.txt", b"a")];
+
+    // Assert
+    assert_eq!(got, [false, true]);
+}
+
+#[test]
+fn empty_patterns_between_commas_are_nothing() {
+    // Arrange
+    let f = Filter {
+        include: " , ,".into(),
+        ..Filter::default()
+    };
+
+    // Act
+    let m = f.compile(NOW).expect("valid");
+
+    // Assert
+    assert!(m.include.is_none());
+    assert!(!f.is_active(), "only commas say nothing");
+}
+
+#[test]
+fn a_bad_pattern_says_which_condition_and_which_pattern() {
+    // Arrange
+    let f = Filter {
+        include: "*.rs".into(),
+        exclude: "ok, [abc".into(),
+        ..Filter::default()
+    };
+
+    // Act
+    let err = f.compile(NOW).expect_err("an unclosed class");
+
+    // Assert
+    assert_eq!((err.field, err.pattern.as_str()), (Field::Exclude, "[abc"));
+    assert!(err.to_string().contains("exclude"), "{err}");
+}
+
+#[test]
+fn size_age_and_type_each_must_pass() {
+    // Arrange
+    let f = Filter {
+        class: Some(FileClass::Video),
+        larger_than: 1 << 20,
+        older_than: 30,
+        ..Filter::default()
+    };
+    let m = f.compile(NOW).expect("valid");
+    let old = NOW - 31 * DAY;
+    let keep = |name: &[u8], size: u64, mtime: i64| m.keeps(Within::default(), None, &file(name, size, mtime));
+
+    // Act
+    let got = [
+        keep(b"a.mp4", 2 << 20, old),
+        keep(b"a.mp4", 1 << 19, old),
+        keep(b"a.mp4", 2 << 20, NOW - 29 * DAY),
+        keep(b"a.txt", 2 << 20, old),
+    ];
+
+    // Assert
+    assert_eq!(got, [true, false, false, false]);
+}
+
+#[test]
+fn ages_read_in_days_weeks_months_and_years() {
+    // Arrange
+    let texts = ["30d", "2w", "6mo", "1y", "5y", "1.5y"];
+
+    // Act
+    let got: Vec<u32> = texts.iter().map(|t| parse_age(t).expect(t)).collect();
+
+    // Assert: the same as the drawer's steps.
+    assert_eq!(got, [30, 14, 182, 365, 1826, 547]);
+    for bad in ["30", "3m", "", "d", "-1d"] {
+        assert!(parse_age(bad).is_err(), "{bad:?} read as an age");
+    }
+}
+
+/// A generated tree, scanned by the real workers into a real tree.
+fn scanned(seed: u64, entries: u64) -> (Arc<tss_sim::Tree>, Engine) {
+    let sim = Arc::new(tss_sim::generate(&Shape::new(seed, entries)));
+    let scan = Scan::new(MemFs::new(Arc::clone(&sim)), PathBuf::from("/"), ScanOptions::default());
+    let mut engine = Engine::new(b"home", Keep::Tree);
+    tss_sim::run_scan(&scan, 2, seed, |m| engine.apply(m));
+    assert!(engine.is_finished(), "the scan ended");
+    (sim, engine)
+}
+
+/// One pattern, as the filter's rules say it reads, matched on its own.
+struct Rule {
+    glob: GlobMatcher,
+    folder: bool,
+    by_path: bool,
+}
+
+fn rules(text: &str) -> Vec<Rule> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let folder = p.ends_with('/');
+            let p = p.trim_end_matches('/');
+            let by_path = p.contains('/');
+            let p = p.trim_start_matches('/');
+            let glob = GlobBuilder::new(p)
+                .case_insensitive(true)
+                .literal_separator(true)
+                .build()
+                .expect("a valid pattern")
+                .compile_matcher();
+            Rule { glob, folder, by_path }
+        })
+        .collect()
+}
+
+/// Whether any of `rules` matches the file `id` of `sim`, or a folder
+/// above it below the root, tested one pattern and one folder at a time.
+fn any_matches(sim: &tss_sim::Tree, rules: &[Rule], id: EntryId) -> bool {
+    let e = sim.entry(id);
+    let mut folders = Vec::new();
+    let mut at = e.parent;
+    while let Some(p) = at.filter(|&p| p != EntryId::ROOT) {
+        folders.push(p);
+        at = sim.entry(p).parent;
+    }
+    rules.iter().any(|r| match (r.folder, r.by_path) {
+        (false, false) => r.glob.is_match_candidate(&globset::Candidate::from_bytes(&e.name)),
+        (false, true) => r
+            .glob
+            .is_match_candidate(&globset::Candidate::from_bytes(&sim.path(id))),
+        (true, false) => folders.iter().any(|&f| {
+            r.glob
+                .is_match_candidate(&globset::Candidate::from_bytes(&sim.entry(f).name))
+        }),
+        (true, true) => folders
+            .iter()
+            .any(|&f| r.glob.is_match_candidate(&globset::Candidate::from_bytes(&sim.path(f)))),
+    })
+}
+
+/// What `filter` keeps of each folder of `sim`, by its path below the
+/// root, worked out from the generated tree itself.
+fn expected(sim: &tss_sim::Tree, filter: &Filter) -> HashMap<Vec<u8>, Sums> {
+    let (include, exclude) = (rules(&filter.include), rules(&filter.exclude));
+    let mut out: HashMap<Vec<u8>, Sums> = HashMap::new();
+    for id in sim.ids() {
+        let e = sim.entry(id);
+        if sim.is_hidden_by_unreadable(id) {
+            continue;
+        }
+        let (kind, allocated, apparent, mtime) = match &e.kind {
+            Kind::Dir(_) => continue,
+            Kind::File(f) => (FileKind::File, f.allocated(), f.size, e.mtime),
+            Kind::HardLink(to) => {
+                let f = sim.file(*to).expect("a file");
+                (FileKind::File, f.allocated(), f.size, sim.entry(*to).mtime)
+            }
+            Kind::Symlink(target) => (FileKind::Symlink, 0, target.len() as u64, e.mtime),
+        };
+        let class = match kind {
+            FileKind::File => FileClass::from_name(&e.name),
+            _ => FileClass::Other,
+        };
+        let passes = allocated >= filter.larger_than
+            && (filter.older_than == 0 || mtime < NOW - i64::from(filter.older_than) * DAY)
+            && filter.class.is_none_or(|c| c == class)
+            && (include.is_empty() || any_matches(sim, &include, id))
+            && !any_matches(sim, &exclude, id);
+        if !passes {
+            continue;
+        }
+        let mut at = e.parent;
+        while let Some(p) = at {
+            let s = out.entry(sim.path(p)).or_default();
+            s.allocated += allocated;
+            s.apparent += apparent;
+            s.files += 1;
+            at = sim.entry(p).parent;
+        }
+    }
+    out
+}
+
+/// Names safe to make patterns of: no pattern's own characters in them.
+fn plain(name: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(name).ok()?;
+    (!s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "._- ".contains(c)) && s.trim() == s)
+        .then(|| s.to_owned())
+}
+
+/// Patterns drawn from what is in `sim`, so they match something.
+fn patterns(sim: &tss_sim::Tree, rng: &mut Rng) -> String {
+    let dirs: Vec<EntryId> = sim
+        .ids()
+        .filter(|&id| id != EntryId::ROOT && matches!(sim.entry(id).kind, Kind::Dir(_)))
+        .filter(|&id| sim.path(id).split(|&b| b == b'/').all(|n| plain(n).is_some()))
+        .collect();
+    let files: Vec<EntryId> = sim
+        .ids()
+        .filter(|&id| !matches!(sim.entry(id).kind, Kind::Dir(_)) && plain(&sim.entry(id).name).is_some())
+        .collect();
+    let count = rng.range(1, 4);
+    (0..count)
+        .map(|_| {
+            let name = |id: EntryId| plain(&sim.entry(id).name).expect("plain");
+            let path = |id: EntryId| String::from_utf8(sim.path(id)).expect("plain");
+            match rng.range(0, 8) {
+                0 => "*.rs".to_owned(),
+                1 => "*.JPG".to_owned(),
+                2 if !files.is_empty() => {
+                    let n = name(*rng.pick(&files));
+                    format!("{}*", &n[..n.len().min(2)])
+                }
+                3 if !dirs.is_empty() => format!("{}/", name(*rng.pick(&dirs))),
+                4 if !dirs.is_empty() => format!("{}/", path(*rng.pick(&dirs))),
+                5 if !files.is_empty() => format!("**/{}", name(*rng.pick(&files))),
+                6 if !files.is_empty() => format!("/{}", path(*rng.pick(&files))),
+                _ => "*a*".to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn any_filter(sim: &tss_sim::Tree, seed: u64) -> Filter {
+    let mut rng = Rng::new(seed);
+    Filter {
+        include: if rng.chance(0.6) {
+            patterns(sim, &mut rng)
+        } else {
+            String::new()
+        },
+        exclude: if rng.chance(0.5) {
+            patterns(sim, &mut rng)
+        } else {
+            String::new()
+        },
+        class: rng.chance(0.3).then(|| *rng.pick(&FileClass::FILES)),
+        larger_than: *rng.pick(&[0, 0, 4096, 1 << 20, 10 << 20]),
+        older_than: *rng.pick(&[0, 0, 7, 30, 365]),
+    }
+}
+
+/// Every folder of `tree`, by its path below the root.
+fn folders(tree: &Tree) -> Vec<(DirId, Vec<u8>)> {
+    let mut out = vec![(DirId::ROOT, Vec::new())];
+    let mut i = 0;
+    while i < out.len() {
+        let (d, path) = out[i].clone();
+        for c in tree.children(d) {
+            out.push((c, patterns::join(&path, tree.name(c))));
+        }
+        i += 1;
+    }
+    out
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Every folder's filtered totals match what the generated tree says
+    /// the filter keeps, worked out a pattern and a folder at a time, and
+    /// each folder's own test keeps the files that make its totals.
+    #[test]
+    fn filtered_totals_match_the_generated_tree(tree_seed in 0u64..6, filter_seed: u64) {
+        // Arrange
+        let (sim, engine) = scanned(tree_seed, 3_000);
+        let tree = engine.tree().expect("a tree");
+        let filter = any_filter(&sim, filter_seed);
+        let matcher = filter.compile(NOW).expect("patterns made to be valid");
+
+        // Act
+        let filtered = Filtered::new(tree, matcher);
+
+        // Assert
+        let want = expected(&sim, &filter);
+        for (d, path) in folders(tree) {
+            let got = filtered.sums(d);
+            prop_assert_eq!(
+                got,
+                want.get(&path).copied().unwrap_or_default(),
+                "{:?} under {:?}",
+                String::from_utf8_lossy(&path),
+                filter
+            );
+            let test = filtered.in_dir(tree, d);
+            let mut own = Sums::default();
+            for place in 0..tree.file_count(d) as u32 {
+                let f = tree.file(d, place);
+                if test.keeps(&f) {
+                    own.count(&f.stats());
+                }
+            }
+            let mut below = own;
+            for c in tree.children(d) {
+                below.add(filtered.sums(c));
+            }
+            prop_assert_eq!(below, got, "a folder's own files and its folders' totals");
+        }
+    }
+}
+
+#[test]
+fn a_folder_made_since_keeps_nothing_until_filtered_again() {
+    // Arrange
+    let (_, engine) = scanned(3, 500);
+    let tree = engine.tree().expect("a tree");
+    let filtered = Filtered::new(tree, Filter::default().compile(NOW).expect("valid"));
+
+    // Act
+    let got = filtered.sums(DirId(tree.dir_capacity() as u32 + 10));
+
+    // Assert
+    assert_eq!(got, Sums::default());
+}
