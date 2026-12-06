@@ -16,6 +16,50 @@ fn scan(fs: impl Backend, keep: Keep, seed: u64) -> Engine {
 }
 
 #[test]
+fn once_the_scan_is_over_no_spare_batch_waits_in_the_pool() {
+    // Arrange: a tree of many folders, so the workers fill many batches
+    // and the engine hands each back.
+    let sim = Arc::new(tss_sim::generate(&Shape::new(7, 4_000)));
+    let scan = Scan::new(MemFs::new(sim), PathBuf::from("/"), ScanOptions::default());
+    let mut engine = Engine::new(b"top", Keep::Tree);
+    engine.give_batches_back(scan.batches());
+    let mut waited = 0;
+
+    // Act
+    run_scan(&scan, 4, 7, |m| {
+        engine.apply(m);
+        waited = waited.max(scan.batches().waiting());
+    });
+
+    // Assert: batches were kept for reuse while it ran, and none after.
+    assert!(engine.is_finished());
+    assert!(waited > 0, "the pool was never used");
+    assert_eq!(scan.batches().waiting(), 0);
+}
+
+#[test]
+fn a_tree_with_a_folder_sorted_aside_reads_back_from_its_snapshot_the_same() {
+    // Arrange: a folder big enough to be sorted on a thread of its own,
+    // which leaves a hole of nameless records before its files.
+    let mut shape = Shape::new(9, 3_000);
+    shape.wide = Some(SORT_ASIDE as u64 + 1_000);
+    let sim = Arc::new(tss_sim::generate(&shape));
+    let scan = Scan::new(MemFs::new(sim), PathBuf::from("/"), ScanOptions::default());
+    let mut engine = Engine::new(b"top", Keep::Tree);
+    run_scan(&scan, 2, 9, |m| engine.apply(m));
+    engine.wait_sorted();
+    let tree = engine.tree().expect("a tree");
+
+    // Act
+    let back = Tree::from_sections(&tree.to_sections().expect("finished")).unwrap_or_else(|e| panic!("{e}"));
+
+    // Assert
+    let mut again = Engine::loaded(b"top", back);
+    again.wait_sorted();
+    assert_eq!(by_path(&again), by_path(&engine));
+}
+
+#[test]
 fn keeping_only_totals_gives_the_trees_totals_and_errors_whatever_the_order() {
     for seed in 0..12 {
         // Arrange
@@ -109,4 +153,296 @@ fn a_root_that_doesnt_exist_is_an_error_naming_it() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_big_folder_is_sorted_aside_and_reads_meanwhile_as_one_being_listed() {
+    // Arrange: a folder of more files than are sorted where they close.
+    let shape = Shape {
+        wide: Some(SORT_ASIDE as u64 + 5_000),
+        ..Shape::new(2, 3_000)
+    };
+    let sim = Arc::new(tss_sim::generate(&shape));
+    let inline = {
+        let scan = Scan::new(MemFs::new(Arc::clone(&sim)), PathBuf::from("/"), ScanOptions::default());
+        let mut tree: Option<Tree> = None;
+        run_scan(&scan, 2, 2, |m| match m {
+            Message::Root { entry, .. } => tree = Some(Tree::new(b"top", &entry)),
+            Message::Chunk { dir, batch, subdirs } => tree.as_mut().expect("a root").apply_chunk(dir, &batch, &subdirs),
+            Message::Close { dir, status } => tree.as_mut().expect("a root").close_dir(dir, status),
+            _ => {}
+        });
+        let mut tree = tree.expect("a root");
+        tree.finish();
+        tree
+    };
+
+    // Act
+    let mut engine = scan(MemFs::new(Arc::clone(&sim)), Keep::Tree, 2);
+    let before = engine.is_finished();
+    let tree = engine.tree().expect("a tree");
+    let wide = std::iter::successors(Some(vec![DirId::ROOT]), |level| {
+        let next: Vec<DirId> = level.iter().flat_map(|&d| tree.children(d)).collect();
+        (!next.is_empty()).then_some(next)
+    })
+    .flatten()
+    .max_by_key(|&d| tree.file_count(d))
+    .expect("the wide folder");
+    let while_sorting = (
+        tree.flags(wide).contains(tss_tree::DirFlags::LISTED),
+        tree.files(wide).len(),
+    );
+    engine.wait_sorted();
+
+    // Assert
+    assert!(!before, "the scan isn't over until the folder is in");
+    assert_eq!(while_sorting, (false, SORT_ASIDE + 5_000));
+    assert!(engine.is_finished());
+    let tree = engine.tree().expect("a tree");
+    assert!(tree.flags(wide).contains(tss_tree::DirFlags::LISTED));
+    let sizes: Vec<u64> = tree.files(wide).iter().map(|f| f.allocated).collect();
+    assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "largest first");
+    assert_eq!(tree.totals(DirId::ROOT), inline.totals(DirId::ROOT));
+    let names = |t: &Tree, d: DirId| t.files(d).iter().map(|f| f.name.to_vec()).collect::<Vec<_>>();
+    let inline_wide = std::iter::successors(Some(vec![DirId::ROOT]), |level| {
+        let next: Vec<DirId> = level.iter().flat_map(|&d| inline.children(d)).collect();
+        (!next.is_empty()).then_some(next)
+    })
+    .flatten()
+    .max_by_key(|&d| inline.file_count(d))
+    .expect("the wide folder");
+    assert_eq!(names(tree, wide), names(&inline, inline_wide));
+}
+
+#[test]
+fn a_folder_whose_call_never_returns_is_given_up_on_and_a_new_worker_finishes_the_rest() {
+    let sim = Arc::new(tss_sim::generate(&Shape::new(5, 3_000)));
+    // A folder of a dozen entries or more, some of them folders, that
+    // nothing unreadable hides.
+    let stuck = sim
+        .ids()
+        .filter(|&id| sim.entry(id).parent.is_some() && !sim.is_hidden_by_unreadable(id))
+        .find(|&id| match &sim.entry(id).kind {
+            Kind::Dir(d) => !d.unreadable && d.children.len() >= 12,
+            _ => false,
+        })
+        .expect("a folder to hang");
+    // One thread at first: only a new worker can finish the scan.
+    for (fault, threads) in [(Fault::HangOnOpen, 1), (Fault::HangAfter(5), 1), (Fault::HangOnOpen, 3)] {
+        // Arrange
+        let mut faults = Faults::default();
+        faults.set(stuck, fault);
+        let fs = MemFs::with_faults(Arc::clone(&sim), faults);
+        let scan = Arc::new(Scan::new(fs, PathBuf::from("/"), ScanOptions::default()));
+        let (send, receive) = tss_scan::queue::bounded(1_024);
+
+        // Act: the engine on a thread of its own, so a hang fails the test
+        // rather than stopping it.
+        tss_scan::start(Arc::clone(&scan), threads, Duration::from_millis(300), send).expect("threads");
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut engine = Engine::new(b"top", Keep::Tree);
+            engine.run(&receive, Duration::from_secs(1), |_| {});
+            let _ = done.send(engine);
+        });
+        let engine = finished
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("{fault:?}, {threads} threads: the scan never ended"));
+
+        // Assert: the stuck folder is timed out, and everything else read.
+        assert!(engine.is_finished());
+        let path = names::join(std::iter::once(b"top".as_slice()).chain(sim.path(stuck).split(|&b| b == b'/')));
+        let timed_out: Vec<&Unreadable> = engine
+            .unreadable()
+            .iter()
+            .filter(|u| u.error == tss_sys::errno::TIMED_OUT)
+            .collect();
+        assert_eq!(timed_out.len(), 1, "{fault:?}: {:?}", engine.unreadable());
+        assert_eq!(timed_out[0].path, path);
+        let tree = engine.tree().expect("a tree");
+        let mut stack = vec![DirId::ROOT];
+        while let Some(d) = stack.pop() {
+            stack.extend(tree.children(d));
+            assert!(
+                !tree.flags(d).contains(tss_tree::DirFlags::SCANNING),
+                "{fault:?}: {} still scanning",
+                names::escape(&tree.path(d))
+            );
+        }
+        assert!(engine.stalls().is_empty(), "a folder given up on isn't waited on");
+    }
+}
+
+/// A folder's path, totals, and files' names and sizes.
+type Folder = (Vec<u8>, tss_tree::Totals, Vec<(Vec<u8>, u64, u64)>);
+
+/// Every folder's totals and files, by path: what a view of the tree reads.
+fn by_path(engine: &Engine) -> Vec<Folder> {
+    let tree = engine.tree().expect("a tree");
+    let mut out = Vec::new();
+    let mut stack = vec![DirId::ROOT];
+    while let Some(d) = stack.pop() {
+        stack.extend(tree.children(d));
+        let mut files: Vec<_> = tree
+            .files(d)
+            .iter()
+            .map(|f| (f.name.to_vec(), f.allocated, f.apparent))
+            .collect();
+        files.sort();
+        let mut t = tree.totals(d);
+        // A folder's own time moves as entries come and go; that's for a
+        // scan to see, not a listing.
+        t.newest = 0;
+        out.push((tree.path(d), t, files));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// A scan of the real folder `root`.
+fn real(root: &std::path::Path) -> Engine {
+    let scan = Scan::new(tss_scan::portable::Portable, root.to_owned(), ScanOptions::default());
+    let mut engine = Engine::new(&tss_scan::names::to_bytes(root.as_os_str()), Keep::Tree);
+    run_scan(&scan, 2, 1, |m| engine.apply(m));
+    engine.wait_sorted();
+    engine
+}
+
+#[test]
+fn a_folder_listed_again_after_changes_comes_out_as_a_fresh_scan_has_it_and_keeps_its_id() {
+    // Arrange: a scanned tree; then in a/, a file gone, a file new, a
+    // folder gone and a folder new; at the top, a file new.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("tree");
+    for d in ["a/old", "b"] {
+        std::fs::create_dir_all(root.join(d)).expect("a folder");
+    }
+    for (f, len) in [
+        ("a/x.bin", 10_000),
+        ("a/y.bin", 20_000),
+        ("a/old/z.bin", 30_000),
+        ("b/w.bin", 5_000),
+    ] {
+        std::fs::write(root.join(f), vec![1u8; len]).expect("a file");
+    }
+    let mut engine = real(&root);
+    let a = {
+        let tree = engine.tree().expect("a tree");
+        tree.children(DirId::ROOT).find(|&c| tree.name(c) == b"a").expect("a")
+    };
+    std::fs::remove_file(root.join("a/y.bin")).expect("removed");
+    std::fs::write(root.join("a/n.bin"), vec![2u8; 70_000]).expect("a file");
+    std::fs::remove_dir_all(root.join("a/old")).expect("removed");
+    std::fs::create_dir_all(root.join("a/new")).expect("a folder");
+    std::fs::write(root.join("a/new/q.bin"), vec![3u8; 40_000]).expect("a file");
+    std::fs::write(root.join("top.bin"), vec![4u8; 8_000]).expect("a file");
+    let ids = Arc::new(tss_scan::DirIds::starting_at(DirId(
+        engine.tree().expect("a tree").dir_capacity() as u32,
+    )));
+
+    // Act: each changed folder listed again; the new folder scanned in.
+    for (dir, path) in [(a, root.join("a")), (DirId::ROOT, root.clone())] {
+        let (own, batch) = tss_scan::listing(&tss_scan::portable::Portable, &path).expect("listed");
+        let relisted = engine
+            .relist(dir, &own, &batch)
+            .expect("a tree")
+            .expect("no hard links");
+        for (name, _) in relisted.new {
+            let fresh = ids.next();
+            let at = engine.graft(dir, &name, fresh).expect("grafted");
+            let scan = Scan::under(
+                tss_scan::portable::Portable,
+                PathBuf::from(tss_scan::names::to_os(&at)),
+                ScanOptions::default(),
+                Arc::clone(&ids),
+                fresh,
+            );
+            run_scan(&scan, 1, 1, |m| engine.apply(m));
+        }
+    }
+    engine.wait_sorted();
+
+    // Assert: as a fresh scan has it, a/ still a/, and finished.
+    assert!(engine.is_finished());
+    let (got, want) = (by_path(&engine), by_path(&real(&root)));
+    let show = |v: &[Folder]| -> Vec<String> {
+        v.iter()
+            .map(|(p, t, f)| {
+                let at = p.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+                format!(
+                    "{} {:?} {}",
+                    String::from_utf8_lossy(&p[at..]),
+                    (t.allocated, t.apparent, t.items),
+                    f.len()
+                )
+            })
+            .collect()
+    };
+    assert_eq!(show(&got), show(&want));
+    assert_eq!(got, want);
+    let tree = engine.tree().expect("a tree");
+    assert_eq!(tree.name(a), b"a");
+    assert!(tree.is_within(a, DirId::ROOT), "a/ kept its id");
+}
+
+#[test]
+fn a_small_memory_limit_folds_to_stay_within_it_and_every_total_stays_exact() {
+    let mut folded = 0;
+    for seed in 0..4 {
+        // Arrange: a generated tree, with wide folders and files with
+        // several names across folders, and what it takes kept whole.
+        let mut shape = Shape::new(seed, 20_000);
+        shape.wide = Some(3_000);
+        let sim = Arc::new(tss_sim::generate(&shape));
+        let whole = scan(MemFs::new(Arc::clone(&sim)), Keep::Tree, seed);
+        let need = whole.tree().expect("a tree").memory() as u64;
+        let limit = need / 2;
+
+        // Act: the same scan within half of it, weighing as it goes.
+        let fs = MemFs::new(Arc::clone(&sim));
+        let scan_it = Scan::new(fs, PathBuf::from("/"), ScanOptions::default());
+        let mut engine = Engine::new(b"top", Keep::Tree).with_limit(Some(limit));
+        let (mut peak, mut grown) = (0usize, 0usize);
+        run_scan(&scan_it, 1 + (seed % 4) as usize, seed, |m| {
+            engine.apply(m);
+            let tree = engine.tree().expect("a tree");
+            if tree.memory() > peak {
+                peak = tree.memory();
+                // The file arena's last growth, when it doubled to this.
+                let parts = tree.memory_parts();
+                grown = parts.iter().find(|p| p.0 == "file records").map_or(0, |p| p.1 / 2);
+            }
+        });
+        engine.wait_sorted();
+
+        // Assert: within the limit, give or take the wide folder being
+        // listed and one growth of the file arena, which doubles until it
+        // fills its first chunk and can outrun a weighing; every folder left
+        // with the totals of the whole scan.
+        let tree = engine.tree().expect("a tree");
+        let wide = 3_000 * 48;
+        assert!(
+            peak as u64 <= limit + wide + grown as u64,
+            "seed {seed}: peak {peak}, limit {limit}"
+        );
+        let want = whole.tree().expect("a tree");
+        let mut stack = vec![(DirId::ROOT, DirId::ROOT)];
+        while let Some((d, w)) = stack.pop() {
+            assert_eq!(
+                tree.totals(d),
+                want.totals(w),
+                "seed {seed}: {}",
+                tree.path(d).escape_ascii()
+            );
+            for c in tree.children(d) {
+                let other = want
+                    .children(w)
+                    .find(|&x| want.name(x) == tree.name(c))
+                    .expect("the same folder");
+                stack.push((c, other));
+            }
+            folded += usize::from(tree.flags(d).contains(tss_tree::DirFlags::FOLDED));
+        }
+    }
+    assert!(folded > 0, "the limit made it fold");
 }

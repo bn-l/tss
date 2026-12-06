@@ -14,12 +14,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tss_engine::{Engine, Keep, Kept};
 use tss_scan::{
-    Backend, DirId, DirStatus, EntryBatch, Message, RawEntry, Scan, ScanOptions, Slot, Step, Watchdog, Worker,
+    Backend, Child, DirId, DirStatus, EntryBatch, Message, RawEntry, Scan, ScanOptions, Slot, Step, Watchdog, Worker,
 };
 use tss_sim::memfs::{Fault, Faults, MemDir, MemFs, MemListing};
 use tss_sim::{EntryId, Kind, Rng, Shape, Tree as SimTree};
@@ -73,21 +74,28 @@ impl Backend for SimFs {
         self.fs.open_root(path)
     }
 
-    fn open_child(&self, parent: &MemDir, name: &[u8]) -> io::Result<MemDir> {
+    fn open_child(&self, parent: &MemDir, child: Child<'_>) -> io::Result<MemDir> {
         let tree = self.fs.tree();
-        let child = tree.children(parent.0).iter().find(|&&c| &*tree.entry(c).name == name);
-        if let Some(d) = child.and_then(|c| self.stuck.get(c)) {
+        let entry = tree
+            .children(parent.0)
+            .iter()
+            .find(|&&c| &*tree.entry(c).name == child.name);
+        if let Some(d) = entry.and_then(|c| self.stuck.get(c)) {
             self.clock.lock().expect("one thread").advance(*d);
         }
-        self.fs.open_child(parent, name)
+        self.fs.open_child(parent, child)
     }
 
     fn list(&self, dir: &MemDir) -> io::Result<MemListing> {
         self.fs.list(dir)
     }
 
-    fn read_batch(&self, listing: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
-        self.fs.read_batch(listing, out)
+    fn follow(&self, dir: &MemDir, name: &[u8]) -> io::Result<RawEntry> {
+        self.fs.follow(dir, name)
+    }
+
+    fn read_batch(&self, dir: &MemDir, listing: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
+        self.fs.read_batch(dir, listing, out)
     }
 
     fn stat_batch(&self, dir: &MemDir, batch: &mut EntryBatch) -> io::Result<()> {
@@ -104,11 +112,25 @@ struct Setup {
     stuck: HashMap<EntryId, Duration>,
     workers: usize,
     keep: Keep,
+    /// The file system lists names before their sizes, as Linux does, so
+    /// wide folders are stat'ed in blocks by several workers.
+    names_first: bool,
+    /// A memory limit far under what the tree takes, so finished folders
+    /// are folded as the scan goes (plan, section 5.6).
+    limit: Option<u64>,
 }
 
 impl Setup {
     fn new(seed: u64, rng: &mut Rng) -> Setup {
-        let sim = Arc::new(tss_sim::generate(&Shape::new(seed, rng.range(1_000, 4_000))));
+        let names_first = rng.chance(0.5);
+        // Wide enough, often, that its blocks go to other workers.
+        let wide = (names_first && rng.chance(0.5)).then(|| rng.range(1_000, 5_000));
+        let entries = rng.range(1_000, 4_000);
+        let shape = Shape {
+            wide,
+            ..Shape::new(seed, entries)
+        };
+        let sim = Arc::new(tss_sim::generate(&shape));
         let dirs: Vec<EntryId> = sim
             .ids()
             .filter(|&id| id != EntryId::ROOT && matches!(sim.entry(id).kind, Kind::Dir(_)))
@@ -151,6 +173,9 @@ impl Setup {
             stuck,
             workers: rng.range(1, 7) as usize,
             keep: if rng.chance(0.25) { Keep::Totals } else { Keep::Tree },
+            names_first,
+            // About 50 bytes an entry, at most, as it is kept: well under.
+            limit: rng.chance(0.3).then(|| rng.range(entries * 5, entries * 25)),
         }
     }
 
@@ -168,9 +193,11 @@ impl Setup {
             .map(|(id, d)| format!("{} for {d:?}", path(id)))
             .collect();
         format!(
-            "{} workers, keeping {:?}; faults: [{}]; mounted: {:?}, -x: {}; stuck: [{}]",
+            "{} workers, keeping {:?}, names first: {}, memory limit: {:?}; faults: [{}]; mounted: {:?}, -x: {}; stuck: [{}]",
             self.workers,
             self.keep,
+            self.names_first,
+            self.limit,
             faults.join(", "),
             self.mounted.as_ref().map(path),
             self.one_file_system,
@@ -183,7 +210,10 @@ impl Setup {
         for (&id, &f) in &self.faults {
             faults.set(id, f);
         }
-        let fs = MemFs::with_faults(Arc::clone(&self.sim), faults);
+        let mut fs = MemFs::with_faults(Arc::clone(&self.sim), faults);
+        if self.names_first {
+            fs = fs.names_first();
+        }
         match self.mounted {
             Some(m) => fs.mount(m),
             None => fs,
@@ -319,14 +349,21 @@ impl Shadow {
 /// every total is the sum of what lies below it, with hard links counted
 /// once; every folder hangs from its parent; a folder is scanning exactly
 /// while it or something below it is still open; and every folder above an
-/// unreadable one is flagged.
+/// unreadable one is flagged. A folder the memory limit folded keeps its
+/// totals exact, and what was inside it is gone.
 fn check(tree: &Tree, shadow: &Shadow) {
     for (d, want) in shadow.totals() {
+        if !tree.is_within(d, DirId::ROOT) {
+            continue;
+        }
         let t = tree.totals(d);
         assert_eq!((t.allocated, t.apparent, t.items), want, "{d:?}'s totals");
         assert_eq!(tree.parent(d), shadow.parent.get(&d).copied(), "{d:?}'s parent");
         let mut kids: Vec<DirId> = tree.children(d).collect();
         let mut want_kids = shadow.children.get(&d).cloned().unwrap_or_default();
+        if tree.flags(d).contains(DirFlags::FOLDED) {
+            want_kids.clear();
+        }
         kids.sort();
         want_kids.sort();
         assert_eq!(kids, want_kids, "{d:?}'s subdirectories");
@@ -380,12 +417,13 @@ fn simulate(seed: u64) {
     };
     let options = ScanOptions {
         one_file_system: setup.one_file_system,
+        ..ScanOptions::default()
     };
     let scan = Scan::new(backend, PathBuf::from("/"), options);
     let mut crew: Vec<Worker<SimFs>> = (0..setup.workers).map(|i| scan.worker(seed ^ i as u64)).collect();
     clock.lock().expect("one thread").slots = scan.slots();
 
-    let mut engine = Engine::new(b"top", setup.keep);
+    let mut engine = Engine::new(b"top", setup.keep).with_limit(setup.limit);
     let mut shadow = Shadow::default();
     shadow.sim.insert(DirId::ROOT, EntryId::ROOT);
     let mut queue: VecDeque<Message> = VecDeque::new();
@@ -433,7 +471,15 @@ fn simulate(seed: u64) {
     match &finished.kept {
         Kept::Tree(tree) => {
             check(tree, &shadow);
+            if setup.limit.is_some()
+                && (0..tree.dir_capacity()).any(|i| tree.flags(DirId(i as u32)).contains(DirFlags::FOLDED))
+            {
+                FOLDED_SEEDS.fetch_add(1, Ordering::Relaxed);
+            }
             for (&d, &e) in &shadow.sim {
+                if !tree.is_within(d, DirId::ROOT) {
+                    continue;
+                }
                 let t = tree.totals(d);
                 assert_eq!(
                     (t.allocated, t.apparent, t.items),
@@ -484,7 +530,12 @@ fn check_stalls(setup: &Setup, shadow: &Shadow, reports: &[(DirId, bool)]) {
         let opened = d != DirId::ROOT && shadow.closed.contains_key(&d);
         let got = reported.get(&d).copied().unwrap_or_default();
         // A folder refused before it was opened was never stuck opening.
-        if opened && !matches!(shadow.closed[&d], DirStatus::OtherFs | DirStatus::Excluded) {
+        if opened
+            && !matches!(
+                shadow.closed[&d],
+                DirStatus::OtherFs | DirStatus::Excluded | DirStatus::Firmlink
+            )
+        {
             assert_eq!(got, want, "{}: reports", setup.sim.path(e).escape_ascii());
         }
     }
@@ -502,6 +553,9 @@ fn seeds() -> Vec<u64> {
     }
 }
 
+/// Seeds whose scan folded folders to keep within its memory limit.
+static FOLDED_SEEDS: AtomicUsize = AtomicUsize::new(0);
+
 #[test]
 fn every_seed_keeps_the_trees_invariants_and_ends_with_the_right_totals() {
     let seeds = seeds();
@@ -512,4 +566,11 @@ fn every_seed_keeps_the_trees_invariants_and_ends_with_the_right_totals() {
             s.spawn(move || seeds.iter().skip(t).step_by(threads).for_each(|&seed| simulate(seed)));
         }
     });
+    // Enough seeds that some folded, unless replaying one.
+    if seeds.len() >= 100 {
+        assert!(
+            FOLDED_SEEDS.load(Ordering::Relaxed) > 0,
+            "no seed's scan folded a folder"
+        );
+    }
 }
