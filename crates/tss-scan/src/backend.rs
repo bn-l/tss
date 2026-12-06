@@ -5,13 +5,26 @@ use std::path::Path;
 
 use crate::{EntryBatch, RawEntry};
 
+/// A subdirectory to open, as its parent's listing saw it.
+#[derive(Clone, Copy, Debug)]
+pub struct Child<'a> {
+    pub name: &'a [u8],
+    /// The device its entry reported.
+    pub device: u64,
+    /// It is a symbolic link being followed (`-L`); otherwise a link is
+    /// never followed.
+    pub link: bool,
+}
+
 /// Reads one directory at a time, in batches, relative to an open directory
 /// handle. Full paths are never passed to the kernel past the root, so no
 /// path length limit applies however deep the tree.
 ///
 /// The open directory and the position in its listing are separate types, so
 /// one worker can go on listing a wide directory while others stat the
-/// entries it has handed off, through the same shared handle.
+/// entries it has handed off, through the same shared handle. Reading takes
+/// both: where a backend's position is its handle's own file offset, as
+/// with `getattrlistbulk` and `getdents64`, the listing holds nothing.
 pub trait Backend: Send + Sync {
     /// An open directory. The workers that stat its entries share it.
     type Dir: Send + Sync;
@@ -20,13 +33,33 @@ pub trait Backend: Send + Sync {
 
     /// Opens the scan's root, and reads its own attributes.
     fn open_root(&self, path: &Path) -> io::Result<(Self::Dir, RawEntry)>;
-    /// Opens the directory `name` inside `parent`, never following a link.
-    fn open_child(&self, parent: &Self::Dir, name: &[u8]) -> io::Result<Self::Dir>;
+    /// Opens the directory `child` inside `parent`.
+    fn open_child(&self, parent: &Self::Dir, child: Child<'_>) -> io::Result<Self::Dir>;
+    /// What the entry `name` in `dir` leads to, following a symbolic link
+    /// (`-L`).
+    fn follow(&self, dir: &Self::Dir, name: &[u8]) -> io::Result<RawEntry>;
     /// Starts listing a directory.
     fn list(&self, dir: &Self::Dir) -> io::Result<Self::Listing>;
-    /// Appends up to one buffer of entries to `out`. Returns false at the end.
-    fn read_batch(&self, listing: &mut Self::Listing, out: &mut EntryBatch) -> io::Result<bool>;
+    /// Appends up to one buffer of `dir`'s entries to `out`, from where
+    /// `listing` stands. Returns false at the end.
+    fn read_batch(&self, dir: &Self::Dir, listing: &mut Self::Listing, out: &mut EntryBatch) -> io::Result<bool>;
     /// Fills sizes for entries that `read_batch` returned without them.
     /// Linux needs this; the other backends return sizes from `read_batch`.
     fn stat_batch(&self, dir: &Self::Dir, batch: &mut EntryBatch) -> io::Result<()>;
+}
+
+/// Folder `path`'s own attributes and its whole listing, read with
+/// `backend` as a scan reads one, every entry's attributes filled in: for
+/// reading one folder again when it changes (plan, section 10.4).
+///
+/// # Errors
+///
+/// If the folder can't be opened or read.
+pub fn listing<B: Backend>(backend: &B, path: &std::path::Path) -> io::Result<(RawEntry, EntryBatch)> {
+    let (dir, own) = backend.open_root(path)?;
+    let mut position = backend.list(&dir)?;
+    let mut all = EntryBatch::default();
+    while backend.read_batch(&dir, &mut position, &mut all)? {}
+    backend.stat_batch(&dir, &mut all)?;
+    Ok((own, all))
 }

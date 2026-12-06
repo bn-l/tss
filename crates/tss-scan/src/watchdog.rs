@@ -67,4 +67,15 @@ impl Watchdog {
         }
         out
     }
+
+    /// The calls reported stuck and still in progress at `now` that began
+    /// `after` or longer ago: to give up on.
+    pub fn overdue(&self, now: Duration, after: Duration) -> Vec<DirId> {
+        self.seen
+            .iter()
+            .flatten()
+            .filter(|s| s.reported && now.saturating_sub(s.since) >= after)
+            .map(|s| s.dir)
+            .collect()
+    }
 }

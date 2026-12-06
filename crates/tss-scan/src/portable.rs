@@ -9,7 +9,7 @@ use std::path::Path;
 use cap_fs_ext::DirExt;
 use cap_std::fs::{Dir, Metadata, ReadDir};
 
-use crate::{Backend, EntryBatch, EntryFlags, EntryKind, RawEntry, names};
+use crate::{Backend, Child, EntryBatch, EntryFlags, EntryKind, RawEntry, names};
 
 /// Entries read per batch.
 const BATCH: usize = 1024;
@@ -18,6 +18,16 @@ const BATCH: usize = 1024;
 /// has nothing to do.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Portable;
+
+impl Portable {
+    /// Sizes stay as the OS gives them: this backend can't tell what a
+    /// file shares with another (Windows' block clones on ReFS among them),
+    /// so `--exclusive-size` changes nothing here.
+    #[must_use]
+    pub fn exclusive_size(self, _on: bool) -> Portable {
+        self
+    }
+}
 
 impl Backend for Portable {
     type Dir = Dir;
@@ -29,15 +39,26 @@ impl Backend for Portable {
         Ok((dir, raw(&meta)))
     }
 
-    fn open_child(&self, parent: &Dir, name: &[u8]) -> io::Result<Dir> {
-        parent.open_dir_nofollow(names::to_os(name))
+    fn open_child(&self, parent: &Dir, child: Child<'_>) -> io::Result<Dir> {
+        let name = names::to_os(child.name);
+        if child.link {
+            parent.open_dir(name)
+        } else {
+            parent.open_dir_nofollow(name)
+        }
+    }
+
+    /// Follows a link only within the scanned folder: `cap-std` refuses
+    /// one that leads out of it.
+    fn follow(&self, dir: &Dir, name: &[u8]) -> io::Result<RawEntry> {
+        Ok(raw(&dir.metadata(names::to_os(name))?))
     }
 
     fn list(&self, dir: &Dir) -> io::Result<ReadDir> {
         dir.entries()
     }
 
-    fn read_batch(&self, listing: &mut ReadDir, out: &mut EntryBatch) -> io::Result<bool> {
+    fn read_batch(&self, _dir: &Dir, listing: &mut ReadDir, out: &mut EntryBatch) -> io::Result<bool> {
         for _ in 0..BATCH {
             let Some(entry) = listing.next() else {
                 return Ok(false);
@@ -112,5 +133,7 @@ fn raw(meta: &Metadata) -> RawEntry {
     }
 }
 
-#[cfg(test)]
+/// The tests check what the backend reads against Unix's own metadata;
+/// Windows' checks come with its native backend (phase 8).
+#[cfg(all(test, unix))]
 mod tests;

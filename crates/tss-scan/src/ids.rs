@@ -28,6 +28,11 @@ impl Default for DirIds {
 }
 
 impl DirIds {
+    /// Ids from `next` on, past every id a tree already has.
+    pub fn starting_at(next: DirId) -> DirIds {
+        DirIds(AtomicU32::new(next.0))
+    }
+
     /// A new id, never handed out before.
     ///
     /// # Panics

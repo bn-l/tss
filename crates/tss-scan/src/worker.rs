@@ -2,20 +2,43 @@
 //! so the threaded runtime and the deterministic simulator drive the same
 //! code. A step is one backend call, or two when a batch needs its sizes
 //! read, and the messages they produce.
+//!
+//! A backend that lists names before their sizes (Linux) leaves the sizes
+//! to `stat_batch`, one call per entry. Listing a wide directory and
+//! stat'ing every entry on one worker would leave the others idle, so once
+//! the worker listing a directory has [`STAT_BLOCK`] entries waiting, it
+//! hands them to a task any worker can steal and keeps listing (plan,
+//! section 4.3). The directory counts the blocks still out, and whichever
+//! worker finishes the last piece sends the close after its own chunk, so
+//! the close always comes after every chunk.
 
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker as Deque};
 
 use crate::message::{DirStatus, Message, Operation};
-use crate::{Backend, Batches, DirId, DirIds, EntryBatch, EntryFlags, RawEntry};
+use crate::{Backend, Batches, Child, DirId, DirIds, EntryBatch, EntryFlags, EntryKind, RawEntry, handles};
 
 /// Empty batches the pool keeps: more than the engine's queue and the
 /// workers ever hold at once.
 const SPARE_BATCHES: usize = 64;
+
+/// Entries waiting for their sizes that make a block for another worker to
+/// stat. dfdu, and the plan, use 4,096; a block is sent as one message,
+/// and with the engine's queue holding 16 of them, 4,096 entries would let
+/// more than 5 MB wait there.
+const STAT_BLOCK: usize = 1024;
+
+/// Blocks of one directory handed off and not yet sent, at most: enough to
+/// keep 16 workers stat'ing, twice over. Listing outruns stat'ing, by far on
+/// a virtual machine's disk, so without a limit a folder of 10M files waited
+/// in memory almost whole, 865 MB of it. Past the limit, the worker listing
+/// the directory stats its blocks itself.
+const BLOCKS_OUT: u32 = 32;
 
 /// Directories this many levels below the root, or fewer, are listed
 /// breadth-first through the shared queue, so the top of the tree fills in
@@ -27,20 +50,130 @@ const BREADTH_FIRST: u16 = 2;
 pub struct ScanOptions {
     /// Stay on the root's file system (`-x`).
     pub one_file_system: bool,
+    /// Follow symbolic links to folders, but not into a folder above the
+    /// link, which would loop (`-L`).
+    pub follow_symlinks: bool,
+    /// Scan at background priority (`--background`).
+    pub background: bool,
+    /// Leave out the folders of the running system's state, such as
+    /// `/proc` (`--scan-exclude-kernfs`, Linux).
+    pub exclude_kernfs: bool,
+    /// Leave out firmlinks' targets on the data volume, which the scan of
+    /// `/` reaches through the firmlinks (`--scan-exclude-firmlinks`, macOS).
+    pub exclude_firmlinks: bool,
 }
 
-/// A directory waiting to be read.
-struct Task<D> {
+/// One shard of the register of directories waiting to be opened.
+type Register<D> = Mutex<HashMap<DirId, Arc<OpenTask<D>>>>;
+
+/// Shards of the register of directories waiting to be opened, so workers
+/// adding and claiming them seldom wait for each other.
+const SHARDS: usize = 16;
+
+/// Work waiting in a queue.
+enum Task<D> {
+    /// A directory to open and list.
+    Open(Arc<OpenTask<D>>),
+    /// A block of a directory's entries to stat and send.
+    Stat { dir: Arc<Opened<D>>, block: EntryBatch },
+}
+
+/// A directory to open. Put first for the user's focus, it is on two
+/// queues at once, and runs once, for whoever claims it first (plan,
+/// section 4.5).
+struct OpenTask<D> {
     dir: DirId,
     depth: u16,
-    /// Where to open it: its parent's handle and its own name, or, for the
-    /// root, its path.
-    from: From<D>,
+    /// Where to open it: its parent and its own name, or, for the root, its
+    /// path. Taken by whoever claims it.
+    from: Mutex<Option<From<D>>>,
+    claimed: AtomicBool,
+    /// The focus it was put first for; 0 if none.
+    focus: AtomicU64,
+}
+
+impl<D> OpenTask<D> {
+    fn new(dir: DirId, depth: u16, from: From<D>, focus: u64) -> Arc<OpenTask<D>> {
+        Arc::new(OpenTask {
+            dir,
+            depth,
+            from: Mutex::new(Some(from)),
+            claimed: AtomicBool::new(false),
+            focus: AtomicU64::new(focus),
+        })
+    }
+
+    /// Where to open it, for the first to ask only.
+    fn claim(&self) -> Option<From<D>> {
+        if self.claimed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        self.from.lock().expect("no worker panics holding a task").take()
+    }
 }
 
 enum From<D> {
     Root(PathBuf),
-    Parent(Arc<D>, Box<[u8]>),
+    Parent {
+        parent: Arc<Opened<D>>,
+        name: Box<[u8]>,
+        /// The device and inode its entry reported.
+        device: u64,
+        inode: u64,
+        /// A symbolic link being followed.
+        link: bool,
+    },
+}
+
+/// The identities of a directory and the directories above it, with
+/// `-L`: a link leading into one of them would loop.
+struct Lineage {
+    device: u64,
+    inode: u64,
+    up: Option<Arc<Lineage>>,
+}
+
+impl Lineage {
+    fn holds(lineage: &Option<Arc<Lineage>>, device: u64, inode: u64) -> bool {
+        std::iter::successors(lineage.as_deref(), |l| l.up.as_deref()).any(|l| (l.device, l.inode) == (device, inode))
+    }
+}
+
+/// A directory being read, shared by the worker listing it, the blocks it
+/// hands off and the tasks for its subdirectories.
+struct Opened<D> {
+    id: DirId,
+    depth: u16,
+    /// The focus it was opened for; 0 if none. While that focus lasts, what
+    /// it names goes first.
+    focus: u64,
+    handle: D,
+    /// Pieces not yet sent: the listing, until it ends, and each block
+    /// handed off. Whoever finishes the last one closes the directory.
+    left: AtomicU32,
+    /// The first error met reading it or any of its blocks.
+    error: OnceLock<DirStatus>,
+    /// The scan's count of open handles, which this one leaves when it goes.
+    handles: Arc<AtomicUsize>,
+    /// With `-L`, it and the directories above it.
+    lineage: Option<Arc<Lineage>>,
+}
+
+impl<D> Drop for Opened<D> {
+    fn drop(&mut self) {
+        self.handles.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl<D> Opened<D> {
+    /// One piece of the directory is sent. If it was the last, the
+    /// directory closes.
+    fn piece_done<B: Backend<Dir = D>>(&self, scan: &Scan<B>, send: &mut dyn FnMut(Message)) {
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let status = self.error.get().copied().unwrap_or(DirStatus::Listed);
+            finish(scan, self.id, status, send);
+        }
+    }
 }
 
 /// What a watchdog can see of one worker: the directory it is inside a
@@ -51,29 +184,43 @@ enum From<D> {
 /// on entering a call and again on leaving it: it is odd inside a call, and
 /// the same odd count seen twice is the same call. Only the worker writes.
 #[derive(Debug, Default)]
-pub struct Slot(AtomicU64);
+pub struct Slot {
+    call: AtomicU64,
+    /// What the call in progress is doing, as [`Operation`]'s index.
+    operation: AtomicU8,
+}
 
 impl Slot {
-    fn enter(&self, dir: DirId) {
-        let count = self.0.load(Ordering::Relaxed) as u32;
-        self.0.store(
+    fn enter(&self, dir: DirId, operation: Operation) {
+        self.operation.store(operation as u8, Ordering::Relaxed);
+        let count = self.call.load(Ordering::Relaxed) as u32;
+        self.call.store(
             (u64::from(dir.0) << 32) | u64::from(count.wrapping_add(1)),
             Ordering::Release,
         );
     }
 
     fn leave(&self) {
-        let v = self.0.load(Ordering::Relaxed);
-        self.0.store(
+        let v = self.call.load(Ordering::Relaxed);
+        self.call.store(
             (v & !u64::from(u32::MAX)) | u64::from((v as u32).wrapping_add(1)),
             Ordering::Release,
         );
     }
 
+    /// What the call in progress, or the last one, is doing.
+    pub fn operation(&self) -> Operation {
+        match self.operation.load(Ordering::Acquire) {
+            0 => Operation::Open,
+            1 => Operation::List,
+            _ => Operation::Stat,
+        }
+    }
+
     /// The call in progress, as its count and directory; `None` between
     /// calls.
     pub fn call(&self) -> Option<(u32, DirId)> {
-        let v = self.0.load(Ordering::Acquire);
+        let v = self.call.load(Ordering::Acquire);
         let count = v as u32;
         (!count.is_multiple_of(2)).then_some((count, DirId((v >> 32) as u32)))
     }
@@ -89,41 +236,183 @@ struct Member<D> {
 /// What every worker of one scan shares.
 pub struct Scan<B: Backend> {
     backend: B,
-    ids: DirIds,
+    ids: Arc<DirIds>,
     options: ScanOptions,
     shared: Injector<Task<B::Dir>>,
+    /// Tasks put first, for the user's focus: every worker looks here
+    /// before anywhere else.
+    first: Injector<Task<B::Dir>>,
+    /// Every directory waiting to be opened, by id, so the user's focus can
+    /// find it.
+    waiting: [Register<B::Dir>; SHARDS],
+    /// The user's current focus, counted from 1; 0 before any.
+    focus: AtomicU64,
     /// Tasks made but not yet finished; the scan is done when it reaches 0.
     outstanding: AtomicU64,
     /// The root's device, for `-x`; set when the root is opened.
     root_device: AtomicU64,
     workers: RwLock<Vec<Member<B::Dir>>>,
     batches: Batches,
+    /// Directory handles open now, the most at once, and the cap.
+    handles: Arc<AtomicUsize>,
+    peak_handles: AtomicUsize,
+    max_handles: usize,
+    /// Workers waiting for a handle to free.
+    at_cap: AtomicUsize,
+    /// Directories given up on, a call on them stuck (plan, section 4.6).
+    /// Nothing more is sent for them: sending anything for a directory holds
+    /// this for reading, and giving one up holds it for writing, so nothing
+    /// for a directory can follow the close that gives it up.
+    skipped: RwLock<HashSet<DirId>>,
+    /// Directories being listed when the user's focus came to them: what
+    /// they name goes first. Read after sending, never during, so whoever
+    /// is sent to may move the focus.
+    focused: RwLock<HashSet<DirId>>,
 }
 
 impl<B: Backend> Scan<B> {
     /// A scan of `root`, not yet started.
     pub fn new(backend: B, root: PathBuf, options: ScanOptions) -> Scan<B> {
+        Scan::under(backend, root, options, Arc::new(DirIds::default()), DirId::ROOT)
+    }
+
+    /// A scan of `path` whose root is `root`, its folders' ids from `ids`:
+    /// a rescan of part of an earlier scan, whose ids the new ones mustn't
+    /// meet (plan, section 4.5).
+    pub fn under(backend: B, path: PathBuf, options: ScanOptions, ids: Arc<DirIds>, root: DirId) -> Scan<B> {
         let shared = Injector::new();
-        shared.push(Task {
-            dir: DirId::ROOT,
-            depth: 0,
-            from: From::Root(root),
-        });
+        let task = OpenTask::new(root, 0, From::Root(path), 0);
+        let waiting: [Register<B::Dir>; SHARDS] = std::array::from_fn(|_| Mutex::new(HashMap::new()));
+        waiting[shard(root)]
+            .lock()
+            .expect("a new register")
+            .insert(root, Arc::clone(&task));
+        shared.push(Task::Open(task));
         Scan {
             backend,
-            ids: DirIds::default(),
+            ids,
             options,
             shared,
+            first: Injector::new(),
+            waiting,
+            focus: AtomicU64::new(0),
             outstanding: AtomicU64::new(1),
             root_device: AtomicU64::new(u64::MAX),
             workers: RwLock::new(Vec::new()),
             batches: Batches::new(SPARE_BATCHES),
+            handles: Arc::new(AtomicUsize::new(0)),
+            peak_handles: AtomicUsize::new(0),
+            max_handles: handles::cap(),
+            at_cap: AtomicUsize::new(0),
+            skipped: RwLock::new(HashSet::new()),
+            focused: RwLock::new(HashSet::new()),
         }
+    }
+
+    /// Puts `dirs` first, the user being on them (plan, section 4.5): each
+    /// still waiting is read before anything else waiting, and what it, or
+    /// one being listed, names goes first too, until the focus moves.
+    pub fn focus(&self, dirs: &[DirId]) {
+        let focus = self.focus.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut listing = HashSet::new();
+        for &d in dirs {
+            let task = self.waiting[shard(d)]
+                .lock()
+                .expect("no worker panics holding the register")
+                .get(&d)
+                .cloned();
+            match task {
+                Some(t) => {
+                    t.focus.store(focus, Ordering::Release);
+                    self.first.push(Task::Open(t));
+                }
+                None => {
+                    listing.insert(d);
+                }
+            }
+        }
+        *self.focused.write().expect("no worker panics holding the focus") = listing;
+    }
+
+    /// A task to open `dir`, registered as waiting.
+    fn waiting(&self, dir: DirId, depth: u16, from: From<B::Dir>, focus: u64) -> Arc<OpenTask<B::Dir>> {
+        let task = OpenTask::new(dir, depth, from, focus);
+        self.waiting[shard(dir)]
+            .lock()
+            .expect("no worker panics holding the register")
+            .insert(dir, Arc::clone(&task));
+        task
+    }
+
+    /// Where to open `task`'s directory, if this worker is the first to
+    /// claim it; it no longer waits.
+    fn claim(&self, task: &OpenTask<B::Dir>) -> Option<From<B::Dir>> {
+        let from = task.claim()?;
+        self.waiting[shard(task.dir)]
+            .lock()
+            .expect("no worker panics holding the register")
+            .remove(&task.dir);
+        Some(from)
+    }
+
+    /// Gives up on `dir`, a call `operation`ing it being stuck: sends its
+    /// close, as timed out, and counts its task finished. The worker stuck
+    /// on it sends nothing more for it, should the call ever return, and
+    /// nor does any other. False if it was given up on already.
+    pub fn skip(&self, dir: DirId, operation: Operation, send: &mut dyn FnMut(Message)) -> bool {
+        let mut skipped = self.skipped.write().expect("no worker panics holding the skipped");
+        if !skipped.insert(dir) {
+            return false;
+        }
+        send(Message::Close {
+            dir,
+            status: DirStatus::Unreadable {
+                error: tss_sys::errno::TIMED_OUT,
+                operation,
+            },
+        });
+        self.outstanding.fetch_sub(1, Ordering::AcqRel);
+        true
+    }
+
+    /// Runs `send` unless `dir` was given up on: if it ran, whether what
+    /// `dir` names goes first.
+    fn sending(&self, dir: DirId, focus: u64, send: impl FnOnce()) -> Option<bool> {
+        {
+            let skipped = self.skipped.read().expect("no worker panics holding the skipped");
+            if skipped.contains(&dir) {
+                return None;
+            }
+            send();
+        }
+        let current = self.focus.load(Ordering::Acquire);
+        let focused = self.focused.read().expect("no worker panics holding the focus");
+        Some(current > 0 && focus == current || focused.contains(&dir))
+    }
+
+    /// The same scan, keeping at most `cap` directory handles open.
+    pub fn with_handle_cap(mut self, cap: usize) -> Scan<B> {
+        self.max_handles = cap.max(1);
+        self
+    }
+
+    /// The most directory handles the scan has had open at once.
+    pub fn peak_handles(&self) -> usize {
+        self.peak_handles.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn options(&self) -> &ScanOptions {
+        &self.options
     }
 
     /// True once every directory found has been read.
     pub fn is_done(&self) -> bool {
         self.outstanding.load(Ordering::Acquire) == 0
+    }
+
+    /// Where the scan's folder ids come from, for a rescan of part of it.
+    pub fn ids(&self) -> Arc<DirIds> {
+        Arc::clone(&self.ids)
     }
 
     /// Directory ids handed out so far, the root's included.
@@ -148,6 +437,7 @@ impl<B: Backend> Scan<B> {
             batch: self.batches.take(),
             slot,
             seed: seed | 1,
+            at_cap: false,
         }
     }
 
@@ -174,10 +464,9 @@ pub enum Step {
     Done,
 }
 
+/// The directory a worker is listing.
 struct Current<B: Backend> {
-    dir: DirId,
-    depth: u16,
-    handle: Arc<B::Dir>,
+    dir: Arc<Opened<B::Dir>>,
     listing: B::Listing,
 }
 
@@ -185,9 +474,13 @@ struct Current<B: Backend> {
 pub struct Worker<B: Backend> {
     deque: Deque<Task<B::Dir>>,
     current: Option<Current<B>>,
+    /// Entries read and not yet sent: the current directory's, while they
+    /// wait for their sizes, or a block being stat'ed.
     batch: EntryBatch,
     slot: Arc<Slot>,
     seed: u64,
+    /// Counted among the workers waiting for a handle.
+    at_cap: bool,
 }
 
 impl<B: Backend> Worker<B> {
@@ -198,8 +491,21 @@ impl<B: Backend> Worker<B> {
             return Step::Worked;
         }
         match self.find(scan) {
-            Some(task) => {
-                self.open(scan, task, send);
+            // Put first, it ran from its other queue already.
+            Some(Task::Open(t)) if t.claimed.load(Ordering::Acquire) => Step::Worked,
+            Some(Task::Open(t)) if !self.may_open(scan) => {
+                scan.shared.push(Task::Open(t));
+                Step::Idle
+            }
+            Some(Task::Open(t)) => {
+                if let Some(from) = scan.claim(&t) {
+                    let focus = t.focus.load(Ordering::Acquire);
+                    self.open(scan, t.dir, t.depth, from, focus, send);
+                }
+                Step::Worked
+            }
+            Some(Task::Stat { dir, block }) => {
+                self.stat(scan, &dir, block, send);
                 Step::Worked
             }
             None if scan.is_done() => Step::Done,
@@ -207,9 +513,13 @@ impl<B: Backend> Worker<B> {
         }
     }
 
-    /// The next task: this worker's own newest, then the shared queue's
-    /// oldest, then half of a random other worker's queue, oldest first.
+    /// The next task: the oldest put first for the user's focus, then this
+    /// worker's own newest, then the shared queue's oldest, then half of a
+    /// random other worker's queue, oldest first.
     fn find(&mut self, scan: &Scan<B>) -> Option<Task<B::Dir>> {
+        if let Some(task) = steal(|| scan.first.steal()) {
+            return Some(task);
+        }
         if let Some(task) = self.deque.pop() {
             return Some(task);
         }
@@ -222,6 +532,26 @@ impl<B: Backend> Worker<B> {
         (0..n).find_map(|i| steal(|| workers[(start + i) % n].stealer.steal_batch_and_pop(&self.deque)))
     }
 
+    /// True when this worker may open a directory now. At the cap on open
+    /// handles it waits, leaving the directory on the shared queue, while
+    /// other workers finish directories and free theirs. If every worker is
+    /// waiting, none would ever free one, so this one goes over the cap.
+    fn may_open(&mut self, scan: &Scan<B>) -> bool {
+        if scan.handles.load(Ordering::Relaxed) >= scan.max_handles {
+            if !std::mem::replace(&mut self.at_cap, true) {
+                scan.at_cap.fetch_add(1, Ordering::AcqRel);
+            }
+            let workers = scan.workers.read().expect("no worker panics holding the list").len();
+            if scan.at_cap.load(Ordering::Acquire) < workers {
+                return false;
+            }
+        }
+        if std::mem::replace(&mut self.at_cap, false) {
+            scan.at_cap.fetch_sub(1, Ordering::AcqRel);
+        }
+        true
+    }
+
     /// xorshift: cheap, and the same for the same seed.
     fn random(&mut self) -> u64 {
         self.seed ^= self.seed << 13;
@@ -230,78 +560,199 @@ impl<B: Backend> Worker<B> {
         self.seed
     }
 
-    fn open(&mut self, scan: &Scan<B>, task: Task<B::Dir>, send: &mut dyn FnMut(Message)) {
-        let opened = call(&self.slot, task.dir, || match &task.from {
+    fn open(
+        &mut self,
+        scan: &Scan<B>,
+        id: DirId,
+        depth: u16,
+        from: From<B::Dir>,
+        focus: u64,
+        send: &mut dyn FnMut(Message),
+    ) {
+        let mut identity = (0, 0);
+        let opened = call(&self.slot, id, Operation::Open, || match &from {
             From::Root(path) => scan.backend.open_root(path).map(|(dir, entry)| {
                 scan.root_device.store(entry.device, Ordering::Relaxed);
-                send(Message::Root { entry });
+                identity = (entry.device, entry.inode);
+                send(Message::Root { dir: id, entry });
                 dir
             }),
-            From::Parent(parent, name) => scan.backend.open_child(parent, name),
+            From::Parent {
+                parent,
+                name,
+                device,
+                inode,
+                link,
+            } => {
+                identity = (*device, *inode);
+                let child = Child {
+                    name,
+                    device: *device,
+                    link: *link,
+                };
+                scan.backend.open_child(&parent.handle, child)
+            }
         });
         let handle = match opened {
             Ok(handle) => handle,
-            Err(error) => return finish(scan, task.dir, unreadable(error, Operation::Open), send),
+            Err(error) => return finish(scan, id, unreadable(error, Operation::Open), send),
         };
-        match call(&self.slot, task.dir, || scan.backend.list(&handle)) {
+        match call(&self.slot, id, Operation::List, || scan.backend.list(&handle)) {
             Ok(listing) => {
-                self.current = Some(Current {
-                    dir: task.dir,
-                    depth: task.depth,
-                    handle: Arc::new(handle),
-                    listing,
+                let open = scan.handles.fetch_add(1, Ordering::Relaxed) + 1;
+                scan.peak_handles.fetch_max(open, Ordering::Relaxed);
+                let dir = Arc::new(Opened {
+                    id,
+                    depth,
+                    focus,
+                    handle,
+                    left: AtomicU32::new(1),
+                    error: OnceLock::new(),
+                    handles: Arc::clone(&scan.handles),
+                    lineage: scan.options.follow_symlinks.then(|| {
+                        let up = match &from {
+                            From::Parent { parent, .. } => parent.lineage.clone(),
+                            From::Root(_) => None,
+                        };
+                        Arc::new(Lineage {
+                            device: identity.0,
+                            inode: identity.1,
+                            up,
+                        })
+                    }),
                 });
+                self.current = Some(Current { dir, listing });
             }
-            Err(error) => finish(scan, task.dir, unreadable(error, Operation::List), send),
+            Err(error) => finish(scan, id, unreadable(error, Operation::List), send),
         }
     }
 
-    /// Reads one batch of the current directory, and sends it.
+    /// Reads one batch of the current directory. Entries that came with
+    /// their sizes are sent at once. Entries that need them wait until a
+    /// block's worth has gathered, which goes to a task of its own, or this
+    /// worker stats it when [`BLOCKS_OUT`] are already out, or until the
+    /// listing ends, when this worker stats what is left.
     fn read(&mut self, scan: &Scan<B>, send: &mut dyn FnMut(Message)) {
         let cur = self.current.as_mut().expect("a directory being read");
-        let batch = &mut self.batch;
-        batch.clear();
-        let read = call(&self.slot, cur.dir, || scan.backend.read_batch(&mut cur.listing, batch));
-        let needs_stat = batch
-            .entries()
-            .iter()
-            .any(|e| e.error == 0 && !e.flags.contains(EntryFlags::STATTED));
-        let statted = if needs_stat {
-            call(&self.slot, cur.dir, || scan.backend.stat_batch(&cur.handle, batch))
-        } else {
-            Ok(())
+        let dir = Arc::clone(&cur.dir);
+        let read = call(&self.slot, dir.id, Operation::List, || {
+            scan.backend.read_batch(&dir.handle, &mut cur.listing, &mut self.batch)
+        });
+        let more = match read {
+            Ok(more) => more,
+            Err(error) => {
+                let _ = dir.error.set(unreadable(error, Operation::List));
+                false
+            }
         };
-        let (dir, depth, handle) = (cur.dir, cur.depth, Arc::clone(&cur.handle));
+        let waiting = needs_stat(&self.batch);
+        if more && waiting {
+            // `left` counts the listing itself as well as the blocks out.
+            if self.batch.len() >= STAT_BLOCK && dir.left.load(Ordering::Acquire) > BLOCKS_OUT {
+                self.stat_batch(scan, &dir);
+                self.send_batch(scan, &dir, send);
+            } else if self.batch.len() >= STAT_BLOCK {
+                let block = std::mem::replace(&mut self.batch, scan.batches.take());
+                dir.left.fetch_add(1, Ordering::AcqRel);
+                scan.outstanding.fetch_add(1, Ordering::AcqRel);
+                self.deque.push(Task::Stat { dir, block });
+            }
+            return;
+        }
+        if waiting {
+            self.stat_batch(scan, &dir);
+        }
+        self.send_batch(scan, &dir, send);
+        if !more {
+            self.current = None;
+            dir.piece_done(scan, send);
+        }
+    }
 
+    /// Stats a block another worker handed off, and sends it.
+    fn stat(&mut self, scan: &Scan<B>, dir: &Arc<Opened<B::Dir>>, block: EntryBatch, send: &mut dyn FnMut(Message)) {
+        // A worker takes a task only between directories, when its own
+        // batch is empty.
+        scan.batches.give(std::mem::replace(&mut self.batch, block));
+        self.stat_batch(scan, dir);
+        self.send_batch(scan, dir, send);
+        dir.piece_done(scan, send);
+        scan.outstanding.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Fills in the sizes of the batch's entries. If that fails, the
+    /// entries go as they are and the directory is marked unreadable.
+    fn stat_batch(&mut self, scan: &Scan<B>, dir: &Opened<B::Dir>) {
+        let batch = &mut self.batch;
+        if let Err(error) = call(&self.slot, dir.id, Operation::Stat, || {
+            scan.backend.stat_batch(&dir.handle, batch)
+        }) {
+            let _ = dir.error.set(unreadable(error, Operation::Stat));
+        }
+    }
+
+    /// Sends the batch as a chunk of `dir`, and queues the subdirectories
+    /// it names.
+    fn send_batch(&mut self, scan: &Scan<B>, dir: &Arc<Opened<B::Dir>>, send: &mut dyn FnMut(Message)) {
+        // A read that found nothing, as the last read of a directory does
+        // with some backends, sends no chunk at all.
+        if self.batch.is_empty() {
+            return;
+        }
+        if scan.options.follow_symlinks {
+            self.follow_symlinks(scan, dir);
+        }
         let root_device = scan.root_device.load(Ordering::Relaxed);
         let mut subdirs = Vec::new();
         let mut tasks = Vec::new();
         let mut closed = Vec::new();
-        for (name, e) in batch.dirs() {
+        for (name, e) in self.batch.dirs() {
             let id = scan.ids.next();
             subdirs.push(id);
             if e.error != 0 {
                 closed.push((id, unreadable(e.error, Operation::Stat)));
+            } else if scan.options.exclude_kernfs && e.flags.contains(EntryFlags::SYSTEM) {
+                closed.push((id, DirStatus::Excluded));
+            } else if scan.options.exclude_firmlinks && e.flags.contains(EntryFlags::FIRMLINKED) {
+                closed.push((id, DirStatus::Firmlink));
             } else if scan.options.one_file_system && other_fs(e, root_device) {
                 closed.push((id, DirStatus::OtherFs));
             } else {
-                tasks.push(Task {
-                    dir: id,
-                    depth: depth.saturating_add(1),
-                    from: From::Parent(Arc::clone(&handle), name.into()),
-                });
+                let from = From::Parent {
+                    parent: Arc::clone(dir),
+                    name: name.into(),
+                    device: e.device,
+                    inode: e.inode,
+                    link: e.flags.contains(EntryFlags::FOLLOWED),
+                };
+                tasks.push((id, from));
             }
         }
         // The chunk naming the subdirectories goes first, so the engine has
-        // their records before anything from inside them can arrive.
-        send(Message::Chunk {
-            dir,
-            batch: std::mem::replace(batch, scan.batches.take()),
-            subdirs,
+        // their records before anything from inside them can arrive. For a
+        // directory given up on, nothing goes, and nothing below is read.
+        let batch = std::mem::replace(&mut self.batch, scan.batches.take());
+        let mut batch = Some(batch);
+        let sent = scan.sending(dir.id, dir.focus, || {
+            send(Message::Chunk {
+                dir: dir.id,
+                batch: batch.take().expect("the batch, once"),
+                subdirs,
+            });
         });
+        let Some(first) = sent else {
+            scan.batches.give(batch.take().expect("the batch, unsent"));
+            return;
+        };
         scan.outstanding.fetch_add(tasks.len() as u64, Ordering::AcqRel);
-        for task in tasks {
-            if task.depth <= BREADTH_FIRST {
+        let depth = dir.depth.saturating_add(1);
+        // In focus, what it names inherits the focus and goes first.
+        let focus = if first { scan.focus.load(Ordering::Acquire) } else { 0 };
+        for (id, from) in tasks {
+            let task = Task::Open(scan.waiting(id, depth, from, focus));
+            if first {
+                scan.first.push(task);
+            } else if depth <= BREADTH_FIRST {
                 scan.shared.push(task);
             } else {
                 self.deque.push(task);
@@ -310,16 +761,41 @@ impl<B: Backend> Worker<B> {
         for (id, status) in closed {
             send(Message::Close { dir: id, status });
         }
-
-        let status = match (read, statted) {
-            (Ok(true), Ok(())) => return,
-            (Ok(false), Ok(())) => DirStatus::Listed,
-            (Err(error), _) => unreadable(error, Operation::List),
-            (Ok(_), Err(error)) => unreadable(error, Operation::Stat),
-        };
-        self.current = None;
-        finish(scan, dir, status, send);
     }
+}
+
+impl<B: Backend> Worker<B> {
+    /// With `-L`: turns each link in the batch that leads to a folder into
+    /// that folder, unless the folder is `dir` or one above it.
+    fn follow_symlinks(&mut self, scan: &Scan<B>, dir: &Opened<B::Dir>) {
+        let links: Vec<usize> = (0..self.batch.len())
+            .filter(|&i| {
+                let e = &self.batch.entries()[i];
+                e.kind == EntryKind::Symlink && e.error == 0
+            })
+            .collect();
+        for i in links {
+            let name = self.batch.name(i);
+            let Ok(target) = call(&self.slot, dir.id, Operation::Stat, || {
+                scan.backend.follow(&dir.handle, name)
+            }) else {
+                continue;
+            };
+            if target.kind == EntryKind::Dir && !Lineage::holds(&dir.lineage, target.device, target.inode) {
+                let mut followed = target;
+                followed.flags.insert(EntryFlags::FOLLOWED);
+                self.batch.entries_mut()[i] = followed;
+            }
+        }
+    }
+}
+
+/// True when some of `batch`'s entries still need their sizes read.
+fn needs_stat(batch: &EntryBatch) -> bool {
+    batch
+        .entries()
+        .iter()
+        .any(|e| e.error == 0 && !e.flags.contains(EntryFlags::STATTED))
 }
 
 /// True when `e`, a directory, is on another file system than the root.
@@ -345,15 +821,22 @@ fn steal<T>(mut attempt: impl FnMut() -> Steal<T>) -> Option<T> {
 /// Ends a directory's task with `status`. The close is sent before the task
 /// is counted as finished, so a scan that is done has sent everything.
 fn finish<B: Backend>(scan: &Scan<B>, dir: DirId, status: DirStatus, send: &mut dyn FnMut(Message)) {
-    send(Message::Close { dir, status });
-    scan.outstanding.fetch_sub(1, Ordering::AcqRel);
+    // A directory given up on was closed, and its task counted, then.
+    if scan.sending(dir, 0, || send(Message::Close { dir, status })).is_some() {
+        scan.outstanding.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The shard of the waiting register `dir` is in.
+fn shard(dir: DirId) -> usize {
+    dir.0 as usize % SHARDS
 }
 
 /// Makes one backend call on `dir`, visible to the watchdog through `slot`
 /// while it runs. Its error, or a panic inside it, becomes an OS error code
 /// (-1 for a panic), so one bad directory can't stop the scan.
-fn call<T>(slot: &Slot, dir: DirId, f: impl FnOnce() -> std::io::Result<T>) -> Result<T, i32> {
-    slot.enter(dir);
+fn call<T>(slot: &Slot, dir: DirId, operation: Operation, f: impl FnOnce() -> std::io::Result<T>) -> Result<T, i32> {
+    slot.enter(dir, operation);
     let result = catch_unwind(AssertUnwindSafe(f));
     slot.leave();
     match result {

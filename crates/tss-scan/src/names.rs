@@ -42,7 +42,7 @@ pub fn to_os(name: &[u8]) -> OsString {
 
 #[cfg(windows)]
 fn units(name: &[u8]) -> Vec<u16> {
-    name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+    name.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()
 }
 
 /// `parts` joined into one path. A part that already ends in a separator,

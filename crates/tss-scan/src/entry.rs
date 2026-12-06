@@ -32,6 +32,19 @@ impl EntryFlags {
     /// The entry was gone by the time it was read: counted as vanished, not
     /// as an error (plan, section 4.6).
     pub const VANISHED: EntryFlags = EntryFlags(1 << 4);
+    /// A folder of the running system's state rather than of files: `/proc`,
+    /// `/sys`, `/dev` or `/run` at the top of `/`, or a pseudo file system
+    /// mounted anywhere (Linux, plan section 4.6). Not entered with
+    /// `--scan-exclude-kernfs`, which is on by default.
+    pub const SYSTEM: EntryFlags = EntryFlags(1 << 5);
+    /// A symbolic link followed to the folder it leads to (`-L`): the
+    /// entry describes that folder.
+    pub const FOLLOWED: EntryFlags = EntryFlags(1 << 6);
+    /// A firmlink's target, met at its own place on the data volume while
+    /// scanning `/`: the scan reaches it through the firmlink too (macOS,
+    /// plan section 4.2). Not entered with `--scan-exclude-firmlinks`, which
+    /// is on by default.
+    pub const FIRMLINKED: EntryFlags = EntryFlags(1 << 7);
 
     pub const fn contains(self, other: EntryFlags) -> bool {
         self.0 & other.0 == other.0
@@ -39,6 +52,14 @@ impl EntryFlags {
 
     pub fn insert(&mut self, other: EntryFlags) {
         self.0 |= other.0;
+    }
+}
+
+impl std::ops::BitOr for EntryFlags {
+    type Output = EntryFlags;
+
+    fn bitor(self, other: EntryFlags) -> EntryFlags {
+        EntryFlags(self.0 | other.0)
     }
 }
 

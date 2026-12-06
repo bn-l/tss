@@ -6,9 +6,13 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tss_scan::{Backend, DirId, DirStatus, EntryBatch, EntryKind, Message, Operation, RawEntry, Scan, ScanOptions};
+use tss_scan::{
+    Backend, Child, DirId, DirStatus, EntryBatch, EntryFlags, EntryKind, Message, Operation, RawEntry, Scan,
+    ScanOptions,
+};
 use tss_sim::memfs::{EACCES, EIO, Fault, Faults, MemDir, MemFs, MemListing};
 use tss_sim::{EntryId, Kind, Shape, Tree, run_scan};
 
@@ -51,7 +55,7 @@ fn check(sim: &Tree, log: &[Message]) -> Read {
     );
     for (at, m) in log.iter().enumerate() {
         match m {
-            Message::Root { entry } => {
+            Message::Root { entry, .. } => {
                 assert_eq!(at, 0, "the root's attributes come once, first");
                 assert_eq!(entry.kind, EntryKind::Dir);
             }
@@ -131,7 +135,7 @@ fn check_contents(sim: &Tree, read: &Read) {
     }
 }
 
-fn scan(fs: MemFs, options: ScanOptions, workers: usize, seed: u64) -> Vec<Message> {
+fn scan<B: Backend>(fs: B, options: ScanOptions, workers: usize, seed: u64) -> Vec<Message> {
     let scan = Scan::new(fs, PathBuf::from("/"), options);
     let mut log = Vec::new();
     run_scan(&scan, workers, seed, |m| log.push(m));
@@ -186,6 +190,168 @@ fn every_folder_is_read_once_whatever_order_the_workers_run_in() {
             "seed {seed}: every reachable folder was named"
         );
     }
+}
+
+/// A tree with one folder of `wide` files, read names first, so the folder
+/// is stat'ed in blocks.
+fn wide_tree(seed: u64, wide: u64) -> Arc<Tree> {
+    Arc::new(tss_sim::generate(&Shape {
+        wide: Some(wide),
+        ..Shape::new(seed, 3_000)
+    }))
+}
+
+/// The tree's widest folder.
+fn widest(sim: &Tree) -> EntryId {
+    sim.ids()
+        .filter(|&id| matches!(sim.entry(id).kind, Kind::Dir(_)))
+        .max_by_key(|&id| sim.children(id).len())
+        .expect("folders")
+}
+
+#[test]
+fn folders_listed_before_their_sizes_are_read_once_whatever_order_the_workers_run_in() {
+    for seed in 0..24 {
+        // Arrange: a folder several blocks wide.
+        let sim = wide_tree(seed, 5_000);
+        let workers = 1 + (seed % 5) as usize;
+
+        // Act
+        let log = scan(
+            MemFs::new(Arc::clone(&sim)).names_first(),
+            ScanOptions::default(),
+            workers,
+            seed,
+        );
+
+        // Assert
+        let read = check(&sim, &log);
+        check_contents(&sim, &read);
+    }
+}
+
+#[test]
+fn a_wide_folders_blocks_held_back_until_its_listing_ends_still_close_it_after_the_last() {
+    // Arrange: one worker, so every block it hands off waits in its own
+    // queue until it has listed the folder to the end.
+    let sim = wide_tree(4, 6_000);
+    let wide = widest(&sim);
+
+    // Act
+    let log = scan(MemFs::new(Arc::clone(&sim)).names_first(), ScanOptions::default(), 1, 4);
+
+    // Assert: every name once, matching the generated tree; the close after
+    // the last of the folder's chunks, which came as several blocks.
+    let read = check(&sim, &log);
+    check_contents(&sim, &read);
+    let (dir, _) = read.entry.iter().find(|&(_, &e)| e == wide).expect("named");
+    let chunks: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| matches!(m, Message::Chunk { dir: d, .. } if d == dir))
+        .map(|(at, _)| at)
+        .collect();
+    let close = log
+        .iter()
+        .position(|m| matches!(m, Message::Close { dir: d, .. } if d == dir))
+        .expect("closed");
+    assert!(chunks.len() >= 5, "6,000 files came in {} chunks", chunks.len());
+    assert!(chunks.iter().all(|&at| at < close), "a chunk after the close");
+    assert_eq!(read.status[dir], DirStatus::Listed);
+}
+
+/// [`MemFs`], counting the entries its listings have read.
+struct Counting {
+    fs: MemFs,
+    listed: Arc<AtomicUsize>,
+}
+
+impl Backend for Counting {
+    type Dir = MemDir;
+    type Listing = MemListing;
+
+    fn open_root(&self, path: &Path) -> io::Result<(MemDir, RawEntry)> {
+        self.fs.open_root(path)
+    }
+
+    fn open_child(&self, parent: &MemDir, child: Child<'_>) -> io::Result<MemDir> {
+        self.fs.open_child(parent, child)
+    }
+
+    fn list(&self, dir: &MemDir) -> io::Result<MemListing> {
+        self.fs.list(dir)
+    }
+
+    fn follow(&self, dir: &MemDir, name: &[u8]) -> io::Result<RawEntry> {
+        self.fs.follow(dir, name)
+    }
+
+    fn read_batch(&self, dir: &MemDir, listing: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
+        let before = out.len();
+        let more = self.fs.read_batch(dir, listing, out)?;
+        self.listed.fetch_add(out.len() - before, Ordering::Relaxed);
+        Ok(more)
+    }
+
+    fn stat_batch(&self, dir: &MemDir, batch: &mut EntryBatch) -> io::Result<()> {
+        self.fs.stat_batch(dir, batch)
+    }
+}
+
+#[test]
+fn a_folder_listed_faster_than_its_sizes_are_read_holds_only_a_few_blocks_of_names() {
+    // Arrange: one worker, which lists a folder of 200,000 files before it
+    // can stat a block it handed off, unless something stops it listing.
+    let sim = wide_tree(3, 200_000);
+    let listed = Arc::new(AtomicUsize::new(0));
+    let fs = Counting {
+        fs: MemFs::new(Arc::clone(&sim)).names_first(),
+        listed: Arc::clone(&listed),
+    };
+    let scan = Scan::new(fs, PathBuf::from("/"), ScanOptions::default());
+
+    // Act: after every message, how many names were listed and not yet sent.
+    let (mut sent, mut most) = (0, 0);
+    let mut log = Vec::new();
+    run_scan(&scan, 1, 3, |m| {
+        if let Message::Chunk { batch, .. } = &m {
+            sent += batch.len();
+        }
+        most = usize::max(most, listed.load(Ordering::Relaxed) - sent);
+        log.push(m);
+    });
+
+    // Assert: everything read, and never more than a fifth of the folder
+    // waiting in memory.
+    check_contents(&sim, &check(&sim, &log));
+    assert!(most <= 40_000, "{most} names waited at once");
+}
+
+#[test]
+fn a_scan_capped_below_the_folders_it_holds_open_still_reads_everything_holding_fewer() {
+    // Arrange: how many folders a scan holds open when nothing stops it.
+    let sim = Arc::new(tss_sim::generate(&Shape::new(8, 3_000)));
+    let free = Scan::new(MemFs::new(Arc::clone(&sim)), PathBuf::from("/"), ScanOptions::default());
+    run_scan(&free, 3, 8, |_| {});
+    let natural = free.peak_handles();
+    // Below what the breadth-first start alone holds open, so workers
+    // must wait for handles and, at times, go over the cap to go on.
+    let cap = natural / 2;
+
+    // Act
+    let capped =
+        Scan::new(MemFs::new(Arc::clone(&sim)), PathBuf::from("/"), ScanOptions::default()).with_handle_cap(cap);
+    let mut log = Vec::new();
+    run_scan(&capped, 3, 8, |m| log.push(m));
+
+    // Assert: finished, everything read, and fewer held open.
+    assert!(
+        capped.peak_handles() < natural,
+        "{} open at once with a cap of {cap}, {natural} without",
+        capped.peak_handles()
+    );
+    let read = check(&sim, &log);
+    check_contents(&sim, &read);
 }
 
 #[test]
@@ -331,13 +497,91 @@ fn a_folder_that_vanishes_is_reported_once_and_never_opened() {
     assert!(!read.entry.values().any(|&e| e == gone), "a vanished folder gets no id");
 }
 
+/// [`MemFs`], with every folder named `name` carrying `flag`, as a native
+/// backend marks a pseudo file system or a firmlink's target.
+struct Marking {
+    fs: MemFs,
+    name: Vec<u8>,
+    flag: EntryFlags,
+}
+
+impl Backend for Marking {
+    type Dir = MemDir;
+    type Listing = MemListing;
+
+    fn open_root(&self, path: &Path) -> io::Result<(MemDir, RawEntry)> {
+        self.fs.open_root(path)
+    }
+
+    fn open_child(&self, parent: &MemDir, child: Child<'_>) -> io::Result<MemDir> {
+        self.fs.open_child(parent, child)
+    }
+
+    fn list(&self, dir: &MemDir) -> io::Result<MemListing> {
+        self.fs.list(dir)
+    }
+
+    fn follow(&self, dir: &MemDir, name: &[u8]) -> io::Result<RawEntry> {
+        self.fs.follow(dir, name)
+    }
+
+    fn read_batch(&self, dir: &MemDir, listing: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
+        let more = self.fs.read_batch(dir, listing, out)?;
+        let marked: Vec<usize> = (0..out.len()).filter(|&i| out.name(i) == self.name).collect();
+        for i in marked {
+            out.entries_mut()[i].flags.insert(self.flag);
+        }
+        Ok(more)
+    }
+
+    fn stat_batch(&self, dir: &MemDir, batch: &mut EntryBatch) -> io::Result<()> {
+        self.fs.stat_batch(dir, batch)
+    }
+}
+
+#[test]
+fn folders_marked_as_the_systems_or_as_firmlinks_targets_are_left_out_only_when_asked() {
+    for (flag, status) in [
+        (EntryFlags::SYSTEM, DirStatus::Excluded),
+        (EntryFlags::FIRMLINKED, DirStatus::Firmlink),
+    ] {
+        // Arrange
+        let sim = Arc::new(tss_sim::generate(&Shape::new(5, 3_000)));
+        let marked = folder_with(&sim, 3);
+        let fs = || Marking {
+            fs: MemFs::new(Arc::clone(&sim)),
+            name: sim.entry(marked).name.to_vec(),
+            flag,
+        };
+        let leave_out = ScanOptions {
+            exclude_kernfs: true,
+            exclude_firmlinks: true,
+            ..ScanOptions::default()
+        };
+
+        // Act
+        let left = scan(fs(), leave_out, 3, 5);
+        let entered = scan(fs(), ScanOptions::default(), 3, 5);
+
+        // Assert: closed without being opened, or read like any other.
+        let left = check(&sim, &left);
+        assert_eq!(left.status_of(marked), status, "{flag:?}");
+        let (dir, _) = left.entry.iter().find(|&(_, &e)| e == marked).expect("named");
+        assert!(!left.names.contains_key(dir), "{flag:?}: something was read inside");
+        check_contents(&sim, &check(&sim, &entered));
+    }
+}
+
 #[test]
 fn one_file_system_stops_at_a_mount_and_reads_everything_else() {
     // Arrange
     let sim = Arc::new(tss_sim::generate(&Shape::new(5, 3_000)));
     let mounted = folder_with(&sim, 3);
     let fs = MemFs::new(Arc::clone(&sim)).mount(mounted);
-    let x = ScanOptions { one_file_system: true };
+    let x = ScanOptions {
+        one_file_system: true,
+        ..ScanOptions::default()
+    };
 
     // Act
     let stayed = scan(fs.clone(), x, 3, 5);
@@ -366,19 +610,23 @@ impl Backend for Slow {
         self.fs.open_root(path)
     }
 
-    fn open_child(&self, parent: &MemDir, name: &[u8]) -> io::Result<MemDir> {
-        if name == self.name {
+    fn open_child(&self, parent: &MemDir, child: Child<'_>) -> io::Result<MemDir> {
+        if child.name == self.name {
             std::thread::sleep(self.delay);
         }
-        self.fs.open_child(parent, name)
+        self.fs.open_child(parent, child)
     }
 
     fn list(&self, dir: &MemDir) -> io::Result<MemListing> {
         self.fs.list(dir)
     }
 
-    fn read_batch(&self, listing: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
-        self.fs.read_batch(listing, out)
+    fn follow(&self, dir: &MemDir, name: &[u8]) -> io::Result<RawEntry> {
+        self.fs.follow(dir, name)
+    }
+
+    fn read_batch(&self, dir: &MemDir, listing: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
+        self.fs.read_batch(dir, listing, out)
     }
 
     fn stat_batch(&self, dir: &MemDir, batch: &mut EntryBatch) -> io::Result<()> {
@@ -388,7 +636,8 @@ impl Backend for Slow {
 
 #[test]
 fn threads_read_the_tree_and_the_watchdog_reports_a_slow_call_and_its_end() {
-    // Arrange: one folder takes 900 ms to open; the stall timeout is 100 ms.
+    // Arrange: one folder takes 900 ms to open; the stall timeout is 400 ms,
+    // so the call is reported, but returns before it would be given up on.
     let sim = Arc::new(tss_sim::generate(&Shape::new(6, 5_000)));
     let slow = folder_with(&sim, 2);
     let backend = Slow {
@@ -397,11 +646,15 @@ fn threads_read_the_tree_and_the_watchdog_reports_a_slow_call_and_its_end() {
         delay: Duration::from_millis(900),
     };
     let scan = Arc::new(Scan::new(backend, PathBuf::from("/"), ScanOptions::default()));
-    let (send, receive) = crossbeam_channel::bounded(64);
+    let (send, receive) = tss_scan::queue::bounded(4_096);
 
     // Act
-    tss_scan::start(scan, 4, Duration::from_millis(100), send).expect("threads start");
-    let log: Vec<Message> = receive.iter().collect();
+    tss_scan::start(scan, 4, Duration::from_millis(400), send).expect("threads start");
+    let mut log: Vec<Message> = Vec::new();
+    let mut taken = Vec::new();
+    while receive.take(&mut taken, Duration::from_secs(60)).is_ok() {
+        log.append(&mut taken);
+    }
 
     // Assert
     let read = check(&sim, &log);
@@ -423,4 +676,110 @@ fn threads_read_the_tree_and_the_watchdog_reports_a_slow_call_and_its_end() {
         .collect();
     assert_eq!(stalled, [dir], "the slow open, and only it, was reported");
     assert_eq!(resumed, [dir], "and its end");
+}
+
+/// Every folder at and below `top` in the generated tree that a scan
+/// reaches: none inside a folder nobody may list.
+fn subtree(sim: &Tree, top: EntryId) -> Vec<EntryId> {
+    let mut out = vec![top];
+    let mut i = 0;
+    while i < out.len() {
+        if !matches!(&sim.entry(out[i]).kind, Kind::Dir(d) if d.unreadable) {
+            out.extend(
+                sim.children(out[i])
+                    .iter()
+                    .filter(|&&c| matches!(sim.entry(c).kind, Kind::Dir(_))),
+            );
+        }
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn a_folder_in_focus_and_everything_below_it_are_read_before_anything_else_waiting() {
+    for seed in 0..6 {
+        // Arrange: one worker, so the order is the scheduler's alone.
+        let sim = Arc::new(tss_sim::generate(&Shape::new(seed, 4_000)));
+        let scan = Scan::new(MemFs::new(Arc::clone(&sim)), PathBuf::from("/"), ScanOptions::default());
+        let mut named: HashMap<DirId, EntryId> = HashMap::from([(DirId::ROOT, EntryId::ROOT)]);
+        let mut started: Vec<DirId> = Vec::new();
+        let mut log = Vec::new();
+        let mut focused: Option<(DirId, usize)> = None;
+
+        // Act: once enough folders wait, focus on the one waiting with the
+        // most folders below it.
+        run_scan(&scan, 1, seed, |m| {
+            match &m {
+                Message::Chunk { dir, batch, subdirs } => {
+                    for ((name, _), &id) in batch.dirs().zip(subdirs) {
+                        let child = sim.children(named[dir]).iter().find(|&&c| &*sim.entry(c).name == name);
+                        named.insert(id, *child.expect("a generated name"));
+                    }
+                    if !started.contains(dir) {
+                        started.push(*dir);
+                    }
+                }
+                Message::Close { dir, .. } if !started.contains(dir) => started.push(*dir),
+                _ => {}
+            }
+            log.push(m);
+            if focused.is_none() && named.len() > started.len() + 20 {
+                let waiting = named.keys().filter(|d| !started.contains(d));
+                let target = waiting.max_by_key(|&&d| subtree(&sim, named[&d]).len()).copied();
+                if let Some(d) = target.filter(|&d| subtree(&sim, named[&d]).len() > 3) {
+                    scan.focus(&[d]);
+                    focused = Some((d, started.len()));
+                }
+            }
+        });
+
+        // Assert: after the folder being listed then, the next folders begun
+        // are the focused one and all below it.
+        let read = check(&sim, &log);
+        check_contents(&sim, &read);
+        let (target, at) = focused.expect("a folder to focus on");
+        let below: Vec<EntryId> = subtree(&sim, named[&target]);
+        let next: Vec<EntryId> = started[at..].iter().map(|d| named[d]).collect();
+        let first = next
+            .iter()
+            .position(|e| *e == named[&target])
+            .expect("the focused folder began");
+        assert!(first <= 1, "seed {seed}: {first} folders began before the focused one");
+        let run = &next[first..first + below.len()];
+        assert!(
+            run.iter().all(|e| below.contains(e)),
+            "seed {seed}: a folder outside the focus began before it was done"
+        );
+    }
+}
+
+#[test]
+fn a_folder_put_first_while_already_queued_is_opened_once() {
+    for seed in 0..8 {
+        // Arrange
+        let sim = Arc::new(tss_sim::generate(&Shape::new(seed, 4_000)));
+        let scan = Scan::new(MemFs::new(Arc::clone(&sim)), PathBuf::from("/"), ScanOptions::default());
+        let mut named: Vec<DirId> = Vec::new();
+        let mut log = Vec::new();
+        let mut focuses = 0;
+
+        // Act: now and then, every folder named so far put first, most of
+        // them already queued, done or being read.
+        run_scan(&scan, 4, seed, |m| {
+            if let Message::Chunk { subdirs, .. } = &m {
+                named.extend(subdirs);
+            }
+            log.push(m);
+            if log.len() % 50 == 0 {
+                scan.focus(&named);
+                focuses += 1;
+            }
+        });
+
+        // Assert: `check` finds no folder closed twice or read after closing.
+        assert!(focuses > 3, "seed {seed}: the focus moved");
+        let read = check(&sim, &log);
+        check_contents(&sim, &read);
+    }
 }

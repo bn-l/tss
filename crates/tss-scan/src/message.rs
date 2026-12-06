@@ -41,15 +41,20 @@ pub enum DirStatus {
     Unreadable { error: i32, operation: Operation },
     /// On another file system, so not entered.
     OtherFs,
-    /// Matched an exclusion pattern, so not entered.
+    /// Matched an exclusion pattern, or is a pseudo file system the scan
+    /// leaves out, so not entered.
     Excluded,
+    /// A firmlink's target on the data volume, so not entered: its files
+    /// are counted through the firmlink (macOS).
+    Firmlink,
 }
 
 /// One message from the scan.
 #[derive(Clone, Debug)]
 pub enum Message {
-    /// The root's own attributes, before anything from inside it.
-    Root { entry: RawEntry },
+    /// The root's own attributes, before anything from inside it. `dir`
+    /// is [`DirId::ROOT`], or for a rescan the id its new root was given.
+    Root { dir: DirId, entry: RawEntry },
     /// Entries read from `dir`. `subdirs` holds the ids given to its
     /// subdirectories, one for each directory entry that didn't vanish, in
     /// the order they appear in `batch`.

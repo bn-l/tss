@@ -1,8 +1,6 @@
 //! Batches the engine hands back once it has applied them, for workers to
 //! fill again (plan, section 4.1). A scan then allocates its batches once,
-//! at the start, instead of one per message: no work for the allocator per
-//! batch, and no holes left between the tree's own blocks where batches were
-//! freed, which on the large fixture held 6.5 MiB the tree couldn't use.
+//! as it starts, instead of three buffers for every message.
 
 use crossbeam_channel::{Receiver, Sender};
 
@@ -34,5 +32,18 @@ impl Batches {
         batch.clear();
         // A full pool means enough batches are waiting; this one goes.
         let _ = self.give.try_send(batch);
+    }
+
+    /// Frees the batches waiting: for when the scan has gone quiet, so
+    /// their buffers, up to 64 batches' worth, don't sit idle until it is
+    /// asked for more.
+    pub fn drain(&self) {
+        let freed = self.take.try_iter().count();
+        tracing::debug!(freed, "spare batches freed");
+    }
+
+    /// How many empty batches are waiting.
+    pub fn waiting(&self) -> usize {
+        self.take.len()
     }
 }

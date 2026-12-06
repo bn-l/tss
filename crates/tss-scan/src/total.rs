@@ -13,7 +13,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::{Backend, EntryBatch};
+use crate::{Backend, Child, EntryBatch};
 
 /// A total for a scan, before it ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,10 +87,15 @@ pub fn estimate<B: Backend>(backend: &B, root: &Path, budget: Duration, seed: u6
             random ^= random << 13;
             random ^= random >> 7;
             random ^= random << 17;
-            let name = &subdirs[(random % subdirs.len() as u64) as usize];
+            let next = &subdirs[(random % subdirs.len() as u64) as usize];
             weight *= subdirs.len() as f64;
             // A folder that won't open adds nothing below it, as in a scan.
-            match backend.open_child(dir, name) {
+            let child = Child {
+                name: &next.name,
+                device: next.device,
+                link: false,
+            };
+            match backend.open_child(dir, child) {
                 Ok(next) => here = Some(next),
                 Err(_) => break,
             }
@@ -109,14 +114,21 @@ pub fn estimate<B: Backend>(backend: &B, root: &Path, budget: Duration, seed: u6
     })
 }
 
-/// Lists `dir`: the bytes of every entry in it, and the names of the
-/// subfolders that could be read.
-fn list<B: Backend>(backend: &B, dir: &B::Dir, batch: &mut EntryBatch) -> Option<(u64, Vec<Box<[u8]>>)> {
+/// A subfolder a walk can go into.
+struct Subdir {
+    name: Box<[u8]>,
+    /// The device its entry reported.
+    device: u64,
+}
+
+/// Lists `dir`: the bytes of every entry in it, and the subfolders that
+/// could be read.
+fn list<B: Backend>(backend: &B, dir: &B::Dir, batch: &mut EntryBatch) -> Option<(u64, Vec<Subdir>)> {
     let mut listing = backend.list(dir).ok()?;
     let (mut bytes, mut subdirs, mut read) = (0u64, Vec::new(), 0);
     loop {
         batch.clear();
-        let more = backend.read_batch(&mut listing, batch).unwrap_or(false);
+        let more = backend.read_batch(dir, &mut listing, batch).unwrap_or(false);
         if batch
             .entries()
             .iter()
@@ -127,7 +139,10 @@ fn list<B: Backend>(backend: &B, dir: &B::Dir, batch: &mut EntryBatch) -> Option
         for (name, e) in batch.iter().filter(|(_, e)| e.error == 0) {
             bytes = bytes.saturating_add(e.allocated);
             if e.is_dir() {
-                subdirs.push(name.into());
+                subdirs.push(Subdir {
+                    name: name.into(),
+                    device: e.device,
+                });
             }
         }
         read += batch.len();

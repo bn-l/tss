@@ -1,12 +1,13 @@
 use std::os::unix::fs::{MetadataExt, symlink};
 
 use super::*;
+use crate::Child;
 
 /// Every entry of `dir`, by name.
 fn read_all(dir: &Dir) -> Vec<(Vec<u8>, RawEntry)> {
     let mut listing = Portable.list(dir).expect("list");
     let mut batch = EntryBatch::default();
-    while Portable.read_batch(&mut listing, &mut batch).expect("read") {}
+    while Portable.read_batch(dir, &mut listing, &mut batch).expect("read") {}
     let mut out: Vec<(Vec<u8>, RawEntry)> = batch.iter().map(|(n, e)| (n.to_vec(), *e)).collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
@@ -70,7 +71,16 @@ fn a_tree_deeper_than_any_path_can_name_is_read_to_the_bottom() {
         let entries = read_all(&at);
         match entries.as_slice() {
             [(name, e)] if e.kind == EntryKind::Dir => {
-                at = Portable.open_child(&at, name).expect("open the next level");
+                at = Portable
+                    .open_child(
+                        &at,
+                        Child {
+                            name,
+                            device: 0,
+                            link: false,
+                        },
+                    )
+                    .expect("open the next level");
                 depth += 1;
             }
             other => {
@@ -93,11 +103,29 @@ fn a_link_to_a_folder_is_never_opened_as_one() {
     let (dir, _) = Portable.open_root(tmp.path()).expect("open");
 
     // Act
-    let through_link = Portable.open_child(&dir, b"link");
+    let through_link = Portable.open_child(
+        &dir,
+        Child {
+            name: b"link",
+            device: 0,
+            link: false,
+        },
+    );
 
     // Assert
     assert!(through_link.is_err(), "opened a folder through a link");
-    assert!(Portable.open_child(&dir, b"real").is_ok());
+    assert!(
+        Portable
+            .open_child(
+                &dir,
+                Child {
+                    name: b"real",
+                    device: 0,
+                    link: false
+                }
+            )
+            .is_ok()
+    );
 }
 
 #[test]
@@ -122,6 +150,19 @@ fn odd_names_go_in_and_come_back_as_the_same_bytes() {
     want.sort();
     assert_eq!(listed.iter().map(|(n, _)| n.as_slice()).collect::<Vec<_>>(), want);
     for (name, _) in &listed {
-        assert!(Portable.open_child(&root, name).is_ok(), "{}", name.escape_ascii());
+        assert!(
+            Portable
+                .open_child(
+                    &root,
+                    Child {
+                        name,
+                        device: 0,
+                        link: false
+                    }
+                )
+                .is_ok(),
+            "{}",
+            name.escape_ascii()
+        );
     }
 }
