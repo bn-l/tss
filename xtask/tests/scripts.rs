@@ -8,8 +8,9 @@ use std::process::{Command, Output};
 
 /// Scripts that run no disk tool, so the rule doesn't apply. Every other
 /// script in `scripts/` is held to it, so a new one is checked unless it is
-/// added here on purpose.
-const NO_DISK_TOOL: &[&str] = &["html_to_text.py", "session-text.py"];
+/// added here on purpose. The RAM guard runs whatever it is given, and what
+/// it is given is held to the rule on its own.
+const NO_DISK_TOOL: &[&str] = &["html_to_text.py", "ram-guard.sh", "session-text.py"];
 
 fn scripts() -> Vec<PathBuf> {
     let dir = xtask::repo_root().join("scripts");
@@ -144,4 +145,56 @@ fn without_the_marker_the_guard_refuses_even_the_fixture_folder() {
     // Assert
     assert!(!accepted(&out));
     assert!(String::from_utf8_lossy(&out.stderr).contains("marker"));
+}
+
+/// Runs `scripts/ram-guard.sh` with `args`.
+fn ram_guard(args: &[&str]) -> Output {
+    Command::new(xtask::repo_root().join("scripts/ram-guard.sh"))
+        .args(args)
+        .output()
+        .expect("the RAM guard runs")
+}
+
+#[test]
+fn the_ram_guard_passes_the_commands_exit_status_through() {
+    // Act
+    let out = ram_guard(&["--", "sh", "-c", "exit 3"]);
+
+    // Assert
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn the_ram_guard_kills_the_command_and_everything_it_started_when_memory_runs_short() {
+    // Arrange: a floor no machine is above, and a command that starts a
+    // child and says its process id.
+    let tmp = tempfile::tempdir().expect("temporary folder");
+    let pid_file = tmp.path().join("child");
+    let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+    let started = std::time::Instant::now();
+
+    // Act
+    let out = ram_guard(&["--floor", "99999999", "--", "sh", "-c", &script]);
+    let took = started.elapsed();
+
+    // Assert: stopped well before the command's 30 s, however loaded the
+    // machine, saying why; and the child went with it.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(42), "{err}");
+    assert!(took.as_secs() < 15, "took {took:?}");
+    assert!(err.contains("TRIGGER: available RAM"), "{err}");
+    let pid = std::fs::read_to_string(&pid_file).expect("the child's id");
+    let alive = || {
+        std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    // Killed, it may take a moment to be reaped.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!alive(), "the command's child outlived it");
 }
