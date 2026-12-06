@@ -3,15 +3,17 @@
 //! scheduler and engine run on it without a disk, in tests, in the simulator
 //! and in demo mode.
 //!
-//! [`Faults`] make parts of it fail the ways real disks do, and
-//! [`MemFs::mount`] puts a folder on a file system of its own.
+//! [`Faults`] make parts of it fail the ways real disks do,
+//! [`MemFs::mount`] puts a folder on a file system of its own, and
+//! [`MemFs::names_first`] makes it list names before their sizes, as Linux
+//! does, so the workers' stat tasks run.
 
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use tss_scan::{Backend, EntryBatch, EntryFlags, EntryKind, RawEntry};
+use tss_scan::{Backend, Child, EntryBatch, EntryFlags, EntryKind, RawEntry};
 
 use crate::tree::{EntryId, Kind, Tree};
 
@@ -20,6 +22,7 @@ pub const BATCH: usize = 256;
 
 pub const ENOENT: i32 = 2;
 pub const EIO: i32 = 5;
+pub const EINVAL: i32 = 22;
 pub const EACCES: i32 = 13;
 pub const ENOTDIR: i32 = 20;
 
@@ -37,6 +40,17 @@ pub enum Fault {
     Vanish,
     /// Opening the folder panics, as a bug in a backend would.
     PanicOnOpen,
+    /// Opening the folder never returns, as on a hung network mount.
+    HangOnOpen,
+    /// Listing the folder never returns after this many entries.
+    HangAfter(usize),
+}
+
+/// Never returns: the thread waits for good, as one stuck in a hung mount.
+fn hang() -> ! {
+    loop {
+        std::thread::park();
+    }
 }
 
 /// Faults by entry.
@@ -60,6 +74,11 @@ pub struct MemFs {
     faults: Faults,
     /// Entries on a file system other than [`DEVICE`].
     devices: HashMap<EntryId, u64>,
+    /// Listing gives names and kinds only; sizes come from `stat_batch`.
+    names_first: bool,
+    /// The folder every path opens: the tree's root, or one below it for a
+    /// rescan.
+    root: EntryId,
 }
 
 /// An open folder of a [`MemFs`].
@@ -83,7 +102,22 @@ impl MemFs {
             tree,
             faults,
             devices: HashMap::new(),
+            names_first: false,
+            root: EntryId::ROOT,
         }
+    }
+
+    /// Opens folder `dir` for every path, as a rescan of it would.
+    pub fn rooted_at(mut self, dir: EntryId) -> MemFs {
+        self.root = dir;
+        self
+    }
+
+    /// Lists names and kinds only, leaving sizes to `stat_batch`, as the
+    /// Linux backend does.
+    pub fn names_first(mut self) -> MemFs {
+        self.names_first = true;
+        self
     }
 
     /// Mounts another file system on folder `dir`: it and everything below
@@ -100,6 +134,24 @@ impl MemFs {
 
     pub fn tree(&self) -> &Tree {
         &self.tree
+    }
+
+    /// The entry `name` in folder `dir`.
+    fn child(&self, dir: EntryId, name: &[u8]) -> Option<EntryId> {
+        self.tree
+            .children(dir)
+            .iter()
+            .copied()
+            .find(|&c| &*self.tree.entry(c).name == name)
+    }
+
+    /// What reading an entry gives, with its sizes: a vanished entry fails.
+    fn read(&self, id: EntryId) -> RawEntry {
+        let e = self.stat(id);
+        match self.faults.get(id) {
+            Some(Fault::Vanish) => RawEntry::failed(e.kind, &error(ENOENT)),
+            _ => e,
+        }
     }
 
     /// What `stat` reports for an entry: a hard link reports the file it
@@ -163,21 +215,22 @@ impl Backend for MemFs {
     type Dir = MemDir;
     type Listing = MemListing;
 
-    /// Every path opens the tree's root.
+    /// Every path opens the tree's root, or the folder it is rooted at,
+    /// refused as opening it as a child would be.
     fn open_root(&self, _path: &Path) -> io::Result<(MemDir, RawEntry)> {
-        Ok((MemDir(EntryId::ROOT), self.stat(EntryId::ROOT)))
+        match (&self.tree.entry(self.root).kind, self.faults.get(self.root)) {
+            (_, Some(Fault::DenyOpen)) => Err(error(EACCES)),
+            (Kind::Dir(d), _) if d.unreadable => Err(error(EACCES)),
+            _ => Ok((MemDir(self.root), self.stat(self.root))),
+        }
     }
 
-    fn open_child(&self, parent: &MemDir, name: &[u8]) -> io::Result<MemDir> {
-        let child = self
-            .tree
-            .children(parent.0)
-            .iter()
-            .copied()
-            .find(|&c| &*self.tree.entry(c).name == name)
-            .ok_or_else(|| error(ENOENT))?;
+    fn open_child(&self, parent: &MemDir, child: Child<'_>) -> io::Result<MemDir> {
+        let name = child.name;
+        let child = self.child(parent.0, name).ok_or_else(|| error(ENOENT))?;
         match (&self.tree.entry(child).kind, self.faults.get(child)) {
             (_, Some(Fault::PanicOnOpen)) => panic!("opening {} panics, as planted", name.escape_ascii()),
+            (_, Some(Fault::HangOnOpen)) => hang(),
             (_, Some(Fault::DenyOpen)) => Err(error(EACCES)),
             (_, Some(Fault::Vanish)) => Err(error(ENOENT)),
             (Kind::Dir(d), _) if d.unreadable => Err(error(EACCES)),
@@ -186,11 +239,17 @@ impl Backend for MemFs {
         }
     }
 
+    /// Links aren't followed here: the generated tree's targets are names
+    /// for show.
+    fn follow(&self, _dir: &MemDir, _name: &[u8]) -> io::Result<RawEntry> {
+        Err(error(EINVAL))
+    }
+
     fn list(&self, dir: &MemDir) -> io::Result<MemListing> {
         Ok(MemListing { dir: dir.0, next: 0 })
     }
 
-    fn read_batch(&self, listing: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
+    fn read_batch(&self, _dir: &MemDir, listing: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
         let children = self.tree.children(listing.dir);
         let end = children.len().min(listing.next + BATCH);
         for (at, &child) in children.iter().enumerate().take(end).skip(listing.next) {
@@ -198,10 +257,25 @@ impl Backend for MemFs {
                 listing.next = at;
                 return Err(error(EIO));
             }
-            let mut e = self.stat(child);
-            if self.faults.get(child) == Some(Fault::Vanish) {
-                e = RawEntry::failed(e.kind, &error(ENOENT));
+            if self.faults.get(listing.dir) == Some(Fault::HangAfter(at)) && at > listing.next {
+                // What was read before it hung still goes.
+                listing.next = at;
+                return Ok(true);
             }
+            if self.faults.get(listing.dir) == Some(Fault::HangAfter(at)) {
+                hang();
+            }
+            let e = if self.names_first {
+                // Its id goes where `getdents64` puts the inode, so
+                // `stat_batch` finds it without searching a wide folder.
+                RawEntry {
+                    kind: self.stat(child).kind,
+                    inode: child.index() as u64,
+                    ..RawEntry::default()
+                }
+            } else {
+                self.read(child)
+            };
             out.push(&self.tree.entry(child).name, e);
         }
         listing.next = end;
@@ -211,7 +285,24 @@ impl Backend for MemFs {
         Ok(end < children.len())
     }
 
-    fn stat_batch(&self, _dir: &MemDir, _batch: &mut EntryBatch) -> io::Result<()> {
+    fn stat_batch(&self, dir: &MemDir, batch: &mut EntryBatch) -> io::Result<()> {
+        let statted: Vec<(usize, RawEntry)> = batch
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, e))| e.error == 0 && !e.flags.contains(EntryFlags::STATTED))
+            .map(|(i, (name, e))| {
+                let child = EntryId::from_index(e.inode as usize);
+                assert!(
+                    self.tree.entry(child).name.as_ref() == name && self.tree.entry(child).parent == Some(dir.0),
+                    "{} wasn't listed in this folder",
+                    name.escape_ascii()
+                );
+                (i, self.read(child))
+            })
+            .collect();
+        for (i, e) in statted {
+            batch.entries_mut()[i] = e;
+        }
         Ok(())
     }
 }

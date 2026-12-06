@@ -263,7 +263,7 @@ fn every_case_the_views_and_scanner_must_handle_is_planted() {
     assert!(tag.is_some_and(|n| n >= 1), "a Rust target folder with CACHEDIR.TAG");
     for snapshot in ["2026-11-01", "2026-11-29"] {
         assert!(
-            t.find(&format!("Backups/snapshots/{snapshot}")).is_some(),
+            t.find(format!("Backups/snapshots/{snapshot}")).is_some(),
             "the {snapshot} snapshot"
         );
     }

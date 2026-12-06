@@ -189,15 +189,17 @@ impl Tree {
         parts.join(&b'/')
     }
 
-    /// The entry at `path` (names separated by `/`), if there is one.
-    pub fn find(&self, path: &str) -> Option<EntryId> {
-        path.split('/')
+    /// The entry at `path` (names separated by `/`), if there is one. A
+    /// name needn't be UTF-8.
+    pub fn find(&self, path: impl AsRef<[u8]>) -> Option<EntryId> {
+        path.as_ref()
+            .split(|&b| b == b'/')
             .filter(|p| !p.is_empty())
             .try_fold(EntryId::ROOT, |at, part| {
                 self.children(at)
                     .iter()
                     .copied()
-                    .find(|&c| &*self.entry(c).name == part.as_bytes())
+                    .find(|&c| &*self.entry(c).name == part)
             })
     }
 
