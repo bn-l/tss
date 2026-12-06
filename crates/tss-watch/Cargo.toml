@@ -1,0 +1,20 @@
+[package]
+name = "tss-watch"
+description = "tss's live updates: which folders changed, from FSEvents on macOS and inotify on Linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+# FSEvents on macOS, inotify on Linux, behind one interface; its events
+# come through a crossbeam channel.
+notify = { version = "9.0.0", features = ["crossbeam-channel"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
