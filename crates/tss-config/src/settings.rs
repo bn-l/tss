@@ -8,20 +8,27 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches};
-use serde_json::Value as Json;
 
 use crate::file::ConfigFile;
+use crate::value::{
+    Colour, ColourMode, Delete, Detail, Fps, Glyphs, Hidden, MemoryLimit, Mode, NcduBars, NcduSort, Original, Paths,
+    ShowOnly, Size, StartTab, Threads, TreeColours, TreeLayout, Value,
+};
 
 /// The groups settings come in: a heading in `--help`, and an object in the
 /// config file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Group {
     Scan,
+    Ui,
+    Tree,
+    Ncdu,
+    Duplicates,
+    Changes,
 }
 
 impl Group {
@@ -29,6 +36,11 @@ impl Group {
     pub fn key(self) -> &'static str {
         match self {
             Group::Scan => "scan",
+            Group::Ui => "ui",
+            Group::Tree => "tree",
+            Group::Ncdu => "ncdu",
+            Group::Duplicates => "duplicates",
+            Group::Changes => "changes",
         }
     }
 
@@ -36,93 +48,12 @@ impl Group {
     pub fn heading(self) -> &'static str {
         match self {
             Group::Scan => "Scanning",
+            Group::Ui => "UI",
+            Group::Tree => "Tree",
+            Group::Ncdu => "ncdu",
+            Group::Duplicates => "Duplicates",
+            Group::Changes => "Changes",
         }
-    }
-}
-
-/// What a setting's values are, and how to read one from the command line
-/// and from the config file.
-pub trait Value: Clone + Send + Sync + 'static {
-    /// The placeholder `--help` shows for the value, or `None` for a switch,
-    /// whose flag takes no value and turns it on.
-    const PLACEHOLDER: Option<&'static str>;
-
-    /// Reads a value given on the command line.
-    fn parse(text: &str) -> Result<Self, String>;
-
-    /// Reads a value from the config file.
-    fn from_json(json: &Json) -> Result<Self, String>;
-
-    /// The value a switch's flag gives.
-    fn on() -> Self {
-        unreachable!("only a switch has a flag without a value")
-    }
-}
-
-impl Value for bool {
-    const PLACEHOLDER: Option<&'static str> = None;
-
-    fn parse(text: &str) -> Result<bool, String> {
-        text.parse().map_err(|_| format!("{text:?} isn't true or false"))
-    }
-
-    fn from_json(json: &Json) -> Result<bool, String> {
-        json.as_bool().ok_or_else(|| format!("{json} isn't true or false"))
-    }
-
-    fn on() -> bool {
-        true
-    }
-}
-
-/// How many threads to scan with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Threads {
-    /// Chosen for the machine and its storage (plan, section 4.5).
-    Auto,
-    Count(NonZeroUsize),
-}
-
-impl Value for Threads {
-    const PLACEHOLDER: Option<&'static str> = Some("N|auto");
-
-    fn parse(text: &str) -> Result<Threads, String> {
-        match text {
-            "auto" => Ok(Threads::Auto),
-            n => n
-                .parse()
-                .map(Threads::Count)
-                .map_err(|_| format!("{n:?} isn't auto or a number above 0")),
-        }
-    }
-
-    fn from_json(json: &Json) -> Result<Threads, String> {
-        match json {
-            Json::String(s) => Threads::parse(s),
-            Json::Number(n) => n
-                .as_u64()
-                .and_then(|n| NonZeroUsize::new(usize::try_from(n).ok()?))
-                .map(Threads::Count)
-                .ok_or_else(|| format!("{n} isn't a number above 0")),
-            other => Err(format!("{other} isn't \"auto\" or a number")),
-        }
-    }
-}
-
-/// A length of time, given in whole seconds.
-impl Value for Duration {
-    const PLACEHOLDER: Option<&'static str> = Some("SECS");
-
-    fn parse(text: &str) -> Result<Duration, String> {
-        text.parse()
-            .map(Duration::from_secs)
-            .map_err(|_| format!("{text:?} isn't a whole number of seconds"))
-    }
-
-    fn from_json(json: &Json) -> Result<Duration, String> {
-        json.as_u64()
-            .map(Duration::from_secs)
-            .ok_or_else(|| format!("{json} isn't a whole number of seconds"))
     }
 }
 
@@ -132,7 +63,8 @@ pub struct Setting<T> {
     pub group: Group,
     /// Its key inside the group's object in the config file.
     pub key: &'static str,
-    /// Its long flag, without the dashes.
+    /// Its long flag, without the dashes; empty for a setting kept only in
+    /// the config file (plan, section 11.2).
     pub long: &'static str,
     pub short: Option<char>,
     pub help: &'static str,
@@ -148,6 +80,24 @@ pub static ONE_FILE_SYSTEM: Setting<bool> = Setting {
     default: false,
 };
 
+pub static FOLLOW_SYMLINKS: Setting<bool> = Setting {
+    group: Group::Scan,
+    key: "follow-symlinks",
+    long: "follow-symlinks",
+    short: Some('L'),
+    help: "Follow symbolic links to folders, with loop detection: never into a folder above the link",
+    default: false,
+};
+
+pub static BACKGROUND: Setting<bool> = Setting {
+    group: Group::Scan,
+    key: "background",
+    long: "background",
+    short: None,
+    help: "Scan at the lowest disk and processor priority, out of everything else's way",
+    default: false,
+};
+
 pub static THREADS: Setting<Threads> = Setting {
     group: Group::Scan,
     key: "threads",
@@ -157,24 +107,348 @@ pub static THREADS: Setting<Threads> = Setting {
     default: Threads::Auto,
 };
 
+pub static SCAN_EXCLUDE_KERNFS: Setting<bool> = Setting {
+    group: Group::Scan,
+    key: "exclude-kernfs",
+    long: "scan-exclude-kernfs",
+    short: None,
+    help: "Don't scan /proc, /sys, /dev, /run or other pseudo file systems",
+    default: true,
+};
+
+pub static SCAN_EXCLUDE_FIRMLINKS: Setting<bool> = Setting {
+    group: Group::Scan,
+    key: "exclude-firmlinks",
+    long: "scan-exclude-firmlinks",
+    short: None,
+    help: "Scanning /, don't count /System/Volumes/Data twice: its folders are reached through firmlinks too",
+    default: true,
+};
+
+pub static EXCLUSIVE_SIZE: Setting<bool> = Setting {
+    group: Group::Scan,
+    key: "exclusive-size",
+    long: "exclusive-size",
+    short: None,
+    help: "Count each file's size on disk as what deleting it alone would free: data it shares with clones, or that snapshots hold, left out, so a folder shows at least what deleting it frees. Slower: on Linux each file is opened",
+    default: false,
+};
+
+pub static MEMORY_LIMIT: Setting<MemoryLimit> = Setting {
+    group: Group::Scan,
+    key: "memory-limit",
+    long: "memory-limit",
+    short: None,
+    help: "The most memory the scanned tree may take: past it, finished folders are folded to their totals, which stay exact, and opening one scans it again; none for no limit [default: 1G]",
+    default: MemoryLimit(Some(1 << 30)),
+};
+
+/// The most the scan cache holds (plan, section 10.2); in the config file
+/// only.
+pub static CACHE_MAX: Setting<Size> = Setting {
+    group: Group::Scan,
+    key: "cache-max",
+    long: "",
+    short: None,
+    help: "",
+    default: Size(200 << 20),
+};
+
 pub static STALL_TIMEOUT: Setting<Duration> = Setting {
     group: Group::Scan,
     key: "stall-timeout",
     long: "stall-timeout",
     short: None,
-    help: "Report a system call blocked this long [default: 10]",
+    help: "Report a system call blocked this long, and skip its folder at three times it [default: 10]",
     default: Duration::from_secs(10),
 };
 
-/// Every setting.
-pub static ALL: &[&dyn Defined] = &[&ONE_FILE_SYSTEM, &THREADS, &STALL_TIMEOUT];
+pub static MODE: Setting<Mode> = Setting {
+    group: Group::Ui,
+    key: "mode",
+    long: "mode",
+    short: None,
+    help: "Simple: no colour, and only the ncdu and Duplicates tabs [default: flashy]",
+    default: Mode::Flashy,
+};
+
+pub static TAB: Setting<StartTab> = Setting {
+    group: Group::Ui,
+    key: "tab",
+    long: "tab",
+    short: None,
+    help: "Tab to open on [default: tree]",
+    default: StartTab::Tree,
+};
+
+pub static SHOW_ONLY: Setting<ShowOnly> = Setting {
+    group: Group::Ui,
+    key: "show-only",
+    long: "show-only",
+    short: None,
+    help: "Show this tab and no other",
+    default: ShowOnly::All,
+};
+
+pub static FPS: Setting<Fps> = Setting {
+    group: Group::Ui,
+    key: "fps",
+    long: "fps",
+    short: None,
+    help: "Animation frame cap; over ssh, at most 30 [default: 60]",
+    default: Fps::DEFAULT,
+};
+
+pub static COLOR: Setting<Colour> = Setting {
+    group: Group::Ui,
+    key: "color",
+    long: "color",
+    short: None,
+    help: "always: colour even when NO_COLOR is set [default: auto]",
+    default: Colour::Auto,
+};
+
+pub static COLOR_MODE: Setting<ColourMode> = Setting {
+    group: Group::Ui,
+    key: "color-mode",
+    long: "color-mode",
+    short: None,
+    help: "How many colours the terminal shows [default: auto]",
+    default: ColourMode::Auto,
+};
+
+pub static GLYPHS: Setting<Glyphs> = Setting {
+    group: Group::Ui,
+    key: "glyphs",
+    long: "glyphs",
+    short: None,
+    help: "ascii: no braille, box lines or symbols [default: auto]",
+    default: Glyphs::Auto,
+};
+
+pub static MOUSE: Setting<bool> = Setting {
+    group: Group::Ui,
+    key: "mouse",
+    long: "mouse",
+    short: None,
+    help: "Report the mouse: clicks, the wheel and hovering",
+    default: true,
+};
+
+pub static TREE_COLORS: Setting<TreeColours> = Setting {
+    group: Group::Tree,
+    key: "colors",
+    long: "tree-colors",
+    short: None,
+    help: "[default: purple]",
+    default: TreeColours::Purple,
+};
+
+pub static TREE_LAYOUT: Setting<TreeLayout> = Setting {
+    group: Group::Tree,
+    key: "layout",
+    long: "tree-layout",
+    short: None,
+    help: "[default: squarified]",
+    default: TreeLayout::Squarified,
+};
+
+pub static TREE_DETAIL: Setting<Detail> = Setting {
+    group: Group::Tree,
+    key: "detail",
+    long: "tree-detail",
+    short: None,
+    help: "Levels the map opens below the current folder [default: 3]",
+    default: Detail::DEFAULT,
+};
+
+pub static NCDU_BARS: Setting<NcduBars> = Setting {
+    group: Group::Ncdu,
+    key: "bars",
+    long: "ncdu-bars",
+    short: None,
+    help: "[default: purple]",
+    default: NcduBars::Purple,
+};
+
+pub static NCDU_SORT: Setting<NcduSort> = Setting {
+    group: Group::Ncdu,
+    key: "sort",
+    long: "ncdu-sort",
+    short: None,
+    help: "[default: size]",
+    default: NcduSort::Size,
+};
+
+pub static NCDU_REVERSE: Setting<bool> = Setting {
+    group: Group::Ncdu,
+    key: "reverse",
+    long: "ncdu-reverse",
+    short: None,
+    help: "Reverse the sort",
+    default: false,
+};
+
+pub static NCDU_FOLDERS_FIRST: Setting<bool> = Setting {
+    group: Group::Ncdu,
+    key: "folders-first",
+    long: "ncdu-folders-first",
+    short: None,
+    help: "Folders before files",
+    default: false,
+};
+
+pub static NCDU_SHOW_ITEMS: Setting<bool> = Setting {
+    group: Group::Ncdu,
+    key: "show-items",
+    long: "ncdu-show-items",
+    short: None,
+    help: "Show the Items column",
+    default: false,
+};
+
+pub static NCDU_SHOW_MODIFIED: Setting<bool> = Setting {
+    group: Group::Ncdu,
+    key: "show-modified",
+    long: "ncdu-show-modified",
+    short: None,
+    help: "Show the Modified column",
+    default: false,
+};
+
+pub static NCDU_HIDDEN: Setting<Hidden> = Setting {
+    group: Group::Ncdu,
+    key: "hidden",
+    long: "ncdu-hidden",
+    short: None,
+    help: "Hidden files [default: show]",
+    default: Hidden::Show,
+};
+
+pub static READ_ONLY: Setting<bool> = Setting {
+    group: Group::Changes,
+    key: "read-only",
+    long: "read-only",
+    short: None,
+    help: "Disable deleting and every other change",
+    default: false,
+};
+
+pub static DELETE: Setting<Delete> = Setting {
+    group: Group::Changes,
+    key: "delete",
+    long: "delete",
+    short: None,
+    help: "Where deleted items go [default: trash]",
+    default: Delete::Trash,
+};
+
+pub static DUPLICATES_MIN_SIZE: Setting<Size> = Setting {
+    group: Group::Duplicates,
+    key: "min-size",
+    long: "duplicates-min-size",
+    short: None,
+    help: "Smallest file considered [default: 1M]",
+    default: Size(1 << 20),
+};
+
+pub static DUPLICATES_PARANOID: Setting<bool> = Setting {
+    group: Group::Duplicates,
+    key: "paranoid",
+    long: "duplicates-paranoid",
+    short: None,
+    help: "Also compare bytes while hashing",
+    default: false,
+};
+
+pub static DUPLICATES_SAME_LAYOUT: Setting<bool> = Setting {
+    group: Group::Duplicates,
+    key: "same-layout",
+    long: "duplicates-same-layout",
+    short: None,
+    help: "Duplicate folders must also match file layout: the same names at the same paths",
+    default: false,
+};
+
+pub static DUPLICATES_REFERENCE: Setting<Paths> = Setting {
+    group: Group::Duplicates,
+    key: "reference",
+    long: "duplicates-reference",
+    short: None,
+    help: "Treat DIR as holding originals: nothing in it is proposed for removal (repeatable)",
+    default: Paths(Vec::new()),
+};
+
+pub static DUPLICATES_ORIGINAL: Setting<Original> = Setting {
+    group: Group::Duplicates,
+    key: "original",
+    long: "duplicates-original",
+    short: None,
+    help: "Which copy is kept as the original [default: oldest]",
+    default: Original::Oldest,
+};
+
+/// Folders deleting refuses, besides tss's own list; in the config file
+/// only, since it may add to the list but never take from it.
+pub static PROTECT: Setting<Paths> = Setting {
+    group: Group::Changes,
+    key: "protect",
+    long: "",
+    short: None,
+    help: "",
+    default: Paths(Vec::new()),
+};
+
+/// Every setting this OS has. A setting for another OS's file systems
+/// keeps its default here, and offers no flag that would do nothing.
+pub static ALL: &[&dyn Defined] = &[
+    &ONE_FILE_SYSTEM,
+    &FOLLOW_SYMLINKS,
+    &THREADS,
+    &BACKGROUND,
+    #[cfg(target_os = "linux")]
+    &SCAN_EXCLUDE_KERNFS,
+    #[cfg(target_os = "macos")]
+    &SCAN_EXCLUDE_FIRMLINKS,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    &EXCLUSIVE_SIZE,
+    &STALL_TIMEOUT,
+    &MEMORY_LIMIT,
+    &CACHE_MAX,
+    &MODE,
+    &TAB,
+    &SHOW_ONLY,
+    &COLOR,
+    &COLOR_MODE,
+    &GLYPHS,
+    &MOUSE,
+    &FPS,
+    &TREE_COLORS,
+    &TREE_LAYOUT,
+    &TREE_DETAIL,
+    &NCDU_BARS,
+    &NCDU_SORT,
+    &NCDU_REVERSE,
+    &NCDU_FOLDERS_FIRST,
+    &NCDU_SHOW_ITEMS,
+    &NCDU_SHOW_MODIFIED,
+    &NCDU_HIDDEN,
+    &DUPLICATES_MIN_SIZE,
+    &DUPLICATES_PARANOID,
+    &DUPLICATES_SAME_LAYOUT,
+    &DUPLICATES_REFERENCE,
+    &DUPLICATES_ORIGINAL,
+    &READ_ONLY,
+    &DELETE,
+    &PROTECT,
+];
 
 /// What every setting has, whatever the type of its values.
 pub trait Defined: Sync {
     fn group(&self) -> Group;
     fn key(&self) -> &'static str;
-    /// Its flag, for the command line.
-    fn arg(&self) -> Arg;
+    /// Its flags, for the command line: one, or a switch's two.
+    fn args(&self) -> Vec<Arg>;
     /// Its value for this run: from the command line if given there, else
     /// from the config file, else its default. A value in the config file
     /// that can't be read is reported, and the default used instead.
@@ -195,19 +469,43 @@ impl<T: Value> Defined for Setting<T> {
         self.key
     }
 
-    fn arg(&self) -> Arg {
+    fn args(&self) -> Vec<Arg> {
+        // A setting kept only in the config file has no flag.
+        if self.long.is_empty() {
+            return Vec::new();
+        }
         // The long flag is unique on the command line, so it is the id too.
         let arg = Arg::new(self.long)
             .long(self.long)
             .short(self.short)
-            .help(self.help)
             .help_heading(self.group.heading());
-        match T::PLACEHOLDER {
-            None => arg.action(ArgAction::SetTrue),
-            Some(placeholder) => arg
-                .value_name(placeholder)
-                .value_parser(T::parse as fn(&str) -> Result<T, String>),
-        }
+        let Some(placeholder) = T::PLACEHOLDER else {
+            // A switch. Whichever of its two flags comes last wins. The
+            // `--no-` flag is listed only for a switch that is on by default;
+            // for one that is off, it can only undo the config file.
+            let on = self.default == T::on();
+            let no = negated(self.long);
+            let help = if on {
+                format!("{} [default: on]", self.help)
+            } else {
+                self.help.to_owned()
+            };
+            return vec![
+                arg.help(help).action(ArgAction::SetTrue).overrides_with(&no),
+                Arg::new(&no)
+                    .long(&no)
+                    .help(format!("Turn off --{}", self.long))
+                    .hide(!on)
+                    .help_heading(self.group.heading())
+                    .action(ArgAction::SetTrue)
+                    .overrides_with(self.long),
+            ];
+        };
+        let arg = arg
+            .help(self.help)
+            .value_name(placeholder)
+            .value_parser(T::parse as fn(&str) -> Result<T, String>);
+        vec![if T::MANY { arg.action(ArgAction::Append) } else { arg }]
     }
 
     fn resolve(
@@ -216,13 +514,23 @@ impl<T: Value> Defined for Setting<T> {
         file: Option<&ConfigFile>,
         warnings: &mut Vec<String>,
     ) -> Box<dyn Any + Send + Sync> {
-        let id = self.long;
-        if matches.value_source(id) == Some(ValueSource::CommandLine) {
+        let given = |id: &str| !self.long.is_empty() && matches.value_source(id) == Some(ValueSource::CommandLine);
+        if given(self.long) {
             let value = match T::PLACEHOLDER {
                 None => T::on(),
-                Some(_) => matches.get_one::<T>(id).expect("clap parsed it").clone(),
+                Some(_) if T::MANY => T::join(
+                    matches
+                        .get_many::<T>(self.long)
+                        .expect("clap parsed it")
+                        .cloned()
+                        .collect(),
+                ),
+                Some(_) => matches.get_one::<T>(self.long).expect("clap parsed it").clone(),
             };
             return Box::new(value);
+        }
+        if T::PLACEHOLDER.is_none() && given(&negated(self.long)) {
+            return Box::new(T::off());
         }
         if let Some(json) = file.and_then(|f| f.value(self.group.key(), self.key)) {
             match T::from_json(json) {
@@ -268,7 +576,12 @@ impl Settings {
     }
 }
 
-/// Every setting's flag, to add to the command line.
+/// Every setting's flags, to add to the command line.
 pub fn args() -> impl Iterator<Item = Arg> {
-    ALL.iter().map(|s| s.arg())
+    ALL.iter().flat_map(|s| s.args())
+}
+
+/// The flag that turns the switch `long` off.
+fn negated(long: &str) -> String {
+    format!("no-{long}")
 }

@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as Json};
 
-use crate::settings::ALL;
+use crate::settings::{ALL, Setting};
+use crate::value::Value;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -17,6 +18,8 @@ pub enum ConfigError {
     Json { path: PathBuf, source: serde_json::Error },
     #[error("{} must hold a JSON object, with one object inside it for each group of settings", .path.display())]
     NotAnObject { path: PathBuf },
+    #[error("can't write {}: {source}", .path.display())]
+    Write { path: PathBuf, source: io::Error },
 }
 
 /// A config file, as read.
@@ -107,4 +110,87 @@ fn nearest(word: &str, among: &[&str]) -> String {
         .min()
         .map(|(_, c)| format!("; did you mean \"{c}\"?"))
         .unwrap_or_default()
+}
+
+/// Sets `setting` to `value` in the config file at `path`, creating it if
+/// there isn't one, and keeping every other key, known or not, in its
+/// order (plan, section 11.2). The file is written whole beside the old one
+/// and then put in its place, so a crash never leaves half a file.
+///
+/// # Errors
+///
+/// If the file can't be read, isn't a JSON object, or can't be written.
+pub fn save<T: Value>(path: &Path, setting: &Setting<T>, value: &T) -> Result<(), ConfigError> {
+    let mut groups = match ConfigFile::read(path)? {
+        Some(file) => file.groups,
+        None => Map::new(),
+    };
+    let group = groups
+        .entry(setting.group.key())
+        .or_insert_with(|| Json::Object(Map::new()));
+    let Json::Object(keys) = group else {
+        return Err(ConfigError::NotAnObject { path: path.to_owned() });
+    };
+    keys.insert(setting.key.to_owned(), value.to_json());
+    let written = (|| -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut text = serde_json::to_string_pretty(&Json::Object(groups)).map_err(io::Error::other)?;
+        text.push('\n');
+        let beside = path.with_extension("json.new");
+        fs::write(&beside, text)?;
+        fs::rename(&beside, path)
+    })();
+    written.map_err(|source| ConfigError::Write {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{NCDU_BARS, TREE_DETAIL};
+    use crate::value::{Detail, NcduBars};
+
+    #[test]
+    fn saving_a_setting_keeps_every_other_key_in_its_order_and_creates_the_file_when_missing() {
+        // Arrange: a file with keys of its own, one unknown, in an order of
+        // its own.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let path = dir.path().join("tss/config.json");
+        let fresh = dir.path().join("fresh/config.json");
+        fs::create_dir_all(path.parent().expect("a folder")).expect("its folder");
+        fs::write(
+            &path,
+            r#"{"zeta": {"x": 1}, "ncdu": {"sort": "name", "bars": "classic"}, "scan": {"threads": 3}}"#,
+        )
+        .expect("the file");
+
+        // Act
+        save(&path, &NCDU_BARS, &NcduBars::Type).expect("saved");
+        save(&path, &TREE_DETAIL, &Detail::new(5)).expect("saved");
+        save(&fresh, &NCDU_BARS, &NcduBars::Classic).expect("created");
+
+        // Assert
+        let json: Json = serde_json::from_slice(&fs::read(&path).expect("read back")).expect("JSON");
+        let groups: Vec<&str> = json
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(groups, ["zeta", "ncdu", "scan", "tree"]);
+        let ncdu: Vec<(&str, &Json)> = json["ncdu"]
+            .as_object()
+            .expect("ncdu")
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        assert_eq!(ncdu, [("sort", &Json::from("name")), ("bars", &Json::from("type"))]);
+        assert_eq!(json["tree"]["detail"], Json::from(5));
+        let created: Json = serde_json::from_slice(&fs::read(&fresh).expect("created")).expect("JSON");
+        assert_eq!(created["ncdu"]["bars"], Json::from("classic"));
+    }
 }
