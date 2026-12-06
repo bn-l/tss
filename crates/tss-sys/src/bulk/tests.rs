@@ -5,10 +5,10 @@ use super::*;
 
 /// Packs one record the way `getattrlist(2)` describes: the length, the mask,
 /// then each returned attribute 4-byte aligned, and the name after them.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct Record {
     error: Option<u32>,
-    name: Option<&'static [u8]>,
+    name: Option<Vec<u8>>,
     device: Option<i32>,
     kind: Option<u32>,
     mtime: Option<(i64, i64)>,
@@ -19,6 +19,7 @@ struct Record {
     allocated: Option<i64>,
     size: Option<i64>,
     private_size: Option<i64>,
+    clone_id: Option<u64>,
 }
 
 impl Record {
@@ -79,13 +80,16 @@ impl Record {
                 &p.to_ne_bytes(),
             );
         }
+        if let Some(c) = self.clone_id {
+            put(&mut fields, &mut mask, 4, libc::ATTR_CMNEXT_CLONEID, &c.to_ne_bytes());
+        }
         let header = 4 + 20;
         let mut rec: Vec<u8> = 0u32.to_ne_bytes().to_vec();
         for m in mask {
             rec.extend_from_slice(&m.to_ne_bytes());
         }
         rec.extend_from_slice(&fields);
-        if let (Some(at), Some(name)) = (name_at, self.name) {
+        if let (Some(at), Some(name)) = (name_at, &self.name) {
             // The name follows the fixed fields, NUL-terminated; its
             // reference holds the offset from the reference itself.
             let reference = header + at;
@@ -105,7 +109,7 @@ impl Record {
 
 fn a_file() -> Record {
     Record {
-        name: Some(b"holiday.mkv"),
+        name: Some(b"holiday.mkv".to_vec()),
         device: Some(16_777_230),
         kind: Some(VREG),
         mtime: Some((1_796_000_000, 123_456_789)),
@@ -142,6 +146,7 @@ fn a_file_record_gives_back_every_attribute() {
             allocated: Some(8192),
             size: Some(5000),
             private_size: None,
+            clone_id: None,
         })]
     );
 }
@@ -150,13 +155,13 @@ fn a_file_record_gives_back_every_attribute() {
 fn records_follow_one_another_by_their_lengths() {
     // Arrange: a file, a mount point, and a link, each its own length.
     let dir = Record {
-        name: Some("naïve folder".as_bytes()),
+        name: Some("naïve folder".into()),
         kind: Some(VDIR),
         mount_status: Some(libc::DIR_MNTSTATUS_MNTPOINT),
         ..Record::default()
     };
     let link = Record {
-        name: Some(b"l"),
+        name: Some(b"l".to_vec()),
         kind: Some(VLNK),
         private_size: Some(0),
         ..Record::default()
@@ -186,7 +191,7 @@ fn an_entry_the_kernel_couldnt_read_carries_its_error_and_name() {
     // Arrange
     let buf = Record {
         error: Some(libc::EACCES as u32),
-        name: Some(b"locked"),
+        name: Some(b"locked".to_vec()),
         ..Record::default()
     }
     .pack();
@@ -237,17 +242,111 @@ fn broken_records_are_errors_not_panics() {
     }
 }
 
+/// Fuzzing on the stable compiler (plan, section 12.6): random bytes rarely
+/// get past a record's length and mask, so the properties also build valid
+/// records of every shape and then damage them.
 mod properties {
+    use proptest::collection::vec;
+    use proptest::option::of;
     use proptest::prelude::*;
 
     use super::*;
 
+    prop_compose! {
+        fn any_record()(
+            error in of(1u32..200),
+            name in of(vec(1u8..=255, 1..300)),
+            device in of(any::<i32>()),
+            kind in of(0u32..8),
+            mtime in of((any::<i64>(), 0i64..1_000_000_000)),
+            flags in of(any::<u32>()),
+            file_id in of(any::<u64>()),
+            mount_status in of(any::<u32>()),
+            links in of(any::<u32>()),
+            allocated in of(0..i64::MAX),
+            size in of(0..i64::MAX),
+            private_size in of(0..i64::MAX),
+            clone_id in of(any::<u64>()),
+        ) -> Record {
+            Record { error, name, device, kind, mtime, flags, file_id, mount_status, links, allocated, size, private_size, clone_id }
+        }
+    }
+
+    /// What the parser should make of `r`.
+    fn expected(r: &Record) -> Entry<'_> {
+        let unsigned = |v: Option<i64>| v.map(|v| v as u64);
+        Entry {
+            name: r.name.as_deref().unwrap_or_default(),
+            error: r.error,
+            kind: r.kind.map(|k| match k {
+                VREG => Kind::File,
+                VDIR => Kind::Dir,
+                VLNK => Kind::Symlink,
+                _ => Kind::Other,
+            }),
+            device: r.device,
+            file_id: r.file_id,
+            mtime: r.mtime,
+            flags: r.flags,
+            mount_point: r.mount_status.is_some_and(|m| m & libc::DIR_MNTSTATUS_MNTPOINT != 0),
+            links: r.links,
+            allocated: unsigned(r.allocated),
+            size: unsigned(r.size),
+            private_size: unsigned(r.private_size),
+            clone_id: r.clone_id,
+        }
+    }
+
     proptest! {
         #[test]
-        fn any_bytes_parse_or_fail_without_panicking(buf in proptest::collection::vec(any::<u8>(), 0..512), count in 0usize..8) {
+        fn any_bytes_parse_or_fail_without_panicking(buf in vec(any::<u8>(), 0..512), count in 0usize..8) {
             // Act and assert: whatever the bytes, the parser returns.
             for entry in records(&buf, count) {
                 let _ = entry;
+            }
+        }
+
+        #[test]
+        fn well_formed_records_of_any_shape_parse_back_exactly(batch in vec(any_record(), 1..20)) {
+            // Arrange
+            let buf: Vec<u8> = batch.iter().flat_map(Record::pack).collect();
+
+            // Act
+            let got: Vec<_> = records(&buf, batch.len()).collect();
+
+            // Assert
+            let want: Vec<_> = batch.iter().map(|r| Ok(expected(r))).collect();
+            prop_assert_eq!(got, want);
+        }
+
+        #[test]
+        fn damaged_records_fail_cleanly_and_never_point_outside_the_buffer(
+            batch in vec(any_record(), 1..8),
+            damage in vec((any::<prop::sample::Index>(), any::<u8>()), 1..16),
+            cut in any::<prop::sample::Index>(),
+            extra in 0usize..4,
+        ) {
+            // Arrange: some bytes overwritten, the end cut off, and more
+            // records claimed than there are.
+            let mut buf: Vec<u8> = batch.iter().flat_map(Record::pack).collect();
+            for (at, byte) in &damage {
+                let i = at.index(buf.len());
+                buf[i] = *byte;
+            }
+            buf.truncate(cut.index(buf.len() + 1));
+
+            // Act
+            let got: Vec<_> = records(&buf, batch.len() + extra).collect();
+
+            // Assert: every name lies inside the buffer, and nothing follows
+            // an error.
+            let inside = buf.as_ptr_range();
+            for entry in got.iter().flatten() {
+                let name = entry.name.as_ptr_range();
+                prop_assert!(entry.name.is_empty() || (inside.start <= name.start && name.end <= inside.end));
+            }
+            if let Some(first) = got.iter().position(Result::is_err) {
+                prop_assert_eq!(first, got.len() - 1, "records after an error");
             }
         }
     }
@@ -326,4 +425,44 @@ fn a_buffer_too_small_for_every_entry_is_read_over_several_batches() {
     names.dedup();
     assert_eq!(names.len(), 300);
     assert!(batches > 1, "one batch held everything");
+}
+
+#[test]
+fn a_clone_has_its_originals_clone_id_and_a_copy_or_a_changed_clone_has_not() {
+    // Arrange: on the temporary folder's APFS volume, an original, a clone
+    // of it, a byte-for-byte copy, and a clone then written to.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("original"), vec![7u8; 1 << 20]).expect("a file");
+    let cp = |args: &[&str]| {
+        let ok = std::process::Command::new("cp")
+            .args(args)
+            .status()
+            .expect("cp runs")
+            .success();
+        assert!(ok, "cp {args:?}");
+    };
+    let path = |name: &str| at(name).to_str().expect("a UTF-8 path").to_owned();
+    cp(&["-c", &path("original"), &path("clone")]);
+    cp(&[&path("original"), &path("copy")]);
+    cp(&["-c", &path("original"), &path("changed")]);
+    {
+        use std::io::{Seek, Write};
+        let mut f = std::fs::File::options()
+            .write(true)
+            .open(at("changed"))
+            .expect("the clone");
+        f.seek(std::io::SeekFrom::Start(4096)).expect("seek");
+        f.write_all(&[8u8; 4096]).expect("a block changed");
+    }
+    let id = |name: &str| clone_id(File::open(at(name)).expect("a file").as_fd()).expect("an answer");
+
+    // Act
+    let (original, clone, copy, changed) = (id("original"), id("clone"), id("copy"), id("changed"));
+
+    // Assert
+    assert!(original.is_some(), "APFS has clone ids");
+    assert_eq!(clone, original);
+    assert_ne!(copy, original);
+    assert_ne!(changed, original);
 }

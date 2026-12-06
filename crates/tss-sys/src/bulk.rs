@@ -3,7 +3,9 @@
 //!
 //! One call fills a buffer with records for many entries at once: each
 //! entry's name, type, sizes, times and flags, so no entry costs a call of
-//! its own. [`Directory`] makes the calls. [`records`] parses a filled buffer.
+//! its own. [`read`] makes the call on an open directory, and [`Directory`]
+//! opens one by path and reads it. [`records`] parses a filled buffer.
+//! [`clone_id`] asks the same of one open file, for its clone id.
 //! The records are packed, of varying length, and each holds only the
 //! attributes its returned-attributes mask lists, so the parser reads every
 //! field through bounds checks and returns an error, never a panic, for a
@@ -17,13 +19,19 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::Path;
 
 /// From `<sys/attr.h>`; the libc crate doesn't have it.
 const ATTR_CMN_ERROR: u32 = 0x2000_0000;
 /// From `<sys/attr.h>`: the fork attributes are the extended common ones.
 const FSOPT_ATTR_CMN_EXTENDED: u64 = 0x20;
+
+/// BSD flags, from `<sys/stat.h>`: stored compressed; a cloud placeholder
+/// whose data isn't on this disk; a firmlink.
+pub const UF_COMPRESSED: u32 = libc::UF_COMPRESSED;
+pub const SF_DATALESS: u32 = 0x4000_0000;
+pub const SF_FIRMLINK: u32 = 0x0080_0000;
 
 /// Object types, from `<sys/vnode.h>`.
 const VREG: u32 = 1;
@@ -38,9 +46,15 @@ const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
     | libc::ATTR_CMN_MODTIME
     | libc::ATTR_CMN_FLAGS
     | libc::ATTR_CMN_FILEID;
+/// A directory's own sizes aren't asked for: on APFS, asking for either
+/// made the large fixture's scan about 15% slower, though APFS always
+/// reports 0 blocks for a directory. The macOS backend stats directories.
 const DIR: u32 = libc::ATTR_DIR_MOUNTSTATUS;
 const FILE: u32 = libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE | libc::ATTR_FILE_DATALENGTH;
 const EXTENDED: u32 = libc::ATTR_CMNEXT_PRIVATESIZE;
+/// The extended attributes a record may hold: the bulk read's, and
+/// [`clone_id`]'s.
+const EXTENDED_ANY: u32 = EXTENDED | libc::ATTR_CMNEXT_CLONEID;
 
 /// What an entry is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +91,9 @@ pub struct Entry<'a> {
     pub size: Option<u64>,
     /// Bytes only this file holds, outside clones and snapshots (APFS).
     pub private_size: Option<u64>,
+    /// The id of the file's data on its volume: pure clones of each other
+    /// have the same (APFS).
+    pub clone_id: Option<u64>,
 }
 
 /// A record that doesn't fit the buffer, or lists attributes that weren't
@@ -196,7 +213,7 @@ fn record(buf: &[u8], at: usize) -> Result<(Entry<'_>, usize), Malformed> {
         f.u32("mask")?,
     ];
     let [common, vol, dir, file, extended] = mask;
-    if common & !COMMON != 0 || vol != 0 || dir & !DIR != 0 || file & !FILE != 0 || extended & !EXTENDED != 0 {
+    if common & !COMMON != 0 || vol != 0 || dir & !DIR != 0 || file & !FILE != 0 || extended & !EXTENDED_ANY != 0 {
         return Err(bad("an attribute that wasn't asked for"));
     }
     let has = |set: u32, bit: u32| set & bit != 0;
@@ -243,23 +260,25 @@ fn record(buf: &[u8], at: usize) -> Result<(Entry<'_>, usize), Malformed> {
     if has(extended, libc::ATTR_CMNEXT_PRIVATESIZE) {
         e.private_size = Some(f.size("private size")?);
     }
+    if has(extended, libc::ATTR_CMNEXT_CLONEID) {
+        e.clone_id = Some(u64::from_ne_bytes(f.bytes::<8>("clone id")?));
+    }
     Ok((e, len))
 }
 
-/// A directory being read in batches.
-pub struct Directory {
-    file: File,
+/// What each batch asks the kernel for.
+#[derive(Clone, Copy)]
+pub struct Request {
     attrs: libc::attrlist,
     options: u64,
-    buf: Vec<u8>,
 }
 
-impl Directory {
-    /// Opens `path` for reading in batches of up to `buffer` bytes. With
-    /// `private_size`, also asks for each file's private size.
-    pub fn open(path: &Path, buffer: usize, private_size: bool) -> io::Result<Directory> {
-        Ok(Directory {
-            file: File::open(path)?,
+impl Request {
+    /// Every attribute tss reads. With `private_size`, also each file's
+    /// private size, which makes the call about three times slower
+    /// (`docs/spikes/getattrlistbulk.md`).
+    pub const fn new(private_size: bool) -> Request {
+        Request {
             attrs: libc::attrlist {
                 bitmapcount: libc::ATTR_BIT_MAP_COUNT,
                 reserved: 0,
@@ -270,37 +289,102 @@ impl Directory {
                 forkattr: if private_size { EXTENDED } else { 0 },
             },
             options: if private_size { FSOPT_ATTR_CMN_EXTENDED } else { 0 },
+        }
+    }
+}
+
+/// Reads the next batch of the open directory `dir`'s entries into `buf`,
+/// from where the last read through the same open file stopped. `None`
+/// once the directory is done.
+pub fn read<'b>(dir: BorrowedFd<'_>, request: &Request, buf: &'b mut [u8]) -> io::Result<Option<Records<'b>>> {
+    // The kernel takes the list through a mutable pointer, though it only
+    // reads it.
+    let mut attrs = request.attrs;
+    loop {
+        // SAFETY: `dir` is an open file for the whole call; `attrs` is a
+        // filled-in attrlist; `buf` is valid for writes of exactly the
+        // length passed. The kernel writes nothing else.
+        let n = unsafe {
+            libc::getattrlistbulk(
+                dir.as_raw_fd(),
+                (&raw mut attrs).cast(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                request.options,
+            )
+        };
+        match n {
+            0 => return Ok(None),
+            n if n > 0 => return Ok(Some(records(buf, n as usize))),
+            _ => {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+/// The id of the open `file`'s data on its volume, where the file system
+/// has one (APFS): files that are pure clones of each other have the same,
+/// so their bytes are stored once (`getattrlist(2)`). Unlike the private
+/// size, it isn't fooled by blocks a snapshot holds.
+///
+/// # Errors
+///
+/// If the call fails, or returns what can't be parsed.
+pub fn clone_id(file: BorrowedFd<'_>) -> io::Result<Option<u64>> {
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: libc::ATTR_CMNEXT_CLONEID,
+    };
+    let mut buf = [0u8; 64];
+    // SAFETY: `file` is open for the whole call; `attrs` is a filled-in
+    // attrlist; `buf` is valid for writes of exactly the length passed.
+    let r = unsafe {
+        libc::fgetattrlist(
+            file.as_raw_fd(),
+            (&raw mut attrs).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            FSOPT_ATTR_CMN_EXTENDED as u32,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (entry, _) = record(&buf, 0).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m.what))?;
+    Ok(entry.clone_id)
+}
+
+/// A directory opened by path and read in batches, for measuring tools and
+/// tests.
+pub struct Directory {
+    file: File,
+    request: Request,
+    buf: Vec<u8>,
+}
+
+impl Directory {
+    /// Opens `path` for reading in batches of up to `buffer` bytes. With
+    /// `private_size`, also asks for each file's private size.
+    pub fn open(path: &Path, buffer: usize, private_size: bool) -> io::Result<Directory> {
+        Ok(Directory {
+            file: File::open(path)?,
+            request: Request::new(private_size),
             buf: vec![0; buffer],
         })
     }
 
     /// Reads the next batch of entries; `None` once the directory is done.
     pub fn next_batch(&mut self) -> io::Result<Option<Records<'_>>> {
-        loop {
-            // SAFETY: `self.file` is an open directory for the whole call;
-            // `self.attrs` is a filled-in attrlist, which the kernel only
-            // reads; `self.buf` is valid for writes of exactly the length
-            // passed. The kernel writes nothing else.
-            let n = unsafe {
-                libc::getattrlistbulk(
-                    self.file.as_raw_fd(),
-                    (&raw mut self.attrs).cast(),
-                    self.buf.as_mut_ptr().cast(),
-                    self.buf.len(),
-                    self.options,
-                )
-            };
-            match n {
-                0 => return Ok(None),
-                n if n > 0 => return Ok(Some(records(&self.buf, n as usize))),
-                _ => {
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
-                }
-            }
-        }
+        read(self.file.as_fd(), &self.request, &mut self.buf)
     }
 }
 

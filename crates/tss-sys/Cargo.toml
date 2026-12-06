@@ -1,13 +1,33 @@
 [package]
 name = "tss-sys"
-description = "All of tss's unsafe code and FFI: the macOS getattrlistbulk reader first"
+description = "All of tss's unsafe code and FFI: the macOS getattrlistbulk reader, the Windows directory reader, the allocators, and the extent calls"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { workspace = true, features = ["mm", "param", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# FIEMAP's and FIDEDUPERANGE's numbers and layouts, which libc lacks.
+linux-raw-sys = { version = "0.12", features = ["general", "ioctl"] }
+
+[target.'cfg(windows)'.dependencies]
+# The native Windows backend's calls: listing a directory a buffer at a time,
+# and opening one relative to another's handle.
+windows-sys = { version = "0.101", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 proptest.workspace = true
