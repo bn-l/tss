@@ -1,0 +1,13 @@
+[package]
+name = "tss-layout"
+description = "tss's treemap layouts in terminal subcells: squarified, SpaceMonger and stable, with hit-testing and navigation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
