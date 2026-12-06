@@ -1,0 +1,341 @@
+//! Duplicate folders (plan, section 9.2, step 5): folders holding the same
+//! files, found after the file pass from the files' hashes, without
+//! reading anything more than the small files inside folders still in the
+//! running. "The same" means the same multiset of file contents, as in
+//! rmlint: names and layout aside. Only the topmost of a nested set is
+//! reported, and its files aren't listed again.
+//!
+//! A folder's hash adds up its files' hashes, as 256-bit numbers, so it is
+//! worked out bottom-up in one pass whatever order the files come in; the
+//! file count and total length go into it too. With the same layout asked
+//! for (`--duplicates-same-layout`), a second sum goes in: of each file's
+//! hash with its name, and each subfolder's with its name, so folders match
+//! only with the same names at the same paths.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+
+use tss_scan::names;
+use tss_tree::{DirFlags, DirId, FileKind, Tree};
+
+use crate::{Candidate, Group};
+
+/// Folders with the same contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderGroup {
+    pub dirs: Vec<DirId>,
+    /// Bytes on disk of one of them.
+    pub allocated: u64,
+    /// Files in each.
+    pub files: u64,
+}
+
+impl FolderGroup {
+    /// Each folder as a copy: its path, sizes and newest time, for choosing
+    /// the original and listing them.
+    pub fn copies(&self, tree: &Tree) -> Vec<Candidate> {
+        self.dirs
+            .iter()
+            .map(|&dir| {
+                let t = tree.totals(dir);
+                Candidate {
+                    dir,
+                    name: tree.name(dir).to_vec(),
+                    path: std::path::PathBuf::from(tss_scan::names::to_os(&tree.path(dir))),
+                    size: t.apparent,
+                    allocated: t.allocated,
+                    mtime: t.newest,
+                    data: None,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Folders that could still have a copy, and what in them must be hashed
+/// to know.
+#[derive(Debug, Default)]
+pub struct Running {
+    pub folders: Vec<DirId>,
+    /// Their files below the minimum size, which the file pass didn't read.
+    pub small: Vec<Candidate>,
+}
+
+/// A file, by its folder and name.
+pub type Key = (DirId, Vec<u8>);
+
+/// Folders at or below `top` whose every file of at least `min_size` bytes
+/// has a copy in `groups`, read completely, holding something, and sharing
+/// their count and length of files with another such folder: those that
+/// could be copies. A folder holding a file without a copy can't be.
+pub fn running(tree: &Tree, top: DirId, groups: &[Group], min_size: u64) -> Running {
+    let copied: HashSet<Key> = groups
+        .iter()
+        .flat_map(|g| g.members.iter().map(|m| (m.dir, m.name.clone())))
+        .collect();
+    // Children after their parents; read backwards, each folder after its
+    // children.
+    let order = top_down(tree, top);
+    let mut sig: HashMap<DirId, (u64, u64, bool)> = HashMap::new();
+    for &d in order.iter().rev() {
+        let flags = tree.flags(d);
+        let mut possible = ![DirFlags::UNREADABLE, DirFlags::ERROR_BELOW, DirFlags::SCANNING]
+            .into_iter()
+            .any(|f| flags.contains(f));
+        let (mut files, mut bytes) = (0u64, 0u64);
+        for f in tree.files_at(d, 0..tree.file_count(d) as u32) {
+            files += 1;
+            bytes = bytes.saturating_add(f.apparent);
+            possible &= f.kind == FileKind::File && (f.apparent < min_size || copied.contains(&(d, f.name.to_vec())));
+        }
+        for c in tree.children(d) {
+            let (cf, cb, cp) = sig[&c];
+            files += cf;
+            bytes = bytes.saturating_add(cb);
+            possible &= cp;
+        }
+        // An empty folder can be part of a copy, though not one itself.
+        sig.insert(d, (files, bytes, possible));
+    }
+    let reportable = |&(files, _, possible): &(u64, u64, bool)| possible && files > 0;
+    let mut shared: HashMap<(u64, u64), usize> = HashMap::new();
+    for s in sig.values().filter(|s| reportable(s)) {
+        *shared.entry((s.0, s.1)).or_default() += 1;
+    }
+    let folders: Vec<DirId> = order
+        .iter()
+        .copied()
+        .filter(|d| reportable(&sig[d]) && shared[&(sig[d].0, sig[d].1)] >= 2)
+        .collect();
+    // The small files of every folder at or below one in the running.
+    let mut small = Vec::new();
+    let mut seen: HashSet<DirId> = HashSet::new();
+    for &f in &folders {
+        let mut stack = vec![f];
+        while let Some(d) = stack.pop() {
+            if !seen.insert(d) {
+                continue;
+            }
+            stack.extend(tree.children(d));
+            let folder = tree.path(d);
+            for file in tree.files_at(d, 0..tree.file_count(d) as u32) {
+                if file.apparent < min_size {
+                    let path = tss_scan::names::join([folder.as_slice(), &file.name]);
+                    small.push(Candidate {
+                        dir: d,
+                        name: file.name.to_vec(),
+                        path: std::path::PathBuf::from(tss_scan::names::to_os(&path)),
+                        size: file.apparent,
+                        allocated: file.allocated,
+                        mtime: file.mtime,
+                        data: None,
+                    });
+                }
+            }
+        }
+    }
+    Running { folders, small }
+}
+
+/// The folders of `running` with the same contents, given every file's
+/// hash in `hashes`, and laid out alike if `same_layout`: the groups of
+/// copies, largest waste first, only the topmost of a nested set.
+pub fn folder_groups(
+    tree: &Tree,
+    running: &[DirId],
+    hashes: &HashMap<Key, blake3::Hash>,
+    same_layout: bool,
+) -> Vec<FolderGroup> {
+    let wanted: HashSet<DirId> = running.iter().copied().collect();
+    // Each folder's sum of its files' hashes and their count, children
+    // first; none if a file wasn't read, so it can't be shown to match. And
+    // the sum of its entries' hashes with their names.
+    let mut sums: HashMap<DirId, Option<([u64; 4], u64)>> = HashMap::new();
+    let mut layouts: HashMap<DirId, [u64; 4]> = HashMap::new();
+    let named = |kind: &[u8], name: &[u8], h: &[u8]| {
+        words(
+            &blake3::Hasher::new()
+                .update(kind)
+                .update(&(name.len() as u64).to_le_bytes())
+                .update(name)
+                .update(h)
+                .finalize(),
+        )
+    };
+    let tops = running
+        .iter()
+        .copied()
+        .filter(|d| tree.parent(*d).is_none_or(|p| !wanted.contains(&p)));
+    for t in tops {
+        for &d in top_down(tree, t).iter().rev() {
+            let mut sum = Some(([0u64; 4], 0u64));
+            let mut layout = [0u64; 4];
+            for f in tree.files_at(d, 0..tree.file_count(d) as u32) {
+                let h = hashes.get(&(d, f.name.to_vec()));
+                if same_layout && let Some(h) = h {
+                    layout = add(layout, named(b"f", &f.name, h.as_bytes()));
+                }
+                sum = sum.zip(h).map(|((s, n), h)| (add(s, words(h)), n + 1));
+            }
+            for c in tree.children(d) {
+                sum = sum.zip(sums[&c]).map(|((s, n), (cs, cn))| (add(s, cs), n + cn));
+                // A folder with no files is no part of the layout.
+                if same_layout && sums[&c].is_some_and(|(_, n)| n > 0) {
+                    let bytes: Vec<u8> = layouts[&c].iter().flat_map(|w| w.to_le_bytes()).collect();
+                    layout = add(layout, named(b"d", tree.name(c), &bytes));
+                }
+            }
+            sums.insert(d, sum);
+            layouts.insert(d, layout);
+        }
+    }
+    let mut by_hash: HashMap<blake3::Hash, Vec<(DirId, u64)>> = HashMap::new();
+    for &d in running {
+        let Some((sum, files)) = sums[&d] else {
+            continue;
+        };
+        let mut h = blake3::Hasher::new();
+        for w in sum {
+            h.update(&w.to_le_bytes());
+        }
+        h.update(&files.to_le_bytes())
+            .update(&tree.totals(d).apparent.to_le_bytes());
+        for w in layouts[&d] {
+            h.update(&w.to_le_bytes());
+        }
+        by_hash.entry(h.finalize()).or_default().push((d, files));
+    }
+    let mut groups: Vec<FolderGroup> = by_hash
+        .into_values()
+        .filter_map(|mut members| {
+            // A folder whose only content is another of the group isn't a
+            // copy of it.
+            let all: Vec<DirId> = members.iter().map(|m| m.0).collect();
+            members.retain(|&(d, _)| !all.iter().any(|&o| o != d && tree.is_within(d, o)));
+            (members.len() >= 2).then(|| {
+                members.sort_unstable();
+                FolderGroup {
+                    allocated: tree.totals(members[0].0).allocated,
+                    files: members[0].1,
+                    dirs: members.into_iter().map(|m| m.0).collect(),
+                }
+            })
+        })
+        .collect();
+    // Shallowest first, each kept only if it frees something the groups
+    // kept before it don't: not a group inside one group's folders.
+    let depth = |d: DirId| std::iter::successors(Some(d), |&x| tree.parent(x)).count();
+    groups.sort_by_cached_key(|g| (g.dirs.iter().map(|&d| depth(d)).min(), g.dirs[0]));
+    let mut kept: Vec<(u64, FolderGroup)> = Vec::new();
+    let mut held = crate::Held::new(tree, &[]);
+    for g in groups {
+        let waste = held.folders(&g.copies(tree));
+        if waste > 0 {
+            held.add(kept.len(), &g);
+            kept.push((waste, g));
+        }
+    }
+    kept.sort_by_key(|(waste, g)| (std::cmp::Reverse((*waste, g.files)), g.dirs[0]));
+    kept.into_iter().map(|(_, g)| g).collect()
+}
+
+/// The files at or below `dir`, by their path below it.
+fn layout(tree: &Tree, dir: DirId) -> BTreeMap<Vec<u8>, Candidate> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![(dir, Vec::new())];
+    while let Some((d, below)) = stack.pop() {
+        let below_this = |name: &[u8]| {
+            let mut rel = below.clone();
+            if !rel.is_empty() {
+                rel.extend_from_slice(names::SEPARATOR);
+            }
+            rel.extend_from_slice(name);
+            rel
+        };
+        let folder = tree.path(d);
+        for f in tree.files_at(d, 0..tree.file_count(d) as u32) {
+            out.insert(
+                below_this(&f.name),
+                Candidate {
+                    dir: d,
+                    name: f.name.to_vec(),
+                    path: PathBuf::from(names::to_os(&names::join([folder.as_slice(), &f.name]))),
+                    size: f.apparent,
+                    allocated: f.allocated,
+                    mtime: f.mtime,
+                    data: None,
+                },
+            );
+        }
+        stack.extend(tree.children(d).map(|c| (c, below_this(tree.name(c)))));
+    }
+    out
+}
+
+/// Folder `copy`'s files, each with the file at its path below `original`,
+/// for replacing them one by one (plan, section 9.6): none unless the two
+/// hold the same files at the same paths with the same contents, by
+/// `hashes`. Empty files free nothing, so they aren't paired.
+pub fn pairs(
+    tree: &Tree,
+    copy: DirId,
+    original: DirId,
+    hashes: &HashMap<Key, blake3::Hash>,
+) -> Option<Vec<(Candidate, Candidate)>> {
+    let (copies, originals) = (layout(tree, copy), layout(tree, original));
+    if copies.len() != originals.len() {
+        return None;
+    }
+    let hash = |c: &Candidate| hashes.get(&(c.dir, c.name.clone()));
+    let mut out = Vec::new();
+    for (rel, c) in copies {
+        let o = originals.get(&rel)?;
+        if c.size != o.size || hash(&c).is_none() || hash(&c) != hash(o) {
+            return None;
+        }
+        if c.size > 0 {
+            out.push((c, o.clone()));
+        }
+    }
+    Some(out)
+}
+
+/// Paths of files below folder `copy` that nothing below `original` has:
+/// names deleting `copy` loses, though no contents.
+pub fn only_in(tree: &Tree, copy: DirId, original: DirId) -> Vec<Vec<u8>> {
+    let originals = layout(tree, original);
+    layout(tree, copy)
+        .into_keys()
+        .filter(|rel| !originals.contains_key(rel))
+        .collect()
+}
+
+/// `top` and every folder below it, each after its parent.
+fn top_down(tree: &Tree, top: DirId) -> Vec<DirId> {
+    let mut out = vec![top];
+    let mut i = 0;
+    while i < out.len() {
+        out.extend(tree.children(out[i]));
+        i += 1;
+    }
+    out
+}
+
+/// A hash as four 64-bit words.
+fn words(h: &blake3::Hash) -> [u64; 4] {
+    let b = h.as_bytes();
+    std::array::from_fn(|i| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("8 bytes")))
+}
+
+/// 256-bit addition, wrapping.
+fn add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut carry = false;
+    for i in 0..4 {
+        let (x, c1) = a[i].overflowing_add(b[i]);
+        let (y, c2) = x.overflowing_add(u64::from(carry));
+        out[i] = y;
+        carry = c1 || c2;
+    }
+    out
+}

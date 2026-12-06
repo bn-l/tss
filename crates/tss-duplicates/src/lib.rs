@@ -1,0 +1,288 @@
+//! The Duplicates tab's engine (plan, section 9): identical files and
+//! folders below a folder, and what removing the extra copies would free.
+//! It is the only part of tss that reads files' contents.
+//!
+//! The finder narrows candidates step by step:
+//!
+//! 1. [`size_groups`]: files of the same size, from the scan, at no cost,
+//!    and an upper bound on the waste from sizes alone.
+//! 2. [`lockstep`]: each group read block by block, all its files
+//!    together, splitting the moment they differ, so identical files are
+//!    read once and different ones only as far as they agree. Another name
+//!    of a file already in the group (a hard link) is dropped as it opens.
+//! 3. [`folders`]: folders whose files are all duplicates of another
+//!    folder's, found from the files' hashes.
+//!
+//! [`original`] chooses which copy of each group is the one to keep.
+
+pub mod cache;
+pub mod folders;
+mod lockstep;
+pub mod order;
+mod original;
+pub mod replace;
+mod runner;
+mod source;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+pub use cache::HashCache;
+pub use folders::{FolderGroup, folder_groups};
+pub use lockstep::{Lockstep, PARANOID_MEMORY, lockstep, whole};
+pub use original::{First, original};
+pub use runner::{Finder, Found, Job, Reading};
+pub use source::{Disk, Identity, Opened, Source};
+use tss_scan::names;
+use tss_tree::{DirId, FileFlags, FileKind, Tree};
+
+/// Files smaller than this aren't candidates by default (plan, section
+/// 11.1): their waste is small, and reading many small files is slow.
+pub const MIN_SIZE: u64 = 1 << 20;
+
+/// A file the finder considers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub dir: DirId,
+    pub name: Vec<u8>,
+    pub path: PathBuf,
+    /// Its length, which copies share.
+    pub size: u64,
+    /// Bytes on disk: what removing it frees.
+    pub allocated: u64,
+    /// Seconds since 1970.
+    pub mtime: i64,
+    /// Which stored copy of its bytes it is, where the file system says:
+    /// the device, and the data's id on it (APFS's clone id). Files with
+    /// the same share their bytes on disk, as clones, so they count once.
+    pub data: Option<(u64, u64)>,
+}
+
+/// Copies of one file: the same length and contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub size: u64,
+    pub hash: blake3::Hash,
+    pub members: Vec<Candidate>,
+}
+
+impl Group {
+    /// What removing every copy but one frees: see [`waste`].
+    pub fn waste(&self) -> u64 {
+        waste(&self.members)
+    }
+
+    /// Its copies are clones already, all sharing one stored copy of their
+    /// bytes: removing them frees nothing.
+    pub fn clones(&self) -> bool {
+        clones(&self.members)
+    }
+}
+
+/// What removing every copy but one of `copies` frees: each stored copy of
+/// their bytes on disk once, clones sharing one, less the largest, which
+/// stays.
+pub fn waste(copies: &[Candidate]) -> u64 {
+    waste_held(copies, |_| None)
+}
+
+/// As [`waste`], where `held` names the listed folder group, if any, one of
+/// whose folders holds a copy. Removing that group's extra folders leaves
+/// one of each of their copies, so the copies one group holds count as one.
+pub fn waste_held(copies: &[Candidate], held: impl Fn(&Candidate) -> Option<usize>) -> u64 {
+    /// What a copy's bytes are stored as, once the folder groups are dealt
+    /// with.
+    #[derive(PartialEq, Eq, Hash)]
+    enum Stored {
+        Held(usize),
+        Data((u64, u64)),
+        Own(usize),
+    }
+    let mut stored: HashMap<Stored, u64> = HashMap::new();
+    for (i, c) in copies.iter().enumerate() {
+        let key = match (held(c), c.data) {
+            (Some(g), _) => Stored::Held(g),
+            (None, Some(d)) => Stored::Data(d),
+            (None, None) => Stored::Own(i),
+        };
+        let size = stored.entry(key).or_default();
+        *size = (*size).max(c.allocated);
+    }
+    let total: u64 = stored.values().sum();
+    total.saturating_sub(stored.values().copied().max().unwrap_or(0))
+}
+
+/// What removing each listed group's extra copies frees beyond what the
+/// listed folder groups free: a copy inside one of their folders goes with
+/// it (plan, section 9.1).
+pub struct Held<'a> {
+    tree: &'a Tree,
+    /// Each listed folder, and its group.
+    folders: HashMap<DirId, usize>,
+}
+
+impl<'a> Held<'a> {
+    pub fn new(tree: &'a Tree, groups: &[FolderGroup]) -> Held<'a> {
+        let mut held = Held {
+            tree,
+            folders: HashMap::new(),
+        };
+        for (i, g) in groups.iter().enumerate() {
+            held.add(i, g);
+        }
+        held
+    }
+
+    /// Lists folder group `g`, the `i`th.
+    pub fn add(&mut self, i: usize, g: &FolderGroup) {
+        self.folders.extend(g.dirs.iter().map(|&d| (d, i)));
+    }
+
+    /// The group one of whose folders is `dir` or above it.
+    fn holding(&self, dir: DirId) -> Option<usize> {
+        std::iter::successors(Some(dir), |&d| self.tree.parent(d)).find_map(|d| self.folders.get(&d).copied())
+    }
+
+    /// What removing a file group's extra `copies` frees.
+    pub fn files(&self, copies: &[Candidate]) -> u64 {
+        waste_held(copies, |c| self.holding(c.dir))
+    }
+
+    /// What removing a folder group's extra `copies` frees: each held only
+    /// by a folder above it.
+    pub fn folders(&self, copies: &[Candidate]) -> u64 {
+        waste_held(copies, |c| self.tree.parent(c.dir).and_then(|p| self.holding(p)))
+    }
+}
+
+/// True when `copies`, two or more, all share one stored copy of their
+/// bytes.
+pub fn clones(copies: &[Candidate]) -> bool {
+    copies.len() >= 2 && copies[0].data.is_some() && copies.iter().all(|c| c.data == copies[0].data)
+}
+
+/// Files of the same size: the candidates.
+#[derive(Clone, Debug, Default)]
+pub struct SizeGroups {
+    /// Largest first, each of two files or more.
+    pub groups: Vec<Vec<Candidate>>,
+    /// What the copies could waste at most, from sizes alone: for each size
+    /// shared by n files, (n − 1) × size.
+    pub bound: u64,
+    /// Bytes to read, at most, to settle every group.
+    pub to_read: u64,
+    pub candidates: usize,
+    /// Folders folded by the memory limit, whose files are no longer in
+    /// the tree, so they were left out (plan, section 5.6).
+    pub folded: usize,
+}
+
+/// The files at or below `top` of at least `min_size` bytes that share
+/// their size with another (plan, section 9.2, steps 1 and 2): regular
+/// files only, and no cloud placeholder, which reading would download.
+/// Records are read first; a name and path only for a file that may be a
+/// copy.
+pub fn size_groups(tree: &Tree, top: DirId, min_size: u64) -> SizeGroups {
+    let mut by_size: std::collections::HashMap<u64, Vec<Candidate>> = std::collections::HashMap::new();
+    let mut folded = 0;
+    let mut stack = vec![top];
+    while let Some(dir) = stack.pop() {
+        stack.extend(tree.children(dir));
+        folded += usize::from(tree.flags(dir).contains(tss_tree::DirFlags::FOLDED));
+        let mut folder = None;
+        for (place, f) in (0..).zip(tree.stats_at(dir, 0..tree.file_count(dir) as u32)) {
+            if f.kind != FileKind::File || f.apparent < min_size || f.flags.contains(FileFlags::DATALESS) {
+                continue;
+            }
+            let name = tree.file(dir, place).name.to_vec();
+            let folder: &Vec<u8> = folder.get_or_insert_with(|| tree.path(dir));
+            let path = PathBuf::from(names::to_os(&names::join([folder.as_slice(), &name])));
+            by_size.entry(f.apparent).or_default().push(Candidate {
+                dir,
+                name,
+                path,
+                size: f.apparent,
+                allocated: f.allocated,
+                mtime: f.mtime,
+                data: None,
+            });
+        }
+    }
+    let mut out = SizeGroups {
+        folded,
+        ..SizeGroups::default()
+    };
+    for (size, group) in by_size {
+        if group.len() < 2 {
+            continue;
+        }
+        out.bound = out.bound.saturating_add((group.len() as u64 - 1).saturating_mul(size));
+        out.to_read = out.to_read.saturating_add(group.len() as u64 * size);
+        out.candidates += group.len();
+        out.groups.push(group);
+    }
+    out.groups.sort_by_key(|g| std::cmp::Reverse((g[0].size, g.len())));
+    out
+}
+
+/// Everything found below a folder: copies of folders, then of files their
+/// folders don't hold, each largest waste first.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub folders: Vec<FolderGroup>,
+    pub files: Vec<Group>,
+    /// Bytes read.
+    pub read: u64,
+    /// Folders left out, folded by the memory limit.
+    pub folded: usize,
+}
+
+/// Finds every copy at or below `top`, waiting for `finder`'s readers:
+/// files of at least `min_size` bytes, then folders, laid out alike if
+/// `same_layout` (plan, section 9.2).
+pub fn find(tree: &Tree, top: DirId, min_size: u64, same_layout: bool, finder: &Finder) -> Report {
+    let mut sizes = size_groups(tree, top, min_size);
+    let folded = sizes.folded;
+    if finder.spinning() {
+        order::by_place(&mut sizes.groups);
+    }
+    let jobs = sizes.groups.len();
+    for g in sizes.groups {
+        finder.give(Job::Group(g));
+    }
+    let mut groups = Vec::new();
+    for _ in 0..jobs {
+        if let Some(Found::Group { result, .. }) = finder.next() {
+            groups.extend(result.groups);
+        }
+    }
+    let running = folders::running(tree, top, &groups, min_size);
+    let mut hashes: std::collections::HashMap<(DirId, Vec<u8>), blake3::Hash> = groups
+        .iter()
+        .flat_map(|g| g.members.iter().map(|m| ((m.dir, m.name.clone()), g.hash)))
+        .collect();
+    for _ in 0..finder.give_whole(running.small) {
+        if let Some(Found::Hashed(hashed)) = finder.next() {
+            hashes.extend(hashed.into_iter().map(|(c, h)| ((c.dir, c.name), h)));
+        }
+    }
+    let folders = folder_groups(tree, &running.folders, &hashes, same_layout);
+    // A file group the folder groups free all of isn't listed.
+    let held = Held::new(tree, &folders);
+    let mut files: Vec<(u64, Group)> = groups
+        .into_iter()
+        .map(|g| (held.files(&g.members), g))
+        .filter(|(waste, g)| *waste > 0 || g.clones())
+        .collect();
+    files.sort_by_cached_key(|(waste, g)| (std::cmp::Reverse((*waste, g.size)), g.members[0].path.clone()));
+    let files = files.into_iter().map(|(_, g)| g).collect();
+    Report {
+        folders,
+        files,
+        read: finder.read(),
+        folded,
+    }
+}
+
+#[cfg(test)]
+mod tests;

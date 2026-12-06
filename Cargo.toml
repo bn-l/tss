@@ -27,6 +27,7 @@ tss-engine = { path = "crates/tss-engine" }
 tss-layout = { path = "crates/tss-layout" }
 tss-filter = { path = "crates/tss-filter" }
 tss-delete = { path = "crates/tss-delete" }
+tss-duplicates = { path = "crates/tss-duplicates" }
 tss-watch = { path = "crates/tss-watch" }
 tss-sys = { path = "crates/tss-sys" }
 
@@ -60,6 +61,11 @@ zstd = "0.14.5"
 
 [profile.release]
 debug = "line-tables-only"
+
+# Hashing runs unoptimised in debug builds at a twentieth of its speed,
+# which makes the Duplicates tests slow for no gain.
+[profile.dev.package.blake3]
+opt-level = 3
 
 # Distributed binaries (phase 9): slower to build, faster to run.
 [profile.dist]

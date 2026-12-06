@@ -1,0 +1,1379 @@
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+
+use tss_engine::{Engine, Keep};
+use tss_scan::{Scan, ScanOptions};
+use tss_sim::memfs::MemFs;
+use tss_sim::{Content, EntryId, Kind, PlantedKind, Shape, Tree as Sim};
+use tss_tree::Tree;
+
+use super::*;
+
+/// Files' contents from a generated tree, every byte read counted by the
+/// file it came from.
+struct SimSource {
+    sim: Arc<Sim>,
+    read: Mutex<HashMap<EntryId, u64>>,
+}
+
+impl SimSource {
+    fn new(sim: Arc<Sim>) -> SimSource {
+        SimSource {
+            sim,
+            read: Mutex::default(),
+        }
+    }
+
+    /// The file a path names: the scan's root is `home`. Its contents are
+    /// its real ones, cut at [`CAP`].
+    fn file(&self, path: &Path) -> Option<(EntryId, u64, Content)> {
+        let inside = path.strip_prefix("home").ok()?;
+        let id = self.sim.find(tss_scan::names::to_bytes(inside.as_os_str()))?;
+        let inode = match self.sim.entry(id).kind {
+            Kind::HardLink(to) => to,
+            _ => id,
+        };
+        let f = self.sim.file(inode)?;
+        Some((inode, f.size, f.content.clone()))
+    }
+}
+
+/// A backend reporting no file longer than [`CAP`]: generated files claim
+/// real sizes, gigabytes of mostly zeros, too many to hash in a test.
+struct Capped(MemFs);
+
+impl Capped {
+    fn cap(batch: &mut tss_scan::EntryBatch) {
+        for e in batch
+            .entries_mut()
+            .iter_mut()
+            .filter(|e| e.kind == tss_scan::EntryKind::File)
+        {
+            e.apparent = e.apparent.min(CAP);
+            e.allocated = e.allocated.min(CAP);
+        }
+    }
+}
+
+impl tss_scan::Backend for Capped {
+    type Dir = <MemFs as tss_scan::Backend>::Dir;
+    type Listing = <MemFs as tss_scan::Backend>::Listing;
+
+    fn open_root(&self, path: &Path) -> io::Result<(Self::Dir, tss_scan::RawEntry)> {
+        self.0.open_root(path)
+    }
+
+    fn open_child(&self, parent: &Self::Dir, child: tss_scan::Child<'_>) -> io::Result<Self::Dir> {
+        self.0.open_child(parent, child)
+    }
+
+    fn follow(&self, dir: &Self::Dir, name: &[u8]) -> io::Result<tss_scan::RawEntry> {
+        self.0.follow(dir, name)
+    }
+
+    fn list(&self, dir: &Self::Dir) -> io::Result<Self::Listing> {
+        self.0.list(dir)
+    }
+
+    fn read_batch(&self, dir: &Self::Dir, l: &mut Self::Listing, out: &mut tss_scan::EntryBatch) -> io::Result<bool> {
+        let more = self.0.read_batch(dir, l, out)?;
+        Capped::cap(out);
+        Ok(more)
+    }
+
+    fn stat_batch(&self, dir: &Self::Dir, batch: &mut tss_scan::EntryBatch) -> io::Result<()> {
+        self.0.stat_batch(dir, batch)?;
+        Capped::cap(batch);
+        Ok(())
+    }
+}
+
+impl Source for SimSource {
+    type File = (EntryId, u64, Content);
+
+    fn open(&self, path: &Path) -> io::Result<Opened<Self::File>> {
+        let f = self
+            .file(path)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let identity = Identity {
+            device: 1,
+            inode: f.0.index() as u64,
+        };
+        Ok(Opened {
+            file: f,
+            identity,
+            stamp: None,
+        })
+    }
+
+    fn read_at(&self, (id, size, content): &mut Self::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let room = CAP.saturating_sub(offset).min(buf.len() as u64) as usize;
+        let n = content.read_at(*size, offset, &mut buf[..room]);
+        *self.read.lock().expect("the counts").entry(*id).or_default() += n as u64;
+        Ok(n)
+    }
+}
+
+fn scanned(sim: &Arc<Sim>) -> Engine {
+    let scan = Scan::new(
+        Capped(MemFs::new(Arc::clone(sim))),
+        PathBuf::from("/"),
+        ScanOptions::default(),
+    );
+    let mut engine = Engine::new(b"home", Keep::Tree);
+    tss_sim::run_scan(&scan, 2, 1, |m| engine.apply(m));
+    engine.wait_sorted();
+    engine
+}
+
+/// No file is longer than this here: see [`Capped`].
+const CAP: u64 = 4 << 20;
+
+/// Every group of copies at or below the root, files and folders, among
+/// files of at most [`CAP`] bytes.
+fn find<S: Source>(tree: &Tree, source: &S, min_size: u64) -> (Vec<Group>, Vec<FolderGroup>, usize) {
+    let (groups, folders, same_file, _) = find_hashed(tree, source, min_size);
+    (groups, folders, same_file)
+}
+
+/// As [`find`], with every file's hash.
+fn find_hashed<S: Source>(
+    tree: &Tree,
+    source: &S,
+    min_size: u64,
+) -> (Vec<Group>, Vec<FolderGroup>, usize, HashMap<folders::Key, blake3::Hash>) {
+    let sizes = size_groups(tree, tss_tree::DirId::ROOT, min_size);
+    let (mut groups, mut same_file) = (Vec::new(), 0);
+    let read = AtomicU64::new(0);
+    let mut buf = Vec::new();
+    for g in sizes.groups {
+        let l = lockstep(source, g, &mut buf, &read, &|| true, None, false);
+        groups.extend(l.groups);
+        same_file += l.same_file;
+    }
+    let running = folders::running(tree, tss_tree::DirId::ROOT, &groups, min_size);
+    let mut hashes: HashMap<(tss_tree::DirId, Vec<u8>), blake3::Hash> = HashMap::new();
+    for g in &groups {
+        for m in &g.members {
+            hashes.insert((m.dir, m.name.clone()), g.hash);
+        }
+    }
+    for c in running.small {
+        if let Ok(h) = whole(source, &c, &mut buf, &read, None) {
+            hashes.insert((c.dir, c.name), h);
+        }
+    }
+    let found = folder_groups(tree, &running.folders, &hashes, false);
+    (groups, found, same_file, hashes)
+}
+
+#[test]
+fn every_planted_copy_is_found_and_nothing_else_is_matched() {
+    let mut total = 0;
+    for seed in 0..6 {
+        // Arrange
+        let sim = Arc::new(tss_sim::generate(&Shape::new(seed, 4_000)));
+        let engine = scanned(&sim);
+        let tree = engine.tree().expect("a tree");
+        let source = SimSource::new(Arc::clone(&sim));
+
+        // Act
+        let (groups, folder_groups, _) = find(tree, &source, 1);
+
+        // Assert: within a group, every file has the same contents.
+        for g in &groups {
+            let first = source.file(&g.members[0].path).expect("a file");
+            for m in &g.members {
+                let f = source.file(&m.path).expect("a file");
+                assert_eq!((f.1, &f.2), (first.1, &first.2), "seed {seed}: {}", m.path.display());
+            }
+        }
+        // Each planted file's copies are together in one group, as are a
+        // planted folder's, or a folder holding them.
+        let mut checked = 0;
+        let group_of = |path: &PathBuf| groups.iter().position(|g| g.members.iter().any(|m| &m.path == path));
+        let folder_of = |d: tss_tree::DirId| {
+            folder_groups
+                .iter()
+                .position(|g| g.dirs.iter().any(|&x| tree.is_within(d, x)))
+        };
+        let dir_at = |e: EntryId| -> Option<tss_tree::DirId> {
+            let path = sim.path(e);
+            let mut at = tss_tree::DirId::ROOT;
+            for part in path.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
+                at = tree.children(at).find(|&c| tree.name(c) == part)?;
+            }
+            Some(at)
+        };
+        // Every file of an entry, itself or below it.
+        let sizes = |e: EntryId| -> Vec<u64> {
+            let mut out = Vec::new();
+            let mut stack = vec![e];
+            while let Some(x) = stack.pop() {
+                stack.extend(sim.children(x));
+                out.extend(sim.file(x).map(|f| f.size));
+            }
+            out
+        };
+        for planted in sim.planted() {
+            let hidden = planted.members.iter().any(|&m| sim.is_hidden_by_unreadable(m));
+            let all: Vec<u64> = planted.members.iter().flat_map(|&m| sizes(m)).collect();
+            if hidden || all.is_empty() || all.contains(&0) {
+                continue;
+            }
+            checked += 1;
+            match planted.kind {
+                PlantedKind::File => {
+                    let paths: Vec<PathBuf> = planted
+                        .members
+                        .iter()
+                        .map(|&m| PathBuf::from(format!("home/{}", String::from_utf8_lossy(&sim.path(m)))))
+                        .collect();
+                    let found: Vec<Option<usize>> = paths.iter().map(group_of).collect();
+                    assert!(
+                        found[0].is_some() && found.iter().all(|f| *f == found[0]),
+                        "seed {seed}: {paths:?}"
+                    );
+                }
+                PlantedKind::Folder => {
+                    let dirs: Vec<tss_tree::DirId> = planted.members.iter().filter_map(|&m| dir_at(m)).collect();
+                    let found: Vec<Option<usize>> = dirs.iter().map(|&d| folder_of(d)).collect();
+                    let why: Vec<String> = dirs
+                        .iter()
+                        .map(|&d| {
+                            let mut stack = vec![d];
+                            let mut lines = vec![format!(
+                                "{} {:?}",
+                                String::from_utf8_lossy(&tree.path(d)),
+                                tree.flags(d)
+                            )];
+                            while let Some(x) = stack.pop() {
+                                stack.extend(tree.children(x));
+                                for f in tree.files(x) {
+                                    let grouped = groups
+                                        .iter()
+                                        .any(|g| g.members.iter().any(|m| m.dir == x && *m.name == *f.name));
+                                    lines.push(format!(
+                                        "  {:?} {} {} grouped={grouped}",
+                                        f.kind,
+                                        String::from_utf8_lossy(&f.name),
+                                        f.apparent
+                                    ));
+                                }
+                            }
+                            lines.join("\n")
+                        })
+                        .collect();
+                    let groups_with: Vec<&FolderGroup> = folder_groups
+                        .iter()
+                        .filter(|g| {
+                            dirs.iter()
+                                .any(|&d| g.dirs.iter().any(|&x| tree.is_within(d, x) || tree.is_within(x, d)))
+                        })
+                        .collect();
+                    assert!(
+                        found[0].is_some() && found.iter().all(|f| *f == found[0]),
+                        "seed {seed}: folders {dirs:?} groups near {groups_with:?}\n{}",
+                        why.join("\n")
+                    );
+                }
+            }
+        }
+        total += checked;
+    }
+    assert!(total >= 10, "only {total} planted copies were small enough to check");
+}
+
+#[test]
+fn no_file_is_read_more_than_once() {
+    // Arrange
+    let sim = Arc::new(tss_sim::generate(&Shape::new(3, 4_000)));
+    let engine = scanned(&sim);
+    let source = SimSource::new(Arc::clone(&sim));
+
+    // Act
+    find(engine.tree().expect("a tree"), &source, 1);
+
+    // Assert: no file's bytes were read more than its length, though some
+    // were in several groups' running (the small files inside folders).
+    let read = source.read.lock().expect("the counts");
+    assert!(!read.is_empty());
+    for (&id, &bytes) in read.iter() {
+        let size = sim.file(id).expect("a file").size.min(CAP);
+        assert!(
+            bytes <= size,
+            "{} read {bytes} of {size} bytes",
+            String::from_utf8_lossy(&sim.path(id))
+        );
+    }
+}
+
+/// Files' contents given outright, by path.
+struct Bytes(HashMap<PathBuf, Vec<u8>>);
+
+impl Source for Bytes {
+    type File = (Vec<u8>, u64);
+
+    fn open(&self, path: &Path) -> io::Result<Opened<Self::File>> {
+        let bytes = self
+            .0
+            .get(path)
+            .cloned()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let inode = self.0.keys().position(|p| p == path).unwrap_or(0) as u64;
+        Ok(Opened {
+            file: (bytes, 0),
+            identity: Identity { device: 1, inode },
+            stamp: None,
+        })
+    }
+
+    fn read_at(&self, (bytes, _): &mut Self::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let from = (offset as usize).min(bytes.len());
+        let n = buf.len().min(bytes.len() - from);
+        buf[..n].copy_from_slice(&bytes[from..from + n]);
+        Ok(n)
+    }
+}
+
+fn candidate(name: &str, size: u64) -> Candidate {
+    Candidate {
+        dir: tss_tree::DirId::ROOT,
+        name: name.as_bytes().to_vec(),
+        path: PathBuf::from(name),
+        size,
+        allocated: size,
+        mtime: 0,
+        data: None,
+    }
+}
+
+#[test]
+fn files_differing_only_in_their_last_byte_or_in_the_middle_are_not_copies() {
+    // Arrange: 3 MiB files, two the same, one with its last byte changed,
+    // one with a byte in the middle changed.
+    let size = 3 << 20;
+    let base = vec![7u8; size];
+    let mut last = base.clone();
+    last[size - 1] = 8;
+    let mut middle = base.clone();
+    middle[size / 2] = 8;
+    let source = Bytes(HashMap::from([
+        (PathBuf::from("a"), base.clone()),
+        (PathBuf::from("b"), base),
+        (PathBuf::from("last"), last),
+        (PathBuf::from("middle"), middle),
+    ]));
+    let candidates = ["a", "b", "last", "middle"].map(|n| candidate(n, size as u64)).to_vec();
+
+    // Act
+    let l = lockstep(
+        &source,
+        candidates,
+        &mut Vec::new(),
+        &AtomicU64::new(0),
+        &|| true,
+        None,
+        false,
+    );
+
+    // Assert
+    let names: Vec<Vec<&str>> = l
+        .groups
+        .iter()
+        .map(|g| g.members.iter().map(|m| m.path.to_str().expect("a name")).collect())
+        .collect();
+    assert_eq!(names, [vec!["a", "b"]]);
+}
+
+#[test]
+fn two_names_of_one_file_are_not_copies() {
+    // Arrange: the same path twice, as two names of one file are one inode.
+    let source = Bytes(HashMap::from([(PathBuf::from("a"), vec![1u8; 2 << 20])]));
+
+    // Act
+    let l = lockstep(
+        &source,
+        vec![candidate("a", 2 << 20), candidate("a", 2 << 20)],
+        &mut Vec::new(),
+        &AtomicU64::new(0),
+        &|| true,
+        None,
+        false,
+    );
+
+    // Assert
+    assert!(l.groups.is_empty());
+    assert_eq!(l.same_file, 1);
+}
+
+#[test]
+fn the_original_is_in_a_reference_folder_then_as_the_leading_criterion_says() {
+    // Arrange
+    let at = |path: &str, mtime: i64| Candidate {
+        mtime,
+        path: PathBuf::from(path),
+        name: Path::new(path).file_name().expect("a name").as_encoded_bytes().to_vec(),
+        ..candidate("x", 1)
+    };
+    let members = [
+        at("a/b/c/old-long-name.jpg", 100),
+        at("a/new.jpg", 300),
+        at("a/b/mid-name.jpg", 200),
+    ];
+
+    // Act
+    let picks = [
+        original(&members, &[], First::Oldest),
+        original(&members, &[], First::Shallowest),
+        original(&members, &[], First::ShortestName),
+        original(&members, &[PathBuf::from("a/b")], First::Shallowest),
+    ];
+
+    // Assert
+    assert_eq!(picks, [0, 1, 1, 2]);
+    assert_eq!(First::Oldest.next().next().next(), First::Oldest);
+}
+
+mod replacing {
+    use std::fs;
+
+    use tss_delete::{Journal, Protect};
+
+    use super::*;
+    use crate::replace::{self, How, Recovered, Refused, Replacer};
+
+    /// Two copies on disk, `original` and `copy`, as the finder saw them.
+    fn pair(dir: &Path) -> (Candidate, Candidate) {
+        let bytes: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
+        let at = |name: &str| {
+            let path = dir.join(name);
+            fs::write(&path, &bytes).expect("a file");
+            seen(&path)
+        };
+        (at("original"), at("copy"))
+    }
+
+    /// The file at `path` as the finder sees it now.
+    fn seen(path: &Path) -> Candidate {
+        let meta = fs::metadata(path).expect("its attributes");
+        Candidate {
+            dir: tss_tree::DirId::ROOT,
+            name: path.file_name().expect("a name").as_encoded_bytes().to_vec(),
+            size: meta.len(),
+            allocated: meta.len(),
+            mtime: meta
+                .modified()
+                .expect("a time")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after 1970")
+                .as_secs() as i64,
+            path: path.to_owned(),
+            data: None,
+        }
+    }
+
+    /// A replacer for files in `dir`, its journal beside them.
+    fn replacer(dir: &Path) -> Replacer {
+        Replacer::new(
+            Protect::new(None, &dir.join("scan-root"), &[dir.join("kept")]),
+            Journal::at(dir.join("journal.jsonl")),
+        )
+    }
+
+    #[cfg(unix)]
+    fn inode(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).expect("a file").ino()
+    }
+
+    /// Every name in `dir` but the journal's.
+    fn left(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .expect("the folder")
+            .map(|e| e.expect("an entry").file_name())
+            .filter(|n| n != "journal.jsonl")
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_hard_link_makes_both_paths_one_file_with_the_same_bytes() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (original, copy) = pair(dir.path());
+        let before = fs::read(&copy.path).expect("the copy");
+
+        // Act
+        replacer(dir.path())
+            .replace(&copy, &original, How::Link)
+            .expect("replaced");
+
+        // Assert
+        #[cfg(unix)]
+        assert_eq!(inode(&copy.path), inode(&original.path));
+        assert_eq!(fs::read(&copy.path).expect("the copy"), before);
+        assert_eq!(left(dir.path()), ["copy", "original"], "no temporary file left");
+        assert_eq!(
+            replace::recover(&dir.path().join("journal.jsonl")).expect("read"),
+            [],
+            "finished"
+        );
+    }
+
+    #[test]
+    fn a_clone_keeps_two_files_the_copy_keeping_its_bytes_and_dates_or_is_refused_where_there_are_none() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (original, copy) = pair(dir.path());
+        let before = fs::metadata(&copy.path).expect("the copy").modified().expect("a time");
+
+        // Act
+        let result = replacer(dir.path()).replace(&copy, &original, How::Clone);
+
+        // Assert: APFS, btrfs and XFS clone; elsewhere it says so.
+        match result {
+            Ok(()) => {
+                #[cfg(unix)]
+                assert_ne!(inode(&copy.path), inode(&original.path));
+                assert_eq!(
+                    fs::read(&copy.path).expect("the copy"),
+                    fs::read(&original.path).expect("the original")
+                );
+                assert_eq!(
+                    fs::metadata(&copy.path).expect("the copy").modified().expect("a time"),
+                    before
+                );
+            }
+            #[cfg(target_os = "macos")]
+            Err(Refused::NoClones) => panic!("APFS clones"),
+            #[cfg(not(target_os = "macos"))]
+            Err(Refused::NoClones) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clone_takes_the_copys_permissions_and_extended_attributes_not_the_originals() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Arrange: each with its own mode and its own value of one
+        // attribute; the original has another the copy lacks.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (original, copy) = pair(dir.path());
+        match xattr::set(&original.path, "user.tss.test", b"original") {
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                eprintln!("skipped: this file system has no extended attributes");
+                return;
+            }
+            set => set.expect("an attribute"),
+        }
+        xattr::set(&original.path, "user.tss.only", b"original").expect("an attribute");
+        xattr::set(&copy.path, "user.tss.test", b"copy").expect("an attribute");
+        fs::set_permissions(&original.path, fs::Permissions::from_mode(0o444)).expect("a mode");
+        fs::set_permissions(&copy.path, fs::Permissions::from_mode(0o640)).expect("a mode");
+        let (original, copy) = (seen(&original.path), seen(&copy.path));
+
+        // Act
+        let result = replacer(dir.path()).replace(&copy, &original, How::Clone);
+
+        // Assert
+        if matches!(result, Err(Refused::NoClones)) {
+            return;
+        }
+        result.expect("replaced");
+        let mode = fs::metadata(&copy.path).expect("the copy").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        assert_eq!(
+            xattr::get(&copy.path, "user.tss.test").expect("read"),
+            Some(b"copy".to_vec())
+        );
+        assert_eq!(xattr::get(&copy.path, "user.tss.only").expect("read"), None);
+        assert_eq!(
+            xattr::get(&original.path, "user.tss.test").expect("read"),
+            Some(b"original".to_vec()),
+            "the original is untouched"
+        );
+    }
+
+    #[test]
+    fn a_copy_changed_since_it_was_read_is_left_alone() {
+        // Arrange: the copy rewritten after the finder saw it, as long as
+        // before but different.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (original, copy) = pair(dir.path());
+        let mut bytes = fs::read(&copy.path).expect("the copy");
+        bytes[500] ^= 0xff;
+        fs::write(&copy.path, &bytes).expect("rewritten");
+        fs::File::options()
+            .write(true)
+            .open(&copy.path)
+            .and_then(|f| f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(copy.mtime as u64)))
+            .expect("its old time back");
+
+        // Act
+        let result = replacer(dir.path()).replace(&copy, &original, How::Link);
+
+        // Assert: refused, by the bytes, and nothing changed.
+        assert!(matches!(result, Err(Refused::Changed(_))), "{result:?}");
+        assert_eq!(fs::read(&copy.path).expect("the copy"), bytes);
+        assert_eq!(left(dir.path()), ["copy", "original"]);
+    }
+
+    #[test]
+    fn a_protected_copy_is_left_alone() {
+        // Arrange: the copy in a folder the config protects.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        fs::create_dir(dir.path().join("kept")).expect("a folder");
+        let (original, _) = pair(dir.path());
+        fs::copy(&original.path, dir.path().join("kept/copy")).expect("a copy");
+        let copy = seen(&dir.path().join("kept/copy"));
+
+        // Act
+        let result = replacer(dir.path()).replace(&copy, &original, How::Link);
+
+        // Assert
+        assert!(matches!(result, Err(Refused::Protected(_))), "{result:?}");
+        #[cfg(unix)]
+        assert_ne!(inode(&copy.path), inode(&original.path));
+    }
+
+    #[test]
+    fn a_replacement_cut_off_at_each_step_is_recovered_once_leaving_the_copy_whole() {
+        for step in ["intent written", "new file made", "renamed over the copy"] {
+            // Arrange: a crash after `step`, as the journal and the folder
+            // are left.
+            let dir = tempfile::tempdir().expect("a temporary folder");
+            let (original, copy) = pair(dir.path());
+            let bytes = fs::read(&copy.path).expect("the copy");
+            let temp = replace::beside(&copy.path);
+            let journal = dir.path().join("journal.jsonl");
+            Journal::at(journal.clone())
+                .intend(replace::intent(&copy, &original, &temp, How::Link))
+                .expect("written");
+            if step != "intent written" {
+                fs::hard_link(&original.path, &temp).expect("the new file");
+            }
+            if step == "renamed over the copy" {
+                fs::rename(&temp, &copy.path).expect("renamed");
+            }
+
+            // Act
+            let first = replace::recover(&journal).expect("recovered");
+            let second = replace::recover(&journal).expect("recovered");
+
+            // Assert: no temporary file; the copy whole, replaced or not.
+            let removed = step == "new file made";
+            assert_eq!(
+                first,
+                [Recovered {
+                    copy: copy.path.clone(),
+                    removed
+                }],
+                "{step}"
+            );
+            assert_eq!(second, [], "{step}: twice changes nothing more");
+            assert_eq!(left(dir.path()), ["copy", "original"], "{step}");
+            assert_eq!(fs::read(&copy.path).expect("the copy"), bytes, "{step}");
+            assert_eq!(fs::read(&original.path).expect("the original"), bytes, "{step}");
+        }
+    }
+}
+
+#[test]
+fn folders_pair_up_file_by_file_only_when_every_file_is_at_the_same_path() {
+    // Arrange: x/ and y/ alike; z/ holds the same contents, one file under
+    // another name.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    let big: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 253) as u8).collect();
+    for (d, name) in [("x", "a.dat"), ("y", "a.dat"), ("z", "renamed.dat")] {
+        std::fs::create_dir_all(root.join(d).join("sub")).expect("a folder");
+        std::fs::write(root.join(d).join(name), &big).expect("a file");
+        std::fs::write(root.join(d).join("sub/b.txt"), b"small and the same").expect("a file");
+        std::fs::write(root.join(d).join("sub/empty"), b"").expect("a file");
+    }
+    let scan = Scan::new(tss_scan::portable::Portable, root.clone(), ScanOptions::default());
+    let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
+    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    engine.wait_sorted();
+    let tree = engine.tree().expect("a tree");
+    let (_, groups, _, hashes) = find_hashed(tree, &Disk, MIN_SIZE);
+    let dir_of = |name: &[u8]| {
+        tree.children(tss_tree::DirId::ROOT)
+            .find(|&c| tree.name(c) == name)
+            .expect("a folder")
+    };
+    let (x, y, z) = (dir_of(b"x"), dir_of(b"y"), dir_of(b"z"));
+
+    // Act
+    let alike = folders::pairs(tree, y, x, &hashes);
+    let renamed = folders::pairs(tree, z, x, &hashes);
+    let only = folders::only_in(tree, z, x);
+
+    // Assert: one group of three; y pairs with x path by path, the empty
+    // file left out; z doesn't, and has one name x lacks.
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert_eq!(groups[0].dirs.len(), 3);
+    let alike: Vec<(String, String)> = alike
+        .expect("the same layout")
+        .iter()
+        .map(|(c, o)| {
+            let rel = |p: &Path, top: &str| p.strip_prefix(root.join(top)).expect("below").display().to_string();
+            (rel(&c.path, "y"), rel(&o.path, "x"))
+        })
+        .collect();
+    let mut alike = alike;
+    alike.sort();
+    assert_eq!(
+        alike,
+        [
+            ("a.dat".into(), "a.dat".into()),
+            ("sub/b.txt".into(), "sub/b.txt".into())
+        ]
+    );
+    assert_eq!(renamed, None);
+    assert_eq!(only, [b"renamed.dat".to_vec()]);
+}
+
+mod caching {
+    use std::fs;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::cache::HashCache;
+
+    /// The file at `path` as the finder sees it now.
+    fn seen(path: &Path) -> Candidate {
+        let meta = fs::metadata(path).expect("its attributes");
+        Candidate {
+            dir: tss_tree::DirId::ROOT,
+            name: path.file_name().expect("a name").as_encoded_bytes().to_vec(),
+            size: meta.len(),
+            allocated: meta.len(),
+            mtime: meta
+                .modified()
+                .expect("a time")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after 1970")
+                .as_secs() as i64,
+            path: path.to_owned(),
+            data: None,
+        }
+    }
+
+    /// One look for copies among `paths`, with the cache in `file`: the
+    /// groups' sorted names, and the bytes read.
+    fn look(paths: &[PathBuf], file: &Path) -> (Vec<Vec<String>>, u64) {
+        look_with(paths, file, false)
+    }
+
+    /// As [`look`], comparing bytes too if `paranoid`.
+    fn look_with(paths: &[PathBuf], file: &Path, paranoid: bool) -> (Vec<Vec<String>>, u64) {
+        let cache = HashCache::at(file.to_owned());
+        let read = AtomicU64::new(0);
+        let candidates = paths.iter().map(|p| seen(p)).collect();
+        let l = lockstep(
+            &Disk,
+            candidates,
+            &mut Vec::new(),
+            &read,
+            &|| true,
+            Some(&cache),
+            paranoid,
+        );
+        cache.save().expect("saved");
+        let mut groups: Vec<Vec<String>> = l
+            .groups
+            .iter()
+            .map(|g| {
+                let mut names: Vec<String> = g
+                    .members
+                    .iter()
+                    .map(|m| String::from_utf8_lossy(&m.name).into_owned())
+                    .collect();
+                names.sort();
+                names
+            })
+            .collect();
+        groups.sort();
+        (groups, read.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn a_second_look_reads_nothing_of_copies_it_has_seen_and_finds_them_again() {
+        // Arrange: a.bin and b.bin the same; c.bin as long, differing.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let size = 3usize << 20;
+        let bytes: Vec<u8> = (0..size).map(|i| (i % 249) as u8).collect();
+        let mut other = bytes.clone();
+        other[size - 1] ^= 1;
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin", "c.bin"].iter().map(|n| dir.path().join(n)).collect();
+        fs::write(&paths[0], &bytes).expect("a file");
+        fs::write(&paths[1], &bytes).expect("a file");
+        fs::write(&paths[2], &other).expect("a file");
+        let file = dir.path().join("cache/hashes.bin");
+
+        // Act
+        let first = look(&paths[..2], &file);
+        let second = look(&paths[..2], &file);
+        let with_c = look(&paths, &file);
+
+        let paranoid = look_with(&paths[..2], &file, true);
+
+        // Assert: the copies read once, then not at all; c.bin, never seen
+        // whole, read whole beside them. Paranoid, nothing remembered stands
+        // in for reading.
+        let ab = vec![vec!["a.bin".to_owned(), "b.bin".to_owned()]];
+        assert_eq!(first, (ab.clone(), 2 * size as u64));
+        assert_eq!(second, (ab.clone(), 0));
+        assert_eq!(with_c, (ab.clone(), size as u64));
+        assert_eq!(paranoid, (ab, 2 * size as u64));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&file).expect("the cache").permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_rewritten_in_place_with_its_time_put_back_is_read_again() {
+        // Arrange: a.bin and b.bin the same, remembered; then b.bin
+        // rewritten as long and as old, different by one byte.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let size = 2usize << 20;
+        let bytes = vec![5u8; size];
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin"].iter().map(|n| dir.path().join(n)).collect();
+        for p in &paths {
+            fs::write(p, &bytes).expect("a file");
+        }
+        let file = dir.path().join("hashes.bin");
+        let first = look(&paths, &file);
+        let modified = fs::metadata(&paths[1]).expect("b.bin").modified().expect("a time");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut changed = bytes.clone();
+        changed[size / 2] = 6;
+        fs::write(&paths[1], &changed).expect("rewritten");
+        fs::File::options()
+            .write(true)
+            .open(&paths[1])
+            .and_then(|f| f.set_modified(modified))
+            .expect("its time back");
+
+        // Act
+        let second = look(&paths, &file);
+
+        // Assert: the change time gave it away; only b.bin read again.
+        assert_eq!(first.0.len(), 1);
+        assert_eq!(second, (Vec::<Vec<String>>::new(), size as u64));
+    }
+
+    #[test]
+    fn a_cache_file_tss_did_not_write_is_set_aside_not_trusted() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin"].iter().map(|n| dir.path().join(n)).collect();
+        for p in &paths {
+            fs::write(p, vec![1u8; 1 << 20]).expect("a file");
+        }
+        let file = dir.path().join("hashes.bin");
+        fs::write(&file, b"not a cache at all, just some bytes".repeat(10)).expect("junk");
+
+        // Act
+        let found = look(&paths, &file);
+
+        // Assert: read as if new, and the file now one tss reads.
+        assert_eq!(found, (vec![vec!["a.bin".to_owned(), "b.bin".to_owned()]], 2 << 20));
+        assert_eq!(look(&paths, &file).1, 0);
+    }
+}
+
+/// Copies made as clones before tss looked count once (plan, section 9.5):
+/// APFS says which files are pure clones of each other.
+#[cfg(target_os = "macos")]
+#[test]
+fn clones_made_before_are_counted_once_and_a_group_of_only_clones_frees_nothing() {
+    // Arrange: a.bin, b.bin cloned from it, and c.bin copied byte by byte.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("a.bin"), vec![3u8; 2 << 20]).expect("a file");
+    for (flag, name) in [("-c", "b.bin"), ("-X", "c.bin")] {
+        let ok = std::process::Command::new("cp")
+            .args([
+                flag,
+                at("a.bin").to_str().expect("UTF-8"),
+                at(name).to_str().expect("UTF-8"),
+            ])
+            .status()
+            .expect("cp runs")
+            .success();
+        assert!(ok);
+    }
+    let candidate = |name: &str| {
+        let meta = std::fs::metadata(at(name)).expect("a file");
+        Candidate {
+            path: at(name),
+            size: meta.len(),
+            allocated: std::os::unix::fs::MetadataExt::blocks(&meta) * 512,
+            ..candidate(name, 0)
+        }
+    };
+    let find = |names: &[&str]| {
+        let l = lockstep(
+            &Disk,
+            names.iter().map(|n| candidate(n)).collect(),
+            &mut Vec::new(),
+            &AtomicU64::new(0),
+            &|| true,
+            None,
+            false,
+        );
+        assert_eq!(l.groups.len(), 1, "{names:?}");
+        l.groups.into_iter().next().expect("a group")
+    };
+
+    // Act
+    let all = find(&["a.bin", "b.bin", "c.bin"]);
+    let clones = find(&["a.bin", "b.bin"]);
+
+    // Assert: a.bin and b.bin are stored once, so only c.bin is waste.
+    let size = all.members[0].allocated;
+    assert_eq!((all.waste(), all.clones()), (size, false));
+    assert_eq!((clones.waste(), clones.clones()), (0, true));
+}
+
+/// Clones on file systems that have them, in the Linux container (`just
+/// test-linux` runs privileged, so it can mount images).
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    use tss_delete::{Journal, Protect};
+
+    use super::*;
+    use crate::replace::{How, Refused, Replacer};
+
+    /// A file system of `kind` in an image file, mounted at `at`, and
+    /// unmounted with it.
+    struct Mounted(PathBuf);
+
+    impl Mounted {
+        /// `None`, saying so, where the tools or mounting aren't there.
+        fn new(kind: &str, image: &Path, at: &Path) -> Option<Mounted> {
+            // Sparse: it takes the disk space only of what is written.
+            fs::File::create(image)
+                .and_then(|f| f.set_len(512 << 20))
+                .expect("an image");
+            fs::create_dir_all(at).expect("a mount point");
+            let made = match kind {
+                "xfs" => Command::new("mkfs.xfs")
+                    .args(["-q", "-m", "reflink=1"])
+                    .arg(image)
+                    .status(),
+                _ => Command::new("mkfs.btrfs").arg("-q").arg(image).status(),
+            };
+            let mounted = made.is_ok_and(|s| s.success())
+                && Command::new("mount")
+                    .args(["-o", "loop"])
+                    .arg(image)
+                    .arg(at)
+                    .status()
+                    .is_ok_and(|s| s.success());
+            if !mounted {
+                eprintln!("skipped: can't make and mount a {kind} image here; `just test-linux` can");
+            }
+            mounted.then(|| Mounted(at.to_owned()))
+        }
+    }
+
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = Command::new("umount").arg(&self.0).status();
+        }
+    }
+
+    fn seen(path: &Path) -> Candidate {
+        let meta = fs::metadata(path).expect("a file");
+        Candidate {
+            path: path.to_owned(),
+            size: meta.len(),
+            allocated: meta.blocks() * 512,
+            mtime: meta.mtime(),
+            ..candidate("x", 0)
+        }
+    }
+
+    /// What `path`'s data is, as the finder sees it.
+    fn data(path: &Path) -> Option<(u64, u64)> {
+        let opened = Disk.open(path).expect("opened");
+        Disk.data(&opened.file, opened.identity)
+    }
+
+    #[test]
+    fn on_btrfs_and_xfs_clones_are_known_by_where_their_data_lies_and_c_shares_a_copys_data_in_place() {
+        for kind in ["xfs", "btrfs"] {
+            // Arrange: a.bin; b.bin written the same; c.bin a reflink of
+            // a.bin; d.bin as long, one byte different. All synced, so
+            // their data has its place on disk.
+            let dir = tempfile::tempdir().expect("a temporary folder");
+            let root = dir.path().join("mnt");
+            let Some(_mounted) = Mounted::new(kind, &dir.path().join("image"), &root) else {
+                continue;
+            };
+            let bytes: Vec<u8> = (0..(8u32 << 20)).map(|i| (i % 241) as u8).collect();
+            let at = |n: &str| root.join(n);
+            for n in ["a.bin", "b.bin"] {
+                fs::write(at(n), &bytes).expect("a file");
+            }
+            let mut other = bytes.clone();
+            other[5 << 20] ^= 1;
+            fs::write(at("d.bin"), &other).expect("a file");
+            let ok = Command::new("cp")
+                .args(["--reflink=always"])
+                .args([at("a.bin"), at("c.bin")])
+                .status()
+                .expect("cp runs")
+                .success();
+            assert!(ok, "{kind}: a reflink");
+            Command::new("sync").status().expect("sync runs");
+            let b_before = fs::metadata(at("b.bin")).expect("b.bin");
+            let free = || {
+                Command::new("sync").status().expect("sync runs");
+                let v = rustix::fs::statvfs(&root).expect("the file system's sizes");
+                v.f_bavail * v.f_frsize
+            };
+            let free_before = free();
+            let replacer = Replacer::new(Protect::new(None, &root, &[]), Journal::at(dir.path().join("journal")));
+
+            // Act
+            let group = lockstep(
+                &Disk,
+                ["a.bin", "b.bin", "c.bin"].iter().map(|n| seen(&at(n))).collect(),
+                &mut Vec::new(),
+                &AtomicU64::new(0),
+                &|| true,
+                None,
+                false,
+            );
+            let only_clones = lockstep(
+                &Disk,
+                ["a.bin", "c.bin"].iter().map(|n| seen(&at(n))).collect(),
+                &mut Vec::new(),
+                &AtomicU64::new(0),
+                &|| true,
+                None,
+                false,
+            );
+            let shared = replacer.replace(&seen(&at("b.bin")), &seen(&at("a.bin")), How::Clone);
+            let freed = free().saturating_sub(free_before);
+            let differs = replacer.replace(&seen(&at("d.bin")), &seen(&at("a.bin")), How::Clone);
+
+            // Assert: a.bin and c.bin stored once; b.bin made to share in
+            // place, keeping its inode and time; d.bin refused, unchanged.
+            assert_eq!(group.groups.len(), 1, "{kind}");
+            let g = &group.groups[0];
+            let size = g.members[0].allocated;
+            assert_eq!((g.waste(), g.clones()), (size, false), "{kind}: {:?}", g.members);
+            let oc = &only_clones.groups[0];
+            assert_eq!(
+                (oc.waste(), oc.clones()),
+                (0, true),
+                "{kind}: a.bin and its reflink free nothing"
+            );
+            shared.unwrap_or_else(|e| panic!("{kind}: {e}"));
+            // Most of b.bin's 8 MiB comes back; file systems keep a little
+            // in their own books.
+            assert!(freed >= 6 << 20, "{kind}: freed {freed} bytes");
+            let b_after = fs::metadata(at("b.bin")).expect("b.bin");
+            assert_eq!(b_after.ino(), b_before.ino(), "{kind}");
+            assert_eq!(b_after.modified().ok(), b_before.modified().ok(), "{kind}");
+            Command::new("sync").status().expect("sync runs");
+            assert_eq!(
+                data(&at("b.bin")),
+                data(&at("a.bin")),
+                "{kind}: b.bin shares a.bin's data"
+            );
+            assert!(data(&at("a.bin")).is_some(), "{kind}");
+            assert!(matches!(differs, Err(Refused::Changed(_))), "{kind}: {differs:?}");
+            assert_eq!(fs::read(at("d.bin")).expect("d.bin"), other, "{kind}");
+            assert_eq!(fs::read(at("b.bin")).expect("b.bin"), bytes, "{kind}");
+        }
+    }
+
+    #[test]
+    fn reading_for_duplicates_leaves_nothing_of_the_file_in_the_page_cache() {
+        // Arrange: on an XFS image, whose pages are cached as on any disk
+        // (the container's own overlay hides them from fincore), a file
+        // written, synced, and read once, so its pages are cached and clean.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("mnt");
+        let Some(_mounted) = Mounted::new("xfs", &dir.path().join("image"), &root) else {
+            return;
+        };
+        let path = root.join("big.bin");
+        let f = fs::File::create(&path).expect("a file");
+        std::io::Write::write_all(&mut &f, &vec![9u8; 16 << 20]).expect("written");
+        f.sync_all().expect("synced");
+        fs::read(&path).expect("read once");
+        let resident = || -> Option<u64> {
+            let out = Command::new("fincore")
+                .args(["--bytes", "--noheadings", "--output", "RES"])
+                .arg(&path)
+                .output()
+                .ok()?;
+            String::from_utf8(out.stdout).ok()?.trim().parse().ok()
+        };
+        let Some(before) = resident() else {
+            eprintln!("skipped: no fincore here");
+            return;
+        };
+
+        // Act: read it whole, as the finder does.
+        whole(&Disk, &seen(&path), &mut Vec::new(), &AtomicU64::new(0), None).expect("read");
+
+        // Assert
+        let after = resident().expect("fincore");
+        assert!(before > 0, "the written file was cached to begin with");
+        assert_eq!(after, 0, "{before} bytes were cached before reading");
+    }
+}
+
+#[test]
+fn with_the_same_layout_asked_for_folders_match_only_with_the_same_names_and_a_matching_inner_pair_still_shows() {
+    // Arrange: x/ and y/ alike; z/ the same contents, a file renamed. p/
+    // and q/ differ only in a top file's name; their inner/ folders alike.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    let big: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let inner: Vec<u8> = (0..(3u32 << 20)).map(|i| (i % 239) as u8).collect();
+    for (d, name) in [("x", "a.dat"), ("y", "a.dat"), ("z", "renamed.dat")] {
+        std::fs::create_dir_all(root.join(d).join("sub")).expect("a folder");
+        std::fs::write(root.join(d).join(name), &big).expect("a file");
+        std::fs::write(root.join(d).join("sub/b.txt"), b"small and the same").expect("a file");
+    }
+    for (d, name) in [("p", "one.txt"), ("q", "two.txt")] {
+        std::fs::create_dir_all(root.join(d).join("inner")).expect("a folder");
+        std::fs::write(root.join(d).join(name), b"the same small file").expect("a file");
+        std::fs::write(root.join(d).join("inner/c.dat"), &inner).expect("a file");
+    }
+    let scan = Scan::new(tss_scan::portable::Portable, root.clone(), ScanOptions::default());
+    let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
+    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    engine.wait_sorted();
+    let tree = engine.tree().expect("a tree");
+    let (groups, _, _, hashes) = find_hashed(tree, &Disk, MIN_SIZE);
+    let running = folders::running(tree, tss_tree::DirId::ROOT, &groups, MIN_SIZE);
+    let paths = |found: Vec<FolderGroup>| -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = found
+            .iter()
+            .map(|g| {
+                let mut dirs: Vec<String> = g
+                    .dirs
+                    .iter()
+                    .map(|&d| {
+                        let p = PathBuf::from(names::to_os(&tree.path(d)));
+                        p.strip_prefix(&root).expect("below").display().to_string()
+                    })
+                    .collect();
+                dirs.sort();
+                dirs
+            })
+            .collect();
+        out.sort();
+        out
+    };
+
+    // Act
+    let any = paths(folder_groups(tree, &running.folders, &hashes, false));
+    let same = paths(folder_groups(tree, &running.folders, &hashes, true));
+
+    // Assert
+    let strings =
+        |v: &[&[&str]]| -> Vec<Vec<String>> { v.iter().map(|g| g.iter().map(|s| s.to_string()).collect()).collect() };
+    assert_eq!(any, strings(&[&["p", "q"], &["x", "y", "z"]]));
+    // z/sub is a copy of x/sub that removing y doesn't free.
+    assert_eq!(
+        same,
+        strings(&[&["p/inner", "q/inner"], &["x", "y"], &["x/sub", "y/sub", "z/sub"]])
+    );
+}
+
+/// Files of zeros, as many and as long as asked, reading none of it from
+/// anywhere, and noting the longest read.
+struct Zeros {
+    longest: std::sync::atomic::AtomicUsize,
+}
+
+impl Source for Zeros {
+    type File = ();
+
+    fn open(&self, path: &Path) -> io::Result<Opened<()>> {
+        let inode = path.to_str().and_then(|p| p.parse().ok()).unwrap_or(0);
+        Ok(Opened {
+            file: (),
+            identity: Identity { device: 1, inode },
+            stamp: None,
+        })
+    }
+
+    fn read_at(&self, _: &mut (), _: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.longest.fetch_max(buf.len(), std::sync::atomic::Ordering::Relaxed);
+        buf.fill(0);
+        Ok(buf.len())
+    }
+}
+
+#[test]
+fn comparing_bytes_too_keeps_a_wide_groups_blocks_small_enough_to_cap_memory() {
+    // Arrange: 200 files of 2 MiB, all the same.
+    let files = || (0..200).map(|i| candidate(&i.to_string(), 2 << 20)).collect::<Vec<_>>();
+    let run = |paranoid: bool| {
+        let source = Zeros {
+            longest: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let l = lockstep(
+            &source,
+            files(),
+            &mut Vec::new(),
+            &AtomicU64::new(0),
+            &|| true,
+            None,
+            paranoid,
+        );
+        (
+            l.groups.len(),
+            l.groups.first().map_or(0, |g| g.members.len()),
+            source.longest.into_inner(),
+        )
+    };
+
+    // Act
+    let (hashed, compared) = (run(false), run(true));
+
+    // Assert: the same one group of 200 either way; comparing, no block
+    // longer than the cap shared among them.
+    assert_eq!((hashed.0, hashed.1), (1, 200));
+    assert_eq!((compared.0, compared.1), (1, 200));
+    assert_eq!(hashed.2, 1 << 20, "blocks double to 1 MiB");
+    assert!(compared.2 <= PARANOID_MEMORY / 200, "{} bytes a block", compared.2);
+}
+
+#[test]
+fn a_copy_inside_a_copied_folder_counts_once_with_its_folder_and_a_group_held_by_one_folder_group_is_not_listed() {
+    // Arrange: x/ and y/ alike, each holding big.dat; z.bin a third copy
+    // of big.dat outside them; x/inner and y/inner alike, inside them.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    let big: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 233) as u8).collect();
+    let inner: Vec<u8> = (0..(3u32 << 20)).map(|i| (i % 227) as u8).collect();
+    for d in ["x", "y"] {
+        std::fs::create_dir_all(root.join(d).join("inner")).expect("a folder");
+        std::fs::write(root.join(d).join("big.dat"), &big).expect("a file");
+        std::fs::write(root.join(d).join("inner/c.dat"), &inner).expect("a file");
+    }
+    std::fs::write(root.join("z.bin"), &big).expect("a file");
+    let scan = Scan::new(tss_scan::portable::Portable, root.clone(), ScanOptions::default());
+    let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
+    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    engine.wait_sorted();
+    let tree = engine.tree().expect("a tree");
+    let finder = Finder::start(Arc::new(Disk), 2, Reading::default()).expect("readers");
+
+    // Act
+    let report = crate::find(tree, tss_tree::DirId::ROOT, MIN_SIZE, false, &finder);
+
+    // Assert: one folder group, x and y; big.dat's group listed, freeing
+    // one copy, not two, as y's goes with y; inner's group not listed.
+    let held = Held::new(tree, &report.folders);
+    assert_eq!(report.folders.len(), 1);
+    assert_eq!(report.folders[0].dirs.len(), 2);
+    assert_eq!(report.files.len(), 1, "{:?}", report.files);
+    let g = &report.files[0];
+    assert_eq!(g.members.len(), 3);
+    let one = g.members.iter().map(|m| m.allocated).max().expect("a copy");
+    assert_eq!(held.files(&g.members), one);
+    assert_eq!(g.waste(), 2 * one, "on its own, it would free two");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_disk_spins_as_sysfs_says_a_partition_as_its_disk_does_and_a_virtual_or_unknown_one_doesnt() {
+    // Arrange: sysfs as Linux lays it out. 8:0 a spinning disk, sda, and
+    // 8:1 its partition; 259:0 an SSD; 254:1 a partition of a virtio disk
+    // that says it spins, as Docker's VM's does; 0:42 described by nothing.
+    let sys = tempfile::tempdir().expect("a temporary folder");
+    let at = |p: &str| sys.path().join(p);
+    for (disk, rotational) in [("sda", "1\n"), ("nvme0n1", "0\n"), ("vda", "1\n")] {
+        std::fs::create_dir_all(at(&format!("devices/pci/{disk}/queue"))).expect("a folder");
+        std::fs::write(at(&format!("devices/pci/{disk}/queue/rotational")), rotational).expect("a file");
+    }
+    std::fs::create_dir_all(at("devices/pci/sda/sda1")).expect("a folder");
+    std::fs::create_dir_all(at("devices/pci/vda/vda1")).expect("a folder");
+    std::fs::create_dir_all(at("dev/block")).expect("a folder");
+    for (link, to) in [
+        ("8:0", "sda"),
+        ("8:1", "sda/sda1"),
+        ("259:0", "nvme0n1"),
+        ("254:1", "vda/vda1"),
+    ] {
+        std::os::unix::fs::symlink(format!("../../devices/pci/{to}"), at(&format!("dev/block/{link}")))
+            .expect("a link");
+    }
+
+    // Act
+    let said = [(8, 0), (8, 1), (259, 0), (254, 1), (0, 42)]
+        .map(|(major, minor)| order::spinning_in(sys.path(), major, minor));
+
+    // Assert
+    assert_eq!(said, [Some(true), Some(true), Some(false), Some(false), None]);
+}
+
+#[test]
+fn a_folded_folders_files_are_left_out_and_counted_as_left_out() {
+    // Arrange: a tree with candidates, and a folder holding some folded, as
+    // the memory limit folds one.
+    let sim = Arc::new(tss_sim::generate(&Shape::new(2, 4_000)));
+    let tss_engine::Kept::Tree(mut tree) = scanned(&sim).finish().expect("finished").kept else {
+        unreachable!("kept the tree")
+    };
+    let before = size_groups(&tree, tss_tree::DirId::ROOT, 1);
+    let holding = |tree: &Tree, top: tss_tree::DirId| {
+        before
+            .groups
+            .iter()
+            .flatten()
+            .filter(|c| tree.is_within(c.dir, top))
+            .count()
+    };
+    let folder = tree
+        .children(tss_tree::DirId::ROOT)
+        .max_by_key(|&d| holding(&tree, d))
+        .expect("a folder at the top");
+    let inside = holding(&tree, folder);
+    assert!(inside > 0, "the folder holds candidates");
+    assert!(tree.fold(folder));
+
+    // Act
+    let after = size_groups(&tree, tss_tree::DirId::ROOT, 1);
+
+    // Assert
+    assert_eq!(before.folded, 0);
+    assert_eq!(after.folded, 1);
+    assert!(after.groups.iter().flatten().all(|c| c.dir != folder));
+    assert!(
+        after.candidates <= before.candidates - inside,
+        "{} of {}",
+        after.candidates,
+        before.candidates
+    );
+}
