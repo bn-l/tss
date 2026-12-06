@@ -1,8 +1,10 @@
-"""Runs a terminal program in a pseudo-terminal, under `time`, until TEXT
-appears on its screen; then presses q and prints the program's peak resident
-memory in bytes. Used by scripts/peak-mem.sh, which checks the path first.
+"""Runs a program in a pseudo-terminal, under `time`, and prints its peak
+resident memory in bytes. An interactive program is run until TEXT appears
+on its screen, or, given as `log:FILE:TEXT`, in the file FILE, then sent q;
+with TEXT empty, the program is left to end by itself. Used by
+scripts/peak-mem.sh, which checks the path first.
 
-    peak_rss_interactive.py SECONDS TEXT COMMAND...
+    peak_rss.py SECONDS TEXT COMMAND...
 """
 
 import fcntl
@@ -19,6 +21,11 @@ import time
 
 def main() -> int:
     seconds, text, command = float(sys.argv[1]), sys.argv[2].encode(), sys.argv[3:]
+    # Waiting for a line in a log file rather than on the screen.
+    log = None
+    if text.startswith(b"log:"):
+        _, path, text = text.split(b":", 2)
+        log = path.decode()
     timer = ["/usr/bin/time", "-l" if sys.platform == "darwin" else "-v"]
     pid, fd = pty.fork()
     if pid == 0:
@@ -38,12 +45,20 @@ def main() -> int:
             if not chunk:
                 break
             out += chunk
-            if not pressed and text in out:
-                os.write(fd, b"q")
-                pressed = True
+        seen = out
+        if log is not None:
+            try:
+                with open(log, "rb") as f:
+                    seen = f.read()
+            except OSError:
+                seen = b""
+        if text and not pressed and text in seen:
+            os.write(fd, b"q")
+            pressed = True
     else:
         os.kill(pid, signal.SIGKILL)
-        print(f"{text.decode()!r} didn't appear within {seconds} s", file=sys.stderr)
+        waited_for = f"{text.decode()!r} didn't appear" if text else "the program didn't end"
+        print(f"{waited_for} within {seconds} s", file=sys.stderr)
         return 1
     os.waitpid(pid, 0)
     report = out.decode(errors="replace")

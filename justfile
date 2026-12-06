@@ -118,6 +118,11 @@ bench-linux TREE *OPTIONS: linux-image
     mkdir -p target/bench
     {{guard}} {{container}} --privileged -v "{{justfile_directory()}}":/work:ro -v tss-linux-target:/work/target -v tss-linux-cargo:/usr/local/cargo/registry -v tss-linux-fixtures:/work/fixtures -v "{{justfile_directory()}}/target/bench":/work/target/bench -w /work tss-linux docker/bench-linux.sh {{TREE}} {{OPTIONS}}
 
+# Compare the duplicate finder with fclones in the Linux container, time and bytes read: large or near-identical
+bench-dupes-linux TREE *OPTIONS: linux-image
+    mkdir -p target/bench
+    {{guard}} {{container}} --privileged -v "{{justfile_directory()}}":/work:ro -v tss-linux-target:/work/target -v tss-linux-cargo:/usr/local/cargo/registry -v tss-linux-fixtures:/work/fixtures -v "{{justfile_directory()}}/target/bench":/work/target/bench -w /work tss-linux docker/bench-dupes-linux.sh {{TREE}} {{OPTIONS}}
+
 # Compare the native backend with the portable one, directory by directory, on a Mac fixture: `just crosscheck large`
 crosscheck TREE:
     {{guard}} scripts/crosscheck.sh fixtures/{{TREE}}

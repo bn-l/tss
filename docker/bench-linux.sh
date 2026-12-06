@@ -25,7 +25,10 @@ ext4() {
         mkfs.ext4 -q -F -N 24000000 "$image"
     fi
     mkdir -p fixtures/ext4
-    mountpoint -q fixtures/ext4 || mount -o loop "$image" fixtures/ext4
+    # noatime: reading the trees must never write to the image, which lives
+    # on the Mac's disk. Without it, the first scan after a day writes the
+    # access time of every folder.
+    mountpoint -q fixtures/ext4 || mount -o loop,noatime "$image" fixtures/ext4
 }
 
 case $tree in

@@ -26,3 +26,18 @@ RUN arch=$(uname -m) \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 \
     && rm -rf /var/lib/apt/lists/*
+
+# jq joins scripts/bench.sh's rounds into one result.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends jq \
+    && rm -rf /var/lib/apt/lists/*
+
+# The duplicate finders the Duplicates tab is compared with (plan, section
+# 12.2), and btrfs for the clone tests' images (XFS's tools are above);
+# strace counts the bytes each finder reads, and fincore what reading for
+# duplicates leaves in the page cache.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends btrfs-progs rmlint jdupes strace util-linux-extra \
+    && rm -rf /var/lib/apt/lists/*
+RUN cargo install --locked fclones@0.35.0 \
+    && rm -rf /usr/local/cargo/registry /usr/local/cargo/git

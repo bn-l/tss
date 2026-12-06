@@ -4,24 +4,28 @@
 # runs first fill the cache. Each tool runs as dfdu's published benchmarks run
 # it: scan, print the total, keep nothing else.
 #
-#   scripts/bench.sh FIXTURE_PATH [--cold] [--runs N] [--label NAME]
+#   scripts/bench.sh FIXTURE_PATH [--cold] [--runs N] [--label NAME] [--only TOOL,...]
 #
 # Writes target/bench/OS-LABEL[-cold].json and .md; LABEL is the tree's folder
-# name unless given. --cold drops the page cache before every run: as root on
+# name unless given. --only times just the tools named, such as tss,ncdu. --cold drops the page cache before every run: as root on
 # Linux; on macOS with `sudo purge`, which asks for your password.
 set -euo pipefail
 # shellcheck source=lib/fixture-guard.sh
 source "$(dirname "$0")/lib/fixture-guard.sh"
 tree=$(require_fixture "${1:-}")
+# shellcheck source=lib/tss-env.sh
+source "$(dirname "$0")/lib/tss-env.sh"
 shift
 cold=0
 runs=10
+only=
 label=$(basename "$tree")
 while [[ $# -gt 0 ]]; do
     case $1 in
         --cold) cold=1 ;;
         --runs) runs=${2:?--runs needs a number}; shift ;;
         --label) label=${2:?--label needs a name}; shift ;;
+        --only) only=,${2:?--only needs tool names},; shift ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -34,6 +38,9 @@ commands=()
 add() {
     local name=$1 program=$2
     shift 2
+    if [[ -n $only && $only != *",$name,"* ]]; then
+        return
+    fi
     if ! command -v "$program" >/dev/null; then
         echo "skipping $name: $program isn't installed" >&2
         return
@@ -41,6 +48,7 @@ add() {
     names+=("$name")
     commands+=("$(printf '%q ' "$program" "$@" "$tree")")
 }
+add tss "$tss" -s
 add dfdu dfdu scan --bytes --no-history
 add dua dua aggregate
 # Homebrew installs gdu as gdu-go, beside coreutils' gdu.
@@ -58,7 +66,8 @@ os=$(uname -s | tr '[:upper:]' '[:lower:]')
 out=target/bench/$os-$label
 # Fixtures hold unreadable folders on purpose, so tools finish with a total
 # and a non-zero status (du's 1, dfdu's 3); that isn't a failed run.
-args=(--runs "$runs" --ignore-failure --metrics "time_wall_clock,time_user,time_system,memory_peak_resident" --style basic)
+warm=()
+args=(--ignore-failure --metrics "time_wall_clock,time_user,time_system,memory_peak_resident" --style basic)
 if [[ $cold == 1 ]]; then
     out+=-cold
     if [[ $os == darwin ]]; then
@@ -67,11 +76,33 @@ if [[ $cold == 1 ]]; then
         args+=(--prepare "sync && echo 3 > /proc/sys/vm/drop_caches")
     fi
 else
-    args+=(--warmup 2)
+    # Two runs of each tool fill the cache, before the first round.
+    warm=(--warmup 2)
 fi
 mkdir -p target/bench
 for i in "${!names[@]}"; do
     args+=(--command-name "${names[$i]}" "${commands[$i]}")
 done
-hyperfine "${args[@]}" --export-json "$out.json" --export-markdown "$out.md"
+# The tools take turns (plan, section 14): each round runs every tool once,
+# so whatever else changes on the machine, such as the page cache or another
+# program waking, falls on every tool alike. In blocks, one tool's ten runs
+# could all land in a slow minute. Each round's runs join the ones before.
+round=$out.round.json
+next=$out.next.json
+echo '{"results": []}' >"$out.json"
+for i in $(seq "$runs"); do
+    echo "round $i of $runs" >&2
+    first=()
+    if [[ $i == 1 ]]; then
+        first=(${warm[@]+"${warm[@]}"})
+    fi
+    hyperfine "${args[@]}" ${first[@]+"${first[@]}"} --runs 1 --export-json "$round"
+    jq -s '.[0].results as $all | .[1].results as $new
+        | {results: [range($new | length) as $t
+            | $new[$t] + {measurements: (($all[$t].measurements // []) + $new[$t].measurements)}
+            | del(.summary)]}' \
+        "$out.json" "$round" >"$next"
+    cp "$next" "$out.json"
+done
+cargo run --release --quiet --locked -p xtask -- bench-table "$out.json" | tee "$out.md"
 echo "$out.json"

@@ -1,6 +1,7 @@
-//! Turns a `scripts/bench.sh` result (hyperfine's JSON) into the table
-//! `BENCHMARKS.md` shows: each tool's median wall-clock time with its range,
-//! CPU time and peak memory, fastest first.
+//! Turns a `scripts/bench.sh` result (hyperfine's JSON, every round's runs
+//! joined) into the table `BENCHMARKS.md` shows: each tool's median
+//! wall-clock time with its range, CPU time and peak memory, fastest first.
+//! The figures come from the runs themselves.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -51,25 +52,43 @@ pub fn table(path: &Path) -> Result<String> {
 }
 
 fn row(result: &Value) -> Result<Row> {
-    let summary = &result["summary"];
-    let median = |metric: &str| {
-        summary[metric]["median"]
-            .as_f64()
-            .ok_or_else(|| eyre!("no median {metric} for {}", result["name"]))
+    let name = result["name"].as_str().unwrap_or("?").to_string();
+    let runs = result["measurements"]
+        .as_array()
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| eyre!("no runs for {name}"))?;
+    // Each metric's values, sorted.
+    let values = |metric: &str| -> Result<Vec<f64>> {
+        let mut v: Vec<f64> = runs
+            .iter()
+            .map(|m| {
+                m[metric]["value"]
+                    .as_f64()
+                    .ok_or_else(|| eyre!("no {metric} in a run of {name}"))
+            })
+            .collect::<Result<_>>()?;
+        v.sort_by(f64::total_cmp);
+        Ok(v)
     };
-    let wall = &summary["time_wall_clock"];
+    let wall = values("time_wall_clock")?;
     Ok(Row {
-        name: result["name"].as_str().unwrap_or("?").to_string(),
-        runs: wall["count"].as_u64().unwrap_or(0),
-        wall: [
-            median("time_wall_clock")?,
-            wall["min"].as_f64().unwrap_or(f64::NAN),
-            wall["max"].as_f64().unwrap_or(f64::NAN),
-        ],
-        user: median("time_user")?,
-        system: median("time_system")?,
-        memory: median("memory_peak_resident")?,
+        runs: runs.len() as u64,
+        wall: [median(&wall), wall[0], wall[wall.len() - 1]],
+        user: median(&values("time_user")?),
+        system: median(&values("time_system")?),
+        memory: median(&values("memory_peak_resident")?),
+        name,
     })
+}
+
+/// The middle of `sorted`, or the mean of the two middle values.
+fn median(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    }
 }
 
 fn seconds(s: f64) -> String {
@@ -86,5 +105,49 @@ fn bytes(b: f64) -> String {
         format!("{:.2} GiB", b / (1024.0 * MIB))
     } else {
         format!("{:.0} MiB", b / MIB)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tool's result as bench.sh writes it: one run per round, joined.
+    fn tool(name: &str, walls: &[f64]) -> Value {
+        let runs: Vec<Value> = walls
+            .iter()
+            .map(|&w| {
+                serde_json::json!({
+                    "time_wall_clock": { "value": w, "unit": "second" },
+                    "time_user": { "value": w / 10.0, "unit": "second" },
+                    "time_system": { "value": w / 2.0, "unit": "second" },
+                    "memory_peak_resident": { "value": 8.0 * 1024.0 * 1024.0, "unit": "byte" },
+                })
+            })
+            .collect();
+        serde_json::json!({ "name": name, "measurements": runs })
+    }
+
+    #[test]
+    fn the_table_gives_each_tools_median_and_range_from_its_runs_fastest_first() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let path = dir.path().join("bench.json");
+        let json =
+            serde_json::json!({ "results": [tool("slow", &[4.0, 9.0, 5.0, 6.0]), tool("quick", &[2.0, 1.0, 3.0])] });
+        fs::write(&path, json.to_string()).expect("the results");
+
+        // Act
+        let table = table(&path).expect("a table");
+
+        // Assert: an even count's median is the mean of the middle two.
+        let rows: Vec<&str> = table.lines().skip(2).collect();
+        assert_eq!(
+            rows,
+            [
+                "| quick | 2.00 s (1.00 s–3.00 s) | 1.0× | 200 ms + 1.00 s | 8 MiB | 3 |",
+                "| slow | 5.50 s (4.00 s–9.00 s) | 2.8× | 550 ms + 2.75 s | 8 MiB | 4 |",
+            ]
+        );
     }
 }
