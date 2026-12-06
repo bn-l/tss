@@ -26,6 +26,7 @@ tss-tree = { path = "crates/tss-tree" }
 tss-engine = { path = "crates/tss-engine" }
 tss-layout = { path = "crates/tss-layout" }
 tss-filter = { path = "crates/tss-filter" }
+tss-delete = { path = "crates/tss-delete" }
 tss-sys = { path = "crates/tss-sys" }
 
 # These three move fast and must agree with each other, so they are pinned

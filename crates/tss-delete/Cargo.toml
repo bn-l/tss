@@ -1,0 +1,19 @@
+[package]
+name = "tss-delete"
+description = "tss's deleting: checking each item against the scan, refusing protected paths, the journal, the Trash, and recovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tss-scan.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+trash = "5.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
