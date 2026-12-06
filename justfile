@@ -89,18 +89,26 @@ fmt-check:
     cargo fmt --all -- --check
 
 # Lint for Windows too, with the pinned compiler, so code for Windows compiles (it first runs in phase 9)
-clippy-windows:
+clippy-windows: (clippy-for "x86_64-pc-windows-msvc" "windows")
+
+# Lint for Linux from the Mac, which needs no Docker; `just test-linux` runs it there
+clippy-linux: (clippy-for "x86_64-unknown-linux-gnu" "linux-lint")
+
+# Linting links nothing, so no C is compiled for the other OS, which needs its headers: blake3 is told it
+# is pure Rust, and zstd to take the Mac's libzstd through pkg-config.
+[private]
+clippy-for TARGET DIR:
     rustup toolchain install
-    rustup target add x86_64-pc-windows-msvc
-    PATH="$(dirname "$(rustup which rustc)"):$PATH" {{guard}} cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc --target-dir target/windows -- -D warnings
+    rustup target add {{TARGET}}
+    PATH="$(dirname "$(rustup which rustc)"):$PATH" CARGO_FEATURE_PURE=1 ZSTD_SYS_USE_PKG_CONFIG=1 PKG_CONFIG_ALLOW_CROSS=1 {{guard}} cargo clippy --workspace --all-targets --target {{TARGET}} --target-dir target/{{DIR}} -- -D warnings
 
 # Build the Linux container's image: the pinned compiler and the benchmarked tools
 linux-image:
     {{guard}} docker build --quiet -t tss-linux -f docker/linux.Dockerfile docker
 
-# Lint and run every test in the Linux container (Docker must be running)
+# Lint and run every test in the Linux container (Docker must be running), on the container's own fixture trees, read-only. Privileged, because tests mount file systems inside their temporary folders.
 test-linux: linux-image
-    {{guard}} {{container}} -v "{{justfile_directory()}}":/work:ro -v tss-linux-target:/work/target -v tss-linux-cargo:/usr/local/cargo/registry -w /work tss-linux sh -c "cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+    {{guard}} {{container}} --privileged -v "{{justfile_directory()}}":/work:ro -v tss-linux-target:/work/target -v tss-linux-cargo:/usr/local/cargo/registry -v tss-linux-fixtures:/work/fixtures:ro -w /work tss-linux sh -c "cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked --no-fail-fast"
 
 # Benchmark the disk tools on a Mac fixture: `just bench large`, then bench.sh's options, e.g. --runs 5
 bench TREE *OPTIONS:
@@ -163,7 +171,7 @@ heap TREE THREADS="8":
     {{guard}} cargo run --release -q -p tss-engine --example heap -- fixtures/{{TREE}} {{THREADS}}
 
 # Everything checked locally on the Mac; `just test-linux` checks Linux
-check: fmt-check deps clippy clippy-windows test sim
+check: fmt-check deps clippy clippy-windows clippy-linux test sim
 
 # Follow the playground's log
 log:
