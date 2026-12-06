@@ -4,6 +4,7 @@
 //! sparse, and Windows would write every byte of them.
 
 pub mod bench_table;
+pub mod crosscheck;
 #[cfg(unix)]
 pub mod disk;
 #[cfg(unix)]

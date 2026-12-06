@@ -118,6 +118,14 @@ bench-linux TREE *OPTIONS: linux-image
     mkdir -p target/bench
     {{guard}} {{container}} --privileged -v "{{justfile_directory()}}":/work:ro -v tss-linux-target:/work/target -v tss-linux-cargo:/usr/local/cargo/registry -v tss-linux-fixtures:/work/fixtures -v "{{justfile_directory()}}/target/bench":/work/target/bench -w /work tss-linux docker/bench-linux.sh {{TREE}} {{OPTIONS}}
 
+# Compare the native backend with the portable one, directory by directory, on a Mac fixture: `just crosscheck large`
+crosscheck TREE:
+    {{guard}} scripts/crosscheck.sh fixtures/{{TREE}}
+
+# The same in the Linux container, on its own fixture tree, read-only: `just crosscheck-linux large`
+crosscheck-linux TREE: linux-image
+    {{guard}} {{container}} -v "{{justfile_directory()}}":/work:ro -v tss-linux-target:/work/target -v tss-linux-cargo:/usr/local/cargo/registry -v tss-linux-fixtures:/work/fixtures:ro -w /work tss-linux scripts/crosscheck.sh fixtures/{{TREE}}
+
 # Check for security advisories, unused dependencies, and that no production crate uses the playground
 deps:
     {{guard}} cargo deny check advisories

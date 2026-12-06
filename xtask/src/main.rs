@@ -45,6 +45,10 @@ enum Task {
     List { path: PathBuf },
     /// Fail if a crate under crates/ depends on the playground.
     CheckPlayground,
+    /// Scan PATH with the native backend and the portable one, and report
+    /// every directory where they disagree (plan, section 12.5). Exits 1 if
+    /// any does. scripts/crosscheck.sh runs it on fixtures.
+    Crosscheck { path: PathBuf },
     /// Print a scripts/bench.sh result as the table BENCHMARKS.md shows.
     BenchTable { json: PathBuf },
     /// Measure how well real file names compress, on public collections of
@@ -58,6 +62,21 @@ enum Task {
 fn main() -> Result<ExitCode> {
     match Task::parse() {
         Task::BenchTable { json } => print!("{}", xtask::bench_table::table(&json)?),
+        Task::Crosscheck { path } => {
+            let report = xtask::crosscheck::compare(&path)?;
+            for (dir, what) in &report.differences {
+                println!("{dir}: {what}");
+            }
+            println!(
+                "{} directories and {} files compared: {} differences.",
+                report.dirs,
+                report.files,
+                report.differences.len()
+            );
+            if !report.differences.is_empty() {
+                return Ok(ExitCode::from(1));
+            }
+        }
         Task::CheckPlayground => {
             xtask::playground::check(&xtask::repo_root().join("Cargo.toml"))?;
             println!("No crate under crates/ depends on {}.", xtask::playground::PACKAGE);
