@@ -11,12 +11,16 @@
 //! [`Tree::apply_chunk`] and [`Tree::close_dir`].
 
 mod chunked;
+mod fold;
 mod names;
 mod records;
+pub mod snapshot;
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::sync::Arc;
 
+pub use names::Name;
 pub use records::{DirFlags, FileFlags, FileKind};
 pub use tss_scan::{DirId, DirStatus, Operation};
 use tss_scan::{EntryBatch, EntryFlags, RawEntry};
@@ -36,15 +40,39 @@ pub struct Totals {
     pub newest: i64,
 }
 
-/// A file, as views see it.
+/// A file's record without its name: what walks that never show a name
+/// read ([`Tree::stats_at`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct File<'a> {
-    pub name: &'a [u8],
+pub struct Stats {
     pub kind: FileKind,
     pub flags: FileFlags,
     pub allocated: u64,
     pub apparent: u64,
     pub mtime: i64,
+}
+
+/// A file, as views see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File<'a> {
+    pub name: Name<'a>,
+    pub kind: FileKind,
+    pub flags: FileFlags,
+    pub allocated: u64,
+    pub apparent: u64,
+    pub mtime: i64,
+}
+
+impl File<'_> {
+    /// The file's record, without its name.
+    pub fn stats(&self) -> Stats {
+        Stats {
+            kind: self.kind,
+            flags: self.flags,
+            allocated: self.allocated,
+            apparent: self.apparent,
+            mtime: self.mtime,
+        }
+    }
 }
 
 /// Values a file record had no room for.
@@ -55,24 +83,74 @@ struct Big {
     mtime: i64,
 }
 
+/// How many of a folder's largest files, while it is being listed, it
+/// keeps track of: more than any screen can show at once.
+const TOP: usize = 8_192;
+
+/// How files are ordered once their folder closes: largest on disk first,
+/// then largest in length, then newest; the first to arrive among equals.
+type Order = (Reverse<(u64, u64, i64)>, u32);
+
 /// A directory's files while it is still being listed, in arrival order.
 #[derive(Debug, Default)]
 struct Staging {
     names: Names,
-    recs: Chunked<FileRec, 65_536>,
+    /// 4,096 records, 64 KiB, to a chunk: a directory being listed reserves
+    /// little, and moving a wide one into the arena frees it as it goes.
+    recs: Chunked<FileRec, 4_096>,
     big: HashMap<u32, Big>,
+    /// Bytes on disk of its files so far.
+    allocated: u64,
+    /// Once it has more than [`TOP`] files, the largest [`TOP`], the
+    /// smallest of them on top, so the interface can show a folder of ten
+    /// million files while it is listed without sorting them every frame
+    /// (plan, section 5.3).
+    top: Option<BinaryHeap<Order>>,
 }
 
 impl Staging {
+    /// Where file `i` goes once the folder closes.
+    fn order(&self, i: usize) -> Order {
+        (Reverse(self.sizes(i)), i as u32)
+    }
+
+    /// Notes the file just staged.
+    fn noted(&mut self) {
+        let i = self.recs.len() - 1;
+        self.allocated = self.allocated.saturating_add(self.sizes(i).0);
+        let order = self.order(i);
+        match &mut self.top {
+            Some(top) => {
+                if order < *top.peek().expect("a full heap") {
+                    top.pop();
+                    top.push(order);
+                }
+            }
+            None if self.recs.len() == TOP => self.top = Some((0..TOP).map(|i| self.order(i)).collect()),
+            None => {}
+        }
+    }
+
+    /// The places of its `k` largest files, largest first.
+    fn largest(&self, k: usize) -> Vec<u32> {
+        let mut found: Vec<Order> = match &self.top {
+            Some(top) if k <= TOP => top.iter().copied().collect(),
+            _ => (0..self.recs.len()).map(|i| self.order(i)).collect(),
+        };
+        if k < found.len() {
+            found.select_nth_unstable(k);
+            found.truncate(k);
+        }
+        found.sort_unstable();
+        found.into_iter().map(|(_, i)| i).collect()
+    }
+
     fn name(&self, i: usize) -> &[u8] {
-        self.names.get(i as u32)
+        self.names.plain(i as u32)
     }
 
     fn sizes(&self, i: usize) -> (u64, u64, i64) {
-        match self.big.get(&(i as u32)) {
-            Some(b) => (b.allocated, b.apparent, b.mtime),
-            None => (self.recs[i].allocated(), self.recs[i].apparent(), self.recs[i].mtime()),
-        }
+        sizes(&self.recs[i], &self.big, i as u32)
     }
 
     fn memory(&self) -> usize {
@@ -80,14 +158,112 @@ impl Staging {
     }
 }
 
+/// Where a directory's files are: staged while it is listed, in the arena
+/// from this record on once it is.
+#[derive(Clone, Copy)]
+enum Held<'a> {
+    Staged(&'a Staging),
+    Listed(u32),
+}
+
+/// A folder's files on their way into the arena, to be sorted on another
+/// thread: see [`Tree::begin_close`].
+#[derive(Debug)]
+pub struct Sorting {
+    dir: DirId,
+    staging: Arc<Staging>,
+}
+
+/// A folder's files sorted, largest first, for [`Tree::end_close`].
+#[derive(Debug)]
+pub struct Sorted {
+    dir: DirId,
+    recs: Chunked<FileRec, ARENA_CHUNK>,
+    names: Names,
+    /// By place among the folder's files.
+    big: HashMap<u32, Big>,
+}
+
+impl Sorting {
+    pub fn dir(&self) -> DirId {
+        self.dir
+    }
+
+    /// Sorts the files in the order [`Tree::close_dir`] gives them, into
+    /// chunks the arena takes whole.
+    pub fn sort(self) -> Sorted {
+        let s = &*self.staging;
+        let count = u32::try_from(s.recs.len()).expect("fewer than 2^32 files in one directory");
+        let mut order: Vec<u32> = (0..count).collect();
+        order.sort_unstable_by_key(|&i| s.order(i as usize));
+        let mut sorted = Sorted {
+            dir: self.dir,
+            recs: Chunked::default(),
+            // Packed here, on the sorting thread, so the engine's only
+            // moves the blocks in.
+            names: Names::packed(),
+            big: HashMap::new(),
+        };
+        for (place, &i) in (0u32..).zip(&order) {
+            let rec = s.recs[i as usize];
+            if rec.flags().contains(FileFlags::OVERFLOW)
+                && let Some(b) = s.big.get(&i)
+            {
+                sorted.big.insert(place, *b);
+            }
+            sorted.recs.push(rec);
+            sorted.names.push(s.name(i as usize));
+        }
+        sorted
+    }
+}
+
+/// Records in one chunk of the file arena.
+const ARENA_CHUNK: usize = 65_536;
+
 /// A file with several names: where its names have been seen so far.
+///
+/// Nearly every such file has two names, so the directories of the first
+/// two are kept here, with no allocation of their own; any more are in
+/// [`Tree::more_names`]. That keeps an entry to 48 bytes, key included.
 #[derive(Debug)]
 struct Link {
     allocated: u64,
+    /// Its length, to count it again where a name remains after the folder
+    /// holding another is taken out.
+    apparent: u64,
     /// How many names the file has in all, as `stat` says.
     nlink: u32,
-    dirs: Vec<DirId>,
+    /// The directories of the first two names seen, as directory ids; the
+    /// second is `NONE` until a second name is seen.
+    dirs: [u32; 2],
 }
+
+/// What [`Tree::relist`] found of a folder's folders.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Relisted {
+    /// Folders the listing no longer holds.
+    pub gone: Vec<DirId>,
+    /// Folders it holds that the tree doesn't, by name, as listed.
+    pub new: Vec<(Vec<u8>, RawEntry)>,
+}
+
+/// A file with several names, as [`Tree::hard_links`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardLink {
+    pub device: u64,
+    pub inode: u64,
+    pub allocated: u64,
+    pub apparent: u64,
+    pub nlink: u32,
+    /// The folder of each name seen.
+    pub dirs: Vec<DirId>,
+}
+
+/// Hard links are keyed by (device index, inode).
+type LinkKey = (u16, u64);
+
+const _: () = assert!(size_of::<(LinkKey, Link)>() == 48);
 
 /// A scanned tree.
 #[derive(Debug)]
@@ -95,20 +271,28 @@ pub struct Tree {
     /// Indexed by directory id: 16,384 records, about 1 MiB, to a chunk.
     dirs: Chunked<DirRec, 16_384>,
     /// 65,536 records, 1 MiB, to a chunk.
-    files: Chunked<FileRec, 65_536>,
+    files: Chunked<FileRec, ARENA_CHUNK>,
     file_names: Names,
     dir_names: Names,
     big: HashMap<u32, Big>,
-    staging: HashMap<DirId, Staging>,
+    /// Shared only while a closed folder's files are sorted elsewhere
+    /// ([`Tree::begin_close`]); the tree reads them meanwhile.
+    staging: HashMap<DirId, Arc<Staging>>,
+    /// Folders whose files are being sorted elsewhere, with how their
+    /// listing ended.
+    closing: HashMap<DirId, DirStatus>,
     /// For each directory whose subtree isn't finished: its own listing, if
     /// still open, plus its unfinished subdirectories.
     pending: HashMap<DirId, u32>,
-    links: HashMap<(u16, u64), Link>,
+    links: HashMap<LinkKey, Link>,
+    /// The directories of a hard-linked file's third and later names.
+    more_names: HashMap<LinkKey, Vec<DirId>>,
     devices: Vec<u64>,
     errors: BTreeMap<DirId, (i32, Operation)>,
     /// (first file, directory) for every directory with files, in close
-    /// order, which is also the order of their files in the arena.
-    close_order: Vec<(u32, DirId)>,
+    /// order, which is also the order of their files in the arena. 131,072
+    /// pairs, 1 MiB, to a chunk.
+    close_order: Chunked<(u32, DirId), 131_072>,
     shared: HashMap<DirId, u64>,
     vanished: u64,
 }
@@ -119,15 +303,17 @@ impl Tree {
         let mut tree = Tree {
             dirs: Chunked::default(),
             files: Chunked::default(),
-            file_names: Names::default(),
+            file_names: Names::packed(),
             dir_names: Names::default(),
             big: HashMap::new(),
             staging: HashMap::new(),
+            closing: HashMap::new(),
             pending: HashMap::new(),
             links: HashMap::new(),
+            more_names: HashMap::new(),
             devices: Vec::new(),
             errors: BTreeMap::new(),
-            close_order: Vec::new(),
+            close_order: Chunked::default(),
             shared: HashMap::new(),
             vanished: 0,
         };
@@ -222,29 +408,45 @@ impl Tree {
     fn another_name(&mut self, dir: DirId, e: &RawEntry) -> bool {
         let key = (self.device(e.device), e.inode);
         let Some(link) = self.links.get(&key) else {
-            self.links.insert(
-                key,
-                Link {
-                    allocated: e.allocated,
-                    nlink: e.links,
-                    dirs: vec![dir],
-                },
-            );
+            let link = Link {
+                allocated: e.allocated,
+                apparent: e.apparent,
+                nlink: e.links,
+                dirs: [dir.0, NONE],
+            };
+            self.links.insert(key, link);
             return false;
         };
-        let earlier = link.dirs.clone();
+        // The lowest directory at or above `dir` that already holds one of
+        // the file's names: its size is counted there and above.
+        let stop = std::iter::successors(Some(dir), |&a| self.parent(a))
+            .find(|&a| self.names_of(&key, link).any(|p| self.is_within(p, a)));
         let mut at = Some(dir);
-        while let Some(a) = at {
-            if earlier.iter().any(|&p| self.is_within(p, a)) {
-                break;
-            }
+        while at != stop {
+            let a = at.expect("stop is an ancestor of dir, or nothing");
             let rec = &mut self.dirs[a.index()];
             rec.allocated = rec.allocated.saturating_add(e.allocated);
             rec.apparent = rec.apparent.saturating_add(e.apparent);
             at = rec.parent();
         }
-        self.links.get_mut(&key).expect("just found").dirs.push(dir);
+        let link = self.links.get_mut(&key).expect("just found");
+        if link.dirs[1] == NONE {
+            link.dirs[1] = dir.0;
+        } else {
+            self.more_names.entry(key).or_default().push(dir);
+        }
         true
+    }
+
+    /// The directories of the names seen so far of the file `link`, keyed
+    /// by `key`.
+    fn names_of<'a>(&'a self, key: &LinkKey, link: &'a Link) -> impl Iterator<Item = DirId> + 'a {
+        let more = self.more_names.get(key).map_or(&[][..], Vec::as_slice);
+        link.dirs
+            .iter()
+            .filter(|&&d| d != NONE)
+            .map(|&d| DirId(d))
+            .chain(more.iter().copied())
     }
 
     fn stage(&mut self, dir: DirId, name: &[u8], e: &RawEntry) {
@@ -262,7 +464,8 @@ impl Tree {
             flags.insert(FileFlags::ERROR);
         }
         let rec = FileRec::new(FileKind::from_entry(e.kind), flags, e.allocated, e.apparent, e.mtime);
-        let staging = self.staging.entry(dir).or_default();
+        let staging =
+            Arc::get_mut(self.staging.entry(dir).or_default()).expect("a folder being listed is the tree's alone");
         if rec.flags().contains(FileFlags::OVERFLOW) {
             let big = Big {
                 allocated: e.allocated,
@@ -273,6 +476,7 @@ impl Tree {
         }
         staging.names.push(name);
         staging.recs.push(rec);
+        staging.noted();
     }
 
     /// Adds `add` to `dir` and every directory above it.
@@ -290,6 +494,290 @@ impl Tree {
         }
     }
 
+    /// Takes `dir`, a folder whose scan has finished, and everything below
+    /// it out of the tree, for a rescan to put back (plan, section 8.7):
+    /// its sizes come off every folder above it, and its errors with it. A
+    /// file it holds a name of that has a name outside stays counted
+    /// wherever one is.
+    ///
+    /// # Panics
+    ///
+    /// If `dir` is the root, or is still being scanned.
+    pub fn detach(&mut self, dir: DirId) {
+        let parent = self.parent(dir).expect("the root stays");
+        assert!(
+            !self.flags(dir).contains(DirFlags::SCANNING),
+            "{dir:?} is still being scanned"
+        );
+        let t = self.totals(dir);
+        let gone = Totals {
+            allocated: t.allocated,
+            apparent: t.apparent,
+            items: t.items + 1,
+            newest: 0,
+        };
+        self.take_up(parent, gone);
+        // Out of its parent's list of folders.
+        let next = self.dirs[dir.index()].next_sibling;
+        if self.dirs[parent.index()].first_child == dir.0 {
+            self.dirs[parent.index()].first_child = next;
+        } else {
+            let mut at = DirId(self.dirs[parent.index()].first_child);
+            while self.dirs[at.index()].next_sibling != dir.0 {
+                at = DirId(self.dirs[at.index()].next_sibling);
+            }
+            self.dirs[at.index()].next_sibling = next;
+        }
+        self.forget_names(dir, parent);
+        let errors: Vec<DirId> = self
+            .errors
+            .keys()
+            .copied()
+            .filter(|&e| self.is_within(e, dir))
+            .collect();
+        for e in errors {
+            self.errors.remove(&e);
+        }
+        let shared: Vec<DirId> = self
+            .shared
+            .keys()
+            .copied()
+            .filter(|&d| self.is_within(d, dir))
+            .collect();
+        for d in shared {
+            self.shared.remove(&d);
+        }
+        let rec = &mut self.dirs[dir.index()];
+        rec.parent = NONE;
+        rec.next_sibling = NONE;
+        // Whether anything is still unreadable below each folder above.
+        let mut at = Some(parent);
+        while let Some(a) = at {
+            let below = self
+                .children(a)
+                .any(|c| self.flags(c).contains(DirFlags::UNREADABLE) || self.flags(c).contains(DirFlags::ERROR_BELOW));
+            let rec = &mut self.dirs[a.index()];
+            if below {
+                rec.flags.insert(DirFlags::ERROR_BELOW);
+            } else {
+                rec.flags.remove(DirFlags::ERROR_BELOW);
+            }
+            at = rec.parent();
+        }
+    }
+
+    /// Forgets the names of files with several names that `dir` holds. A
+    /// file still named outside it is counted again from the lowest folder
+    /// above `parent` that holds such a name: taking `dir`'s totals off took
+    /// it from there too.
+    fn forget_names(&mut self, dir: DirId, parent: DirId) {
+        let keys: Vec<LinkKey> = self.links.keys().copied().collect();
+        for key in keys {
+            let link = &self.links[&key];
+            let (inside, outside): (Vec<DirId>, Vec<DirId>) =
+                self.names_of(&key, link).partition(|&d| self.is_within(d, dir));
+            if inside.is_empty() {
+                continue;
+            }
+            if outside.is_empty() {
+                self.links.remove(&key);
+                self.more_names.remove(&key);
+                continue;
+            }
+            let (allocated, apparent) = (link.allocated, link.apparent);
+            let stop = std::iter::successors(Some(parent), |&a| self.parent(a))
+                .find(|&a| outside.iter().any(|&o| self.is_within(o, a)));
+            let mut at = stop;
+            while let Some(a) = at {
+                let rec = &mut self.dirs[a.index()];
+                rec.allocated = rec.allocated.saturating_add(allocated);
+                rec.apparent = rec.apparent.saturating_add(apparent);
+                at = rec.parent();
+            }
+            let link = self.links.get_mut(&key).expect("still there");
+            link.dirs = [outside[0].0, outside.get(1).map_or(NONE, |d| d.0)];
+            if outside.len() > 2 {
+                self.more_names.insert(key, outside[2..].to_vec());
+            } else {
+                self.more_names.remove(&key);
+            }
+        }
+    }
+
+    /// Puts `dir`, a rescan's root named `name` with attributes `root`,
+    /// into `parent`, to be scanned like any folder: `parent` and the
+    /// folders above it are being scanned again until it finishes.
+    pub fn attach(&mut self, parent: DirId, dir: DirId, name: &[u8], root: &RawEntry) {
+        self.make_dir(dir, parent.0, name, root);
+        self.dirs[dir.index()].next_sibling = self.dirs[parent.index()].first_child;
+        self.dirs[parent.index()].first_child = dir.0;
+        // Each folder above has one more piece unfinished; one that had
+        // finished is unfinished again, and so one more piece of its own
+        // parent's.
+        let mut at = parent;
+        loop {
+            if let Some(left) = self.pending.get_mut(&at) {
+                *left += 1;
+                break;
+            }
+            self.pending.insert(at, 1);
+            self.dirs[at.index()].flags.insert(DirFlags::SCANNING);
+            match self.parent(at) {
+                Some(p) => at = p,
+                None => break,
+            }
+        }
+        let own = Totals {
+            allocated: root.allocated,
+            apparent: root.apparent,
+            items: 1,
+            newest: root.mtime,
+        };
+        self.add_up(parent, own);
+    }
+
+    /// Takes the files at `places` out of `dir`, a listed folder, their
+    /// sizes off every folder above (plan, section 8.6). The folder's other
+    /// files move to the end of the arena, in the same order, and its old
+    /// range is left as a hole for compaction. Returns false, changing
+    /// nothing, if any of them has other names: which folders still count
+    /// it then takes a scan to tell.
+    ///
+    /// # Panics
+    ///
+    /// If `dir` is still being listed, or has no file at one of `places`.
+    pub fn remove_files(&mut self, dir: DirId, places: &[u32]) -> bool {
+        assert!(!self.staging.contains_key(&dir), "{dir:?} is still being listed");
+        let files: Vec<File<'_>> = places.iter().map(|&p| self.file(dir, p)).collect();
+        if files.iter().any(|f| f.flags.contains(FileFlags::HARD_LINKED)) {
+            return false;
+        }
+        let gone = files.iter().fold(Totals::default(), |t, f| Totals {
+            allocated: t.allocated.saturating_add(f.allocated),
+            apparent: t.apparent.saturating_add(f.apparent),
+            items: t.items + 1,
+            newest: 0,
+        });
+        let r = self.dirs[dir.index()];
+        let start = u32::try_from(self.files.len()).expect("fewer than 2^32 files");
+        let mut kept = 0;
+        for place in (0..r.files_len).filter(|p| !places.contains(p)) {
+            let from = r.files_start + place;
+            let rec = self.files[from as usize];
+            if let Some(big) = self.big.get(&from).copied() {
+                self.big.insert(start + kept, big);
+            }
+            let name = self.file_names.get(from).to_vec();
+            self.file_names.push(&name);
+            self.files.push(rec);
+            kept += 1;
+        }
+        let rec = &mut self.dirs[dir.index()];
+        rec.files_start = start;
+        rec.files_len = kept;
+        if kept > 0 {
+            self.close_order.push((start, dir));
+        }
+        self.take_up(dir, gone);
+        true
+    }
+
+    /// Puts in `batch`, folder `dir`'s whole listing read again, and `own`,
+    /// its own attributes, in place of what it held (plan, section 10.4):
+    /// its files replaced, and its totals
+    /// and those above moved by the difference. Folders the listing still
+    /// holds stay as they are; those it doesn't, and those it holds that the
+    /// tree doesn't, are returned, to take out and to scan. The folder keeps
+    /// its id, so whatever shows it stays where it is.
+    ///
+    /// None, changing nothing, if the folder is still being scanned, or a
+    /// file with several names is among its old or new files: what still
+    /// counts such a file takes a scan of the folder.
+    pub fn relist(&mut self, dir: DirId, own: &RawEntry, batch: &EntryBatch) -> Option<Relisted> {
+        let r = self.dirs[dir.index()];
+        if r.flags.contains(DirFlags::SCANNING)
+            || !r.flags.contains(DirFlags::LISTED)
+            || self.staging.contains_key(&dir)
+        {
+            return None;
+        }
+        let old: Vec<Stats> = self.stats_at(dir, 0..self.file_count(dir) as u32).collect();
+        let linked_now = batch.iter().any(|(_, e)| !e.vanished() && !e.is_dir() && e.links > 1);
+        if linked_now || old.iter().any(|f| f.flags.contains(FileFlags::HARD_LINKED)) {
+            return None;
+        }
+        let gone_files = old.iter().fold(Totals::default(), |t, f| Totals {
+            allocated: t.allocated.saturating_add(f.allocated),
+            apparent: t.apparent.saturating_add(f.apparent),
+            items: t.items + 1,
+            newest: 0,
+        });
+        // Before anything is staged, which the folder would read as its files.
+        let then = self.own_of(dir);
+        let mut kept: HashMap<Vec<u8>, DirId> = self.children(dir).map(|c| (self.name(c).to_vec(), c)).collect();
+        let mut out = Relisted::default();
+        let mut add = Totals::default();
+        for (name, e) in batch.iter() {
+            if e.vanished() {
+                continue;
+            }
+            if e.is_dir() {
+                if kept.remove(name).is_none() {
+                    out.new.push((name.to_vec(), *e));
+                }
+                continue;
+            }
+            add.items += 1;
+            add.allocated = add.allocated.saturating_add(e.allocated);
+            add.apparent = add.apparent.saturating_add(e.apparent);
+            add.newest = add.newest.max(e.mtime);
+            self.stage(dir, name, e);
+        }
+        out.gone = kept.into_values().collect();
+        self.take_up(dir, gone_files);
+        self.dirs[dir.index()].files_len = 0;
+        if let Some(staging) = self.staging.remove(&dir) {
+            let staging = Arc::try_unwrap(staging).unwrap_or_else(|_| panic!("{dir:?}'s files are shared"));
+            let start = u32::try_from(self.files.len()).expect("fewer than 2^32 files");
+            let len = self.add_files(staging);
+            self.placed(dir, start, len);
+        }
+        self.add_up(dir, add);
+        // Its own sizes move as entries come and go.
+        self.resize(dir, then, (own.allocated, own.apparent), own.mtime);
+        Some(out)
+    }
+
+    /// `dir`'s own sizes went from `then` to `now`, as a folder's do when
+    /// entries leave it, and it was modified at `modified`, in seconds since
+    /// 1970: the difference goes to it and every folder above, and so does
+    /// the time, newer than anything left in it.
+    pub fn resize(&mut self, dir: DirId, then: (u64, u64), now: (u64, u64), modified: i64) {
+        let modified = clamp_time(modified);
+        let mut at = Some(dir);
+        while let Some(a) = at {
+            let rec = &mut self.dirs[a.index()];
+            rec.allocated = rec.allocated.saturating_sub(then.0).saturating_add(now.0);
+            rec.apparent = rec.apparent.saturating_sub(then.1).saturating_add(now.1);
+            rec.newest = rec.newest.max(modified);
+            rec.version = rec.version.wrapping_add(1);
+            at = rec.parent();
+        }
+    }
+
+    /// Takes `gone` off `dir` and every directory above it.
+    fn take_up(&mut self, dir: DirId, gone: Totals) {
+        let mut at = Some(dir);
+        while let Some(a) = at {
+            let rec = &mut self.dirs[a.index()];
+            rec.allocated = rec.allocated.saturating_sub(gone.allocated);
+            rec.apparent = rec.apparent.saturating_sub(gone.apparent);
+            rec.items = rec.items.saturating_sub(gone.items);
+            rec.version = rec.version.wrapping_add(1);
+            at = rec.parent();
+        }
+    }
+
     /// Ends `dir`'s listing: its files go into the arena, largest first.
     ///
     /// # Panics
@@ -297,25 +785,84 @@ impl Tree {
     /// If `dir` doesn't exist or was closed before.
     pub fn close_dir(&mut self, dir: DirId, status: DirStatus) {
         let d = dir.index();
-        assert!(!self.dirs[d].flags.contains(DirFlags::LISTED), "{dir:?} closed twice");
+        assert!(
+            !self.dirs[d].flags.contains(DirFlags::LISTED) && !self.closing.contains_key(&dir),
+            "{dir:?} closed twice"
+        );
         if let Some(staging) = self.staging.remove(&dir) {
-            let count = u32::try_from(staging.recs.len()).expect("fewer than 2^32 files in one directory");
-            let mut order: Vec<u32> = (0..count).collect();
-            order.sort_by_key(|&i| Reverse(staging.sizes(i as usize)));
+            let staging = Arc::try_unwrap(staging).unwrap_or_else(|_| panic!("{dir:?}'s files are shared"));
             let start = u32::try_from(self.files.len()).expect("fewer than 2^32 files");
-            for &i in &order {
-                if let Some(big) = staging.big.get(&i) {
-                    self.big.insert(self.files.len() as u32, *big);
-                }
-                self.files.push(staging.recs[i as usize]);
-                self.file_names.push(staging.name(i as usize));
-            }
-            let rec = &mut self.dirs[d];
-            rec.files_start = start;
-            rec.files_len = order.len() as u32;
-            self.close_order.push((start, dir));
+            let len = self.add_files(staging);
+            self.placed(dir, start, len);
         }
-        let rec = &mut self.dirs[d];
+        self.listed(dir, status);
+    }
+
+    /// Ends `dir`'s listing as [`Tree::close_dir`] does, except that a
+    /// folder of at least `at_least` files has them sorted elsewhere: what
+    /// to sort is returned, for [`Sorting::sort`] on another thread and then
+    /// [`Tree::end_close`]. Meanwhile the folder reads as one being listed.
+    /// A folder of ten million files takes seconds to sort, which the
+    /// interface mustn't wait for (plan, section 6.1).
+    ///
+    /// # Panics
+    ///
+    /// As [`Tree::close_dir`].
+    pub fn begin_close(&mut self, dir: DirId, status: DirStatus, at_least: usize) -> Option<Sorting> {
+        let Some(staging) = self.staging.get(&dir).filter(|s| s.recs.len() >= at_least.max(1)) else {
+            self.close_dir(dir, status);
+            return None;
+        };
+        let staging = Arc::clone(staging);
+        assert!(
+            !self.dirs[dir.index()].flags.contains(DirFlags::LISTED) && self.closing.insert(dir, status).is_none(),
+            "{dir:?} closed twice"
+        );
+        Some(Sorting { dir, staging })
+    }
+
+    /// Puts files sorted by [`Sorting::sort`] into the arena and ends their
+    /// folder's listing. The arena first runs on to a chunk's end, so the
+    /// sorted records and names move in whole chunks, costing nothing per
+    /// file; the gap is a hole, as [`Tree::remove_files`] leaves.
+    ///
+    /// # Panics
+    ///
+    /// If the folder isn't being closed by [`Tree::begin_close`].
+    pub fn end_close(&mut self, sorted: Sorted) {
+        let dir = sorted.dir;
+        let status = self
+            .closing
+            .remove(&dir)
+            .unwrap_or_else(|| panic!("{dir:?} isn't being closed"));
+        self.staging.remove(&dir);
+        let gap = (ARENA_CHUNK - self.files.len() % ARENA_CHUNK) % ARENA_CHUNK;
+        let hole = FileRec::new(FileKind::Other, FileFlags::default(), 0, 0, 0);
+        for _ in 0..gap {
+            self.files.push(hole);
+            self.file_names.push(b"");
+        }
+        let start = u32::try_from(self.files.len()).expect("fewer than 2^32 files");
+        let len = u32::try_from(sorted.recs.len()).expect("fewer than 2^32 files in one directory");
+        self.files.append_chunks(sorted.recs);
+        self.file_names.append(sorted.names);
+        self.big
+            .extend(sorted.big.into_iter().map(|(place, b)| (start + place, b)));
+        self.placed(dir, start, len);
+        self.listed(dir, status);
+    }
+
+    /// `dir`'s files are the `len` from `start` in the arena.
+    fn placed(&mut self, dir: DirId, start: u32, len: u32) {
+        let rec = &mut self.dirs[dir.index()];
+        rec.files_start = start;
+        rec.files_len = len;
+        self.close_order.push((start, dir));
+    }
+
+    /// `dir`'s listing has ended, as `status` says.
+    fn listed(&mut self, dir: DirId, status: DirStatus) {
+        let rec = &mut self.dirs[dir.index()];
         rec.flags.insert(DirFlags::LISTED);
         rec.version = rec.version.wrapping_add(1);
         match status {
@@ -327,8 +874,39 @@ impl Tree {
             }
             DirStatus::OtherFs => rec.flags.insert(DirFlags::OTHER_FS),
             DirStatus::Excluded => rec.flags.insert(DirFlags::EXCLUDED),
+            DirStatus::Firmlink => rec.flags.insert(DirFlags::FIRMLINK),
         }
         self.settle(dir);
+    }
+
+    /// Appends a closed directory's staged files to the arena, largest
+    /// first, and returns how many there were. Names vary in length, so they
+    /// are copied in the new order; the records are sorted where they are
+    /// and then moved a chunk at a time. A wide directory's records are
+    /// then never held twice, and its staged names are freed before the
+    /// records move.
+    fn add_files(&mut self, staging: Staging) -> u32 {
+        let count = u32::try_from(staging.recs.len()).expect("fewer than 2^32 files in one directory");
+        let mut order: Vec<u32> = (0..count).collect();
+        order.sort_unstable_by_key(|&i| staging.order(i as usize));
+        let start = self.files.len();
+        for (place, &i) in order.iter().enumerate() {
+            if let Some(big) = staging.big.get(&i) {
+                self.big.insert((start + place) as u32, *big);
+            }
+            self.file_names.push(staging.name(i as usize));
+        }
+        let Staging {
+            names,
+            mut recs,
+            big,
+            top,
+            ..
+        } = staging;
+        drop((names, big, top));
+        recs.permute(&mut order);
+        self.files.append(recs);
+        count
     }
 
     /// One piece of `dir`'s subtree is finished; when none is left, so is
@@ -361,9 +939,9 @@ impl Tree {
     /// outside it, for files with several names (plan, section 5.5).
     pub fn finish(&mut self) {
         self.shared.clear();
-        for link in self.links.values() {
+        for (key, link) in &self.links {
             let mut held: HashMap<DirId, u32> = HashMap::new();
-            for &d in &link.dirs {
+            for d in self.names_of(key, link) {
                 let mut at = Some(d);
                 while let Some(a) = at {
                     *held.entry(a).or_default() += 1;
@@ -394,12 +972,145 @@ impl Tree {
         DirId::ROOT
     }
 
+    /// Each folder's own sizes, allocated and apparent, by id: its totals
+    /// less its folders', its files' and, once in every folder at or above
+    /// one of its names, each hard-linked file's. The tree doesn't keep
+    /// them apart; an export wants them (ncdu's `dsize` and `asize`).
+    pub fn own_sizes(&self) -> Vec<(u64, u64)> {
+        self.own()
+            .into_iter()
+            .map(|(a, b)| (u64::try_from(a).unwrap_or(0), u64::try_from(b).unwrap_or(0)))
+            .collect()
+    }
+
+    /// As [`Tree::own_sizes`], unclamped: a tree read back is refused if
+    /// any is less than zero.
+    pub(crate) fn own(&self) -> Vec<(i128, i128)> {
+        let n = self.dirs.len();
+        let mut own: Vec<(i128, i128)> = (0..n)
+            .map(|i| (i128::from(self.dirs[i].allocated), i128::from(self.dirs[i].apparent)))
+            .collect();
+        // What each hard-linked file adds to a folder beyond its children's
+        // totals: its size once in every folder at or above one of its
+        // names, which its children holding names have counted already.
+        let mut seen = vec![u32::MAX; n];
+        for (i, (key, link)) in self.links.iter().enumerate() {
+            let mark = i as u32;
+            for d in self.names_of(key, link) {
+                let mut at = Some(d);
+                while let Some(a) = at {
+                    if seen[a.index()] == mark {
+                        break;
+                    }
+                    seen[a.index()] = mark;
+                    own[a.index()].0 -= i128::from(link.allocated);
+                    own[a.index()].1 -= i128::from(link.apparent);
+                    if let Some(p) = self.parent(a) {
+                        own[p.index()].0 += i128::from(link.allocated);
+                        own[p.index()].1 += i128::from(link.apparent);
+                    }
+                    at = self.parent(a);
+                }
+            }
+        }
+        for (i, o) in own.iter_mut().enumerate() {
+            let d = DirId(i as u32);
+            for c in self.children(d) {
+                o.0 -= i128::from(self.dirs[c.index()].allocated);
+                o.1 -= i128::from(self.dirs[c.index()].apparent);
+            }
+            for f in self.stats_at(d, 0..self.dirs[i].files_len) {
+                if !f.flags.contains(FileFlags::HARD_LINKED) {
+                    o.0 -= i128::from(f.allocated);
+                    o.1 -= i128::from(f.apparent);
+                }
+            }
+        }
+        own
+    }
+
+    /// Folder `dir`'s own sizes, as [`Tree::own_sizes`] gives every
+    /// folder's, for one: its hard links' share found by walking up from
+    /// their names.
+    pub fn own_of(&self, dir: DirId) -> (u64, u64) {
+        let r = &self.dirs[dir.index()];
+        let (mut allocated, mut apparent) = (i128::from(r.allocated), i128::from(r.apparent));
+        for c in self.children(dir) {
+            allocated -= i128::from(self.dirs[c.index()].allocated);
+            apparent -= i128::from(self.dirs[c.index()].apparent);
+        }
+        for f in self.stats_at(dir, 0..r.files_len) {
+            if !f.flags.contains(FileFlags::HARD_LINKED) {
+                allocated -= i128::from(f.allocated);
+                apparent -= i128::from(f.apparent);
+            }
+        }
+        // A hard-linked file counts once here if a name is at or below,
+        // where each child holding a name has counted it too.
+        for (key, link) in &self.links {
+            let mut here = false;
+            let mut children = Vec::new();
+            for name in self.names_of(key, link) {
+                let mut below = None;
+                let mut at = Some(name);
+                while let Some(a) = at {
+                    if a == dir {
+                        here = true;
+                        children.extend(below);
+                        break;
+                    }
+                    below = Some(a);
+                    at = self.parent(a);
+                }
+            }
+            if here {
+                children.sort_unstable();
+                children.dedup();
+                let extra = 1 - children.len() as i128;
+                allocated -= i128::from(link.allocated) * extra;
+                apparent -= i128::from(link.apparent) * extra;
+            }
+        }
+        (
+            u64::try_from(allocated).unwrap_or(0),
+            u64::try_from(apparent).unwrap_or(0),
+        )
+    }
+
+    /// Every file with several names: its device and inode, its sizes, how
+    /// many names it has, and the folders of those seen.
+    pub fn hard_links(&self) -> Vec<HardLink> {
+        self.links
+            .iter()
+            .map(|(key, link)| HardLink {
+                device: self.devices[usize::from(key.0)],
+                inode: key.1,
+                allocated: link.allocated,
+                apparent: link.apparent,
+                nlink: link.nlink,
+                dirs: self.names_of(key, link).collect(),
+            })
+            .collect()
+    }
+
+    /// The device folder `dir` is on.
+    pub fn dir_device(&self, dir: DirId) -> u64 {
+        self.devices[usize::from(self.dirs[dir.index()].device)]
+    }
+
+    /// Names the root `name`: the path the tree is opened as.
+    pub fn rename_root(&mut self, name: &[u8]) {
+        if self.name(DirId::ROOT) != name {
+            self.dirs[0].name_at = self.dir_names.push(name);
+        }
+    }
+
     pub fn parent(&self, dir: DirId) -> Option<DirId> {
         self.dirs[dir.index()].parent()
     }
 
     pub fn name(&self, dir: DirId) -> &[u8] {
-        self.dir_names.get(self.dirs[dir.index()].name_at)
+        self.dir_names.plain(self.dirs[dir.index()].name_at)
     }
 
     /// `dir`'s path: the root's name, then each directory's down to `dir`.
@@ -468,22 +1179,141 @@ impl Tree {
     /// `dir`'s files: largest first once it is listed, in arrival order
     /// while it is being listed.
     pub fn files(&self, dir: DirId) -> Vec<File<'_>> {
-        if let Some(s) = self.staging.get(&dir) {
-            return (0..s.recs.len())
-                .map(|i| file(&s.recs[i], s.name(i), s.sizes(i)))
-                .collect();
+        self.files_at(dir, 0..self.file_count(dir) as u32).collect()
+    }
+
+    /// How many files `dir` holds so far.
+    pub fn file_count(&self, dir: DirId) -> usize {
+        match self.staging.get(&dir) {
+            Some(s) => s.recs.len(),
+            None => self.dirs[dir.index()].files_len as usize,
         }
+    }
+
+    /// The file at `place` among `dir`'s files, in the order [`Tree::files`]
+    /// gives them.
+    ///
+    /// # Panics
+    ///
+    /// If `dir` has no file at `place`.
+    pub fn file(&self, dir: DirId, place: u32) -> File<'_> {
+        self.files_at(dir, place..place + 1)
+            .next()
+            .unwrap_or_else(|| panic!("{dir:?} has no file {place}"))
+    }
+
+    /// `dir`'s files at `places`, in the order [`Tree::files`] gives them:
+    /// quicker than [`Tree::file`] for each, since their names are read one
+    /// after another.
+    ///
+    /// # Panics
+    ///
+    /// If `dir` has no file at one of `places`.
+    pub fn files_at(&self, dir: DirId, places: std::ops::Range<u32>) -> impl Iterator<Item = File<'_>> + '_ {
+        let held = self.held(dir, &places);
+        let names = match held {
+            Held::Staged(s) => s.names.from(places.start),
+            Held::Listed(start) => self.file_names.from(start + places.start),
+        };
+        self.stats_at(dir, places).zip(names).map(|(stats, name)| File {
+            name,
+            kind: stats.kind,
+            flags: stats.flags,
+            allocated: stats.allocated,
+            apparent: stats.apparent,
+            mtime: stats.mtime,
+        })
+    }
+
+    /// Calls `each` with each of `dir`'s files at `places`, its record and
+    /// its name, in the order [`Tree::files_at`] gives them: quicker for a
+    /// walk over many files, as each name is lent, not shared out.
+    ///
+    /// # Panics
+    ///
+    /// If `dir` has no file at one of `places`.
+    pub fn for_each_file(&self, dir: DirId, places: std::ops::Range<u32>, mut each: impl FnMut(Stats, &[u8])) {
+        let mut names = match self.held(dir, &places) {
+            Held::Staged(s) => s.names.from(places.start),
+            Held::Listed(start) => self.file_names.from(start + places.start),
+        };
+        for stats in self.stats_at(dir, places) {
+            each(stats, names.next_lent().expect("a name for every file"));
+        }
+    }
+
+    /// As [`Tree::files_at`], without the names: for walks that never read
+    /// one, which then read no block of names (`names.rs`).
+    ///
+    /// # Panics
+    ///
+    /// If `dir` has no file at one of `places`.
+    pub fn stats_at(&self, dir: DirId, places: std::ops::Range<u32>) -> impl Iterator<Item = Stats> + '_ {
+        let held = self.held(dir, &places);
+        places.map(move |place| {
+            let (rec, (allocated, apparent, mtime)) = match held {
+                Held::Staged(s) => (&s.recs[place as usize], s.sizes(place as usize)),
+                Held::Listed(start) => {
+                    let i = start + place;
+                    let rec = &self.files[i as usize];
+                    (rec, sizes(rec, &self.big, i))
+                }
+            };
+            Stats {
+                kind: rec.kind(),
+                flags: rec.flags(),
+                allocated,
+                apparent,
+                mtime,
+            }
+        })
+    }
+
+    /// Where `dir`'s files are held: staged while it is being listed, else
+    /// in the arena.
+    fn held(&self, dir: DirId, places: &std::ops::Range<u32>) -> Held<'_> {
+        match self.staging.get(&dir) {
+            Some(s) => Held::Staged(s.as_ref()),
+            None => {
+                let r = &self.dirs[dir.index()];
+                assert!(places.end <= r.files_len, "{dir:?} has no file {}", places.end - 1);
+                Held::Listed(r.files_start)
+            }
+        }
+    }
+
+    /// The listed folders holding files, in the order their files are
+    /// stored: a walk reading their names in this order reads each block of
+    /// names once, where one in any other order may read a block for each.
+    pub fn in_storage_order(&self) -> impl Iterator<Item = DirId> + '_ {
+        (0..self.close_order.len()).filter_map(|i| {
+            let (start, d) = self.close_order[i];
+            let r = &self.dirs[d.index()];
+            (r.files_len > 0 && r.files_start == start && !self.staging.contains_key(&d)).then_some(d)
+        })
+    }
+
+    /// The places of `dir`'s `k` largest files by size on disk, largest
+    /// first. A listed directory's files are in that order already; one
+    /// still being listed keeps its largest at hand (plan, section 5.3).
+    pub fn largest_files(&self, dir: DirId, k: usize) -> Vec<u32> {
+        match self.staging.get(&dir) {
+            Some(s) => s.largest(k),
+            None => (0..self.dirs[dir.index()].files_len.min(k as u32)).collect(),
+        }
+    }
+
+    /// Bytes on disk of `dir`'s own files, together. Quick while it is
+    /// being listed; once listed, it adds them up.
+    pub fn files_allocated(&self, dir: DirId) -> u64 {
+        if let Some(s) = self.staging.get(&dir) {
+            return s.allocated;
+        }
+        // The records alone: their names aren't needed.
         let r = &self.dirs[dir.index()];
         (r.files_start..r.files_start + r.files_len)
-            .map(|i| {
-                let rec = &self.files[i as usize];
-                let sizes = match self.big.get(&i) {
-                    Some(b) => (b.allocated, b.apparent, b.mtime),
-                    None => (rec.allocated(), rec.apparent(), rec.mtime()),
-                };
-                file(rec, self.file_names.get(i), sizes)
-            })
-            .collect()
+            .map(|i| sizes(&self.files[i as usize], &self.big, i).0)
+            .fold(0, u64::saturating_add)
     }
 
     /// The directory holding arena file `index`, found in the close order.
@@ -499,24 +1329,36 @@ impl Tree {
 
     /// Bytes the tree holds, spare capacity included (plan, section 5.6).
     pub fn memory(&self) -> usize {
-        self.dirs.memory()
-            + self.files.memory()
-            + self.file_names.memory()
-            + self.dir_names.memory()
-            + self.staging.values().map(Staging::memory).sum::<usize>()
-            + self.close_order.capacity() * 8
-            + (self.big.capacity() + self.links.capacity() + self.pending.capacity() + self.shared.capacity()) * 48
+        self.memory_parts().iter().map(|p| p.1).sum()
+    }
+
+    /// [`Tree::memory`], part by part: what holds it.
+    pub fn memory_parts(&self) -> [(&'static str, usize); 7] {
+        [
+            ("folder records", self.dirs.memory()),
+            ("file records", self.files.memory()),
+            ("file names", self.file_names.memory()),
+            ("folder names", self.dir_names.memory()),
+            (
+                "folders being listed",
+                self.staging.values().map(|s| s.memory()).sum::<usize>(),
+            ),
+            ("close order", self.close_order.memory()),
+            (
+                "hard links and side tables",
+                self.links.capacity() * size_of::<(LinkKey, Link)>()
+                    + self.more_names.values().map(|m| m.capacity() * 4 + 48).sum::<usize>()
+                    + (self.big.capacity() + self.pending.capacity() + self.shared.capacity()) * 48,
+            ),
+        ]
     }
 }
 
-fn file<'a>(rec: &FileRec, name: &'a [u8], (allocated, apparent, mtime): (u64, u64, i64)) -> File<'a> {
-    File {
-        name,
-        kind: rec.kind(),
-        flags: rec.flags(),
-        allocated,
-        apparent,
-        mtime,
+/// A record's sizes: in it, or in `big`, at `i`, when it had no room.
+fn sizes(rec: &FileRec, big: &HashMap<u32, Big>, i: u32) -> (u64, u64, i64) {
+    match rec.flags().contains(FileFlags::OVERFLOW).then(|| big.get(&i)).flatten() {
+        Some(b) => (b.allocated, b.apparent, b.mtime),
+        None => (rec.allocated(), rec.apparent(), rec.mtime()),
     }
 }
 

@@ -95,6 +95,17 @@ impl FileRec {
         }
     }
 
+    /// The record as two words, for a snapshot.
+    pub(crate) fn to_raw(self) -> (u64, u64) {
+        (self.lo, self.hi)
+    }
+
+    /// The record two words from a snapshot hold, if they hold one: every
+    /// bit is a field, so only the kind can be one there isn't.
+    pub(crate) fn from_raw(lo: u64, hi: u64) -> Option<FileRec> {
+        ((lo >> 40) & 0b111 <= 2).then_some(FileRec { lo, hi })
+    }
+
     pub fn kind(&self) -> FileKind {
         match (self.lo >> 40) & 0b111 {
             0 => FileKind::File,
@@ -136,8 +147,23 @@ impl DirFlags {
     pub const LISTED: DirFlags = DirFlags(1 << 3);
     /// On another file system, and not entered.
     pub const OTHER_FS: DirFlags = DirFlags(1 << 4);
-    /// Excluded by a pattern, and not entered.
+    /// Excluded by a pattern, or a pseudo file system the scan leaves out,
+    /// and not entered.
     pub const EXCLUDED: DirFlags = DirFlags(1 << 5);
+    /// A firmlink's target, not entered here: its files are counted
+    /// through the firmlink (macOS).
+    pub const FIRMLINK: DirFlags = DirFlags(1 << 6);
+    /// Folded by the memory limit: its totals are kept, its contents not
+    /// (plan, section 5.6). Opening it scans it again.
+    pub const FOLDED: DirFlags = DirFlags(1 << 7);
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub(crate) const fn from_bits(bits: u16) -> DirFlags {
+        DirFlags(bits)
+    }
 
     pub const fn contains(self, other: DirFlags) -> bool {
         self.0 & other.0 == other.0

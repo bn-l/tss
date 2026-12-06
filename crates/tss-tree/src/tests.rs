@@ -11,7 +11,7 @@ use super::*;
 /// Scans `sim` into a tree with the real workers on the in-memory file
 /// system, in an order drawn from `seed`. Returns the tree and each
 /// generated folder's id in it.
-fn scan(sim: &tss_sim::Tree, seed: u64) -> (Tree, HashMap<EntryId, DirId>) {
+pub(crate) fn scan(sim: &tss_sim::Tree, seed: u64) -> (Tree, HashMap<EntryId, DirId>) {
     let scan = Scan::new(
         MemFs::new(Arc::new(sim.clone())),
         PathBuf::from("/"),
@@ -20,7 +20,7 @@ fn scan(sim: &tss_sim::Tree, seed: u64) -> (Tree, HashMap<EntryId, DirId>) {
     let mut tree = None;
     let mut entry: HashMap<DirId, EntryId> = HashMap::from([(DirId::ROOT, EntryId::ROOT)]);
     run_scan(&scan, 1 + (seed % 4) as usize, seed, |m| match m {
-        Message::Root { entry } => tree = Some(Tree::new(b"root", &entry)),
+        Message::Root { entry, .. } => tree = Some(Tree::new(b"root", &entry)),
         Message::Chunk { dir, batch, subdirs } => {
             for ((name, _), &id) in batch.dirs().zip(&subdirs) {
                 let child = sim.children(entry[&dir]).iter().find(|&&c| &*sim.entry(c).name == name);
@@ -134,7 +134,7 @@ fn files_come_out_largest_first_with_their_names() {
         if sim.is_hidden_by_unreadable(sim_dir) || matches!(&sim.entry(sim_dir).kind, Kind::Dir(d) if d.unreadable) {
             continue;
         }
-        let mut got: Vec<&[u8]> = files.iter().map(|f| f.name).collect();
+        let mut got: Vec<&[u8]> = files.iter().map(|f| &*f.name).collect();
         let mut want: Vec<&[u8]> = sim
             .children(sim_dir)
             .iter()
@@ -217,6 +217,59 @@ fn a_file_seen_through_two_folders_is_shared_by_each_and_not_by_their_common_par
 }
 
 #[test]
+fn a_file_with_many_names_counts_once_in_every_folder_that_holds_any() {
+    // Arrange: one file with six names: two in `a`, two in `a/c`, one in
+    // `b`, and one outside the scan. The names in `a/c` are the third and
+    // fourth seen, so only the table of later names knows the first.
+    let file = RawEntry {
+        kind: EntryKind::File,
+        flags: EntryFlags::STATTED,
+        allocated: 8192,
+        apparent: 8000,
+        inode: 77,
+        links: 6,
+        device: 1,
+        ..RawEntry::default()
+    };
+    let dir = RawEntry {
+        kind: EntryKind::Dir,
+        flags: EntryFlags::STATTED,
+        device: 1,
+        ..RawEntry::default()
+    };
+    let chunk = |entries: &[(&[u8], RawEntry)]| {
+        let mut batch = EntryBatch::default();
+        for (name, e) in entries {
+            batch.push(name, *e);
+        }
+        batch
+    };
+    let ids = DirIds::default();
+    let mut tree = Tree::new(b"root", &dir);
+    let (a, b, c) = (ids.next(), ids.next(), ids.next());
+
+    // Act
+    tree.apply_chunk(DirId::ROOT, &chunk(&[(b"a", dir), (b"b", dir)]), &[a, b]);
+    tree.apply_chunk(a, &chunk(&[(b"c", dir), (b"one", file), (b"two", file)]), &[c]);
+    tree.apply_chunk(c, &chunk(&[(b"three", file), (b"five", file)]), &[]);
+    tree.apply_chunk(b, &chunk(&[(b"four", file)]), &[]);
+    for d in [c, a, b, DirId::ROOT] {
+        tree.close_dir(d, DirStatus::Listed);
+    }
+    tree.finish();
+
+    // Assert: every folder holding a name counts the file once, and each
+    // shares it, since a name lies outside every one of them.
+    for (d, name) in [(a, "a"), (b, "b"), (c, "c"), (DirId::ROOT, "root")] {
+        assert_eq!(
+            (tree.totals(d).allocated, tree.totals(d).apparent, tree.shared(d)),
+            (8192, 8000, 8192),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn a_file_too_big_for_its_record_keeps_its_real_size() {
     // Arrange: 300 TiB apparent, past the record's 256 TiB.
     let huge = 300u64 << 40;
@@ -244,7 +297,7 @@ fn a_file_too_big_for_its_record_keeps_its_real_size() {
     tree.close_dir(DirId::ROOT, DirStatus::Listed);
 
     // Assert
-    let f = tree.files(DirId::ROOT)[0];
+    let f = tree.files(DirId::ROOT).swap_remove(0);
     assert_eq!((f.apparent, f.allocated, f.mtime), (huge, 4096, -5));
     assert!(f.flags.contains(FileFlags::OVERFLOW));
     assert_eq!(tree.totals(DirId::ROOT).apparent, huge);
@@ -263,4 +316,441 @@ fn every_arena_file_is_found_in_its_folder_through_the_close_order() {
             assert_eq!(tree.dir_of_file(i), Some(dir));
         }
     }
+}
+
+#[test]
+fn a_folder_being_listed_gives_its_largest_files_as_it_will_once_it_closes() {
+    // Arrange: 20,000 files of sizes in a scrambled order, many of them
+    // equal, in chunks of 1,000; more than the folder keeps at hand.
+    let dir = RawEntry {
+        kind: EntryKind::Dir,
+        ..RawEntry::default()
+    };
+    let mut tree = Tree::new(b"root", &dir);
+    let mut total = 0;
+    for chunk in 0..20u64 {
+        let mut batch = EntryBatch::default();
+        for i in 0..1_000u64 {
+            let n = chunk * 1_000 + i;
+            let allocated = (n * 7_919 % 20_011) / 7 * 512;
+            total += allocated;
+            let file = RawEntry {
+                kind: EntryKind::File,
+                flags: EntryFlags::STATTED,
+                allocated,
+                apparent: allocated,
+                links: 1,
+                ..RawEntry::default()
+            };
+            batch.push(format!("f{n}").as_bytes(), file);
+        }
+        tree.apply_chunk(DirId::ROOT, &batch, &[]);
+    }
+    let names = |tree: &Tree, places: &[u32]| -> Vec<Vec<u8>> {
+        places
+            .iter()
+            .map(|&p| tree.file(DirId::ROOT, p).name.to_vec())
+            .collect()
+    };
+
+    // Act
+    let staged: Vec<_> = [0, 1, 5_000, 8_192]
+        .map(|k| names(&tree, &tree.largest_files(DirId::ROOT, k)))
+        .into();
+    let staged_bytes = tree.files_allocated(DirId::ROOT);
+    tree.close_dir(DirId::ROOT, DirStatus::Listed);
+    let closed: Vec<_> = [0, 1, 5_000, 8_192]
+        .map(|k| names(&tree, &tree.largest_files(DirId::ROOT, k)))
+        .into();
+
+    // Assert: the same files in the same order, the first `k` of the sorted
+    // folder, and the same bytes.
+    assert_eq!(staged, closed);
+    let sorted: Vec<Vec<u8>> = tree
+        .files(DirId::ROOT)
+        .iter()
+        .take(8_192)
+        .map(|f| f.name.to_vec())
+        .collect();
+    assert_eq!(closed[3], sorted);
+    assert_eq!((staged_bytes, tree.files_allocated(DirId::ROOT)), (total, total));
+    assert_eq!(tree.file_count(DirId::ROOT), 20_000);
+}
+
+/// Every folder's totals, sharing and error flags, by path.
+pub(crate) fn by_path(tree: &Tree) -> HashMap<Vec<u8>, (Totals, u64, bool, bool)> {
+    let mut out = HashMap::new();
+    let mut stack = vec![DirId::ROOT];
+    while let Some(d) = stack.pop() {
+        let f = tree.flags(d);
+        out.insert(
+            tree.path(d),
+            (
+                tree.totals(d),
+                tree.shared(d),
+                f.contains(DirFlags::UNREADABLE),
+                f.contains(DirFlags::ERROR_BELOW),
+            ),
+        );
+        stack.extend(tree.children(d));
+    }
+    out
+}
+
+#[test]
+fn a_folder_taken_out_and_scanned_again_leaves_every_folder_as_a_fresh_scan_has_it() {
+    let mut linked = 0;
+    for seed in 0..16 {
+        // Arrange: a scanned tree, and the root's largest readable folder,
+        // which files with other names elsewhere may have names in.
+        let sim = tss_sim::generate(&Shape::new(seed, 2_000));
+        linked += sim
+            .ids()
+            .filter(|&e| matches!(sim.entry(e).kind, Kind::HardLink(_)))
+            .count();
+        let (mut tree, of) = scan(&sim, seed);
+        let target = sim
+            .children(EntryId::ROOT)
+            .iter()
+            .copied()
+            .filter(|&c| matches!(&sim.entry(c).kind, Kind::Dir(d) if !d.unreadable))
+            .max_by_key(|&c| tree.totals(of[&c]).items)
+            .expect("a folder at the top");
+        let dir = of[&target];
+        let parent = tree.parent(dir).expect("below the root");
+        let name = tree.name(dir).to_vec();
+
+        // Act: out, then scanned again under ids no folder has.
+        tree.detach(dir);
+        let ids = Arc::new(DirIds::starting_at(DirId(tree.dir_capacity() as u32)));
+        let fresh = ids.next();
+        let rescan = Scan::under(
+            MemFs::new(Arc::new(sim.clone())).rooted_at(target),
+            PathBuf::from("/again"),
+            ScanOptions::default(),
+            ids,
+            fresh,
+        );
+        run_scan(&rescan, 2, seed, |m| match m {
+            Message::Root { dir, entry } => tree.attach(parent, dir, &name, &entry),
+            Message::Chunk { dir, batch, subdirs } => tree.apply_chunk(dir, &batch, &subdirs),
+            Message::Close { dir, status } => tree.close_dir(dir, status),
+            Message::Stalled { .. } | Message::Resumed { .. } | Message::Total { .. } => {}
+        });
+        tree.finish();
+
+        // Assert
+        let (whole, _) = scan(&sim, seed + 100);
+        let (again, fresh_scan) = (by_path(&tree), by_path(&whole));
+        assert_eq!(again.len(), fresh_scan.len(), "seed {seed}: folders");
+        for (path, want) in &fresh_scan {
+            assert_eq!(again.get(path), Some(want), "seed {seed}: {}", path.escape_ascii());
+        }
+        assert!(
+            !tree.flags(DirId::ROOT).contains(DirFlags::SCANNING),
+            "seed {seed}: still scanning"
+        );
+    }
+    assert!(linked > 0, "no seed had a file with several names");
+}
+
+#[test]
+fn a_folder_taken_out_takes_its_size_items_and_errors_with_it() {
+    // Arrange
+    let sim = tss_sim::generate(&Shape::new(21, 2_000));
+    let (mut tree, of) = scan(&sim, 21);
+    let before = tree.totals(DirId::ROOT);
+    let target = sim
+        .ids()
+        .find(|&e| matches!(&sim.entry(e).kind, Kind::Dir(d) if d.unreadable) && !sim.is_hidden_by_unreadable(e))
+        .expect("an unreadable folder");
+    let top = std::iter::successors(Some(target), |&e| sim.entry(e).parent)
+        .find(|&e| sim.entry(e).parent == Some(EntryId::ROOT))
+        .expect("its folder at the top");
+    let dir = of[&top];
+    let gone = tree.totals(dir);
+
+    // Act
+    tree.detach(dir);
+
+    // Assert
+    let after = tree.totals(DirId::ROOT);
+    assert_eq!(after.items, before.items - gone.items - 1);
+    // Files with a name outside stay counted, so it may lose less.
+    assert!(after.allocated >= before.allocated - gone.allocated && after.allocated <= before.allocated);
+    assert!(tree.children(DirId::ROOT).all(|c| c != dir));
+    assert!(tree.errors().all(|(d, ..)| !tree.is_within(d, dir)));
+}
+
+#[test]
+fn files_taken_out_of_a_folder_leave_the_rest_in_order_and_every_total_less_their_sizes() {
+    // Arrange
+    let sim = tss_sim::generate(&Shape::new(22, 2_000));
+    let (mut tree, of) = scan(&sim, 22);
+    let (&_, &dir) = of
+        .iter()
+        .filter(|&(_, &d)| tree.file_count(d) >= 5)
+        .find(|&(_, &d)| tree.files(d).iter().all(|f| !f.flags.contains(FileFlags::HARD_LINKED)))
+        .expect("a folder of five files or more, none with other names");
+    let files = tree.files(dir);
+    let names_before: Vec<Vec<u8>> = files.iter().map(|f| f.name.to_vec()).collect();
+    let (one, three) = (&files[1], &files[3]);
+    let gone = one.allocated + three.allocated;
+    let above: Vec<(DirId, Totals)> = std::iter::successors(Some(dir), |&d| tree.parent(d))
+        .map(|d| (d, tree.totals(d)))
+        .collect();
+
+    // Act
+    let removed = tree.remove_files(dir, &[1, 3]);
+
+    // Assert: the others, in their order; every folder above smaller by
+    // their sizes and two items; the moved files still found by the index.
+    assert!(removed);
+    let after: Vec<Vec<u8>> = tree.files(dir).iter().map(|f| f.name.to_vec()).collect();
+    let mut want = names_before.clone();
+    want.remove(3);
+    want.remove(1);
+    assert_eq!(after, want);
+    for (d, before) in above {
+        let now = tree.totals(d);
+        assert_eq!(
+            (now.allocated, now.items),
+            (before.allocated - gone, before.items - 2),
+            "{d:?}"
+        );
+    }
+    let r = tree.dirs[dir.index()];
+    for i in r.files_start..r.files_start + r.files_len {
+        assert_eq!(tree.dir_of_file(i), Some(dir));
+    }
+}
+
+/// A file as a view reads it: its name, sizes and time.
+pub(crate) type Read = (Vec<u8>, u64, u64, i64);
+
+/// Everything a view reads of the tree: each folder's path, totals, flags
+/// and files in order.
+pub(crate) fn readable(tree: &Tree) -> Vec<(Vec<u8>, Totals, DirFlags, Vec<Read>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![DirId::ROOT];
+    while let Some(d) = stack.pop() {
+        let mut kids: Vec<DirId> = tree.children(d).collect();
+        kids.sort_by_key(|&k| tree.name(k).to_vec());
+        stack.extend(kids);
+        let files = tree
+            .files(d)
+            .iter()
+            .map(|f| (f.name.to_vec(), f.allocated, f.apparent, f.mtime))
+            .collect();
+        out.push((tree.path(d), tree.totals(d), tree.flags(d), files));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+#[test]
+fn folders_sorted_elsewhere_and_put_in_later_read_exactly_as_folders_closed_at_once() {
+    for seed in 0..8 {
+        // Arrange: the same scan twice; in the second, every folder's files
+        // are sorted aside and put in at a random later message.
+        let sim = tss_sim::generate(&Shape::new(seed, 4_000));
+        let (inline, _) = scan(&sim, seed);
+        let scan = Scan::new(
+            MemFs::new(Arc::new(sim.clone())),
+            PathBuf::from("/"),
+            ScanOptions::default(),
+        );
+        let mut tree: Option<Tree> = None;
+        let mut sorting: Vec<Sorting> = Vec::new();
+        let mut rng = tss_sim::Rng::new(seed);
+
+        // Act
+        run_scan(&scan, 1 + (seed % 4) as usize, seed, |m| {
+            let t = tree.get_or_insert_with(|| match &m {
+                Message::Root { entry, .. } => Tree::new(b"root", entry),
+                _ => panic!("the root comes first"),
+            });
+            match m {
+                Message::Chunk { dir, batch, subdirs } => t.apply_chunk(dir, &batch, &subdirs),
+                Message::Close { dir, status } => sorting.extend(t.begin_close(dir, status, 20)),
+                _ => {}
+            }
+            // A sort finishes now and then, in no particular order; while
+            // one runs, its folder still reads as being listed.
+            while !sorting.is_empty() && rng.chance(0.4) {
+                let s = sorting.swap_remove(rng.range(0, sorting.len() as u64) as usize);
+                assert!(!t.flags(s.dir()).contains(DirFlags::LISTED));
+                assert_eq!(t.file_count(s.dir()), t.files(s.dir()).len());
+                t.end_close(s.sort());
+            }
+        });
+        let mut tree = tree.expect("the root opened");
+        for s in sorting {
+            tree.end_close(s.sort());
+        }
+        tree.finish();
+
+        // Assert
+        assert_eq!(readable(&tree), readable(&inline), "seed {seed}");
+        for dir in std::iter::successors(Some(vec![DirId::ROOT]), |level| {
+            let next: Vec<DirId> = level.iter().flat_map(|&d| tree.children(d)).collect();
+            (!next.is_empty()).then_some(next)
+        })
+        .flatten()
+        {
+            let r = &tree.dirs[dir.index()];
+            for i in r.files_start..r.files_start + r.files_len {
+                assert_eq!(tree.dir_of_file(i), Some(dir), "seed {seed}: file {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_folders_own_size_alone_is_what_the_whole_tree_s_reckoning_gives_hard_links_and_all() {
+    let mut linked = 0;
+    for seed in 0..8 {
+        // Arrange
+        let sim = tss_sim::generate(&Shape::new(seed, 2_000));
+        linked += sim
+            .ids()
+            .filter(|&e| matches!(sim.entry(e).kind, Kind::HardLink(_)))
+            .count();
+        let (tree, _) = scan(&sim, seed);
+
+        // Act
+        let all = tree.own_sizes();
+
+        // Assert
+        let mut stack = vec![DirId::ROOT];
+        while let Some(d) = stack.pop() {
+            stack.extend(tree.children(d));
+            assert_eq!(
+                tree.own_of(d),
+                all[d.index()],
+                "seed {seed}: {}",
+                tree.path(d).escape_ascii()
+            );
+        }
+    }
+    assert!(linked > 0, "the seeds had hard links");
+}
+
+/// Scans `sim` as [`scan`] does, folding, as each folder closes, one
+/// finished folder of every `every` that close, and compacting now and then.
+fn scan_folding(sim: &tss_sim::Tree, seed: u64, every: usize) -> (Tree, usize) {
+    let scan = Scan::new(
+        MemFs::new(Arc::new(sim.clone())),
+        PathBuf::from("/"),
+        ScanOptions::default(),
+    );
+    let mut tree: Option<Tree> = None;
+    let (mut closed, mut folded) = (0usize, 0usize);
+    let mut finished: Vec<DirId> = Vec::new();
+    run_scan(&scan, 1 + (seed % 4) as usize, seed, |m| match m {
+        Message::Root { entry, .. } => tree = Some(Tree::new(b"root", &entry)),
+        Message::Chunk { dir, batch, subdirs } => tree.as_mut().expect("the root").apply_chunk(dir, &batch, &subdirs),
+        Message::Close { dir, status } => {
+            let t = tree.as_mut().expect("the root");
+            t.close_dir(dir, status);
+            finished.push(dir);
+            closed += 1;
+            if closed.is_multiple_of(every) {
+                // The oldest folder that is finished, whole.
+                if let Some(i) = finished
+                    .iter()
+                    .position(|&d| !t.flags(d).contains(DirFlags::SCANNING) && d != DirId::ROOT)
+                    && t.fold(finished.remove(i))
+                {
+                    folded += 1;
+                }
+                if folded.is_multiple_of(5) {
+                    t.compact();
+                }
+            }
+        }
+        Message::Stalled { .. } | Message::Resumed { .. } | Message::Total { .. } => {}
+    });
+    let mut tree = tree.expect("the root opened");
+    tree.finish();
+    (tree, folded)
+}
+
+#[test]
+fn folding_during_the_scan_keeps_every_total_exact_hard_links_across_folders_and_all() {
+    let (mut linked, mut folded) = (0, 0);
+    for seed in 0..10 {
+        // Arrange
+        let sim = tss_sim::generate(&Shape::new(seed, 3_000));
+        linked += sim
+            .ids()
+            .filter(|&e| matches!(sim.entry(e).kind, Kind::HardLink(_)))
+            .count();
+        let (whole, _) = scan(&sim, seed);
+
+        // Act
+        let (tree, n) = scan_folding(&sim, seed, 7);
+        folded += n;
+
+        // Assert: every folder still there, folded or not, has the totals
+        // of the scan that kept everything; and those not folded, its files.
+        let want = by_path(&whole);
+        let mut stack = vec![DirId::ROOT];
+        while let Some(d) = stack.pop() {
+            stack.extend(tree.children(d));
+            let path = tree.path(d);
+            let w = &want[&path];
+            assert_eq!(tree.totals(d), w.0, "seed {seed}: {}", path.escape_ascii());
+            if !tree.flags(d).contains(DirFlags::FOLDED) {
+                let names = |t: &Tree, x: DirId| -> Vec<Vec<u8>> {
+                    let mut n: Vec<Vec<u8>> = t.files(x).iter().map(|f| f.name.to_vec()).collect();
+                    n.sort();
+                    n
+                };
+                let in_whole = whole.children(DirId::ROOT).count() > 0;
+                assert!(in_whole);
+                let original = {
+                    let mut at = DirId::ROOT;
+                    for part in path.split(|&b| b == b'/').skip(1) {
+                        at = whole
+                            .children(at)
+                            .find(|&c| whole.name(c) == part)
+                            .expect("in the whole scan");
+                    }
+                    at
+                };
+                assert_eq!(
+                    names(&tree, d),
+                    names(&whole, original),
+                    "seed {seed}: {}",
+                    path.escape_ascii()
+                );
+            }
+        }
+    }
+    assert!(linked > 0 && folded > 20, "{linked} hard links, {folded} folds");
+}
+
+#[test]
+fn compacting_after_folding_frees_memory_and_leaves_every_folders_files_as_they_were() {
+    // Arrange: a scanned tree, a third of the root's folders folded.
+    let sim = tss_sim::generate(&Shape::new(3, 20_000));
+    let (mut tree, _) = scan(&sim, 3);
+    let before = tree.memory();
+    let tops: Vec<DirId> = tree.children(DirId::ROOT).collect();
+    for &d in tops.iter().step_by(3) {
+        tree.fold(d);
+    }
+    let kept = readable(&tree);
+    let dead = tree.dead_files();
+
+    // Act
+    let compacted = tree.compact();
+
+    // Assert
+    assert!(compacted);
+    assert!(dead > 0, "folding left records behind");
+    assert_eq!(tree.dead_files(), 0);
+    assert!(tree.memory() < before, "{} then {}", before, tree.memory());
+    assert_eq!(readable(&tree), kept);
 }

@@ -7,9 +7,15 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Snapshots' blocks of names checked on every core.
+rayon.workspace = true
+thiserror.workspace = true
 tss-scan.workspace = true
+# File names, a block at a time (plan, section 5.4).
+zstd.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tss-sim.workspace = true
 
 [lints]

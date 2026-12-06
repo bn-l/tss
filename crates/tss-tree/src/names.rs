@@ -1,9 +1,23 @@
 //! Names stored back to back, each after its length, in blocks of up to 64
 //! KiB (plan, section 5.4). Every 64th name's position is recorded, so
-//! finding a name reads at most 63 lengths. A name never spans two blocks,
-//! so phase 8 can compress each full block on its own. The first block
-//! grows as names arrive, so a store of a few names stays a few bytes; every
-//! later block is reserved whole, and none is ever moved.
+//! finding a name reads at most 63 lengths. A name never spans two blocks.
+//! As with chunked arrays (`chunked.rs`), the first block grows as names
+//! arrive, so a store of a few names stays a few bytes, and every later
+//! block is reserved whole.
+//!
+//! **Packed stores** (file names) compress each block with zstd as the next
+//! starts: real names shrink to 25–38% of their size (phase 2), the large
+//! fixture's to 35%. A packed block is read through a small cache of
+//! decompressed blocks, each shared with the names read from it, so a walk
+//! over every name holds a few blocks at a time, never all of them.
+//! Folder names, and those of a folder being listed, are few or brief, and
+//! stay plain.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rayon::prelude::*;
+
+use crate::snapshot::Invalid;
 
 /// A name's length takes one byte, or three for names of 255 bytes or more
 /// (Windows names, stored as UTF-16, run to 510).
@@ -12,26 +26,210 @@ const LONG: u8 = 255;
 /// Bytes in a block.
 const BLOCK: usize = 1 << 16;
 
+/// Decompressed blocks a packed store keeps for reading: 4 MiB at most.
+/// Visible rows and tiles touch tens of blocks a frame.
+const CACHED: usize = 64;
+
+/// zstd's level for a full block: level 1 was hardly quicker (454 MB/s
+/// against 418, on the large fixture's names) and packed less well.
+const LEVEL: i32 = 3;
+
+#[derive(Debug)]
+enum Block {
+    Plain(Vec<u8>),
+    Packed(Box<[u8]>),
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Names {
-    blocks: Vec<Vec<u8>>,
+    blocks: Vec<Block>,
     /// Where every 64th name starts: its block, and its offset there.
     marks: Vec<(u32, u16)>,
+    /// Each block's first name.
+    starts: Vec<u32>,
     count: u32,
+    /// Blocks decompressed for reading, for a packed store; none for a
+    /// plain one.
+    cache: Option<Mutex<Cache>>,
+    /// A packed store's own number, for [`LAST`].
+    id: u64,
+}
+
+/// A packed store's decompressed blocks, the most recently read last.
+#[derive(Default)]
+struct Cache {
+    blocks: Vec<(usize, Arc<[u8]>)>,
+}
+
+/// A block read: its store's number, its index there, and its bytes.
+type Noted = Option<(u64, usize, Arc<[u8]>)>;
+
+/// Numbers for packed stores, each its own.
+static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    /// The block this thread read last, and its store's number: a walk
+    /// reads a block for folder after folder, and finds it here without
+    /// taking the cache's lock, which every core would wait on.
+    static LAST: std::cell::RefCell<Noted> = const { std::cell::RefCell::new(None) };
+
+    /// Each thread decompresses with its own context, outside the cache's
+    /// lock, so threads reading different blocks never wait on each other.
+    static UNPACK: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Block `packed` decompressed, by this thread's context.
+fn unpack(packed: &[u8]) -> std::io::Result<Vec<u8>> {
+    UNPACK.with_borrow_mut(|zstd| {
+        let zstd = match zstd {
+            Some(z) => z,
+            None => zstd.insert(zstd::bulk::Decompressor::new()?),
+        };
+        zstd.decompress(packed, BLOCK)
+    })
+}
+
+impl std::fmt::Debug for Cache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cache")
+            .field("blocks", &self.blocks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A name read from a store: borrowed from it, or from a block it
+/// decompressed, which the name shares. Reads as its bytes.
+#[derive(Clone)]
+pub struct Name<'a>(Held<'a>);
+
+#[derive(Clone)]
+enum Held<'a> {
+    Borrowed(&'a [u8]),
+    Shared { block: Arc<[u8]>, at: u32, len: u16 },
+}
+
+impl<'a> Name<'a> {
+    /// The bytes as the store holds them, if it holds them plain.
+    pub fn into_borrowed(self) -> Option<&'a [u8]> {
+        match self.0 {
+            Held::Borrowed(b) => Some(b),
+            Held::Shared { .. } => None,
+        }
+    }
+}
+
+impl<'a> From<&'a [u8]> for Name<'a> {
+    fn from(bytes: &'a [u8]) -> Name<'a> {
+        Name(Held::Borrowed(bytes))
+    }
+}
+
+impl std::ops::Deref for Name<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            Held::Borrowed(b) => b,
+            Held::Shared { block, at, len } => &block[*at as usize..*at as usize + usize::from(*len)],
+        }
+    }
+}
+
+impl AsRef<[u8]> for Name<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl std::fmt::Debug for Name<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        <[u8] as std::fmt::Debug>::fmt(self, f)
+    }
+}
+
+impl PartialEq for Name<'_> {
+    fn eq(&self, other: &Name<'_>) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for Name<'_> {}
+
+impl PartialEq<[u8]> for Name<'_> {
+    fn eq(&self, other: &[u8]) -> bool {
+        **self == *other
+    }
+}
+
+impl PartialEq<&[u8]> for Name<'_> {
+    fn eq(&self, other: &&[u8]) -> bool {
+        **self == **other
+    }
+}
+
+impl std::hash::Hash for Name<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+
+impl PartialOrd for Name<'_> {
+    fn partial_cmp(&self, other: &Name<'_>) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Name<'_> {
+    fn cmp(&self, other: &Name<'_>) -> std::cmp::Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+/// A block as read: borrowed when plain, shared from the cache when packed.
+enum Read<'a> {
+    Plain(&'a [u8]),
+    Shared(Arc<[u8]>),
+}
+
+impl Read<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Read::Plain(b) => b,
+            Read::Shared(b) => b,
+        }
+    }
 }
 
 impl Names {
+    /// A store that compresses each block as the next starts.
+    pub fn packed() -> Names {
+        Names {
+            cache: Some(Mutex::default()),
+            id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ..Names::default()
+        }
+    }
+
     /// Stores `name`, returning its index.
     pub fn push(&mut self, name: &[u8]) -> u32 {
         let head = if name.len() < usize::from(LONG) { 1 } else { 3 };
-        let full = self.blocks.last().is_none_or(|b| b.len() + head + name.len() > BLOCK);
+        let full = match self.blocks.last() {
+            Some(Block::Plain(b)) => b.len() + head + name.len() > BLOCK,
+            Some(Block::Packed(_)) | None => true,
+        };
         if full {
+            self.pack_last();
             let first = self.blocks.is_empty();
-            self.blocks.push(if first { Vec::new() } else { Vec::with_capacity(BLOCK) });
+            self.blocks
+                .push(Block::Plain(if first { Vec::new() } else { Vec::with_capacity(BLOCK) }));
+            self.starts.push(self.count);
         }
         let block = self.blocks.len() - 1;
-        let bytes = &mut self.blocks[block];
-        // Grow by doubling, as a Vec does, but never past a block.
+        let Some(Block::Plain(bytes)) = self.blocks.last_mut() else {
+            unreachable!("the last block is plain")
+        };
+        // Only the first block is ever short of room. It grows by doubling,
+        // as a Vec does, but never past a block.
         if bytes.capacity() - bytes.len() < head + name.len() {
             let grown = (bytes.capacity() * 2).max(bytes.len() + head + name.len()).min(BLOCK);
             bytes.reserve_exact(grown - bytes.len());
@@ -54,29 +252,320 @@ impl Names {
         self.count - 1
     }
 
-    pub fn get(&self, index: u32) -> &[u8] {
-        let (block, at) = self.marks[(index / 64) as usize];
-        let (mut block, mut at) = (block as usize, usize::from(at));
-        let mut skip = index % 64;
-        loop {
-            // A name that didn't fit at the end of a block starts the next.
-            if at == self.blocks[block].len() {
-                block += 1;
-                at = 0;
-            }
-            let (len, head) = length(&self.blocks[block], at);
-            if skip == 0 {
-                return &self.blocks[block][at + head..at + head + len];
-            }
-            at += head + len;
-            skip -= 1;
+    /// In a packed store, compresses the last block: no more names go in.
+    fn pack_last(&mut self) {
+        if self.cache.is_none() {
+            return;
+        }
+        if let Some(last) = self.blocks.last_mut()
+            && let Block::Plain(bytes) = last
+        {
+            let packed = zstd::bulk::compress(bytes, LEVEL).expect("zstd compresses a block of names");
+            *last = Block::Packed(packed.into_boxed_slice());
         }
     }
 
-    /// Bytes reserved: the blocks, the unused end of the last included,
-    /// and the marks.
+    /// How many names the store holds.
+    pub fn len(&self) -> u32 {
+        self.count
+    }
+
+    pub fn get(&self, index: u32) -> Name<'_> {
+        self.from(index).next().expect("a stored name")
+    }
+
+    /// Name `index` of a plain store.
+    ///
+    /// # Panics
+    ///
+    /// If the store is packed.
+    pub fn plain(&self, index: u32) -> &[u8] {
+        self.get(index).into_borrowed().expect("a plain store of names")
+    }
+
+    /// The names from `index` on, in order, each read once: quicker than
+    /// [`Names::get`] for each, which reads from the last mark every time.
+    pub fn from(&self, index: u32) -> InOrder<'_> {
+        let (block, at) = self.marks.get((index / 64) as usize).copied().unwrap_or_default();
+        let mut from = InOrder {
+            names: self,
+            block: block as usize,
+            read: None,
+            at: usize::from(at),
+            left: self.count.saturating_sub(index - index % 64),
+        };
+        for _ in 0..index % 64 {
+            from.step();
+        }
+        from
+    }
+
+    /// Block `i`'s bytes: a packed block decompressed, or found among those
+    /// decompressed lately.
+    fn read(&self, i: usize) -> Read<'_> {
+        let packed = match &self.blocks[i] {
+            Block::Plain(bytes) => return Read::Plain(bytes),
+            Block::Packed(packed) => packed,
+        };
+        let last = LAST.with_borrow(|last| match last {
+            Some((id, b, bytes)) if *id == self.id && *b == i => Some(Arc::clone(bytes)),
+            _ => None,
+        });
+        if let Some(bytes) = last {
+            return Read::Shared(bytes);
+        }
+        let bytes = self.cached(i, packed);
+        LAST.set(Some((self.id, i, Arc::clone(&bytes))));
+        Read::Shared(bytes)
+    }
+
+    /// Packed block `i`, `packed`, from the cache, or decompressed and put
+    /// there.
+    fn cached(&self, i: usize, packed: &[u8]) -> Arc<[u8]> {
+        let cache = self.cache.as_ref().expect("a packed block is in a packed store");
+        let found = |cache: &mut Cache| {
+            let at = cache.blocks.iter().position(|(b, _)| *b == i)?;
+            let hit = cache.blocks.remove(at);
+            let bytes = Arc::clone(&hit.1);
+            cache.blocks.push(hit);
+            Some(bytes)
+        };
+        if let Some(bytes) = found(&mut cache.lock().unwrap_or_else(PoisonError::into_inner)) {
+            return bytes;
+        }
+        let bytes: Arc<[u8]> = unpack(packed)
+            .expect("a block of names this store packed decompresses")
+            .into();
+        let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        // Another thread may have put it there meanwhile.
+        if let Some(theirs) = found(&mut cache) {
+            return theirs;
+        }
+        if cache.blocks.len() == CACHED {
+            cache.blocks.remove(0);
+        }
+        cache.blocks.push((i, Arc::clone(&bytes)));
+        bytes
+    }
+
+    /// Moves `other`'s names to the end of this store as they are, block by
+    /// block: their indices follow on from this store's. This store must
+    /// hold a whole number of 64 names, so `other`'s marks still fall every
+    /// 64th name. Into a packed store, `other` should be packed already, so
+    /// whoever built it compressed its blocks.
+    ///
+    /// # Panics
+    ///
+    /// If it doesn't.
+    pub fn append(&mut self, other: Names) {
+        assert!(
+            self.count.is_multiple_of(64),
+            "{} names: not a whole number of marks",
+            self.count
+        );
+        self.pack_last();
+        let base = u32::try_from(self.blocks.len()).expect("fewer than 2^32 blocks of names");
+        self.marks
+            .extend(other.marks.iter().map(|&(block, at)| (block + base, at)));
+        self.starts.extend(other.starts.iter().map(|&s| s + self.count));
+        let last = other.blocks.len().saturating_sub(1);
+        for (i, block) in other.blocks.into_iter().enumerate() {
+            self.blocks.push(block);
+            if i < last {
+                self.pack_last();
+            }
+        }
+        self.count += other.count;
+    }
+
+    /// Bytes held: the blocks, plain ones' unused ends included, the
+    /// decompressed blocks kept, and the marks.
     pub fn memory(&self) -> usize {
-        self.blocks.iter().map(Vec::capacity).sum::<usize>() + self.marks.capacity() * size_of::<(u32, u16)>()
+        let blocks = self
+            .blocks
+            .iter()
+            .map(|b| match b {
+                Block::Plain(bytes) => bytes.capacity(),
+                Block::Packed(packed) => packed.len(),
+            })
+            .sum::<usize>();
+        let cached = self.cache.as_ref().map_or(0, |c| {
+            let c = c.lock().unwrap_or_else(PoisonError::into_inner);
+            c.blocks.iter().map(|(_, b)| b.len()).sum()
+        });
+        blocks + cached + self.marks.capacity() * size_of::<(u32, u16)>() + self.starts.capacity() * 4
+    }
+
+    /// The store as a snapshot holds it (`snapshot.rs`): its count of
+    /// names and of blocks, then each block packed, after its length and
+    /// its count of names. Packed blocks go as they are, so saving
+    /// decompresses nothing; the last, still plain, is packed for it.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let last = match self.blocks.last() {
+            Some(Block::Plain(bytes)) => {
+                Some(zstd::bulk::compress(bytes, LEVEL).expect("zstd compresses a block of names"))
+            }
+            _ => None,
+        };
+        let packed = |b: &'_ Block| -> usize {
+            match b {
+                Block::Packed(p) => p.len(),
+                Block::Plain(_) => last.as_ref().map_or(0, Vec::len),
+            }
+        };
+        let mut out = Vec::with_capacity(8 + self.blocks.iter().map(|b| 8 + packed(b)).sum::<usize>());
+        out.extend_from_slice(&self.count.to_le_bytes());
+        out.extend_from_slice(&(self.blocks.len() as u32).to_le_bytes());
+        for (i, b) in self.blocks.iter().enumerate() {
+            let next = self.starts.get(i + 1).copied().unwrap_or(self.count);
+            let bytes: &[u8] = match b {
+                Block::Packed(p) => p,
+                Block::Plain(_) => last.as_deref().unwrap_or_default(),
+            };
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(next - self.starts[i]).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+
+    /// A packed store from what [`Names::snapshot`] wrote, which is treated
+    /// as hostile: each block is decompressed, on every core, to check it
+    /// holds exactly the names it says, whole, and `check` is given each
+    /// name with its index. The marks are worked out again, not read.
+    ///
+    /// # Errors
+    ///
+    /// The first thing found wrong, or what `check` said.
+    pub fn from_snapshot(
+        bytes: &[u8],
+        check: impl Fn(u32, &[u8]) -> Result<(), Invalid> + Sync,
+    ) -> Result<Names, Invalid> {
+        let mut r = bytes;
+        let mut take = |n: usize| -> Result<&[u8], Invalid> {
+            if r.len() < n {
+                return Err(Invalid("a section ends early"));
+            }
+            let (head, tail) = r.split_at(n);
+            r = tail;
+            Ok(head)
+        };
+        let u32_at = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("4 bytes"));
+        let count = u32_at(take(4)?);
+        let n = u32_at(take(4)?) as usize;
+        if n.saturating_mul(8) > bytes.len() {
+            return Err(Invalid("a count larger than its section"));
+        }
+        let mut blocks: Vec<(u32, &[u8])> = Vec::with_capacity(n);
+        let mut starts = Vec::with_capacity(n);
+        let mut total = 0u32;
+        for _ in 0..n {
+            let len = u32_at(take(4)?) as usize;
+            let names = u32_at(take(4)?);
+            if names == 0 {
+                return Err(Invalid("a block of no names"));
+            }
+            starts.push(total);
+            total = total
+                .checked_add(names)
+                .ok_or(Invalid("more names than there can be"))?;
+            blocks.push((names, take(len)?));
+        }
+        if !r.is_empty() || total != count {
+            return Err(Invalid("a block of names more or fewer than it says"));
+        }
+        let marks: Vec<Vec<(u32, u16)>> = blocks
+            .par_iter()
+            .zip(&starts)
+            .enumerate()
+            .map(|(b, (&(names, packed), &first))| {
+                let plain = unpack(packed).map_err(|_| Invalid("a block of names that doesn't decompress"))?;
+                let mut marks = Vec::new();
+                let mut at = 0;
+                for i in first..first + names {
+                    if at >= plain.len() || (plain[at] == LONG && at + 3 > plain.len()) {
+                        return Err(Invalid("a block of names more or fewer than it says"));
+                    }
+                    let (len, head) = length(&plain, at);
+                    let name = plain
+                        .get(at + head..at + head + len)
+                        .ok_or(Invalid("a name past its block's end"))?;
+                    if i.is_multiple_of(64) {
+                        marks.push((b as u32, at as u16));
+                    }
+                    check(i, name)?;
+                    at += head + len;
+                }
+                if at == plain.len() {
+                    Ok(marks)
+                } else {
+                    Err(Invalid("a block of names more or fewer than it says"))
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        let mut store = Names::packed();
+        store.blocks = blocks.into_iter().map(|(_, p)| Block::Packed(p.into())).collect();
+        store.marks = marks.concat();
+        store.starts = starts;
+        store.count = count;
+        Ok(store)
+    }
+}
+
+/// Names one after another: see [`Names::from`].
+pub(crate) struct InOrder<'a> {
+    names: &'a Names,
+    block: usize,
+    /// Block `block`, once read.
+    read: Option<Read<'a>>,
+    at: usize,
+    left: u32,
+}
+
+impl InOrder<'_> {
+    /// Moves on to the next name: where it is in the block now read.
+    fn step(&mut self) -> Option<(usize, usize)> {
+        if self.left == 0 {
+            return None;
+        }
+        let read = self.read.get_or_insert_with(|| self.names.read(self.block));
+        // A name that didn't fit at the end of a block starts the next.
+        if self.at == read.bytes().len() {
+            self.block += 1;
+            self.at = 0;
+            *read = self.names.read(self.block);
+        }
+        let (len, head) = length(read.bytes(), self.at);
+        let start = self.at + head;
+        self.at = start + len;
+        self.left -= 1;
+        Some((start, len))
+    }
+
+    /// The next name, lent until the next is asked for: quicker than
+    /// [`Iterator::next`] for a walk over many, as no block is shared out.
+    pub fn next_lent(&mut self) -> Option<&[u8]> {
+        let (start, len) = self.step()?;
+        Some(&self.read.as_ref()?.bytes()[start..start + len])
+    }
+}
+
+impl<'a> Iterator for InOrder<'a> {
+    type Item = Name<'a>;
+
+    fn next(&mut self) -> Option<Name<'a>> {
+        let (start, len) = self.step()?;
+        Some(match self.read.as_ref()? {
+            Read::Plain(bytes) => {
+                let bytes: &'a [u8] = bytes;
+                Name(Held::Borrowed(&bytes[start..start + len]))
+            }
+            Read::Shared(block) => Name(Held::Shared {
+                block: Arc::clone(block),
+                at: start as u32,
+                len: len as u16,
+            }),
+        })
     }
 }
 
@@ -92,47 +581,169 @@ fn length(bytes: &[u8], at: usize) -> (usize, usize) {
 mod tests {
     use super::*;
 
+    /// A plain store and a packed one, to hold the same names.
+    fn stores() -> [Names; 2] {
+        [Names::default(), Names::packed()]
+    }
+
     #[test]
     fn every_name_comes_back_whatever_its_length_and_position() {
-        // Arrange: lengths around the one- and three-byte boundary, across
-        // several marks.
-        let names: Vec<Vec<u8>> = (0..300u32)
-            .map(|i| vec![b'a' + (i % 26) as u8; (i as usize * 7) % 520])
-            .collect();
-        let mut store = Names::default();
+        for mut store in stores() {
+            // Arrange: lengths around the one- and three-byte boundary,
+            // across several marks.
+            let names: Vec<Vec<u8>> = (0..300u32)
+                .map(|i| vec![b'a' + (i % 26) as u8; (i as usize * 7) % 520])
+                .collect();
 
-        // Act
-        let indices: Vec<u32> = names.iter().map(|n| store.push(n)).collect();
+            // Act
+            let indices: Vec<u32> = names.iter().map(|n| store.push(n)).collect();
 
-        // Assert
-        assert_eq!(indices, (0..300).collect::<Vec<_>>());
-        for (i, n) in names.iter().enumerate() {
-            assert_eq!(store.get(i as u32), n.as_slice(), "name {i}");
+            // Assert
+            assert_eq!(indices, (0..300).collect::<Vec<_>>());
+            for (i, n) in names.iter().enumerate() {
+                assert_eq!(store.get(i as u32), n.as_slice(), "name {i}");
+            }
         }
     }
 
     #[test]
     fn names_that_dont_fit_at_a_blocks_end_start_the_next_and_are_still_found() {
-        // Arrange: enough long names to fill several 64 KiB blocks, none
-        // of them dividing a block evenly.
-        let names: Vec<Vec<u8>> = (0..1_000u32)
-            .map(|i| vec![(i % 251) as u8; 300 + (i as usize % 211)])
-            .collect();
-        let mut store = Names::default();
+        for mut store in stores() {
+            // Arrange: enough long names to fill several 64 KiB blocks, none
+            // of them dividing a block evenly.
+            let names: Vec<Vec<u8>> = (0..1_000u32)
+                .map(|i| vec![(i % 251) as u8; 300 + (i as usize % 211)])
+                .collect();
+
+            // Act
+            for n in &names {
+                store.push(n);
+            }
+
+            // Assert
+            assert!(store.blocks.len() > 5, "the names span several blocks");
+            assert!(
+                store.blocks.iter().all(|b| match b {
+                    Block::Plain(bytes) => bytes.capacity() <= BLOCK,
+                    Block::Packed(_) => true,
+                }),
+                "no block grows past its size"
+            );
+            for (i, n) in names.iter().enumerate() {
+                assert_eq!(store.get(i as u32), n.as_slice(), "name {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn reading_on_from_any_name_gives_every_later_one_in_order_across_blocks() {
+        for mut store in stores() {
+            // Arrange: names spanning several blocks and many marks.
+            let names: Vec<Vec<u8>> = (0..700u32)
+                .map(|i| vec![(i % 251) as u8; 1 + (i as usize * 13) % 400])
+                .collect();
+            for n in &names {
+                store.push(n);
+            }
+
+            for start in [0, 1, 63, 64, 65, 300, 699, 700, 1_000] {
+                // Act
+                let got: Vec<Name<'_>> = store.from(start).collect();
+
+                // Assert
+                let want: Vec<&[u8]> = names.iter().skip(start as usize).map(Vec::as_slice).collect();
+                assert_eq!(got, want, "from {start}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_appended_block_by_block_reads_on_as_one() {
+        for (mut a, mut b) in [(Names::default(), Names::default()), (Names::packed(), Names::packed())] {
+            // Arrange: 128 names, then 500 more across several blocks.
+            let first: Vec<Vec<u8>> = (0..128u32)
+                .map(|i| vec![b'a' + (i % 26) as u8; 1 + i as usize % 9])
+                .collect();
+            let second: Vec<Vec<u8>> = (0..500u32)
+                .map(|i| vec![(i % 251) as u8; 200 + i as usize % 300])
+                .collect();
+            first.iter().for_each(|n| _ = a.push(n));
+            second.iter().for_each(|n| _ = b.push(n));
+
+            // Act
+            a.append(b);
+            let pushed = a.push(b"after");
+
+            // Assert
+            let all: Vec<&[u8]> = first
+                .iter()
+                .chain(&second)
+                .map(Vec::as_slice)
+                .chain([&b"after"[..]])
+                .collect();
+            assert_eq!(pushed, 628);
+            assert_eq!(a.from(0).collect::<Vec<_>>(), all);
+            for (i, n) in all.iter().enumerate() {
+                assert_eq!(a.get(i as u32), *n, "name {i}");
+            }
+        }
+    }
+
+    /// Names much like real ones: words, numbers and extensions.
+    fn file_names(n: u32) -> Vec<Vec<u8>> {
+        let words = ["report", "IMG", "invoice", "backup", "notes", "track", "final", "draft"];
+        let exts = ["pdf", "jpg", "txt", "flac", "rs", "json"];
+        (0..n)
+            .map(|i| {
+                let w = words[(i * 7 % 8) as usize];
+                let e = exts[(i * 5 % 6) as usize];
+                format!("{w}_{:05}-{}.{e}", u64::from(i) * 2_654_435_761 % 100_000, i % 13).into_bytes()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_packed_store_holds_its_names_in_well_under_the_bytes_of_a_plain_one() {
+        // Arrange
+        let names = file_names(100_000);
+        let [mut plain, mut packed] = stores();
 
         // Act
         for n in &names {
-            store.push(n);
+            plain.push(n);
+            packed.push(n);
         }
 
-        // Assert
-        assert!(store.blocks.len() > 5, "the names span several blocks");
+        // Assert: every block but the last is packed, at under half its size.
         assert!(
-            store.blocks.iter().all(|b| b.capacity() <= BLOCK),
-            "no block grows past its size"
+            packed.blocks[..packed.blocks.len() - 1]
+                .iter()
+                .all(|b| matches!(b, Block::Packed(_)))
         );
-        for (i, n) in names.iter().enumerate() {
-            assert_eq!(store.get(i as u32), n.as_slice(), "name {i}");
+        assert!(
+            packed.memory() * 2 < plain.memory(),
+            "packed {} bytes, plain {}",
+            packed.memory(),
+            plain.memory()
+        );
+        assert!(packed.from(0).eq(names.iter().map(Vec::as_slice)));
+    }
+
+    #[test]
+    fn reading_every_name_keeps_only_a_few_blocks_decompressed() {
+        // Arrange: far more blocks than the cache keeps.
+        let mut store = Names::packed();
+        for n in file_names(2_000_000) {
+            store.push(&n);
         }
+        assert!(store.blocks.len() > 2 * CACHED, "{} blocks", store.blocks.len());
+
+        // Act: every name read, each kept a moment, as a view would.
+        let bytes: usize = store.from(0).map(|n| n.len()).sum();
+
+        // Assert
+        let cache = store.cache.as_ref().expect("packed").lock().expect("not poisoned");
+        assert!(bytes > 0);
+        assert!(cache.blocks.len() <= CACHED);
     }
 }

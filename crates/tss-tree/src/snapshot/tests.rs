@@ -1,0 +1,285 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use proptest::prelude::*;
+use tss_scan::{DirIds, DirStatus, Message, Scan, ScanOptions};
+use tss_sim::memfs::MemFs;
+use tss_sim::{EntryId, Kind, Shape, run_scan};
+
+use super::*;
+use crate::tests::{by_path, readable, scan};
+
+/// Everything the tree says of itself, besides what `readable` and
+/// `by_path` say: each folder's error and each file's kind and flags.
+/// A folder's path, error, and each file's kind and flags.
+type Details = (Vec<u8>, Option<(i32, Operation)>, Vec<(crate::FileKind, FileFlags)>);
+
+fn details(tree: &Tree) -> Vec<Details> {
+    let mut out = Vec::new();
+    let mut stack = vec![DirId::ROOT];
+    while let Some(d) = stack.pop() {
+        stack.extend(tree.children(d));
+        let files = tree.files(d).iter().map(|f| (f.kind, f.flags)).collect();
+        out.push((tree.path(d), tree.error(d), files));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// `tree` written out and read back.
+fn again(tree: &Tree) -> Tree {
+    let s = tree.to_sections().expect("a finished tree");
+    Tree::from_sections(&s).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn assert_same(a: &Tree, b: &Tree, what: &str) {
+    assert_eq!(readable(a), readable(b), "{what}: folders and files");
+    assert_eq!(by_path(a), by_path(b), "{what}: totals, sharing and flags");
+    assert_eq!(details(a), details(b), "{what}: errors, kinds and flags");
+}
+
+#[test]
+fn a_tree_written_out_and_read_back_is_the_same_tree() {
+    let (mut linked, mut unreadable) = (0, 0);
+    for seed in 0..8 {
+        // Arrange
+        let sim = tss_sim::generate(&Shape::new(seed, 3_000));
+        linked += sim
+            .ids()
+            .filter(|&e| matches!(sim.entry(e).kind, Kind::HardLink(_)))
+            .count();
+        let (tree, _) = scan(&sim, seed);
+        unreadable += tree.errors().count();
+
+        // Act
+        let back = again(&tree);
+
+        // Assert
+        assert_same(&tree, &back, &format!("seed {seed}"));
+    }
+    assert!(
+        linked > 0 && unreadable > 0,
+        "the seeds had hard links and unreadable folders"
+    );
+}
+
+#[test]
+fn a_tree_with_folders_taken_out_and_scanned_again_and_files_deleted_reads_back_without_them() {
+    // Arrange: a folder detached and scanned again, so the arena holds the
+    // old one too; files taken out of the root.
+    let sim = tss_sim::generate(&Shape::new(5, 3_000));
+    let (mut tree, of) = scan(&sim, 5);
+    let target = sim
+        .children(EntryId::ROOT)
+        .iter()
+        .copied()
+        .filter(|&c| matches!(&sim.entry(c).kind, Kind::Dir(d) if !d.unreadable))
+        .max_by_key(|&c| tree.totals(of[&c]).items)
+        .expect("a folder at the top");
+    let dir = of[&target];
+    let (parent, name) = (tree.parent(dir).expect("below the root"), tree.name(dir).to_vec());
+    tree.detach(dir);
+    let ids = Arc::new(DirIds::starting_at(DirId(tree.dir_capacity() as u32)));
+    let fresh = ids.next();
+    let rescan = Scan::under(
+        MemFs::new(Arc::new(sim.clone())).rooted_at(target),
+        PathBuf::from("/again"),
+        ScanOptions::default(),
+        ids,
+        fresh,
+    );
+    run_scan(&rescan, 2, 5, |m| match m {
+        Message::Root { dir, entry } => tree.attach(parent, dir, &name, &entry),
+        Message::Chunk { dir, batch, subdirs } => tree.apply_chunk(dir, &batch, &subdirs),
+        Message::Close { dir, status } => tree.close_dir(dir, status),
+        Message::Stalled { .. } | Message::Resumed { .. } | Message::Total { .. } => {}
+    });
+    tree.finish();
+    let plain: Vec<u32> = (0..tree.file_count(DirId::ROOT) as u32)
+        .filter(|&p| !tree.file(DirId::ROOT, p).flags.contains(FileFlags::HARD_LINKED))
+        .take(2)
+        .collect();
+    assert!(tree.remove_files(DirId::ROOT, &plain), "plain files at the top");
+
+    // Act
+    let s = tree.to_sections().expect("a finished tree");
+    let back = Tree::from_sections(&s).unwrap_or_else(|e| panic!("{e}"));
+
+    // Assert: the same, without what is no longer in the tree.
+    assert_same(&tree, &back, "after changes");
+    assert!(
+        back.dir_capacity() < tree.dir_capacity(),
+        "the folder taken out isn't written"
+    );
+}
+
+#[test]
+fn a_tree_still_being_scanned_isnt_written() {
+    // Arrange: the root opened, its listing not yet closed.
+    let sim = tss_sim::generate(&Shape::new(1, 50));
+    let scan = Scan::new(MemFs::new(Arc::new(sim)), PathBuf::from("/"), ScanOptions::default());
+    let mut tree = None;
+    run_scan(&scan, 1, 1, |m| {
+        if let Message::Root { entry, .. } = m {
+            tree = Some(Tree::new(b"root", &entry));
+        }
+    });
+
+    // Act and assert
+    assert!(tree.expect("the root").to_sections().is_none());
+}
+
+/// The sections of a small scanned tree.
+fn sections() -> Sections {
+    let sim = tss_sim::generate(&Shape::new(3, 400));
+    scan(&sim, 3).0.to_sections().expect("a finished tree")
+}
+
+/// Where folder `i`'s record starts in the dirs section, and its fields'
+/// offsets within it.
+fn dir_at(i: usize) -> usize {
+    4 + i * 52
+}
+const PARENT: usize = 0;
+const FILES_LEN: usize = 4;
+const ITEMS: usize = 28;
+const ALLOCATED: usize = 12;
+const FILES_START: usize = 48;
+
+fn set_u32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn set_u64(b: &mut [u8], at: usize, v: u64) {
+    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+#[test]
+fn a_hostile_snapshot_is_refused_for_what_is_wrong_with_it() {
+    let base = sections();
+    let refuse = |why: &str, change: &dyn Fn(&mut Sections)| {
+        let mut s = base.clone();
+        change(&mut s);
+        match Tree::from_sections(&s) {
+            Ok(_) => panic!("accepted, though {why}"),
+            Err(Invalid(said)) => assert_eq!(said, why),
+        }
+    };
+
+    // A folder whose parent comes after it: a cycle could hide there.
+    refuse("a folder before its parent", &|s| {
+        set_u32(&mut s.dirs, dir_at(1) + PARENT, 5)
+    });
+    // One more item than it holds.
+    refuse("a folder's item count disagrees with what is in it", &|s| {
+        let at = dir_at(0) + ITEMS;
+        let v = u64::from_le_bytes(s.dirs[at..at + 8].try_into().expect("8 bytes"));
+        set_u64(&mut s.dirs, at, v + 1);
+    });
+    // Less space than its files take.
+    refuse("a folder's sizes are less than what is in it", &|s| {
+        set_u64(&mut s.dirs, dir_at(0) + ALLOCATED, 0)
+    });
+    // A name that would lead out of its folder.
+    refuse("a name that isn't one name", &|s| {
+        let at = s.dir_names.len() - 1;
+        s.dir_names[at] = b'/';
+    });
+    // A count far larger than the file: refused before anything is made.
+    refuse("a count larger than its section", &|s| {
+        set_u32(&mut s.dirs, 0, u32::MAX - 1)
+    });
+    // Cut short.
+    refuse("the files don't match the folders' counts", &|s| {
+        s.files.pop();
+    });
+    // Two folders claiming the same files.
+    refuse("the files don't match the folders' counts", &|s| {
+        let with_files: Vec<usize> = (0..)
+            .map(dir_at)
+            .take_while(|&at| at + 52 <= s.dirs.len())
+            .filter(|&at| {
+                u32::from_le_bytes(s.dirs[at + FILES_LEN..at + FILES_LEN + 4].try_into().expect("4 bytes")) > 0
+            })
+            .take(2)
+            .collect();
+        let start = s.dirs[with_files[0] + FILES_START..with_files[0] + FILES_START + 4].to_vec();
+        s.dirs[with_files[1] + FILES_START..with_files[1] + FILES_START + 4].copy_from_slice(&start);
+    });
+    // A block of names that isn't zstd: past the counts of names and of
+    // blocks, and the first block's length and count of names.
+    refuse("a block of names that doesn't decompress", &|s| {
+        s.file_names[16..20].fill(0);
+    });
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    #[test]
+    fn any_damage_to_a_snapshot_is_refused_or_read_but_never_panics(
+        section in 0usize..5,
+        at in any::<prop::sample::Index>(),
+        byte in any::<u8>(),
+        cut in any::<bool>(),
+    ) {
+        let mut s = sections();
+        let part = match section {
+            0 => &mut s.dirs,
+            1 => &mut s.dir_names,
+            2 => &mut s.files,
+            3 => &mut s.file_names,
+            _ => &mut s.rest,
+        };
+        if !part.is_empty() {
+            let i = at.index(part.len());
+            if cut {
+                part.truncate(i);
+            } else {
+                part[i] = byte;
+            }
+        }
+        // Whatever comes back, the tree it gives, if any, can be read whole.
+        if let Ok(tree) = Tree::from_sections(&s) {
+            let _ = readable(&tree);
+            let _ = by_path(&tree);
+        }
+    }
+}
+
+#[test]
+fn a_file_too_big_for_its_record_reads_back_with_its_real_size() {
+    // Arrange: 300 TiB apparent, past the record's 256 TiB, and a time
+    // before 1970.
+    let huge = 300u64 << 40;
+    let root = tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        ..tss_scan::RawEntry::default()
+    };
+    let mut tree = Tree::new(b"root", &root);
+    let mut batch = tss_scan::EntryBatch::default();
+    batch.push(
+        b"sparse.img",
+        tss_scan::RawEntry {
+            kind: tss_scan::EntryKind::File,
+            flags: tss_scan::EntryFlags::STATTED,
+            apparent: huge,
+            allocated: 4096,
+            mtime: -5,
+            links: 1,
+            ..tss_scan::RawEntry::default()
+        },
+    );
+    tree.apply_chunk(DirId::ROOT, &batch, &[]);
+    tree.close_dir(DirId::ROOT, DirStatus::Listed);
+    tree.finish();
+
+    // Act
+    let back = again(&tree);
+
+    // Assert
+    let f = back.files(DirId::ROOT).swap_remove(0);
+    assert_eq!((f.apparent, f.allocated, f.mtime), (huge, 4096, -5));
+    assert!(f.flags.contains(FileFlags::OVERFLOW));
+    assert_eq!(back.totals(DirId::ROOT), tree.totals(DirId::ROOT));
+}
