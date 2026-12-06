@@ -1,0 +1,525 @@
+//! Tab 2, the classic ncdu list (plan, section 8.2): ncdu's columns and
+//! keys, with better drawing.
+//!
+//! A folder's rows are sorted once and kept, by where each item is in its
+//! folder, so a page of a ten-million-file folder costs what any page does.
+//! During a scan they are sorted again at most twice a second, so the list
+//! stays readable; the cursor follows its item, not its row.
+
+use std::cell::RefCell;
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use tss_config::settings::{NCDU_FOLDERS_FIRST, NCDU_HIDDEN, NCDU_SHOW_ITEMS, NCDU_SHOW_MODIFIED};
+use tss_config::{Hidden, NcduSort};
+use tss_scan::{DirId, names};
+use tss_tree::{DirFlags, Name, Tree};
+
+use crate::app::App;
+use crate::keys::Action;
+use crate::model::{self, Entry, Flags, Item, View};
+use crate::strings;
+use crate::text;
+use crate::theme::{Bars, Theme};
+use crate::ui::{self, Ink};
+
+/// The list's settings and where it is scrolled to.
+#[derive(Debug, Default)]
+pub struct ListState {
+    pub sort: NcduSort,
+    pub reverse: bool,
+    pub dirs_first: bool,
+    pub show_count: bool,
+    pub show_mtime: bool,
+    /// Names starting with a dot left out.
+    pub hide_hidden: bool,
+    /// The largest files anywhere below the folder, instead of its children.
+    pub largest: bool,
+    pub scroll: usize,
+    rows: RefCell<Rows>,
+}
+
+/// How the list starts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ListOptions {
+    pub sort: NcduSort,
+    pub reverse: bool,
+    pub dirs_first: bool,
+    pub show_count: bool,
+    pub show_mtime: bool,
+    pub hide_hidden: bool,
+}
+
+/// How many files the largest-files list holds (section 8.2).
+const LARGEST: usize = 1_000;
+
+/// Rows are sorted again at most this often while the scan changes them.
+const RESORT_SECS: f64 = 0.5;
+
+/// One row: a folder, or a file by its folder and place there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Dir(DirId),
+    File { dir: DirId, place: u32 },
+}
+
+impl Row {
+    pub fn entry<'t>(self, view: View<'t>) -> Entry<'t> {
+        match self {
+            Row::Dir(d) => view.dir_entry(d),
+            Row::File { dir, place } => model::file_entry(dir, &view.tree.file(dir, place)),
+        }
+    }
+}
+
+/// What the rows were sorted from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowsKey {
+    dir: DirId,
+    version: u32,
+    /// What the filter keeps.
+    filter: u64,
+    /// Listed: a folder's files move once it closes.
+    listed: bool,
+    /// Still being scanned below: re-sorted only now and then until it isn't.
+    scanning: bool,
+    sort: NcduSort,
+    reverse: bool,
+    dirs_first: bool,
+    hide_hidden: bool,
+    largest: bool,
+}
+
+#[derive(Debug, Default)]
+struct Rows {
+    key: Option<RowsKey>,
+    at: f64,
+    rows: Vec<Row>,
+}
+
+impl ListState {
+    pub fn new(o: ListOptions) -> ListState {
+        ListState {
+            sort: o.sort,
+            reverse: o.reverse,
+            dirs_first: o.dirs_first,
+            show_count: o.show_count,
+            show_mtime: o.show_mtime,
+            hide_hidden: o.hide_hidden,
+            ..ListState::default()
+        }
+    }
+
+    fn key(&self, view: View<'_>, dir: DirId) -> RowsKey {
+        let tree = view.tree;
+        RowsKey {
+            dir,
+            version: tree.version(dir),
+            filter: view.stamp(),
+            listed: tree.flags(dir).contains(DirFlags::LISTED),
+            scanning: tree.flags(dir).contains(DirFlags::SCANNING),
+            sort: self.sort,
+            reverse: self.reverse,
+            dirs_first: self.dirs_first,
+            hide_hidden: self.hide_hidden,
+            largest: self.largest,
+        }
+    }
+
+    /// The rows of folder `dir` that show, sorted as the list is, at `now`.
+    pub fn rows(&self, view: View<'_>, dir: DirId, now: f64) -> Vec<Row> {
+        let key = self.key(view, dir);
+        let mut cache = self.rows.borrow_mut();
+        let stale = match &cache.key {
+            None => true,
+            Some(k) => {
+                let same_place = (
+                    k.filter,
+                    k.dir,
+                    k.listed,
+                    k.scanning,
+                    k.sort,
+                    k.reverse,
+                    k.dirs_first,
+                    k.hide_hidden,
+                    k.largest,
+                ) == (
+                    key.filter,
+                    key.dir,
+                    key.listed,
+                    key.scanning,
+                    key.sort,
+                    key.reverse,
+                    key.dirs_first,
+                    key.hide_hidden,
+                    key.largest,
+                );
+                !same_place || (k.version != key.version && now - cache.at >= RESORT_SECS)
+            }
+        };
+        if stale {
+            cache.rows = if self.largest {
+                largest(view, dir)
+            } else {
+                self.sorted(view, dir)
+            };
+            cache.key = Some(key);
+            cache.at = now;
+        }
+        cache.rows.clone()
+    }
+
+    fn sorted(&self, view: View<'_>, dir: DirId) -> Vec<Row> {
+        let files = view
+            .file_entries(dir)
+            .into_iter()
+            .map(|(place, e)| (Row::File { dir, place }, e));
+        let mut rows: Vec<(Row, Entry<'_>)> = view
+            .children(dir)
+            .map(|d| (Row::Dir(d), view.dir_entry(d)))
+            .chain(files)
+            .filter(|(_, e)| !(self.hide_hidden && e.name.starts_with(b".")))
+            .collect();
+        rows.sort_by(|(_, a), (_, b)| {
+            let o = match self.sort {
+                NcduSort::Size => b.allocated.cmp(&a.allocated),
+                NcduSort::Name => a.name.cmp(&b.name),
+                NcduSort::Items => b.items.cmp(&a.items),
+                NcduSort::Modified => b.mtime.cmp(&a.mtime),
+            };
+            let o = if self.reverse { o.reverse() } else { o };
+            let o = o.then(a.name.cmp(&b.name));
+            if self.dirs_first {
+                b.is_dir().cmp(&a.is_dir()).then(o)
+            } else {
+                o
+            }
+        });
+        rows.into_iter().map(|(r, _)| r).collect()
+    }
+}
+
+/// The largest files anywhere below `dir` that show. Each folder's files
+/// are kept largest first, so this reads only the first few of each
+/// (section 8.2).
+fn largest(view: View<'_>, dir: DirId) -> Vec<Row> {
+    let tree = view.tree;
+    let mut found: Vec<(u64, Row)> = Vec::new();
+    let mut stack = vec![dir];
+    while let Some(d) = stack.pop() {
+        stack.extend(view.children(d));
+        let floor = if found.len() >= LARGEST {
+            found[LARGEST - 1].0
+        } else {
+            0
+        };
+        for place in view.largest_files(d, LARGEST) {
+            let size = tree.file(d, place).allocated;
+            if found.len() >= LARGEST && size <= floor {
+                break;
+            }
+            found.push((size, Row::File { dir: d, place }));
+        }
+        found.sort_by_key(|f| std::cmp::Reverse(f.0));
+        found.truncate(LARGEST);
+    }
+    found.into_iter().map(|(_, r)| r).collect()
+}
+
+/// `dir/name`, from `top` down, made safe to print.
+fn relative_path(tree: &Tree, top: DirId, row: Row) -> String {
+    let (dir, name) = match row {
+        Row::Dir(d) => (tree.parent(d).unwrap_or(d), Name::from(tree.name(d))),
+        Row::File { dir, place } => (dir, tree.file(dir, place).name),
+    };
+    let mut parts: Vec<&[u8]> = std::iter::successors(Some(dir), |&d| tree.parent(d))
+        .take_while(|&d| d != top)
+        .map(|d| tree.name(d))
+        .collect();
+    parts.reverse();
+    parts.push(&name);
+    names::escape(&tss_scan::names::join(parts)).into_owned()
+}
+
+/// What the ncdu tab's keys do (`keys`).
+pub fn act(app: &mut App, action: Action) {
+    let Some(view) = app.view() else {
+        return;
+    };
+    let rows = app.list.rows(view, app.cwd, app.now);
+    let items: Vec<Item> = rows.iter().map(|r| r.entry(view).item).collect();
+    let cur = app
+        .selected
+        .and_then(|s| items.iter().position(|&i| i == s))
+        .unwrap_or(0);
+    let last = items.len().saturating_sub(1);
+    let select = |app: &mut App, i: usize| {
+        if let Some(&item) = items.get(i) {
+            app.selected = Some(item);
+        }
+    };
+    match action {
+        Action::Down => select(app, (cur + 1).min(last)),
+        Action::Up => select(app, cur.saturating_sub(1)),
+        Action::PageDown => select(app, (cur + 20).min(last)),
+        Action::PageUp => select(app, cur.saturating_sub(20)),
+        Action::Home => select(app, 0),
+        Action::End => select(app, last),
+        Action::Open => match (rows.get(cur), items.get(cur)) {
+            (Some(Row::Dir(d)), _) => app.open(*d, None),
+            (Some(Row::File { dir, .. }), Some(&item)) if app.list.largest => {
+                app.list.largest = false;
+                app.open(*dir, Some(item));
+            }
+            _ => {}
+        },
+        Action::Parent => app.zoom_out(),
+        Action::Sort(by) => app.sort_by(by),
+        Action::FoldersFirst => {
+            app.list.dirs_first = !app.list.dirs_first;
+            app.save(&NCDU_FOLDERS_FIRST, &app.list.dirs_first.clone());
+        }
+        Action::ShowItems => {
+            app.list.show_count = !app.list.show_count;
+            app.save(&NCDU_SHOW_ITEMS, &app.list.show_count.clone());
+        }
+        Action::ShowModified => {
+            app.list.show_mtime = !app.list.show_mtime;
+            app.save(&NCDU_SHOW_MODIFIED, &app.list.show_mtime.clone());
+        }
+        Action::ShowHidden => {
+            app.list.hide_hidden = !app.list.hide_hidden;
+            let hidden = if app.list.hide_hidden {
+                Hidden::Hide
+            } else {
+                Hidden::Show
+            };
+            app.save(&NCDU_HIDDEN, &hidden);
+        }
+        Action::Largest => {
+            app.list.largest = !app.list.largest;
+            app.list.scroll = 0;
+            let what = if app.list.largest {
+                app.words.message.largest
+            } else {
+                app.words.message.folder_contents
+            };
+            let said = strings::fill(app.words.message.showing, &[("what", &what)]);
+            app.say(said);
+        }
+        _ => {}
+    }
+}
+
+/// A click on row `i`: chooses it, and opens a folder on a double click.
+pub fn click(app: &mut App, i: usize, double: bool) {
+    let Some(view) = app.view() else {
+        return;
+    };
+    let Some(&row) = app.list.rows(view, app.cwd, app.now).get(i) else {
+        return;
+    };
+    app.selected = Some(row.entry(view).item);
+    if let (true, Row::Dir(d)) = (double, row) {
+        app.open(d, None);
+    }
+}
+
+/// The eight steps of a braille bar's last cell, lit from the middle out.
+const BRAILLE: [&str; 9] = [" ", "⠂", "⠆", "⠇", "⡇", "⡗", "⡷", "⡿", "⣿"];
+
+/// The graph column: `[`, 14 cells, `]`.
+const BAR_W: u16 = 16;
+
+/// Draws the list in `r`.
+pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
+    let th = app.theme.clone();
+    let words = app.words;
+    ui::fill(buf, r, th.bg);
+    let Some(tree) = app.engine.tree() else {
+        return;
+    };
+    if r.height < 4 || r.width < 30 {
+        return;
+    }
+    let view = app.filter.view(tree);
+    let rows = app.list.rows(view, app.cwd, app.now);
+    let entries: Vec<Entry<'_>> = rows.iter().map(|r| r.entry(view)).collect();
+    let cur = app
+        .selected
+        .and_then(|s| entries.iter().position(|e| e.item == s))
+        .unwrap_or(0)
+        .min(entries.len().saturating_sub(1));
+    // The row the cursor shows is the one chosen, so the keys act on it.
+    if let Some(e) = entries.get(cur) {
+        app.selected = Some(e.item);
+    }
+    let body = usize::from(r.height - 2);
+    if cur < app.list.scroll {
+        app.list.scroll = cur;
+    } else if cur >= app.list.scroll + body {
+        app.list.scroll = cur + 1 - body;
+    }
+    let scroll = app.list.scroll;
+    let largest = entries.first().map_or(1, |e| e.allocated).max(1);
+    let here = view.dir_entry(app.cwd);
+    let total = here.allocated.max(1);
+
+    // The column headers.
+    let head = Ink::new(th.faint, th.bg);
+    let mut hx = r.x + 2;
+    hx = ui::put(buf, hx, r.y, &format!("{:>10}", words.ncdu.size), 10, head) + 1;
+    ui::put(buf, hx, r.y, words.ncdu.graph, BAR_W, head);
+    hx += BAR_W + 1;
+    hx = ui::put(buf, hx, r.y, &format!("{:>6}", "%"), 6, head) + 1;
+    if app.list.show_count {
+        hx = ui::put(buf, hx, r.y, &format!("{:>9}", words.ncdu.items), 9, head) + 1;
+    }
+    if app.list.show_mtime {
+        hx = ui::put(buf, hx, r.y, &format!("{:>11}", words.ncdu.modified), 11, head) + 1;
+    }
+    let title = if app.list.largest {
+        words.ncdu.largest
+    } else {
+        words.ncdu.name
+    };
+    ui::put(buf, hx + 2, r.y, title, r.right().saturating_sub(hx + 2), head);
+    app.regions.list = Some((Rect::new(r.x, r.y + 1, r.width, body as u16), scroll));
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    for (i, e) in entries.iter().enumerate().skip(scroll).take(body) {
+        let y = r.y + 1 + (i - scroll) as u16;
+        let chosen = i == cur;
+        let bg = if chosen { th.chrome_hi } else { th.bg };
+        ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
+        if chosen {
+            ui::put(buf, r.x, y, "▌", 1, Ink::new(th.accent, bg));
+        }
+        if app.marks.contains(&e.item) {
+            ui::put(buf, r.x + 1, y, "●", 1, Ink::new(th.accent, bg));
+        }
+        // Filtered, a folded folder's size is unknown until it is opened.
+        let unknown = view.size_unknown(e);
+        let mut x = r.x + 2;
+        let size = if unknown {
+            "?".to_owned()
+        } else {
+            text::size(e.allocated)
+        };
+        x = ui::put(buf, x, y, &format!("{size:>10}"), 10, Ink::new(th.text, bg)) + 1;
+        let fill = match th.list_kind {
+            Some((folder, file)) => if e.is_dir() { folder } else { file }.to_rgb(),
+            None => th.class_lch(e.class()).to_rgb(),
+        };
+        bar(&th, buf, x, y, e.allocated as f64 / largest as f64, fill, bg);
+        x += BAR_W + 1;
+        let pct = if unknown {
+            "?".to_owned()
+        } else {
+            format!("{:.1}%", 100.0 * e.allocated as f64 / total as f64)
+        };
+        x = ui::put(buf, x, y, &format!("{pct:>6}"), 6, Ink::new(th.dim, bg)) + 1;
+        if app.list.show_count {
+            let items = if unknown { "?".to_owned() } else { text::count(e.items) };
+            x = ui::put(buf, x, y, &format!("{items:>9}"), 9, Ink::new(th.dim, bg)) + 1;
+        }
+        if app.list.show_mtime {
+            let days = (now_secs - e.mtime) / 86_400;
+            x = ui::put(buf, x, y, &format!("{:>11}", text::age(days)), 11, Ink::new(th.dim, bg)) + 1;
+        }
+        let (flag, colour) = flag(tree, e, &th);
+        x = ui::put(buf, x, y, flag, 1, Ink::new(colour, bg)) + 1;
+        let mut name = if app.list.largest {
+            relative_path(tree, app.cwd, rows[i])
+        } else {
+            names::escape(&e.name).into_owned()
+        };
+        if e.is_dir() {
+            name.push('/');
+        }
+        let ink = if e.is_dir() {
+            Ink::new(th.text, bg).bold()
+        } else {
+            Ink::new(th.text, bg)
+        };
+        let room = r.right().saturating_sub(x + 1);
+        ui::put(buf, x, y, &text::truncate_middle(&name, usize::from(room)), room, ink);
+        if e.is_dir() && e.flags.contains(Flags::SCANNING) {
+            let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(app.now * 12.0) as usize % 10];
+            ui::put(buf, r.right() - 2, y, spin, 1, Ink::new(th.warn, bg));
+        }
+    }
+    // The footer, as in ncdu.
+    let fy = r.bottom() - 1;
+    ui::fill(buf, Rect::new(r.x, fy, r.width, 1), th.panel);
+    let (disk, apparent, items) = (
+        text::size(here.allocated),
+        text::size(here.apparent),
+        text::count(here.items),
+    );
+    let totals = strings::fill(
+        words.ncdu.totals,
+        &[("disk", &disk), ("apparent", &apparent), ("items", &items)],
+    );
+    ui::put(buf, r.x, fy, &format!(" {totals}"), r.width, Ink::new(th.dim, th.panel));
+}
+
+/// The flag column (section 8.2): `!` unreadable, `.` unreadable below,
+/// `<` excluded, `>` another file system, `^` a firmlink's target, `~`
+/// folded by the memory limit, `@` a link or special file, `H` a file with
+/// other names, `e` an empty folder.
+fn flag(tree: &Tree, e: &Entry<'_>, th: &Theme) -> (&'static str, crate::color::Rgb) {
+    let f = e.flags;
+    if f.contains(Flags::UNREADABLE) {
+        ("!", th.error)
+    } else if f.contains(Flags::ERROR_BELOW) {
+        (".", th.error)
+    } else if f.contains(Flags::EXCLUDED) {
+        ("<", th.dim)
+    } else if f.contains(Flags::OTHER_FS) {
+        (">", th.dim)
+    } else if f.contains(Flags::FIRMLINK) {
+        ("^", th.dim)
+    } else if f.contains(Flags::FOLDED) {
+        ("~", th.dim)
+    } else if matches!(e.kind, model::Kind::Symlink | model::Kind::Other) {
+        ("@", th.dim)
+    } else if f.contains(Flags::HARD_LINKED) {
+        ("H", th.dim)
+    } else if let Item::Dir(d) = e.item
+        && !f.contains(Flags::SCANNING)
+        && tree.children(d).next().is_none()
+        && tree.file_count(d) == 0
+    {
+        ("e", th.dim)
+    } else {
+        (" ", th.dim)
+    }
+}
+
+/// One row's graph: braille over unlit dots, or ncdu's `[###   ]`.
+fn bar(th: &Theme, buf: &mut Buffer, x: u16, y: u16, frac: f64, fill: crate::color::Rgb, bg: crate::color::Rgb) {
+    let inner = usize::from(BAR_W - 2);
+    let frac = frac.clamp(0.0, 1.0);
+    match th.bars {
+        Bars::Classic => {
+            let n = (frac * inner as f64).round() as usize;
+            let s = format!("[{}{}]", "#".repeat(n), " ".repeat(inner - n));
+            ui::put(buf, x, y, &s, BAR_W, Ink::new(th.dim, bg));
+        }
+        Bars::Braille => {
+            let edge = Ink::new(th.faint, bg);
+            ui::put(buf, x, y, "[", 1, edge);
+            ui::put(buf, x + BAR_W - 1, y, "]", 1, edge);
+            let (lit, unlit) = (Ink::new(fill, bg), Ink::new(fill.mix(bg, 0.8), bg));
+            let total = (frac * (inner * 8) as f64).round() as usize;
+            for i in 0..inner {
+                let k = total.saturating_sub(i * 8).min(8);
+                let (s, ink) = if k == 0 { ("⣿", unlit) } else { (BRAILLE[k], lit) };
+                ui::put(buf, x + 1 + i as u16, y, s, 1, ink);
+            }
+        }
+    }
+}

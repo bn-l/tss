@@ -1,0 +1,36 @@
+//! tss's terminal interface (plan, sections 6 to 8): the Tree and ncdu
+//! tabs, the overlays, and the loop that applies the scan's results and
+//! draws, in the look settled in the playground's `accepted` pages.
+
+pub mod ansi;
+pub mod app;
+pub mod ascii;
+pub mod ascii_words;
+pub mod blocks;
+pub mod color;
+pub mod delete;
+pub mod duplicates;
+pub mod errors;
+pub mod filter;
+pub mod frame;
+pub mod help;
+pub mod info;
+pub mod keys;
+pub mod model;
+pub mod ncdu;
+pub mod options;
+pub mod panes;
+pub mod run;
+pub mod strings;
+pub mod terminal;
+pub mod text;
+pub mod theme;
+pub mod treemap;
+pub mod ui;
+
+#[cfg(test)]
+mod testing;
+
+pub use app::{App, Options, Rescanner, Tab};
+pub use ncdu::ListOptions;
+pub use run::run;

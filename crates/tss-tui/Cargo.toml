@@ -1,0 +1,48 @@
+[package]
+name = "tss-tui"
+description = "tss's terminal interface: the Tree and ncdu tabs, the overlays, and the loop that scans and draws"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tss-layout.workspace = true
+tss-config.workspace = true
+tss-sys.workspace = true
+tss-delete.workspace = true
+tss-duplicates.workspace = true
+tss-filter.workspace = true
+tss-scan.workspace = true
+tss-tree.workspace = true
+tss-watch.workspace = true
+tss-engine.workspace = true
+# The readers' hashes, for the Duplicates tab's groups.
+blake3 = "1.8"
+ratatui.workspace = true
+crossterm.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+# y: paths copied through the terminal, base64-encoded in OSC 52.
+base64 = "0.22"
+# Ctrl-r: show the item in the file manager (plan, section 8.7).
+opener = { version = "0.9", features = ["reveal"] }
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
+
+[build-dependencies]
+toml = "1.2"
+
+[dev-dependencies]
+divan = "0.1.21"
+proptest.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tss-sim.workspace = true
+
+[[bench]]
+name = "frame"
+harness = false
+
+[lints]
+workspace = true

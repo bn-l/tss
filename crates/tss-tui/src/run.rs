@@ -1,0 +1,441 @@
+//! The interactive loop (plan, section 6.1). Each pass handles all pending
+//! input first, so a key is never queued behind scan work; then applies the
+//! scan's messages for at most 4 ms; then draws a frame if something visible
+//! changed and a frame is due (section 6.2): at once after input, up to 60
+//! a second while something animates, 10 while the scan changes what is on
+//! screen, and none when idle. Between passes it sleeps on the scan's queue,
+//! which the thread reading the keyboard wakes, so an idle tss uses no CPU.
+
+use std::collections::VecDeque;
+use std::io::{self, Stdout, Write, stdout};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use crossterm::terminal::{self, BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use tracing::{info, warn};
+use tss_scan::Message;
+use tss_scan::queue::{self, Disconnected};
+
+use base64::Engine as _;
+
+use crate::app::{App, Request};
+use crate::frame;
+use crate::strings;
+
+/// The longest slice of scan work between looks at the keyboard.
+const SLICE: Duration = Duration::from_millis(4);
+
+/// While the scan changes what is on screen, a frame at most this often.
+const SCAN_FRAME: f64 = 0.1;
+
+/// Runs the interface until the user quits, applying the scan's `messages`
+/// as they come.
+///
+/// # Errors
+///
+/// If the terminal can't be set up or drawn to.
+pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
+    let mut screen = Screen::open(app.mouse)?;
+    let input = read_input(messages.waker())?;
+    let events = input.events.clone();
+    let start = Instant::now();
+    let mut pending: VecDeque<Message> = VecDeque::new();
+    let mut taken = Vec::new();
+    let mut scan_open = true;
+    let mut last_frame = f64::NEG_INFINITY;
+    // Scan results applied since the last frame.
+    let mut stale = false;
+    let mut timings = Timings::default();
+    app.scanning_engine().wake_with(messages.waker());
+    if let Some(watch) = &app.watch {
+        let waker = messages.waker();
+        watch.wake_with(move || waker.wake());
+    }
+    let mut scanned = false;
+    let mut was_scanning = true;
+    loop {
+        app.now = start.elapsed().as_secs_f64();
+        while let Ok((read, e)) = events.try_recv() {
+            timings.input(read);
+            app.handle(&e);
+        }
+        if app.quit {
+            app.quitting();
+            break;
+        }
+        carry_out(&mut app, &mut screen, &input)?;
+        crate::delete::poll(&mut app);
+        crate::duplicates::replacing::poll(&mut app);
+        stale |= app.scanning_engine().take_sorted();
+        let scanning = !app.scanning_engine().is_finished();
+        if was_scanning && !scanning {
+            let p = app.scanning_engine().progress();
+            app.scan_finished();
+            if !scanned {
+                scanned = true;
+                info!(
+                    seconds = start.elapsed().as_secs_f64(),
+                    entries = p.entries,
+                    unreadable = p.unreadable,
+                    tree_bytes = app.tree().map_or(0, tss_tree::Tree::memory),
+                    "the scan finished"
+                );
+            }
+        }
+        was_scanning = scanning;
+        stale |= app.watch_tick();
+        let slice = Instant::now();
+        while slice.elapsed() < SLICE {
+            if let Some(m) = pending.pop_front() {
+                let what = kind(&m);
+                let applying = Instant::now();
+                app.scanning_engine().apply(m);
+                timings.applied(what, applying);
+                stale = true;
+                continue;
+            }
+            if !scan_open {
+                break;
+            }
+            match messages.take(&mut taken, Duration::ZERO) {
+                Err(Disconnected) => scan_open = false,
+                Ok(()) if taken.is_empty() => break,
+                Ok(()) => pending.extend(taken.drain(..)),
+            }
+        }
+        // How long until a frame is due, if one is.
+        let since = app.now - last_frame;
+        let due_in = [
+            app.dirty.then_some(0.0),
+            stale.then_some(SCAN_FRAME - since),
+            app.next_frame_in().map(|n| n - since),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(f64::min);
+        if due_in.is_some_and(|d| d <= 0.0) {
+            let drawing = Instant::now();
+            let built = screen.draw(&mut app)?;
+            timings.frame(drawing, built);
+            last_frame = app.now;
+            stale = false;
+            // The test of the terminal given back after a panic, in a debug
+            // build only.
+            if cfg!(debug_assertions) && std::env::var_os("TSS_TEST_PANIC").is_some() {
+                panic!("TSS_TEST_PANIC asked for a panic");
+            }
+            continue;
+        }
+        if !pending.is_empty() {
+            continue;
+        }
+        let wait = due_in.map_or(Duration::from_secs(3600), Duration::from_secs_f64);
+        if scan_open {
+            match messages.take(&mut taken, wait) {
+                Err(Disconnected) => scan_open = false,
+                Ok(()) => pending.extend(taken.drain(..)),
+            }
+        } else {
+            match events.recv_timeout(wait) {
+                Ok((read, e)) => {
+                    app.now = start.elapsed().as_secs_f64();
+                    timings.input(read);
+                    app.handle(&e);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+    info!(seconds = start.elapsed().as_secs_f64(), "the interface closed");
+    timings.log();
+    Ok(())
+}
+
+/// How quickly the interface answers (plan, section 1): from each key or
+/// click being read to the end of the frame that shows its effect, and how
+/// long each frame takes to build and send. Logged when it closes.
+#[derive(Debug, Default)]
+struct Timings {
+    /// The earliest input read and not yet answered by a frame.
+    waiting: Option<Instant>,
+    answers: Vec<Duration>,
+    /// Laying out and painting a frame, then that and sending it.
+    builds: Vec<Duration>,
+    frames: Vec<Duration>,
+}
+
+/// Applying one scan message for longer than this holds the keyboard up
+/// noticeably, so it is logged.
+const SLOW_APPLY: Duration = Duration::from_millis(20);
+
+impl Timings {
+    fn input(&mut self, read: Instant) {
+        self.waiting = Some(self.waiting.map_or(read, |w| w.min(read)));
+    }
+
+    /// A frame, begun at `began` and built in `built`, is on the terminal.
+    fn frame(&mut self, began: Instant, built: Duration) {
+        self.builds.push(built);
+        self.frames.push(began.elapsed());
+        if let Some(read) = self.waiting.take() {
+            self.answers.push(read.elapsed());
+        }
+    }
+
+    /// A scan message of kind `what`, begun at `began`, is applied.
+    fn applied(&self, what: &'static str, began: Instant) {
+        let took = began.elapsed();
+        if took > SLOW_APPLY {
+            warn!(
+                kind = what,
+                ms = took.as_secs_f64() * 1e3,
+                "a scan message held the keyboard up"
+            );
+        }
+    }
+
+    fn log(mut self) {
+        let ms = |d: Duration| (d.as_secs_f64() * 1e4).round() / 10.0;
+        for (what, times) in [
+            ("key-to-frame", &mut self.answers),
+            ("frame build", &mut self.builds),
+            ("frame", &mut self.frames),
+        ] {
+            if times.is_empty() {
+                continue;
+            }
+            times.sort_unstable();
+            let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
+            info!(
+                count = times.len(),
+                p50_ms = ms(at(0.5)),
+                p99_ms = ms(at(0.99)),
+                max_ms = ms(times[times.len() - 1]),
+                "{what} times"
+            );
+        }
+    }
+}
+
+/// A message's kind, for the log.
+fn kind(m: &Message) -> &'static str {
+    match m {
+        Message::Root { .. } => "root",
+        Message::Chunk { .. } => "chunk",
+        Message::Close { .. } => "close",
+        Message::Stalled { .. } => "stalled",
+        Message::Resumed { .. } => "resumed",
+        Message::Total { .. } => "total",
+    }
+}
+
+/// Reads the keyboard and mouse on a thread of its own, which only passes
+/// events on and wakes the loop.
+fn read_input(waker: queue::Waker) -> io::Result<Input> {
+    let (send, events) = crossbeam_channel::unbounded();
+    let paused = Arc::new(AtomicBool::new(false));
+    let idle = Arc::new(AtomicBool::new(false));
+    let (p, i) = (Arc::clone(&paused), Arc::clone(&idle));
+    std::thread::Builder::new().name("tss-input".into()).spawn(move || {
+        loop {
+            // Paused, it leaves the keyboard alone, to a shell.
+            if p.load(Ordering::Acquire) {
+                i.store(true, Ordering::Release);
+                std::thread::sleep(POLL);
+                continue;
+            }
+            i.store(false, Ordering::Release);
+            let read = event::poll(POLL).and_then(|ready| ready.then(event::read).transpose());
+            match read {
+                Ok(Some(e)) => {
+                    if send.send((Instant::now(), e)).is_err() {
+                        return;
+                    }
+                    waker.wake();
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("can't read the terminal: {e}");
+                    return;
+                }
+            }
+        }
+    })?;
+    Ok(Input { events, paused, idle })
+}
+
+/// How long the thread reading the keyboard waits at a time, so it notices
+/// when it is paused.
+const POLL: Duration = Duration::from_millis(50);
+
+/// The keyboard and mouse, as the thread reading them passes them on.
+struct Input {
+    /// Each event, with when it was read.
+    events: Receiver<(Instant, Event)>,
+    paused: Arc<AtomicBool>,
+    /// The thread has seen it is paused.
+    idle: Arc<AtomicBool>,
+}
+
+impl Input {
+    /// Stops reading the keyboard, and waits until the thread has.
+    fn pause(&self) {
+        self.paused.store(true, Ordering::Release);
+        while !self.idle.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Ordering::Release);
+    }
+}
+
+/// Carries out what the app asked for that needs the terminal.
+fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()> {
+    for request in std::mem::take(&mut app.requests) {
+        match request {
+            Request::Copy(text) => {
+                // OSC 52: the terminal puts it on the clipboard, over ssh too.
+                let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+                let mut out = stdout();
+                write!(out, "\x1b]52;c;{encoded}\x07")?;
+                out.flush()?;
+            }
+            Request::Reveal(path) => {
+                if let Err(e) = opener::reveal(&path) {
+                    warn!(path = %path.display(), "can't reveal: {e}");
+                    let said = strings::fill(app.words.message.reveal_failed, &[("error", &e)]);
+                    app.say(said);
+                }
+            }
+            Request::Shell(dir) => {
+                input.pause();
+                screen.suspend();
+                let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+                let ran = std::process::Command::new(&shell).current_dir(&dir).status();
+                screen.resume()?;
+                input.resume();
+                match ran {
+                    Ok(_) => app.say(app.words.message.shell),
+                    Err(e) => {
+                        warn!(shell = %shell.to_string_lossy(), "can't start a shell: {e}");
+                        let said = strings::fill(app.words.message.shell_failed, &[("error", &e)]);
+                        app.say(said);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The terminal while the interface owns it: raw, on the alternate
+/// screen, with the mouse reported. It is given back as it was when this is
+/// dropped, and on a panic.
+struct Screen {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+    kitty_keys: bool,
+    mouse: bool,
+}
+
+impl Screen {
+    fn open(mouse: bool) -> io::Result<Screen> {
+        let terminal = ratatui::try_init()?;
+        if mouse {
+            execute!(stdout(), EnableMouseCapture)?;
+        }
+        // The kitty keyboard protocol, where the terminal has it, is how
+        // ⌘-keys reach tss: other terminals keep them (section 8.7).
+        let kitty_keys = terminal::supports_keyboard_enhancement().unwrap_or(false);
+        if kitty_keys {
+            execute!(
+                stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
+        let earlier = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            give_back(kitty_keys, mouse);
+            earlier(info);
+        }));
+        let size = terminal.size()?;
+        info!(
+            width = size.width,
+            height = size.height,
+            kitty_keys,
+            mouse,
+            "the interface opened"
+        );
+        Ok(Screen {
+            terminal,
+            kitty_keys,
+            mouse,
+        })
+    }
+
+    /// Gives the terminal back for a while, as it was.
+    fn suspend(&mut self) {
+        give_back(self.kitty_keys, self.mouse);
+        ratatui::restore();
+    }
+
+    /// Takes the terminal again after `suspend`, and redraws all of it.
+    fn resume(&mut self) -> io::Result<()> {
+        terminal::enable_raw_mode()?;
+        execute!(stdout(), terminal::EnterAlternateScreen)?;
+        if self.mouse {
+            execute!(stdout(), EnableMouseCapture)?;
+        }
+        if self.kitty_keys {
+            execute!(
+                stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
+        self.terminal.clear()
+    }
+
+    /// One frame, sent whole, so the terminal never shows half of it.
+    /// Returns how long laying it out and painting it took.
+    fn draw(&mut self, app: &mut App) -> io::Result<Duration> {
+        execute!(stdout(), BeginSynchronizedUpdate)?;
+        let mut built = Duration::ZERO;
+        self.terminal.draw(|f| {
+            let started = Instant::now();
+            let area = f.area();
+            frame::render(app, f.buffer_mut(), area);
+            built = started.elapsed();
+        })?;
+        execute!(stdout(), EndSynchronizedUpdate)?;
+        Ok(built)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        give_back(self.kitty_keys, self.mouse);
+        ratatui::restore();
+    }
+}
+
+/// Turns off what `Screen::open` turned on, so the shell gets back the
+/// terminal it had.
+fn give_back(kitty_keys: bool, mouse: bool) {
+    if kitty_keys {
+        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+    }
+    if mouse {
+        let _ = execute!(stdout(), DisableMouseCapture);
+    }
+}
