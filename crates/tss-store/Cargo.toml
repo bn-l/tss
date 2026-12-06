@@ -1,0 +1,29 @@
+[package]
+name = "tss-store"
+description = "tss's snapshots: a scanned tree written to a file and read back, and the scan cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Each frame's checksum.
+crc32c = "0.6.9"
+# Frames compressed and decompressed on every core.
+rayon.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tss-scan.workspace = true
+tss-tree.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile = "3"
+tss-sim.workspace = true
+# Counting the heap a save and a load take.
+tss-sys.workspace = true
+
+[lints]
+workspace = true

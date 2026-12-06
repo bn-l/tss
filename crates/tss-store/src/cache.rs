@@ -1,0 +1,141 @@
+//! The scan cache (plan, section 10.2): a snapshot of each folder scanned,
+//! in tss's cache folder, so the next look at it opens at once while a
+//! fresh scan runs behind it.
+//!
+//! A folder's snapshot is filed under a hash of its canonical path and of
+//! the settings that change what a scan finds; reading one back checks its
+//! header names that same folder and settings. The cache holds at most
+//! [`MAX`] bytes by default (`cache-max`): saving a snapshot that would go
+//! over removes the oldest first, though never the one just saved.
+//! Snapshots hold file names, so the folder is 0700 and each file 0600.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use tracing::{info, warn};
+use tss_tree::Tree;
+
+use crate::Header;
+
+/// The most the cache holds by default.
+pub const MAX: u64 = 200 << 20;
+
+/// The scan cache in one folder.
+#[derive(Clone, Debug)]
+pub struct Cache {
+    dir: PathBuf,
+    max: u64,
+}
+
+impl Cache {
+    /// The cache in `dir`, holding at most `max` bytes.
+    pub fn at(dir: PathBuf, max: u64) -> Cache {
+        Cache { dir, max }
+    }
+
+    /// Where the snapshot of `root`, scanned as `options` say, is kept.
+    pub fn file(&self, root: &[u8], options: u64) -> PathBuf {
+        // FNV-1a: stable from run to run, which std's hasher isn't.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in root.iter().chain(&options.to_le_bytes()) {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.dir.join(format!("{h:016x}.tss"))
+    }
+
+    /// The snapshot of `root`, scanned as `options` say: none if there is
+    /// none, or it is of another folder or settings, or doesn't read back,
+    /// each said in the log.
+    pub fn load(&self, root: &[u8], options: u64) -> Option<(Header, Tree)> {
+        let file = self.file(root, options);
+        match crate::load(&file) {
+            Ok((header, tree)) if header.root == root && header.options == options => {
+                info!(path = %file.display(), "scan cache hit");
+                Some((header, tree))
+            }
+            Ok(_) => {
+                warn!(path = %file.display(), "a cached snapshot of another folder or settings, set aside");
+                None
+            }
+            Err(crate::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                info!("scan cache miss");
+                None
+            }
+            Err(e) => {
+                warn!(path = %file.display(), "a cached snapshot rejected: {e}");
+                None
+            }
+        }
+    }
+
+    /// Saves `tree` as the snapshot `header` describes, then removes the
+    /// oldest others while the cache holds more than it may.
+    ///
+    /// # Errors
+    ///
+    /// If the snapshot can't be written.
+    pub fn save(&self, header: &Header, tree: &Tree) -> io::Result<()> {
+        let sections = tree
+            .to_sections()
+            .ok_or_else(|| io::Error::other("the scan hasn't finished"))?;
+        self.save_sections(header, &sections)
+    }
+
+    /// As [`Cache::save`], with the tree already as sections: so the tree
+    /// is needed only for the moment they take, and the rest, compressing
+    /// and writing, can be done on another thread.
+    ///
+    /// # Errors
+    ///
+    /// If the snapshot can't be written.
+    pub fn save_sections(&self, header: &Header, sections: &crate::Sections) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        #[cfg(unix)]
+        fs::set_permissions(&self.dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let file = self.file(&header.root, header.options);
+        crate::write(&file, header, sections)?;
+        if let Err(e) = self.prune(&file) {
+            warn!("can't keep the scan cache within its size: {e}");
+        }
+        Ok(())
+    }
+
+    /// Removes the oldest snapshots, not `keep`, while the cache holds more
+    /// than it may; and what writes cut off by a crash left, an hour on.
+    fn prune(&self, keep: &Path) -> io::Result<()> {
+        for e in fs::read_dir(&self.dir)?.filter_map(Result::ok) {
+            let torn = e.file_name().to_string_lossy().contains(".tmp-");
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3_600));
+            if torn && old {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+        let mut snapshots: Vec<(SystemTime, u64, PathBuf)> = fs::read_dir(&self.dir)?
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "tss"))
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                Some((meta.modified().ok()?, meta.len(), e.path()))
+            })
+            .collect();
+        snapshots.sort();
+        let mut total: u64 = snapshots.iter().map(|s| s.1).sum();
+        for (_, len, path) in snapshots {
+            if total <= self.max {
+                break;
+            }
+            if path != keep {
+                fs::remove_file(&path)?;
+                info!(path = %path.display(), "an old snapshot removed from the scan cache");
+                total -= len;
+            }
+        }
+        Ok(())
+    }
+}

@@ -28,6 +28,7 @@ tss-layout = { path = "crates/tss-layout" }
 tss-filter = { path = "crates/tss-filter" }
 tss-delete = { path = "crates/tss-delete" }
 tss-duplicates = { path = "crates/tss-duplicates" }
+tss-store = { path = "crates/tss-store" }
 tss-watch = { path = "crates/tss-watch" }
 tss-sys = { path = "crates/tss-sys" }
 
