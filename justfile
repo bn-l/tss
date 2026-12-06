@@ -126,11 +126,16 @@ crosscheck TREE:
 crosscheck-linux TREE: linux-image
     {{guard}} {{container}} -v "{{justfile_directory()}}":/work:ro -v tss-linux-target:/work/target -v tss-linux-cargo:/usr/local/cargo/registry -v tss-linux-fixtures:/work/fixtures:ro -w /work tss-linux scripts/crosscheck.sh fixtures/{{TREE}}
 
-# Check for security advisories, unused dependencies, and that no production crate uses the playground
+# Write hotkeys.md from the key bindings
+hotkeys:
+    {{guard}} cargo xtask hotkeys
+
+# Check for security advisories, unused dependencies, that no production crate uses the playground, and that hotkeys.md is up to date
 deps:
     {{guard}} cargo deny check advisories
     {{guard}} cargo machete
     {{guard}} cargo xtask check-playground
+    {{guard}} cargo xtask hotkeys --check
 
 # The simulator, release-built, over seeds 0 to SEEDS-1 (`just check` runs 5,000; before a phase's gate, 200,000)
 sim SEEDS="5000":

@@ -15,6 +15,8 @@ serde_json.workspace = true
 tss-scan.workspace = true
 tss-engine.workspace = true
 tss-tree.workspace = true
+# hotkeys.md is written from the interface's key bindings.
+tss-tui.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 flate2 = "1.1"
@@ -29,6 +31,8 @@ plist = "1.10"
 
 [dev-dependencies]
 tempfile = "3"
+# The look test holds the interface to the playground's accepted look.
+tss-playground = { path = "../playground" }
 
 [lints]
 workspace = true

@@ -51,6 +51,12 @@ enum Task {
     Crosscheck { path: PathBuf },
     /// Print a scripts/bench.sh result as the table BENCHMARKS.md shows.
     BenchTable { json: PathBuf },
+    /// Write hotkeys.md from the key bindings and their words (plan, section
+    /// 8.9). With --check, write nothing, and fail if the file is out of date.
+    Hotkeys {
+        #[arg(long)]
+        check: bool,
+    },
     /// Measure how well real file names compress, on public collections of
     /// them fetched into target/names (plan, section 5.4). macOS and Linux only.
     Names {
@@ -75,6 +81,22 @@ fn main() -> Result<ExitCode> {
             );
             if !report.differences.is_empty() {
                 return Ok(ExitCode::from(1));
+            }
+        }
+        Task::Hotkeys { check } => {
+            let path = xtask::repo_root().join("hotkeys.md");
+            let written = tss_tui::keys::markdown(&tss_tui::strings::STRINGS);
+            let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+            match (check, on_disk == written) {
+                (_, true) => println!("{} matches the key bindings.", path.display()),
+                (true, false) => {
+                    eprintln!("{} is out of date: run `cargo xtask hotkeys`.", path.display());
+                    return Ok(ExitCode::from(1));
+                }
+                (false, false) => {
+                    std::fs::write(&path, written)?;
+                    println!("Wrote {}.", path.display());
+                }
             }
         }
         Task::CheckPlayground => {
