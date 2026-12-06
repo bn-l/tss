@@ -10,14 +10,6 @@ set -euo pipefail
 source "$(dirname "$0")/lib/fixture-guard.sh"
 fixture=$(require_fixture "${1:-}")
 shift
-cd "$(dirname "$0")/.."
-
-state=$PWD/target/dev-state
-mkdir -p "$state/cache" "$state/trash"
-export TSS_CACHE_DIR=$state/cache
-export TSS_CONFIG_PATH=$state/config.json
-export TSS_LOG=$state/tss.log
-export TSS_TRASH_DIR=$state/trash
-
-cargo build --release -q -p tss
-exec target/release/tss "$@" "$fixture"
+# shellcheck source=lib/tss-env.sh
+source "$(dirname "$0")/lib/tss-env.sh"
+exec "$tss" "$@" "$fixture"
