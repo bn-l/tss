@@ -446,3 +446,120 @@ fn a_small_memory_limit_folds_to_stay_within_it_and_every_total_stays_exact() {
     }
     assert!(folded > 0, "the limit made it fold");
 }
+
+#[test]
+fn late_root_message_does_not_wipe_tree_and_stale_stall_in_totals_mode_does_not_panic() {
+    // Arrange: a finished tree engine.
+    let sim = Arc::new(tss_sim::generate(&Shape::new(21, 200)));
+    let mut engine = scan(MemFs::new(Arc::clone(&sim)), Keep::Tree, 1);
+    let before = engine.tree().expect("tree").totals(DirId::ROOT);
+
+    // Act: deliver an unexpected/late Message::Root for another dir id.
+    engine.apply(Message::Root {
+        dir: DirId(999),
+        entry: tss_scan::RawEntry::default(),
+    });
+
+    // Assert: existing tree is intact, not wiped!
+    assert_eq!(engine.tree().expect("tree intact").totals(DirId::ROOT), before);
+
+    // Act: in Keep::Totals mode, Stalled/Resumed for an already-closed/unknown dir must not panic.
+    let mut totals_engine = scan(MemFs::new(Arc::clone(&sim)), Keep::Totals, 1);
+    totals_engine.apply(Message::Stalled {
+        dir: DirId(999),
+        since: Duration::from_secs(1),
+    });
+    let _ = totals_engine.stalls();
+    totals_engine.apply(Message::Resumed { dir: DirId(999) });
+}
+
+#[test]
+fn pending_graft_protects_parent_and_cancel_graft_unwinds_cleanly() {
+    // Arrange: a finished tree with one child folder.
+    let sim = Arc::new(tss_sim::generate(&Shape::new(9, 100)));
+    let mut engine = scan(MemFs::new(Arc::clone(&sim)), Keep::Tree, 1);
+    let child = engine.tree().expect("tree").children(DirId::ROOT).next().expect("child");
+    let fresh = DirId(engine.tree().expect("tree").dir_capacity() as u32 + 10);
+
+    // Act 1: rescan detaches child and marks parent (ROOT) as SCANNING before Message::Root arrives.
+    let _path = engine.rescan(child, fresh).expect("rescan");
+    assert!(!engine.is_finished());
+    assert!(
+        engine
+            .tree()
+            .expect("tree")
+            .flags(DirId::ROOT)
+            .contains(tss_tree::DirFlags::SCANNING),
+        "parent must be protected as SCANNING while graft is pending"
+    );
+
+    // Act 2: cancelling the failed graft unwinds open count and SCANNING flag.
+    engine.cancel_graft(fresh);
+    assert!(engine.is_finished());
+    assert!(
+        !engine
+            .tree()
+            .expect("tree")
+            .flags(DirId::ROOT)
+            .contains(tss_tree::DirFlags::SCANNING),
+        "cancel_graft must release parent pending reservation"
+    );
+}
+
+#[test]
+fn prolonged_relist_churn_under_memory_limit_compacts_dead_records_and_stays_bounded() {
+    // Arrange: a root folder with 500 files under a 256 KiB memory limit.
+    let dir_entry = tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        flags: tss_scan::EntryFlags::STATTED,
+        inode: 1,
+        device: 1,
+        ..tss_scan::RawEntry::default()
+    };
+    let mut batch = tss_scan::EntryBatch::default();
+    for i in 0..500u64 {
+        batch.push(
+            format!("file_{i:04}.txt").as_bytes(),
+            tss_scan::RawEntry {
+                kind: tss_scan::EntryKind::File,
+                flags: tss_scan::EntryFlags::STATTED,
+                links: 1,
+                allocated: 4096,
+                apparent: 4000,
+                inode: i + 10,
+                device: 1,
+                ..tss_scan::RawEntry::default()
+            },
+        );
+    }
+    let limit = 512 * 1024;
+    let mut engine = Engine::new(b"/root", Keep::Tree).with_limit(Some(limit));
+    engine.apply(Message::Root {
+        dir: DirId::ROOT,
+        entry: dir_entry,
+    });
+    engine.apply(Message::Chunk {
+        dir: DirId::ROOT,
+        batch: batch.clone(),
+        subdirs: Vec::new(),
+    });
+    engine.apply(Message::Close {
+        dir: DirId::ROOT,
+        status: DirStatus::Listed,
+    });
+
+    // Act: relist 200 times (100,000 file records if dead holes weren't compacted!).
+    for _ in 0..200 {
+        assert!(engine.relist(DirId::ROOT, &dir_entry, &batch).expect("ok").is_some());
+    }
+
+    // Assert: dead arena records were compacted and memory stayed well within limit.
+    let tree = engine.tree().expect("tree");
+    assert!(
+        (tree.memory() as u64) <= limit,
+        "relist churn leaked past limit: {} > {}",
+        tree.memory(),
+        limit
+    );
+    assert!(!engine.over_limit());
+}

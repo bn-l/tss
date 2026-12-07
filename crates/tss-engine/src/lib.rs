@@ -125,8 +125,9 @@ pub struct Engine {
     entries: u64,
     unreadable: Vec<Unreadable>,
     root_error: Option<(i32, Operation)>,
-    /// Directories a call has been stuck on, since when.
-    stalls: BTreeMap<DirId, Duration>,
+    /// Directories a call has been stuck on: when the scan noticed it and the
+    /// local instant the engine received the stall notification.
+    stalls: BTreeMap<DirId, (Duration, Instant)>,
     total: Option<Total>,
     /// Where applied batches go back to, for the workers to fill again.
     batches: Option<Batches>,
@@ -147,6 +148,8 @@ pub struct Engine {
     /// Last weighed, the tree was over the limit with nothing left to
     /// fold: a folder being listed holds more than the limit allows.
     over: bool,
+    /// Compaction was deferred because a big folder was being sorted aside.
+    needs_compact: bool,
     /// Folders on the way to what is on screen, which are never folded.
     in_view: Vec<DirId>,
 }
@@ -210,6 +213,7 @@ impl Engine {
             limit: None,
             since_weighed: 0,
             over: false,
+            needs_compact: false,
             in_view: Vec::new(),
         }
     }
@@ -233,10 +237,11 @@ impl Engine {
         self.in_view = path;
     }
 
-    /// Past nine tenths of the limit, folds finished folders until the tree
-    /// would be back under eight tenths, then frees what they held (plan,
-    /// section 5.6): those that are the smallest share of their parent
-    /// first, then the deepest, never one on the way to what is on screen.
+    /// Past nine tenths of the limit, first compacts any dead arena holes, then
+    /// folds finished unfolded folders until the tree would be back under eight
+    /// tenths and compacts again (plan, section 5.6): those that are the
+    /// smallest share of their parent first, then the deepest, never one on the
+    /// way to what is on screen.
     fn weigh(&mut self) {
         let (Some(limit), Built::Tree(tree)) = (self.limit, &mut self.built) else {
             return;
@@ -244,48 +249,84 @@ impl Engine {
         let used = tree.memory() as u64;
         if used <= limit / 10 * 9 {
             self.over = false;
+            self.needs_compact = false;
             return;
         }
-        let items = tree.totals(DirId::ROOT).items.max(1);
-        let per_item = used / items;
+        // Reclaim dead holes from prior relists/deletes/folds before folding live folders.
+        if tree.dead_files() > 0 {
+            if tree.compact() {
+                self.needs_compact = false;
+                if tree.memory() as u64 <= limit / 10 * 9 {
+                    self.over = false;
+                    return;
+                }
+            } else {
+                self.needs_compact = true;
+            }
+        }
+        let used = tree.memory() as u64;
+        // Count only unfolded items in memory so already-folded descendants
+        // neither drive `per_item` to 0 nor inflate a candidate's `held` count.
+        let order = tree.top_down(DirId::ROOT);
+        let mut index_of = vec![usize::MAX; tree.dir_capacity()];
+        for (i, &d) in order.iter().enumerate() {
+            index_of[d.index()] = i;
+        }
+        let mut depth = vec![0u32; order.len()];
+        let mut unfolded = vec![0u64; order.len()];
+        for (i, &d) in order.iter().enumerate() {
+            if i > 0
+                && let Some(p) = tree.parent(d)
+            {
+                depth[i] = depth[index_of[p.index()]] + 1;
+            }
+            if !tree.flags(d).contains(tss_tree::DirFlags::FOLDED) {
+                unfolded[i] = tree.file_count(d) as u64;
+            }
+        }
+        for i in (1..order.len()).rev() {
+            if let Some(p) = tree.parent(order[i]) {
+                let pi = index_of[p.index()];
+                unfolded[pi] = unfolded[pi].saturating_add(1).saturating_add(unfolded[i]);
+            }
+        }
+        let live_items = unfolded[0].max(1);
+        let per_item = (used / live_items).max(1);
         let need = used.saturating_sub(limit / 10 * 8);
-        // Every finished folder, with its share of its parent and depth.
-        let mut candidates: Vec<(u64, std::cmp::Reverse<u32>, DirId)> = Vec::new();
-        let mut stack = vec![(DirId::ROOT, 0u32)];
-        while let Some((d, depth)) = stack.pop() {
+        // Every finished unfolded folder, with its share of its parent and depth.
+        let mut candidates: Vec<(u64, std::cmp::Reverse<u32>, DirId, u64)> = Vec::new();
+        for (i, &d) in order.iter().enumerate().skip(1) {
             let flags = tree.flags(d);
             if flags.contains(tss_tree::DirFlags::FOLDED) {
                 continue;
             }
-            stack.extend(tree.children(d).map(|c| (c, depth + 1)));
             let finished = !flags.contains(tss_tree::DirFlags::SCANNING) && flags.contains(tss_tree::DirFlags::LISTED);
-            let parent = tree.parent(d);
             if finished
-                && let Some(p) = parent
-                && tree.totals(d).items > 0
+                && unfolded[i] > 0
                 && !self.in_view.contains(&d)
+                && let Some(p) = tree.parent(d)
             {
-                let share = tree.totals(d).items * 1_000_000 / tree.totals(p).items.max(1);
-                candidates.push((share, std::cmp::Reverse(depth), d));
+                let share = tree.totals(d).items.saturating_mul(1_000_000) / tree.totals(p).items.max(1);
+                candidates.push((share, std::cmp::Reverse(depth[i]), d, unfolded[i]));
             }
         }
         candidates.sort_unstable();
         let (mut freed, mut folded) = (0u64, 0usize);
-        for (_, _, d) in candidates {
+        for (_, _, d, held) in candidates {
             if freed >= need {
                 break;
             }
             // One inside a folder folded already went with it.
-            if !tree.is_within(d, DirId::ROOT) {
+            if !tree.is_live(d) {
                 continue;
             }
-            let held = tree.totals(d).items;
             if tree.fold(d) {
-                freed += held * per_item;
+                freed = freed.saturating_add(held.saturating_mul(per_item));
                 folded += 1;
             }
         }
         let compacted = tree.compact();
+        self.needs_compact = !compacted;
         tree.finish();
         let after = tree.memory() as u64;
         info!(
@@ -306,6 +347,58 @@ impl Engine {
         self.over = over;
     }
 
+    fn maybe_weigh(&mut self) {
+        let due = self.limit.is_some_and(|l| {
+            self.since_weighed >= WEIGH_EVERY || self.since_weighed.saturating_mul(ENTRY_BYTES) >= l / 20
+        });
+        if due {
+            self.since_weighed = 0;
+            self.weigh();
+        }
+    }
+
+    fn after_mutation_compact(&mut self) {
+        if let Some(limit) = self.limit {
+            let used = match &self.built {
+                Built::Tree(tree) => tree.memory() as u64,
+                _ => return,
+            };
+            if used > limit / 10 * 9 {
+                self.since_weighed = 0;
+                self.weigh();
+            }
+        } else if let Built::Tree(tree) = &mut self.built {
+            let arena = tree.file_arena_len();
+            if arena > 65_536 && tree.dead_files() > arena / 2 && !tree.compact() {
+                self.needs_compact = true;
+            }
+        }
+    }
+
+    fn finish_deferred_compact(&mut self) {
+        if self.sorting != 0 || !self.needs_compact {
+            return;
+        }
+        let compacted = match &mut self.built {
+            Built::Tree(tree) => tree.compact(),
+            _ => false,
+        };
+        if compacted {
+            self.needs_compact = false;
+            if let Some(limit) = self.limit {
+                let after = match &self.built {
+                    Built::Tree(tree) => tree.memory() as u64,
+                    _ => return,
+                };
+                if after <= limit {
+                    self.over = false;
+                } else {
+                    self.weigh();
+                }
+            }
+        }
+    }
+
     /// An engine holding `tree`, a finished scan read back from a snapshot,
     /// as if it had just scanned it, the root named `root`: the path it is
     /// opened as now, which the snapshot's may not be.
@@ -320,7 +413,7 @@ impl Engine {
             })
             .collect();
         Engine {
-            entries: tree.totals(DirId::ROOT).items + 1,
+            entries: tree.totals(DirId::ROOT).items.saturating_add(1),
             unreadable,
             built: Built::Tree(Box::new(tree)),
             open: 0,
@@ -344,6 +437,7 @@ impl Engine {
             any = true;
         }
         if any {
+            self.finish_deferred_compact();
             self.settle();
         }
         any
@@ -357,6 +451,7 @@ impl Engine {
             };
             self.put_in(sorted);
         }
+        self.finish_deferred_compact();
         self.settle();
     }
 
@@ -420,23 +515,22 @@ impl Engine {
                 if let Some(batches) = &self.batches {
                     batches.give(batch);
                 }
+                self.maybe_weigh();
             }
             Message::Close { dir, status } => {
                 self.close(dir, status);
-                let due = self
-                    .limit
-                    .is_some_and(|l| self.since_weighed >= WEIGH_EVERY || self.since_weighed * ENTRY_BYTES >= l / 20);
-                if due {
-                    self.since_weighed = 0;
-                    self.weigh();
-                }
+                self.maybe_weigh();
             }
             Message::Stalled { dir, since } => {
-                warn!(path = %names::escape(&self.path(dir)), since = ?since, "a call has been stuck for a while");
-                self.stalls.insert(dir, since);
+                if let Some(path) = self.try_path(dir) {
+                    warn!(path = %names::escape(&path), since = ?since, "a call has been stuck for a while");
+                    self.stalls.insert(dir, (since, Instant::now()));
+                }
             }
             Message::Resumed { dir } => {
-                info!(path = %names::escape(&self.path(dir)), "a stuck call returned");
+                if let Some(path) = self.try_path(dir) {
+                    info!(path = %names::escape(&path), "a stuck call returned");
+                }
                 self.stalls.remove(&dir);
             }
             Message::Total { total } => {
@@ -458,6 +552,12 @@ impl Engine {
         let Built::Tree(tree) = &mut self.built else {
             return Err(RescanError::NoTree);
         };
+        if dir == DirId::ROOT {
+            return Err(RescanError::Root);
+        }
+        if !tree.is_live(dir) {
+            return Err(RescanError::NoTree);
+        }
         let Some(parent) = tree.parent(dir) else {
             return Err(RescanError::Root);
         };
@@ -467,6 +567,7 @@ impl Engine {
         let path = tree.path(dir);
         let name = tree.name(dir).to_vec();
         tree.detach(dir);
+        tree.reserve_pending(parent);
         self.unreadable.retain(|u| !within(&u.path, &path));
         self.grafts.insert(fresh, (parent, name));
         self.open += 1;
@@ -499,6 +600,13 @@ impl Engine {
         for &gone in &relisted.gone {
             self.forget(gone)?;
         }
+        if self.is_finished()
+            && let Built::Tree(tree) = &mut self.built
+        {
+            tree.finish();
+        }
+        self.since_weighed = self.since_weighed.saturating_add(batch.len() as u64);
+        self.after_mutation_compact();
         info!(
             ?dir,
             gone = relisted.gone.len(),
@@ -516,13 +624,29 @@ impl Engine {
     ///
     /// If there's no tree.
     pub fn graft(&mut self, parent: DirId, name: &[u8], fresh: DirId) -> Result<Vec<u8>, RescanError> {
-        let Built::Tree(tree) = &self.built else {
+        let Built::Tree(tree) = &mut self.built else {
             return Err(RescanError::NoTree);
         };
+        if !tree.is_live(parent) {
+            return Err(RescanError::NoTree);
+        }
         let path = names::join([tree.path(parent).as_slice(), name]);
+        tree.reserve_pending(parent);
         self.grafts.insert(fresh, (parent, name.to_vec()));
         self.open += 1;
         Ok(path)
+    }
+
+    /// Undoes a pending [`Engine::rescan`] or [`Engine::graft`] whose scan
+    /// failed to start, releasing its parent's pending reservation.
+    pub fn cancel_graft(&mut self, fresh: DirId) {
+        if let Some((parent, _)) = self.grafts.remove(&fresh) {
+            self.open = self.open.saturating_sub(1);
+            if let Built::Tree(tree) = &mut self.built {
+                tree.release_pending(parent);
+            }
+            self.settle();
+        }
     }
 
     /// Takes folder `dir`, deleted, out of the tree (plan, section 8.6).
@@ -534,6 +658,12 @@ impl Engine {
         let Built::Tree(tree) = &mut self.built else {
             return Err(RescanError::NoTree);
         };
+        if dir == DirId::ROOT {
+            return Err(RescanError::Root);
+        }
+        if !tree.is_live(dir) {
+            return Err(RescanError::NoTree);
+        }
         if tree.parent(dir).is_none() {
             return Err(RescanError::Root);
         }
@@ -544,6 +674,7 @@ impl Engine {
         tree.detach(dir);
         tree.finish();
         self.unreadable.retain(|u| !within(&u.path, &path));
+        self.after_mutation_compact();
         Ok(())
     }
 
@@ -551,10 +682,14 @@ impl Engine {
     /// tree. False, changing nothing, if one of them has other names: then
     /// the folder must be scanned again to know what still counts it.
     pub fn forget_files(&mut self, dir: DirId, places: &[u32]) -> bool {
-        match &mut self.built {
+        let removed = match &mut self.built {
             Built::Tree(tree) => tree.remove_files(dir, places),
             _ => false,
+        };
+        if removed {
+            self.after_mutation_compact();
         }
+        removed
     }
 
     /// Folder `dir`'s own sizes went from `then` to `now`, allocated and
@@ -568,8 +703,12 @@ impl Engine {
     fn root_opened(&mut self, dir: DirId, entry: &RawEntry) {
         if let Some((parent, name)) = self.grafts.remove(&dir) {
             if let Built::Tree(tree) = &mut self.built {
-                tree.attach(parent, dir, &name, entry);
+                tree.attach_reserved(parent, dir, &name, entry);
             }
+            return;
+        }
+        if dir != DirId::ROOT || !matches!(self.built, Built::Nothing) {
+            warn!(?dir, "ignoring unexpected late root message");
             return;
         }
         self.built = match self.keep {
@@ -597,6 +736,9 @@ impl Engine {
             let gone = matches!(status, DirStatus::Unreadable { error, .. }
                 if std::io::Error::from_raw_os_error(error).kind() == std::io::ErrorKind::NotFound);
             if gone {
+                if let Built::Tree(tree) = &mut self.built {
+                    tree.release_pending(parent);
+                }
                 self.settle();
                 return;
             }
@@ -605,11 +747,11 @@ impl Engine {
                     kind: tss_scan::EntryKind::Dir,
                     ..RawEntry::default()
                 };
-                tree.attach(parent, dir, &name, &empty);
+                tree.attach_reserved(parent, dir, &name, &empty);
             }
         }
         if let DirStatus::Unreadable { error, operation } = status {
-            let path = self.path(dir);
+            let path = self.try_path(dir).unwrap_or_else(|| self.root.clone());
             warn!(
                 path = %names::escape(&path),
                 error = %error_text(error),
@@ -640,6 +782,7 @@ impl Engine {
         if !self.is_finished() {
             return;
         }
+        self.finish_deferred_compact();
         if let Built::Tree(tree) = &mut self.built {
             tree.finish();
         }
@@ -648,12 +791,19 @@ impl Engine {
         }
     }
 
-    /// The path of `dir`, which hasn't finished.
-    fn path(&self, dir: DirId) -> Vec<u8> {
+    /// The path of `dir`, if it is currently live in the tree, pending as a
+    /// graft, or open in the totals frontier.
+    fn try_path(&self, dir: DirId) -> Option<Vec<u8>> {
+        if let Some((parent, name)) = self.grafts.get(&dir)
+            && let Built::Tree(tree) = &self.built
+            && tree.is_live(*parent)
+        {
+            return Some(names::join([tree.path(*parent).as_slice(), name.as_slice()]));
+        }
         match &self.built {
-            Built::Tree(tree) => tree.path(dir),
+            Built::Tree(tree) => tree.is_live(dir).then(|| tree.path(dir)),
             Built::Totals { frontier, .. } => frontier.path(dir),
-            Built::Nothing => self.root.clone(),
+            Built::Nothing => (dir == DirId::ROOT).then(|| self.root.clone()),
         }
     }
 
@@ -693,7 +843,20 @@ impl Engine {
     /// Each directory a call is stuck on, by path, with when it got stuck,
     /// counted from the start of the scan.
     pub fn stalls(&self) -> Vec<(Vec<u8>, Duration)> {
-        self.stalls.iter().map(|(&d, &since)| (self.path(d), since)).collect()
+        self.stalls
+            .iter()
+            .filter_map(|(&d, &(since, _))| Some((self.try_path(d)?, since)))
+            .collect()
+    }
+
+    /// Each directory a call is stuck on, by path, with how long it has been
+    /// stalled since the engine was notified (accurate for both initial scans
+    /// and later rescans).
+    pub fn stalled_for(&self) -> Vec<(Vec<u8>, Duration)> {
+        self.stalls
+            .iter()
+            .filter_map(|(&d, &(_, observed))| Some((self.try_path(d)?, observed.elapsed())))
+            .collect()
     }
 
     /// Applies `messages` until the scan is over, or until every sender has

@@ -62,13 +62,20 @@ impl Frontier {
         }
     }
 
-    /// The path of `dir`, which hasn't finished.
-    pub fn path(&self, dir: DirId) -> Vec<u8> {
-        let mut chain: Vec<&[u8]> = std::iter::successors(Some(dir), |d| self.nodes[d].parent)
-            .map(|d| &*self.nodes[&d].name)
-            .collect();
+    /// The path of `dir`, if it is still open in the frontier.
+    pub fn path(&self, dir: DirId) -> Option<Vec<u8>> {
+        if !self.nodes.contains_key(&dir) {
+            return None;
+        }
+        let mut chain: Vec<&[u8]> = Vec::new();
+        let mut at = Some(dir);
+        while let Some(d) = at {
+            let node = self.nodes.get(&d)?;
+            chain.push(&node.name);
+            at = node.parent;
+        }
         chain.reverse();
-        names::join(chain)
+        Some(names::join(chain))
     }
 
     /// Directories held: those not yet finished.
