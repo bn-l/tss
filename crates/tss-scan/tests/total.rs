@@ -109,13 +109,12 @@ fn estimate_on_native_backend_is_accurate_not_2000x_too_low() {
     }
 
     // Act
-    let got = estimate(
-        &tss_scan::Native::default(),
-        tmp.path(),
-        &ScanOptions::default(),
-        Duration::from_secs(5),
-        1,
-    );
+    #[allow(
+        clippy::default_constructed_unit_structs,
+        reason = "the native backends keep state, but the DirInfo one on Windows is a unit struct"
+    )]
+    let native = tss_scan::Native::default();
+    let got = estimate(&native, tmp.path(), &ScanOptions::default(), Duration::from_secs(5), 1);
 
     // Assert: within 2x of true size (broken non-rewinding bug produced ~1/2000th!).
     let Some(Total::Estimate { bytes, .. }) = got else {

@@ -2,7 +2,7 @@
 //! on Windows) so deleting, duplicate detection, and duplicate replacement
 //! share one implementation instead of stubbing Windows out.
 
-use std::fs::{self, File, Metadata};
+use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 
@@ -62,7 +62,7 @@ pub fn from_file(file: &File) -> io::Result<FileIdentity> {
 pub fn from_path_nofollow(path: &Path) -> io::Result<FileIdentity> {
     #[cfg(unix)]
     {
-        let meta = fs::symlink_metadata(path)?;
+        let meta = std::fs::symlink_metadata(path)?;
         Ok(from_metadata(&meta).expect("Unix metadata always carries dev and ino"))
     }
     #[cfg(windows)]
@@ -146,6 +146,8 @@ mod windows_imp {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

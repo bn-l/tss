@@ -28,7 +28,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::json;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use tss_delete::{Journal, Protect, hex, unhex};
 use tss_scan::names;
 use tss_sys::identity::FileIdentity;
@@ -536,7 +536,7 @@ fn take_on(path: &Path, (copy_path, copy): (&Path, &fs::Metadata)) -> Result<(),
             for name in have {
                 if let Err(e) = xattr::remove(path, &name) {
                     if should_skip_xattr_error(&name, &e) {
-                        debug!(xattr = ?name, "skipping protected xattr on clone: {e}");
+                        tracing::debug!(xattr = ?name, "skipping protected xattr on clone: {e}");
                     } else {
                         return Err(Refused::Failed(e));
                     }
@@ -552,7 +552,7 @@ fn take_on(path: &Path, (copy_path, copy): (&Path, &fs::Metadata)) -> Result<(),
                 let value = match xattr::get(copy_path, &name) {
                     Ok(v) => v,
                     Err(e) if should_skip_xattr_error(&name, &e) => {
-                        debug!(xattr = ?name, "skipping unreadable protected xattr on copy: {e}");
+                        tracing::debug!(xattr = ?name, "skipping unreadable protected xattr on copy: {e}");
                         continue;
                     }
                     Err(e) => return Err(Refused::Failed(e)),
@@ -561,7 +561,7 @@ fn take_on(path: &Path, (copy_path, copy): (&Path, &fs::Metadata)) -> Result<(),
                     && let Err(e) = xattr::set(path, &name, &value)
                 {
                     if should_skip_xattr_error(&name, &e) {
-                        debug!(xattr = ?name, "skipping protected xattr copy: {e}");
+                        tracing::debug!(xattr = ?name, "skipping protected xattr copy: {e}");
                     } else {
                         return Err(Refused::Failed(e));
                     }

@@ -702,7 +702,7 @@ fn folders_pair_up_file_by_file_only_when_every_file_is_at_the_same_path() {
         std::fs::write(root.join(d).join("sub/b.txt"), b"small and the same").expect("a file");
         std::fs::write(root.join(d).join("sub/empty"), b"").expect("a file");
     }
-    let scan = Scan::new(tss_scan::Native::default(), root.clone(), ScanOptions::default());
+    let scan = Scan::new(native(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
     tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
@@ -1219,7 +1219,7 @@ fn with_the_same_layout_asked_for_folders_match_only_with_the_same_names_and_a_m
         std::fs::write(root.join(d).join(name), b"the same small file").expect("a file");
         std::fs::write(root.join(d).join("inner/c.dat"), &inner).expect("a file");
     }
-    let scan = Scan::new(tss_scan::Native::default(), root.clone(), ScanOptions::default());
+    let scan = Scan::new(native(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
     tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
@@ -1336,7 +1336,7 @@ fn a_copy_inside_a_copied_folder_counts_once_with_its_folder_and_a_group_held_by
         std::fs::write(root.join(d).join("inner/c.dat"), &inner).expect("a file");
     }
     std::fs::write(root.join("z.bin"), &big).expect("a file");
-    let scan = Scan::new(tss_scan::Native::default(), root.clone(), ScanOptions::default());
+    let scan = Scan::new(native(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
     tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
@@ -1443,7 +1443,7 @@ fn layout_independent_folders_match_despite_different_subdir_count() {
     std::fs::create_dir_all(root.join("dir_b/sub/deep")).expect("dir_b/sub/deep");
     std::fs::write(root.join("dir_a/file.bin"), &big).expect("a file");
     std::fs::write(root.join("dir_b/sub/deep/file.bin"), &big).expect("b file");
-    let scan = Scan::new(tss_scan::Native::default(), root.clone(), ScanOptions::default());
+    let scan = Scan::new(native(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
     tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
@@ -1621,7 +1621,7 @@ fn intra_folder_duplicates_inside_kept_folder_are_still_reported() {
         std::fs::write(root.join(d).join("a.bin"), &big).expect("a");
         std::fs::write(root.join(d).join("b.bin"), &big).expect("b");
     }
-    let scan = Scan::new(tss_scan::Native::default(), root.clone(), ScanOptions::default());
+    let scan = Scan::new(native(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
     tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
@@ -1935,7 +1935,7 @@ fn find_surfaces_unreadable_candidates_in_report_failed() {
     let locked_path = root.join("locked.bin");
     std::fs::write(&ok_path, &bytes).expect("ok");
     std::fs::write(&locked_path, &bytes).expect("locked");
-    let scan = Scan::new(tss_scan::Native::default(), root.clone(), ScanOptions::default());
+    let scan = Scan::new(native(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
     tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
@@ -1986,5 +1986,19 @@ fn hash_cache_save_replaces_symlink_without_touching_target() {
 
     // Assert
     assert_eq!(std::fs::read(&victim).expect("victim"), b"precious");
-    assert!(!std::fs::symlink_metadata(&cache_path).expect("meta").file_type().is_symlink());
+    assert!(
+        !std::fs::symlink_metadata(&cache_path)
+            .expect("meta")
+            .file_type()
+            .is_symlink()
+    );
+}
+
+/// The native backend, as a scan on this system reads.
+#[allow(
+    clippy::default_constructed_unit_structs,
+    reason = "the native backends keep state, but the DirInfo one on Windows is a unit struct"
+)]
+fn native() -> tss_scan::Native {
+    tss_scan::Native::default()
 }
