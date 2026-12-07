@@ -18,8 +18,8 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 
 use linux_raw_sys::general::FILE_DEDUPE_RANGE_DIFFERS;
 use linux_raw_sys::ioctl::{
-    FIDEDUPERANGE, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_NOT_ALIGNED,
-    FIEMAP_EXTENT_SHARED, FIEMAP_EXTENT_UNKNOWN, FS_IOC_FIEMAP,
+    FIDEDUPERANGE, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_LAST,
+    FIEMAP_EXTENT_NOT_ALIGNED, FIEMAP_EXTENT_SHARED, FIEMAP_EXTENT_UNKNOWN, FS_IOC_FIEMAP,
 };
 
 /// `struct fiemap_extent`, from `<linux/fiemap.h>`.
@@ -50,30 +50,35 @@ struct Fiemap {
     extents: [Extent; BATCH],
 }
 
-/// An extent of a file's data: where on the device it starts, and how long
-/// it is.
+/// An extent of a file's data: its logical offset in the file, where on the
+/// device it starts, and how long it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Physical {
+    pub logical: u64,
     pub at: u64,
     pub len: u64,
 }
 
 /// The physical extents of the open `file`'s data, in order; none if any is
-/// at no settled address (not yet written, inline, or packed with others),
-/// which can't be compared.
+/// at no settled address (not yet written, inline, encoded/compressed, or
+/// packed with others), which can't be compared safely by physical offset.
 ///
 /// # Errors
 ///
 /// If the file system doesn't map extents (`EOPNOTSUPP`), or the call fails.
 pub fn physical(file: BorrowedFd<'_>) -> io::Result<Option<Vec<Physical>>> {
-    let unsettled =
-        FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_DATA_INLINE | FIEMAP_EXTENT_NOT_ALIGNED;
+    let unsettled = FIEMAP_EXTENT_UNKNOWN
+        | FIEMAP_EXTENT_DELALLOC
+        | FIEMAP_EXTENT_ENCODED
+        | FIEMAP_EXTENT_DATA_INLINE
+        | FIEMAP_EXTENT_NOT_ALIGNED;
     let mut out = Vec::new();
     let whole = extents(file, |e| {
         if e.flags & unsettled != 0 {
             return ControlFlow::Break(());
         }
         out.push(Physical {
+            logical: e.logical,
             at: e.physical,
             len: e.length,
         });
@@ -129,8 +134,11 @@ fn extents(file: BorrowedFd<'_>, mut each: impl FnMut(&Extent) -> ControlFlow<()
             }
         }
         match got.last() {
-            Some(last) if last.flags & FIEMAP_EXTENT_LAST == 0 && got.len() == BATCH => {
-                start = last.logical + last.length;
+            Some(last) if last.flags & FIEMAP_EXTENT_LAST == 0 => {
+                let Some(next) = last.logical.checked_add(last.length).filter(|&n| n > start) else {
+                    return Ok(true);
+                };
+                start = next;
             }
             _ => return Ok(true),
         }
