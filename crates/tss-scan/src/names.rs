@@ -1,8 +1,9 @@
 //! Names as tss keeps them (plan, section 3.3): raw bytes, lossless for any
 //! name the file system allows. On Unix they are the name's own bytes; on
-//! Windows, its UTF-16 code units, little-endian. This module is the only
-//! code that knows which, so it converts names to and from the OS's, joins
-//! them into paths, and turns them into text that is safe to print.
+//! Windows they are WTF-8 (UTF-8 extended to encode unpaired UTF-16 surrogates
+//! as 3-byte sequences `0xED 0xA0..0xBF 0x80..0xBF`), which is lossless for
+//! every Windows `OsStr`, never contains NUL bytes for non-NUL characters, and
+//! stays ASCII-compatible with `.`, `/`, `\`, globs, JSON, and snapshots.
 
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
@@ -12,7 +13,87 @@ use std::fmt::Write as _;
 #[cfg(unix)]
 pub const SEPARATOR: &[u8] = b"/";
 #[cfg(windows)]
-pub const SEPARATOR: &[u8] = &[b'\\', 0];
+pub const SEPARATOR: &[u8] = b"\\";
+
+/// Encodes UTF-16 code units into lossless WTF-8 bytes.
+pub fn utf16_to_wtf8(units: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    let iter = units.into_iter();
+    let mut out = Vec::with_capacity(iter.size_hint().0);
+    for decoded in char::decode_utf16(iter) {
+        match decoded {
+            Ok(ch) => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            Err(unpaired) => {
+                let cp = u32::from(unpaired.unpaired_surrogate());
+                out.push(0xE0 | ((cp >> 12) as u8));
+                out.push(0x80 | (((cp >> 6) & 0x3F) as u8));
+                out.push(0x80 | ((cp & 0x3F) as u8));
+            }
+        }
+    }
+    out
+}
+
+/// Encodes little-endian UTF-16 bytes (such as Windows directory listings) into
+/// lossless WTF-8 bytes.
+pub fn utf16le_to_wtf8(bytes: &[u8]) -> Vec<u8> {
+    utf16_to_wtf8(bytes.as_chunks::<2>().0.iter().map(|&u| u16::from_le_bytes(u)))
+}
+
+/// Decodes WTF-8 bytes back to UTF-16 code units. Any invalid byte sequences
+/// fall back to U+FFFD so untrusted input never panics.
+pub fn wtf8_to_utf16(bytes: &[u8]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            out.push(u16::from(b0));
+            i += 1;
+            continue;
+        }
+        // Check for a 3-byte WTF-8 unpaired surrogate: ED [A0..=BF] [80..=BF].
+        if b0 == 0xED && i + 2 < bytes.len() {
+            let (b1, b2) = (bytes[i + 1], bytes[i + 2]);
+            if (0xA0..=0xBF).contains(&b1) && (0x80..=0xBF).contains(&b2) {
+                let cp = ((u16::from(b0 & 0x0F)) << 12) | ((u16::from(b1 & 0x3F)) << 6) | u16::from(b2 & 0x3F);
+                out.push(cp);
+                i += 3;
+                continue;
+            }
+        }
+        // Decode valid UTF-8 prefix up to the next invalid byte or lone surrogate.
+        let rest = &bytes[i..];
+        match std::str::from_utf8(rest) {
+            Ok(s) => {
+                out.extend(s.encode_utf16());
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    let s = std::str::from_utf8(&rest[..valid]).expect("valid_up_to is UTF-8");
+                    out.extend(s.encode_utf16());
+                    i += valid;
+                } else {
+                    out.push(0xFFFD);
+                    i += e.error_len().unwrap_or(1);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Encodes WTF-8 bytes into little-endian UTF-16 bytes.
+pub fn wtf8_to_utf16le(bytes: &[u8]) -> Vec<u8> {
+    wtf8_to_utf16(bytes)
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
 
 /// `name` as tss keeps it.
 #[cfg(unix)]
@@ -31,18 +112,27 @@ pub fn to_os(name: &[u8]) -> OsString {
 #[cfg(windows)]
 pub fn to_bytes(name: &OsStr) -> Cow<'_, [u8]> {
     use std::os::windows::ffi::OsStrExt;
-    Cow::Owned(name.encode_wide().flat_map(u16::to_le_bytes).collect())
+    Cow::Owned(utf16_to_wtf8(name.encode_wide()))
 }
 
 #[cfg(windows)]
 pub fn to_os(name: &[u8]) -> OsString {
     use std::os::windows::ffi::OsStringExt;
-    OsString::from_wide(&units(name))
+    OsString::from_wide(&wtf8_to_utf16(name))
 }
 
-#[cfg(windows)]
-fn units(name: &[u8]) -> Vec<u16> {
-    name.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()
+/// True when `name` is a single safe path component: non-empty, not `.` or `..`,
+/// without NUL or a path separator (`/` everywhere, and `\` on Windows).
+pub fn is_valid_single_name(name: &[u8], max_len: usize) -> bool {
+    if name.is_empty() || name == b"." || name == b".." || name.len() > max_len {
+        return false;
+    }
+    !name.iter().any(|&b| b == b'/' || b == 0 || (cfg!(windows) && b == b'\\'))
+}
+
+/// True when `name` is a dotfile (starts with `.`).
+pub fn is_hidden(name: &[u8]) -> bool {
+    name.starts_with(b".")
 }
 
 /// `parts` joined into one path. A part that already ends in a separator,
@@ -69,11 +159,11 @@ pub fn join<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
 /// becomes `\xff`, and a backslash becomes `\\`, so an escape reads only one
 /// way. Everything tss shows, prints or logs goes through this.
 pub fn escape(name: &[u8]) -> Cow<'_, str> {
+    if name.iter().all(|&b| (b' '..=b'~').contains(&b) && b != b'\\') {
+        return Cow::Borrowed(std::str::from_utf8(name).expect("printable ASCII is UTF-8"));
+    }
     #[cfg(unix)]
     {
-        if name.iter().all(|&b| (b' '..=b'~').contains(&b) && b != b'\\') {
-            return Cow::Borrowed(std::str::from_utf8(name).expect("printable ASCII is UTF-8"));
-        }
         let mut out = String::with_capacity(name.len() + 8);
         for chunk in name.utf8_chunks() {
             chunk.valid().chars().for_each(|c| push(&mut out, c));
@@ -85,8 +175,8 @@ pub fn escape(name: &[u8]) -> Cow<'_, str> {
     }
     #[cfg(windows)]
     {
-        let mut out = String::with_capacity(name.len() / 2 + 8);
-        for unit in char::decode_utf16(units(name)) {
+        let mut out = String::with_capacity(name.len() + 8);
+        for unit in char::decode_utf16(wtf8_to_utf16(name)) {
             match unit {
                 Ok(c) => push(&mut out, c),
                 Err(e) => write!(out, "\\u{{{:x}}}", e.unpaired_surrogate()).expect("writing to a String"),
@@ -112,6 +202,10 @@ fn push(out: &mut String, c: char) {
 /// them displays without showing themselves: C1 controls, direction marks
 /// and overrides, zero-width characters, the byte-order mark and the soft
 /// hyphen.
+pub fn is_hidden_char(c: char) -> bool {
+    hidden(c)
+}
+
 fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -168,5 +262,29 @@ mod tests {
 
         // Assert
         assert_eq!(path, [b"top".as_slice(), sep, b"a", sep, b"b"].concat());
+    }
+
+    #[test]
+    fn wtf8_roundtrips_ascii_unicode_surrogate_pairs_and_unpaired_surrogates_without_nuls() {
+        // Arrange: ASCII, CJK, emoji (surrogate pair D83D DE00), lone high surrogate D800,
+        // lone low surrogate DC00, and dot-extension.
+        let cases: Vec<Vec<u16>> = vec![
+            "video.mp4".encode_utf16().collect(),
+            "日本語 😀.mkv".encode_utf16().collect(),
+            vec![b'a' as u16, 0xD800, b'.' as u16, b't' as u16, b'x' as u16, b't' as u16],
+            vec![0xDC00, 0xD800, b'z' as u16],
+            vec![0xD83D, 0xDE00, 0xD83D, b'!' as u16],
+        ];
+
+        for units in cases {
+            // Act
+            let wtf8 = utf16_to_wtf8(units.iter().copied());
+            let back = wtf8_to_utf16(&wtf8);
+
+            // Assert
+            assert_eq!(back, units);
+            assert!(!wtf8.contains(&0), "WTF-8 must never contain NUL bytes: {wtf8:?}");
+            assert!(is_valid_single_name(&wtf8, 1024));
+        }
     }
 }

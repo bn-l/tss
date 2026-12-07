@@ -17,6 +17,7 @@ use std::path::Path;
 
 use tss_sys::windir::{self, Entry, Own};
 
+use crate::names;
 use crate::{Backend, Child, EntryBatch, EntryFlags, EntryKind, RawEntry};
 
 /// Bytes one call may fill, as the plan sets.
@@ -77,7 +78,8 @@ impl Backend for DirInfo {
     }
 
     fn open_child(&self, parent: &Dir, child: Child<'_>) -> io::Result<Dir> {
-        let handle = windir::open_in(parent.handle.as_handle(), child.name, true, child.link)?;
+        let wide = names::wtf8_to_utf16le(child.name);
+        let handle = windir::open_in(parent.handle.as_handle(), &wide, true, child.link)?;
         // A link being followed may lead to another volume.
         let device = if child.link {
             u64::from(windir::own(handle.as_handle())?.volume)
@@ -92,7 +94,8 @@ impl Backend for DirInfo {
     }
 
     fn follow(&self, dir: &Dir, name: &[u8]) -> io::Result<RawEntry> {
-        let handle = windir::open_in(dir.handle.as_handle(), name, false, true)?;
+        let wide = names::wtf8_to_utf16le(name);
+        let handle = windir::open_in(dir.handle.as_handle(), &wide, false, true)?;
         Ok(from_own(&windir::own(handle.as_handle())?))
     }
 
@@ -112,7 +115,8 @@ impl Backend for DirInfo {
                     io::Error::new(io::ErrorKind::InvalidData, what)
                 })?;
                 if e.name != windir::DOT && e.name != windir::DOT_DOT {
-                    out.push(e.name, raw(&e, dir.device));
+                    let wtf8 = names::utf16le_to_wtf8(e.name);
+                    out.push(&wtf8, raw(&e, dir.device));
                 }
             }
             Ok(true)
