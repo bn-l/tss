@@ -78,4 +78,19 @@ impl Watchdog {
             .map(|s| s.dir)
             .collect()
     }
+
+    /// Each `(slot_index, call_count, dir)` reported stuck and overdue that has
+    /// not yet been abandoned.
+    pub fn overdue_slots(&self, slots: &[Arc<Slot>], now: Duration, after: Duration) -> Vec<(usize, u32, DirId)> {
+        self.seen
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, seen)| {
+                let s = (*seen)?;
+                let slot = slots.get(idx)?;
+                (s.reported && now.saturating_sub(s.since) >= after && !slot.is_abandoned())
+                    .then_some((idx, s.count, s.dir))
+            })
+            .collect()
+    }
 }

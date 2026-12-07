@@ -777,9 +777,242 @@ fn a_folder_put_first_while_already_queued_is_opened_once() {
             }
         });
 
-        // Assert: `check` finds no folder closed twice or read after closing.
-        assert!(focuses > 3, "seed {seed}: the focus moved");
-        let read = check(&sim, &log);
-        check_contents(&sim, &read);
+    // Assert: `check` finds no folder closed twice or read after closing.
+    assert!(focuses > 3, "seed {seed}: the focus moved");
+    let read = check(&sim, &log);
+    check_contents(&sim, &read);
     }
+}
+
+#[test]
+fn stuck_stat_task_is_abandoned_and_scan_finishes_cleanly() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct HangFirstStat {
+        fs: MemFs,
+        hung: Arc<AtomicBool>,
+    }
+
+    impl Backend for HangFirstStat {
+        type Dir = MemDir;
+        type Listing = MemListing;
+
+        fn open_root(&self, path: &Path) -> io::Result<(MemDir, RawEntry)> {
+            self.fs.open_root(path)
+        }
+        fn open_child(&self, parent: &MemDir, child: Child<'_>) -> io::Result<MemDir> {
+            self.fs.open_child(parent, child)
+        }
+        fn follow(&self, dir: &MemDir, name: &[u8]) -> io::Result<RawEntry> {
+            self.fs.follow(dir, name)
+        }
+        fn list(&self, dir: &MemDir) -> io::Result<MemListing> {
+            self.fs.list(dir)
+        }
+        fn read_batch(&self, dir: &MemDir, l: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
+            self.fs.read_batch(dir, l, out)
+        }
+        fn stat_batch(&self, dir: &MemDir, batch: &mut EntryBatch) -> io::Result<()> {
+            // Hang the first handed-off STAT_BLOCK (>= 1024 entries) permanently.
+            if batch.len() >= 1024 && !self.hung.swap(true, Ordering::AcqRel) {
+                loop {
+                    std::thread::park();
+                }
+            }
+            self.fs.stat_batch(dir, batch)
+        }
+    }
+
+    // Arrange: a generated tree with a wide folder (> 2,048 entries) so `names_first`
+    // hands off `Task::Stat` blocks to another worker.
+    let mut shape = Shape::new(11, 6_000);
+    shape.wide = Some(2_500);
+    let sim = Arc::new(tss_sim::generate(&shape));
+    let hung = Arc::new(AtomicBool::new(false));
+    let backend = HangFirstStat {
+        fs: MemFs::new(Arc::clone(&sim)).names_first(),
+        hung: Arc::clone(&hung),
+    };
+    let scan = Arc::new(Scan::new(backend, PathBuf::from("/"), ScanOptions::default()));
+    let (send, receive) = tss_scan::queue::bounded(4_096);
+
+    // Act: short stall timeout so watchdog gives up in ~300ms and scan completes cleanly.
+    tss_scan::start(Arc::clone(&scan), 3, Duration::from_millis(100), send).expect("start");
+    let started = std::time::Instant::now();
+    let mut taken = Vec::new();
+    let mut timed_out = 0usize;
+    while !scan.is_done() {
+        let _ = receive.take(&mut taken, Duration::from_millis(50));
+        for m in taken.drain(..) {
+            if matches!(
+                m,
+                Message::Close {
+                    status: DirStatus::Unreadable { error, .. },
+                    ..
+                } if error == tss_sys::errno::TIMED_OUT
+            ) {
+                timed_out += 1;
+            }
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "scan hung on stuck Task::Stat!");
+    }
+    let _ = receive.try_take(&mut taken);
+    for m in taken.drain(..) {
+        if matches!(
+            m,
+            Message::Close {
+                status: DirStatus::Unreadable { error, .. },
+                ..
+            } if error == tss_sys::errno::TIMED_OUT
+        ) {
+            timed_out += 1;
+        }
+    }
+
+    // Assert: a Task::Stat actually hung, was timed out, and the scan still finished!
+    assert!(hung.load(Ordering::Acquire), "expected a handed-off Task::Stat to hang");
+    assert!(scan.is_done());
+    assert!(timed_out >= 1);
+}
+
+#[test]
+fn replaced_worker_with_low_handle_cap_does_not_livelock() {
+    // Arrange: one folder hangs on open, handle_cap = 1, 2 workers.
+    let sim = Arc::new(tss_sim::generate(&Shape::new(12, 500)));
+    let victim = folder_with(&sim, 1);
+    let mut faults = Faults::default();
+    faults.set(victim, Fault::HangOnOpen);
+    let scan = Arc::new(
+        Scan::new(MemFs::with_faults(Arc::clone(&sim), faults), PathBuf::from("/"), ScanOptions::default())
+            .with_handle_cap(1),
+    );
+    let (send, receive) = tss_scan::queue::bounded(4_096);
+
+    // Act
+    tss_scan::start(Arc::clone(&scan), 2, Duration::from_millis(100), send).expect("start");
+    let started = std::time::Instant::now();
+    let mut taken = Vec::new();
+    let mut timed_out = 0usize;
+    let mut closed = 0usize;
+    while !scan.is_done() {
+        let _ = receive.take(&mut taken, Duration::from_millis(50));
+        for m in taken.drain(..) {
+            if let Message::Close { status, .. } = m {
+                closed += 1;
+                if matches!(status, DirStatus::Unreadable { error, .. } if error == tss_sys::errno::TIMED_OUT) {
+                    timed_out += 1;
+                }
+            }
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "handle_cap livelocked after worker replacement!");
+    }
+    let _ = receive.try_take(&mut taken);
+    for m in taken.drain(..) {
+        if let Message::Close { status, .. } = m {
+            closed += 1;
+            if matches!(status, DirStatus::Unreadable { error, .. } if error == tss_sys::errno::TIMED_OUT) {
+                timed_out += 1;
+            }
+        }
+    }
+
+    // Assert
+    assert!(scan.is_done());
+    assert!(timed_out >= 1);
+    assert!(closed >= 2);
+}
+
+#[test]
+fn late_returning_skipped_open_root_does_not_emit_root_message() {
+    struct DelayedRoot {
+        fs: MemFs,
+        delay: Duration,
+    }
+    impl Backend for DelayedRoot {
+        type Dir = MemDir;
+        type Listing = MemListing;
+
+        fn open_root(&self, path: &Path) -> io::Result<(MemDir, RawEntry)> {
+            std::thread::sleep(self.delay);
+            self.fs.open_root(path)
+        }
+        fn open_child(&self, parent: &MemDir, child: Child<'_>) -> io::Result<MemDir> {
+            self.fs.open_child(parent, child)
+        }
+        fn follow(&self, dir: &MemDir, name: &[u8]) -> io::Result<RawEntry> {
+            self.fs.follow(dir, name)
+        }
+        fn list(&self, dir: &MemDir) -> io::Result<MemListing> {
+            self.fs.list(dir)
+        }
+        fn read_batch(&self, dir: &MemDir, l: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
+            self.fs.read_batch(dir, l, out)
+        }
+        fn stat_batch(&self, dir: &MemDir, batch: &mut EntryBatch) -> io::Result<()> {
+            self.fs.stat_batch(dir, batch)
+        }
+    }
+
+    // Arrange: open_root takes 700ms while give-up triggers at 3 * 100ms = 300ms.
+    let sim = Arc::new(tss_sim::generate(&Shape::new(13, 200)));
+    let scan = Arc::new(Scan::new(
+        DelayedRoot {
+            fs: MemFs::new(Arc::clone(&sim)),
+            delay: Duration::from_millis(700),
+        },
+        PathBuf::from("/"),
+        ScanOptions::default(),
+    ));
+    let (send, receive) = tss_scan::queue::bounded(4_096);
+
+    // Act
+    tss_scan::start(Arc::clone(&scan), 1, Duration::from_millis(100), send).expect("start");
+    let mut log = Vec::new();
+    let mut taken = Vec::new();
+    while receive.take(&mut taken, Duration::from_secs(10)).is_ok() {
+        log.append(&mut taken);
+    }
+    // Wait long enough for the delayed open_root to return and ensure no Message::Root arrives.
+    std::thread::sleep(Duration::from_millis(600));
+
+    // Assert
+    assert!(
+        !log.iter().any(|m| matches!(m, Message::Root { .. })),
+        "late open_root must not emit Message::Root after Close: {log:?}"
+    );
+    assert!(
+        log.iter().any(|m| matches!(
+            m,
+            Message::Close {
+                dir: DirId::ROOT,
+                status: DirStatus::Unreadable { error, .. }
+            } if *error == tss_sys::errno::TIMED_OUT
+        )),
+        "root must have been closed as TIMED_OUT: {log:?}"
+    );
+}
+
+#[test]
+fn memfs_open_root_honors_faults_and_dir_cursor_is_one_shot() {
+    // Arrange
+    let sim = Arc::new(tss_sim::generate(&Shape::new(14, 100)));
+    let mut faults = Faults::default();
+    faults.set(EntryId::ROOT, Fault::Vanish);
+    let vanish_fs = MemFs::with_faults(Arc::clone(&sim), faults);
+
+    // Act & Assert: open_root honors Fault::Vanish.
+    assert!(vanish_fs.open_root(Path::new("/")).is_err());
+
+    // Act & Assert: second list() on same MemDir does not rewind.
+    let fs = MemFs::new(Arc::clone(&sim));
+    let (dir, _) = fs.open_root(Path::new("/")).expect("open");
+    let mut l1 = fs.list(&dir).expect("l1");
+    let mut b1 = EntryBatch::default();
+    while fs.read_batch(&dir, &mut l1, &mut b1).expect("r1") {}
+    assert!(!b1.is_empty());
+
+    let mut l2 = fs.list(&dir).expect("l2");
+    let mut b2 = EntryBatch::default();
+    while fs.read_batch(&dir, &mut l2, &mut b2).expect("r2") {}
+    assert!(b2.is_empty(), "MemDir cursor must be one-shot like native OS handles");
 }

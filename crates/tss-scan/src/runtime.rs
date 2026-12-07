@@ -102,9 +102,9 @@ fn work<B: Backend>(scan: &Scan<B>, mut worker: Worker<B>, send: &Sender) {
 }
 
 /// Checks the workers every tick until the scan is done, then once more, so
-/// every stall it reported is reported as over. Each folder a call has been
-/// stuck on for [`GIVE_UP`] stall timeouts gives way, and a new worker takes
-/// the stuck one's place, until `threads` have been replaced.
+/// every stall it reported is reported as over. Each worker stuck for
+/// [`GIVE_UP`] stall timeouts is abandoned, its folder given up on, and a new
+/// worker takes the stuck one's place, until `threads` have been replaced.
 fn watch<B>(
     scan: &Arc<Scan<B>>,
     mut dog: Watchdog,
@@ -118,9 +118,10 @@ fn watch<B>(
     B::Listing: 'static,
 {
     let mut replaced = 0;
+    let give_up_after = stall_timeout.saturating_mul(GIVE_UP);
     loop {
         // Read before checking: once the scan is done, every call has
-        // returned, and this check sees it.
+        // returned, and this final check emits any remaining `Resumed`.
         let done = scan.is_done();
         let slots = scan.slots();
         let now = start.elapsed();
@@ -129,13 +130,11 @@ fn watch<B>(
                 return;
             }
         }
-        for dir in dog.overdue(now, stall_timeout * GIVE_UP) {
-            let operation = slots
-                .iter()
-                .find(|s| s.call().is_some_and(|(_, d)| d == dir))
-                .map_or(crate::Operation::List, |s| s.operation());
+        for (slot_idx, count, dir) in dog.overdue_slots(&slots, now, give_up_after) {
+            let slot = &slots[slot_idx];
+            let operation = slot.operation();
             let mut gone = false;
-            if !scan.skip(dir, operation, &mut |m| gone |= send.send(m).is_err()) {
+            if !scan.abandon_slot(slot, count, dir, operation, &mut |m| gone |= send.send(m).is_err()) {
                 continue;
             }
             if gone {
@@ -154,8 +153,9 @@ fn watch<B>(
                 warn!(?dir, "gave up on a stuck folder; no more workers replace stuck ones");
             }
         }
-        // Given up on, a folder no longer keeps the scan from ending.
-        if done || scan.is_done() {
+        // Only exit after a check pass that began with `done == true` so any
+        // stall that finished during the previous iteration gets its `Resumed`.
+        if done {
             return;
         }
         thread::sleep(TICK);

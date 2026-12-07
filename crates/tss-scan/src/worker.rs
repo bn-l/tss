@@ -176,36 +176,72 @@ impl<D> Opened<D> {
     }
 }
 
+/// Bit 31 of `Slot.call`'s low half: set atomically by the watchdog when it
+/// abandons a stuck worker call so the worker will neither double-decrement
+/// `outstanding` nor stay counted in `live_workers` if the call later returns.
+const ABANDONED_MASK: u32 = 1 << 31;
+const ABANDONED_BIT: u64 = 1 << 31;
+
 /// What a watchdog can see of one worker: the directory it is inside a
 /// backend call for, if any.
 ///
-/// One atomic holds the directory in its high half and a call count in its
-/// low half, so the two are always read together. The count goes up by one
-/// on entering a call and again on leaving it: it is odd inside a call, and
-/// the same odd count seen twice is the same call. Only the worker writes.
+/// One atomic holds the directory in its high half and a call count (plus the
+/// abandoned flag in bit 31) in its low half, so they are always read together.
+/// The count goes up by one on entering a call and again on leaving it: it is
+/// odd inside a call, and the same odd count seen twice is the same call.
 #[derive(Debug, Default)]
 pub struct Slot {
     call: AtomicU64,
     /// What the call in progress is doing, as [`Operation`]'s index.
     operation: AtomicU8,
+    /// True only while executing a handed-off `Task::Stat` block.
+    in_stat_task: AtomicBool,
 }
 
 impl Slot {
-    fn enter(&self, dir: DirId, operation: Operation) {
+    fn enter(&self, dir: DirId, operation: Operation, in_stat_task: bool) {
         self.operation.store(operation as u8, Ordering::Relaxed);
-        let count = self.call.load(Ordering::Relaxed) as u32;
-        self.call.store(
-            (u64::from(dir.0) << 32) | u64::from(count.wrapping_add(1)),
-            Ordering::Release,
-        );
+        self.in_stat_task.store(in_stat_task, Ordering::Release);
+        let count = (self.call.load(Ordering::Relaxed) as u32) & !ABANDONED_MASK;
+        let next = count.wrapping_add(1) & !ABANDONED_MASK;
+        self.call
+            .store((u64::from(dir.0) << 32) | u64::from(next), Ordering::Release);
     }
 
-    fn leave(&self) {
-        let v = self.call.load(Ordering::Relaxed);
-        self.call.store(
-            (v & !u64::from(u32::MAX)) | u64::from((v as u32).wrapping_add(1)),
-            Ordering::Release,
-        );
+    /// Marks the call finished and returns `true` if the watchdog abandoned
+    /// this exact call while it was in progress.
+    fn leave(&self) -> bool {
+        loop {
+            let cur = self.call.load(Ordering::Acquire);
+            let was_abandoned = (cur & ABANDONED_BIT) != 0;
+            let count = (cur as u32) & !ABANDONED_MASK;
+            let next = count.wrapping_add(1) & !ABANDONED_MASK;
+            let packed = (cur & !u64::from(u32::MAX)) | u64::from(next);
+            if self
+                .call
+                .compare_exchange(cur, packed, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return was_abandoned;
+            }
+        }
+    }
+
+    /// Atomically marks `(count, dir)` abandoned if the worker is still inside
+    /// that exact call and has not yet been abandoned. Returns `Some(in_stat_task)`
+    /// on transition, `None` otherwise.
+    fn try_abandon(&self, count: u32, dir: DirId) -> Option<bool> {
+        let expected = (u64::from(dir.0) << 32) | u64::from(count & !ABANDONED_MASK);
+        let abandoned = expected | ABANDONED_BIT;
+        self.call
+            .compare_exchange(expected, abandoned, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| self.in_stat_task.load(Ordering::Acquire))
+    }
+
+    /// True if the call currently in progress has been abandoned by the watchdog.
+    pub fn is_abandoned(&self) -> bool {
+        (self.call.load(Ordering::Acquire) & ABANDONED_BIT) != 0
     }
 
     /// What the call in progress, or the last one, is doing.
@@ -221,7 +257,7 @@ impl Slot {
     /// calls.
     pub fn call(&self) -> Option<(u32, DirId)> {
         let v = self.call.load(Ordering::Acquire);
-        let count = v as u32;
+        let count = (v as u32) & !ABANDONED_MASK;
         (!count.is_multiple_of(2)).then_some((count, DirId((v >> 32) as u32)))
     }
 }
@@ -252,6 +288,9 @@ pub struct Scan<B: Backend> {
     /// The root's device, for `-x`; set when the root is opened.
     root_device: AtomicU64,
     workers: RwLock<Vec<Member<B::Dir>>>,
+    /// Workers not currently abandoned in a hung syscall; used by `may_open`
+    /// so abandoned workers never livelock handle-cap throttling.
+    live_workers: AtomicUsize,
     batches: Batches,
     /// Directory handles open now, the most at once, and the cap.
     handles: Arc<AtomicUsize>,
@@ -299,6 +338,7 @@ impl<B: Backend> Scan<B> {
             outstanding: AtomicU64::new(1),
             root_device: AtomicU64::new(u64::MAX),
             workers: RwLock::new(Vec::new()),
+            live_workers: AtomicUsize::new(0),
             batches: Batches::new(SPARE_BATCHES),
             handles: Arc::new(AtomicUsize::new(0)),
             peak_handles: AtomicUsize::new(0),
@@ -375,6 +415,55 @@ impl<B: Backend> Scan<B> {
         true
     }
 
+    /// Abandons one stuck worker slot (`count`, `dir`): decrements
+    /// `live_workers`, closes `dir` if not yet skipped, and decrements
+    /// `outstanding` for a stuck `Task::Stat` independently of `dir`'s close
+    /// so the scan never hangs when a stat task times out.
+    pub fn abandon_slot(
+        &self,
+        slot: &Slot,
+        count: u32,
+        dir: DirId,
+        operation: Operation,
+        send: &mut dyn FnMut(Message),
+    ) -> bool {
+        let Some(was_stat_task) = slot.try_abandon(count, dir) else {
+            return false;
+        };
+        self.live_workers.fetch_sub(1, Ordering::AcqRel);
+        let first_skip = {
+            let mut skipped = self.skipped.write().expect("no worker panics holding the skipped");
+            if skipped.insert(dir) {
+                send(Message::Close {
+                    dir,
+                    status: DirStatus::Unreadable {
+                        error: tss_sys::errno::TIMED_OUT,
+                        operation,
+                    },
+                });
+                true
+            } else {
+                false
+            }
+        };
+        let dec = u64::from(first_skip) + u64::from(was_stat_task);
+        if dec > 0 {
+            self.outstanding.fetch_sub(dec, Ordering::AcqRel);
+        }
+        true
+    }
+
+    fn worker_resumed(&self) {
+        self.live_workers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn is_skipped(&self, dir: DirId) -> bool {
+        self.skipped
+            .read()
+            .expect("no worker panics holding the skipped")
+            .contains(&dir)
+    }
+
     /// Runs `send` unless `dir` was given up on: if it ran, whether what
     /// `dir` names goes first.
     fn sending(&self, dir: DirId, focus: u64, send: impl FnOnce()) -> Option<bool> {
@@ -431,6 +520,7 @@ impl<B: Backend> Scan<B> {
                 stealer: deque.stealer(),
                 slot: Arc::clone(&slot),
             });
+        self.live_workers.fetch_add(1, Ordering::AcqRel);
         Worker {
             deque,
             current: None,
@@ -541,7 +631,7 @@ impl<B: Backend> Worker<B> {
             if !std::mem::replace(&mut self.at_cap, true) {
                 scan.at_cap.fetch_add(1, Ordering::AcqRel);
             }
-            let workers = scan.workers.read().expect("no worker panics holding the list").len();
+            let workers = scan.live_workers.load(Ordering::Acquire).max(1);
             if scan.at_cap.load(Ordering::Acquire) < workers {
                 return false;
             }
@@ -570,13 +660,8 @@ impl<B: Backend> Worker<B> {
         send: &mut dyn FnMut(Message),
     ) {
         let mut identity = (0, 0);
-        let opened = call(&self.slot, id, Operation::Open, || match &from {
-            From::Root(path) => scan.backend.open_root(path).map(|(dir, entry)| {
-                scan.root_device.store(entry.device, Ordering::Relaxed);
-                identity = (entry.device, entry.inode);
-                send(Message::Root { dir: id, entry });
-                dir
-            }),
+        let (opened, abandoned) = call(&self.slot, id, Operation::Open, false, || match &from {
+            From::Root(path) => scan.backend.open_root(path).map(|(dir, entry)| (dir, Some(entry))),
             From::Parent {
                 parent,
                 name,
@@ -590,15 +675,38 @@ impl<B: Backend> Worker<B> {
                     device: *device,
                     link: *link,
                 };
-                scan.backend.open_child(&parent.handle, child)
+                scan.backend.open_child(&parent.handle, child).map(|dir| (dir, None))
             }
         });
-        let handle = match opened {
-            Ok(handle) => handle,
+        if abandoned {
+            scan.worker_resumed();
+        }
+        let (handle, root_entry) = match opened {
+            Ok(pair) => pair,
             Err(error) => return finish(scan, id, unreadable(error, Operation::Open), send),
         };
-        match call(&self.slot, id, Operation::List, || scan.backend.list(&handle)) {
+        if let Some(entry) = root_entry {
+            scan.root_device.store(entry.device, Ordering::Relaxed);
+            identity = (entry.device, entry.inode);
+            if scan
+                .sending(id, focus, || send(Message::Root { dir: id, entry }))
+                .is_none()
+            {
+                return;
+            }
+        }
+        if abandoned || scan.is_skipped(id) {
+            return;
+        }
+        let (listed, abandoned) = call(&self.slot, id, Operation::List, false, || scan.backend.list(&handle));
+        if abandoned {
+            scan.worker_resumed();
+        }
+        match listed {
             Ok(listing) => {
+                if abandoned || scan.is_skipped(id) {
+                    return;
+                }
                 let open = scan.handles.fetch_add(1, Ordering::Relaxed) + 1;
                 scan.peak_handles.fetch_max(open, Ordering::Relaxed);
                 let dir = Arc::new(Opened {
@@ -635,9 +743,15 @@ impl<B: Backend> Worker<B> {
     fn read(&mut self, scan: &Scan<B>, send: &mut dyn FnMut(Message)) {
         let cur = self.current.as_mut().expect("a directory being read");
         let dir = Arc::clone(&cur.dir);
-        let read = call(&self.slot, dir.id, Operation::List, || {
+        let (read, abandoned) = call(&self.slot, dir.id, Operation::List, false, || {
             scan.backend.read_batch(&dir.handle, &mut cur.listing, &mut self.batch)
         });
+        if abandoned {
+            scan.worker_resumed();
+            self.batch.clear();
+            self.current = None;
+            return;
+        }
         let more = match read {
             Ok(more) => more,
             Err(error) => {
@@ -649,8 +763,11 @@ impl<B: Backend> Worker<B> {
         if more && waiting {
             // `left` counts the listing itself as well as the blocks out.
             if self.batch.len() >= STAT_BLOCK && dir.left.load(Ordering::Acquire) > BLOCKS_OUT {
-                self.stat_batch(scan, &dir);
-                self.send_batch(scan, &dir, send);
+                if self.stat_batch(scan, &dir, false) || self.send_batch(scan, &dir, false, send) {
+                    self.batch.clear();
+                    self.current = None;
+                    return;
+                }
             } else if self.batch.len() >= STAT_BLOCK {
                 let block = std::mem::replace(&mut self.batch, scan.batches.take());
                 dir.left.fetch_add(1, Ordering::AcqRel);
@@ -659,10 +776,11 @@ impl<B: Backend> Worker<B> {
             }
             return;
         }
-        if waiting {
-            self.stat_batch(scan, &dir);
+        if (waiting && self.stat_batch(scan, &dir, false)) || self.send_batch(scan, &dir, false, send) {
+            self.batch.clear();
+            self.current = None;
+            return;
         }
-        self.send_batch(scan, &dir, send);
         if !more {
             self.current = None;
             dir.piece_done(scan, send);
@@ -674,33 +792,48 @@ impl<B: Backend> Worker<B> {
         // A worker takes a task only between directories, when its own
         // batch is empty.
         scan.batches.give(std::mem::replace(&mut self.batch, block));
-        self.stat_batch(scan, dir);
-        self.send_batch(scan, dir, send);
+        if self.stat_batch(scan, dir, true) || self.send_batch(scan, dir, true, send) {
+            self.batch.clear();
+            return;
+        }
         dir.piece_done(scan, send);
         scan.outstanding.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Fills in the sizes of the batch's entries. If that fails, the
     /// entries go as they are and the directory is marked unreadable.
-    fn stat_batch(&mut self, scan: &Scan<B>, dir: &Opened<B::Dir>) {
+    /// Returns `true` if the watchdog abandoned this call while it ran.
+    fn stat_batch(&mut self, scan: &Scan<B>, dir: &Opened<B::Dir>, in_stat_task: bool) -> bool {
         let batch = &mut self.batch;
-        if let Err(error) = call(&self.slot, dir.id, Operation::Stat, || {
+        let (res, abandoned) = call(&self.slot, dir.id, Operation::Stat, in_stat_task, || {
             scan.backend.stat_batch(&dir.handle, batch)
-        }) {
+        });
+        if abandoned {
+            scan.worker_resumed();
+            return true;
+        }
+        if let Err(error) = res {
             let _ = dir.error.set(unreadable(error, Operation::Stat));
         }
+        false
     }
 
     /// Sends the batch as a chunk of `dir`, and queues the subdirectories
-    /// it names.
-    fn send_batch(&mut self, scan: &Scan<B>, dir: &Arc<Opened<B::Dir>>, send: &mut dyn FnMut(Message)) {
+    /// it names. Returns `true` if the watchdog abandoned a `follow` call.
+    fn send_batch(
+        &mut self,
+        scan: &Scan<B>,
+        dir: &Arc<Opened<B::Dir>>,
+        in_stat_task: bool,
+        send: &mut dyn FnMut(Message),
+    ) -> bool {
         // A read that found nothing, as the last read of a directory does
         // with some backends, sends no chunk at all.
         if self.batch.is_empty() {
-            return;
+            return false;
         }
-        if scan.options.follow_symlinks {
-            self.follow_symlinks(scan, dir);
+        if scan.options.follow_symlinks && self.follow_symlinks(scan, dir, in_stat_task) {
+            return true;
         }
         let root_device = scan.root_device.load(Ordering::Relaxed);
         let mut subdirs = Vec::new();
@@ -742,7 +875,7 @@ impl<B: Backend> Worker<B> {
         });
         let Some(first) = sent else {
             scan.batches.give(batch.take().expect("the batch, unsent"));
-            return;
+            return false;
         };
         scan.outstanding.fetch_add(tasks.len() as u64, Ordering::AcqRel);
         let depth = dir.depth.saturating_add(1);
@@ -761,13 +894,15 @@ impl<B: Backend> Worker<B> {
         for (id, status) in closed {
             send(Message::Close { dir: id, status });
         }
+        false
     }
 }
 
 impl<B: Backend> Worker<B> {
     /// With `-L`: turns each link in the batch that leads to a folder into
-    /// that folder, unless the folder is `dir` or one above it.
-    fn follow_symlinks(&mut self, scan: &Scan<B>, dir: &Opened<B::Dir>) {
+    /// that folder, unless the folder is `dir` or one above it. Returns `true`
+    /// if a `follow` call was abandoned by the watchdog.
+    fn follow_symlinks(&mut self, scan: &Scan<B>, dir: &Opened<B::Dir>, in_stat_task: bool) -> bool {
         let links: Vec<usize> = (0..self.batch.len())
             .filter(|&i| {
                 let e = &self.batch.entries()[i];
@@ -776,9 +911,14 @@ impl<B: Backend> Worker<B> {
             .collect();
         for i in links {
             let name = self.batch.name(i);
-            let Ok(target) = call(&self.slot, dir.id, Operation::Stat, || {
+            let (res, abandoned) = call(&self.slot, dir.id, Operation::Stat, in_stat_task, || {
                 scan.backend.follow(&dir.handle, name)
-            }) else {
+            });
+            if abandoned {
+                scan.worker_resumed();
+                return true;
+            }
+            let Ok(target) = res else {
                 continue;
             };
             if target.kind == EntryKind::Dir && !Lineage::holds(&dir.lineage, target.device, target.inode) {
@@ -787,6 +927,7 @@ impl<B: Backend> Worker<B> {
                 self.batch.entries_mut()[i] = followed;
             }
         }
+        false
     }
 }
 
@@ -834,14 +975,22 @@ fn shard(dir: DirId) -> usize {
 
 /// Makes one backend call on `dir`, visible to the watchdog through `slot`
 /// while it runs. Its error, or a panic inside it, becomes an OS error code
-/// (-1 for a panic), so one bad directory can't stop the scan.
-fn call<T>(slot: &Slot, dir: DirId, operation: Operation, f: impl FnOnce() -> std::io::Result<T>) -> Result<T, i32> {
-    slot.enter(dir, operation);
+/// (-1 for a panic), so one bad directory can't stop the scan. Also reports
+/// whether the watchdog abandoned this call while it was running.
+fn call<T>(
+    slot: &Slot,
+    dir: DirId,
+    operation: Operation,
+    in_stat_task: bool,
+    f: impl FnOnce() -> std::io::Result<T>,
+) -> (Result<T, i32>, bool) {
+    slot.enter(dir, operation, in_stat_task);
     let result = catch_unwind(AssertUnwindSafe(f));
-    slot.leave();
-    match result {
+    let abandoned = slot.leave();
+    let out = match result {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(e.raw_os_error().unwrap_or(-1)),
         Err(_) => Err(-1),
-    }
+    };
+    (out, abandoned)
 }
