@@ -45,6 +45,8 @@ fn main() {
         started: 0,
         ended: 0,
         cursor: None,
+        volume_id: None,
+        allocated: None,
     };
     // In memory, not on disk: a 10M-entry snapshot is over 100 MB. Reading
     // a cached file adds what the page cache takes to hand it over.

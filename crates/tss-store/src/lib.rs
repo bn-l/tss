@@ -22,7 +22,7 @@ pub mod cache;
 pub mod ncdu;
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -40,6 +40,12 @@ pub const FRAME: usize = 4 << 20;
 /// The longest header read.
 const HEADER_MAX: usize = 1 << 20;
 const SECTIONS: usize = 5;
+/// Maximum total decompressed section bytes accepted from a snapshot file,
+/// defeating zstd decompression bombs before allocation.
+#[cfg(target_pointer_width = "64")]
+const MAX_SNAPSHOT_RAW: usize = 4usize << 30;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_SNAPSHOT_RAW: usize = 512usize << 20;
 
 /// What a snapshot says of itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,9 +59,14 @@ pub struct Header {
     /// When the scan started and ended, in seconds since 1970.
     pub started: i64,
     pub ended: i64,
-    /// The OS's change cursor, taken before the scan started: on macOS an
-    /// FSEvents event id, to replay what changed since.
+    /// The OS's change cursor, taken before the scan started (or once replay
+    /// finished): on macOS an FSEvents event id, to replay what changed since.
     pub cursor: Option<u64>,
+    /// The volume's change-history UUID (on macOS from `FSEventsCopyUUIDForDevice`).
+    pub volume_id: Option<String>,
+    /// Root allocated bytes, allowing a fallback full scan to estimate progress
+    /// from the snapshot header alone without decompressing its frames.
+    pub allocated: Option<u64>,
 }
 
 impl Header {
@@ -67,13 +78,15 @@ impl Header {
             "started": self.started,
             "ended": self.ended,
             "cursor": self.cursor,
-            // Names as the bytes the OS gives: Windows' as UTF-16 units.
-            "names": if cfg!(windows) { "utf-16" } else { "bytes" },
+            "volume_id": self.volume_id,
+            "allocated": self.allocated,
+            // Names as the bytes the OS gives: Windows' as WTF-8.
+            "names": if cfg!(windows) { "wtf-8" } else { "bytes" },
         })
     }
 
     fn from_json(j: &Json) -> Option<Header> {
-        let names = if cfg!(windows) { "utf-16" } else { "bytes" };
+        let names = if cfg!(windows) { "wtf-8" } else { "bytes" };
         (j["names"].as_str()? == names).then_some(())?;
         Some(Header {
             tss: j["tss"].as_str()?.to_owned(),
@@ -82,6 +95,8 @@ impl Header {
             started: j["started"].as_i64()?,
             ended: j["ended"].as_i64()?,
             cursor: j["cursor"].as_u64(),
+            volume_id: j["volume_id"].as_str().map(str::to_owned),
+            allocated: j["allocated"].as_u64(),
         })
     }
 }
@@ -122,7 +137,7 @@ pub fn save(path: &Path, header: &Header, tree: &Tree) -> io::Result<()> {
 ///
 /// If the file can't be written.
 pub fn write(path: &Path, header: &Header, sections: &Sections) -> io::Result<()> {
-    let bytes = put_atomically(path, |out| encode_to(out, header, sections))?;
+    let bytes = tss_sys::fs::write_atomic(path, |out| encode_to(out, header, sections))?;
     info!(path = %path.display(), bytes, "snapshot written");
     Ok(())
 }
@@ -183,32 +198,54 @@ fn encode_to(out: &mut impl Write, header: &Header, sections: &Sections) -> io::
     Ok(())
 }
 
-/// Writes to `path` whole or not at all, through `write`: to a temporary
-/// name beside it, mode 0600, synced, then renamed over it. Returns the
-/// bytes written.
-fn put_atomically(path: &Path, write: impl FnOnce(&mut io::BufWriter<fs::File>) -> io::Result<()>) -> io::Result<u64> {
-    let name = path.file_name().map_or_else(|| "snapshot".into(), |n| n.to_os_string());
-    let mut temp_name = std::ffi::OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(format!(".tmp-{}", std::process::id()));
-    let temp = path.with_file_name(temp_name);
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let written = options.open(&temp).and_then(|f| {
-        let mut out = io::BufWriter::new(f);
-        write(&mut out)?;
-        let f = out.into_inner().map_err(io::IntoInnerError::into_error)?;
-        f.sync_all()?;
-        let bytes = f.metadata()?.len();
-        fs::rename(&temp, path)?;
-        Ok(bytes)
-    });
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
+/// Reads only the snapshot's [`Header`] from `path`, without reading or
+/// decompressing the tree's frames.
+///
+/// # Errors
+///
+/// If the file can't be read, isn't a snapshot this tss reads, or its header
+/// is damaged.
+pub fn read_header(path: &Path) -> Result<Header, Error> {
+    let mut file = fs::File::open(path)?;
+    let mut prefix = [0u8; 20];
+    match file.read_exact(&mut prefix) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(Error::NotSnapshot),
+        Err(e) => return Err(Error::Io(e)),
     }
-    written
+    if &prefix[..8] != MAGIC {
+        return Err(Error::NotSnapshot);
+    }
+    let container = u32::from_le_bytes(prefix[8..12].try_into().expect("4 bytes"));
+    let layout = u32::from_le_bytes(prefix[12..16].try_into().expect("4 bytes"));
+    if container != CONTAINER || layout != tss_tree::snapshot::LAYOUT {
+        return Err(Error::Version);
+    }
+    let head_len = u32::from_le_bytes(prefix[16..20].try_into().expect("4 bytes")) as usize;
+    if head_len > HEADER_MAX {
+        return Err(Error::Damaged("a header too long"));
+    }
+    let mut buf = vec![0u8; head_len + 4];
+    match file.read_exact(&mut buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(Error::Damaged("the file ends early"));
+        }
+        Err(e) => return Err(Error::Io(e)),
+    }
+    let crc = u32::from_le_bytes(buf[head_len..].try_into().expect("4 bytes"));
+    parse_header_bytes(&buf[..head_len], crc)
+}
+
+fn parse_header_bytes(head: &[u8], crc: u32) -> Result<Header, Error> {
+    if crc != crc32c::crc32c(head) {
+        return Err(Error::Damaged("the header's checksum"));
+    }
+    serde_json::from_slice(head)
+        .ok()
+        .as_ref()
+        .and_then(Header::from_json)
+        .ok_or(Error::Damaged("the header"))
 }
 
 /// The tree a snapshot at `path` holds, and its header.
@@ -282,14 +319,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, Sections), Error> {
         return Err(Error::Damaged("a header too long"));
     }
     let head = r.take(head_len)?;
-    if r.u32()? != crc32c::crc32c(head) {
-        return Err(Error::Damaged("the header's checksum"));
-    }
-    let header = serde_json::from_slice(head)
-        .ok()
-        .as_ref()
-        .and_then(Header::from_json)
-        .ok_or(Error::Damaged("the header"))?;
+    let header = parse_header_bytes(head, r.u32()?)?;
     let mut frames: Vec<(usize, usize, &[u8])> = Vec::new();
     loop {
         if r.0.starts_with(END) {
@@ -299,7 +329,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, Sections), Error> {
         let section = usize::from(r.take(1)?[0]);
         let (raw, packed) = (r.u32()? as usize, r.u32()? as usize);
         let crc = r.u32()?;
-        if section >= SECTIONS || raw > FRAME {
+        if section >= SECTIONS || raw == 0 || raw > FRAME {
             return Err(Error::Damaged("a frame's section or length"));
         }
         let data = r.take(packed)?;
@@ -315,18 +345,30 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, Sections), Error> {
     if !r.0.is_empty() {
         return Err(Error::Damaged("bytes after the footer"));
     }
+    // Validate all section lengths and total decompressed size BEFORE allocating
+    // so a decompression bomb is rejected without allocating gigabytes.
+    let mut section_lens = [0usize; SECTIONS];
+    let mut total_raw = 0usize;
+    for (section, slot) in section_lens.iter_mut().enumerate() {
+        let raws: Vec<usize> = frames.iter().filter(|f| f.0 == section).map(|f| f.1).collect();
+        let whole = raws.iter().rev().skip(1).all(|&raw| raw == FRAME);
+        let mut sum = 0usize;
+        for &raw in &raws {
+            sum = sum.checked_add(raw).ok_or(Error::Damaged("a section's length"))?;
+        }
+        if !whole || sum as u64 != lengths[section] {
+            return Err(Error::Damaged("a section's length"));
+        }
+        total_raw = total_raw
+            .checked_add(sum)
+            .filter(|&t| t <= MAX_SNAPSHOT_RAW)
+            .ok_or(Error::Damaged("a snapshot too large"))?;
+        *slot = sum;
+    }
     // Each section is its frames back to back, every one but its last
     // whole, as written: so each frame has its place in the section, and
     // is decompressed straight into it.
-    let mut parts: [Vec<u8>; SECTIONS] = Default::default();
-    for (section, part) in parts.iter_mut().enumerate() {
-        let raws: Vec<usize> = frames.iter().filter(|f| f.0 == section).map(|f| f.1).collect();
-        let whole = raws.iter().rev().skip(1).all(|&raw| raw == FRAME);
-        if !whole || raws.iter().sum::<usize>() as u64 != lengths[section] {
-            return Err(Error::Damaged("a section's length"));
-        }
-        *part = vec![0; raws.iter().sum()];
-    }
+    let mut parts: [Vec<u8>; SECTIONS] = section_lens.map(|len| vec![0; len]);
     let mut places: [std::slice::ChunksMut<'_, u8>; SECTIONS] = parts.each_mut().map(|p| p.chunks_mut(FRAME));
     let work: Vec<(&[u8], &mut [u8])> = frames
         .iter()

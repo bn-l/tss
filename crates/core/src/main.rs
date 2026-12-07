@@ -267,6 +267,8 @@ fn interact(
                 started: scan_started,
                 ended: unix_now(),
                 cursor: None,
+                volume_id: None,
+                allocated: Some(tree.totals(DirId::ROOT).allocated),
             };
             save_scan(&cache, header, tree, &saves);
         }
@@ -440,6 +442,8 @@ fn write_output(file: &Path, path: &Path, settings: &Settings, tree: &tss_tree::
             started: unix_now(),
             ended: unix_now(),
             cursor: None,
+            volume_id: None,
+            allocated: Some(tree.totals(DirId::ROOT).allocated),
         };
         tss_store::save(file, &header, tree)?;
     } else if name.ends_with(".json") || name.ends_with(".json.zst") {

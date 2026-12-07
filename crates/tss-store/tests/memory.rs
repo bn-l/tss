@@ -52,6 +52,8 @@ fn saving_and_loading_a_snapshot_hold_its_sections_and_little_more() {
         started: 0,
         ended: 0,
         cursor: None,
+        volume_id: None,
+        allocated: None,
     };
 
     // Act: the most each holds at once beyond what was held before it.

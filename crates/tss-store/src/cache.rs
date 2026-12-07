@@ -38,12 +38,29 @@ impl Cache {
     /// Where the snapshot of `root`, scanned as `options` say, is kept.
     pub fn file(&self, root: &[u8], options: u64) -> PathBuf {
         // FNV-1a: stable from run to run, which std's hasher isn't.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in root.iter().chain(&options.to_le_bytes()) {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
+        let h = tss_sys::fs::fnv1a64_update(tss_sys::fs::fnv1a64(root), &options.to_le_bytes());
         self.dir.join(format!("{h:016x}.tss"))
+    }
+
+    /// Reads only the header of `root`'s cached snapshot (without decompressing
+    /// the tree's frames), returning `None` if absent, mismatched, or damaged.
+    pub fn load_header(&self, root: &[u8], options: u64) -> Option<Header> {
+        let file = self.file(root, options);
+        match crate::read_header(&file) {
+            Ok(header) if header.root == root && header.options == options => Some(header),
+            Ok(_) => {
+                warn!(path = %file.display(), "a cached snapshot of another folder or settings, set aside");
+                None
+            }
+            Err(crate::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                info!("scan cache miss");
+                None
+            }
+            Err(e) => {
+                warn!(path = %file.display(), "a cached snapshot rejected: {e}");
+                None
+            }
+        }
     }
 
     /// The snapshot of `root`, scanned as `options` say: none if there is
@@ -107,7 +124,9 @@ impl Cache {
     /// than it may; and what writes cut off by a crash left, an hour on.
     fn prune(&self, keep: &Path) -> io::Result<()> {
         for e in fs::read_dir(&self.dir)?.filter_map(Result::ok) {
-            let torn = e.file_name().to_string_lossy().contains(".tmp-");
+            let name = e.file_name();
+            let lossy = name.to_string_lossy();
+            let torn = lossy.contains(".tmp-") || lossy.starts_with(".tss-tmp-");
             let old = e
                 .metadata()
                 .and_then(|m| m.modified())
@@ -131,9 +150,16 @@ impl Cache {
                 break;
             }
             if path != keep {
-                fs::remove_file(&path)?;
-                info!(path = %path.display(), "an old snapshot removed from the scan cache");
-                total -= len;
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        info!(path = %path.display(), "an old snapshot removed from the scan cache");
+                        total = total.saturating_sub(len);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        total = total.saturating_sub(len);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(())

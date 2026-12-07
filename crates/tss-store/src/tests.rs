@@ -57,6 +57,8 @@ fn header() -> Header {
         started: 1_800_000_000,
         ended: 1_800_000_009,
         cursor: Some(77),
+        volume_id: Some("11111111-2222-3333-4444-555555555555".into()),
+        allocated: Some(123_456),
     }
 }
 
@@ -186,4 +188,94 @@ fn a_snapshot_filed_under_another_folders_name_is_set_aside() {
 
     // Act and assert
     assert!(cache.load(theirs, 42).is_none());
+}
+
+#[test]
+fn read_header_reads_metadata_without_decompressing_frames_and_write_replaces_symlink() {
+    // Arrange
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tree = scanned(3, 500);
+    let file = dir.path().join("snap.tss");
+    let h = header();
+    save(&file, &h, &tree).expect("saved");
+
+    // Truncate everything after the header + checksum to prove read_header never touches frames.
+    let mut raw = fs::read(&file).expect("read");
+    let head_len = u32::from_le_bytes(raw[16..20].try_into().expect("4")) as usize;
+    raw.truncate(20 + head_len + 4);
+    let header_only = dir.path().join("header_only.tss");
+    fs::write(&header_only, &raw).expect("write truncated");
+
+    // Act & Assert 1: read_header succeeds on header-only file while load fails.
+    let got = read_header(&header_only).expect("read_header succeeds");
+    assert_eq!(got, h);
+    assert!(load(&header_only).is_err());
+
+    // Act & Assert 2: write replaces symlink without touching symlink target.
+    #[cfg(unix)]
+    {
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"untouched").expect("victim");
+        let link = dir.path().join("linked.tss");
+        std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+        save(&link, &h, &tree).expect("save over symlink");
+        assert_eq!(fs::read(&victim).expect("victim"), b"untouched");
+        assert!(!fs::symlink_metadata(&link).expect("meta").file_type().is_symlink());
+    }
+}
+
+#[test]
+fn decode_rejects_zero_length_frame_and_decompression_bomb_before_allocating() {
+    // Arrange: build a valid header prefix, then inject a raw == 0 frame.
+    let h = header();
+    let head_json = serde_json::to_vec(&h.to_json()).expect("json");
+    let prefix = || {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&CONTAINER.to_le_bytes());
+        out.extend_from_slice(&tss_tree::snapshot::LAYOUT.to_le_bytes());
+        out.extend_from_slice(&(head_json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&head_json);
+        out.extend_from_slice(&crc32c::crc32c(&head_json).to_le_bytes());
+        out
+    };
+
+    // Case 1: raw == 0 frame.
+    let mut zero_frame = prefix();
+    let empty_packed = zstd::bulk::compress(b"", 1).expect("zstd");
+    zero_frame.push(0); // section 0
+    zero_frame.extend_from_slice(&0u32.to_le_bytes()); // raw == 0!
+    zero_frame.extend_from_slice(&(empty_packed.len() as u32).to_le_bytes());
+    zero_frame.extend_from_slice(&crc32c::crc32c(&empty_packed).to_le_bytes());
+    zero_frame.extend_from_slice(&empty_packed);
+    zero_frame.extend_from_slice(END);
+    zero_frame.extend_from_slice(&1u32.to_le_bytes());
+    for _ in 0..SECTIONS {
+        zero_frame.extend_from_slice(&0u64.to_le_bytes());
+    }
+    assert!(matches!(decode(&zero_frame), Err(Error::Damaged(_))));
+
+    // Case 2: decompression bomb claiming > MAX_SNAPSHOT_RAW using tiny compressed zero frames.
+    let frame_count = (MAX_SNAPSHOT_RAW / FRAME) + 2;
+    let zeros = vec![0u8; FRAME];
+    let packed_zeros = zstd::bulk::compress(&zeros, 1).expect("zstd");
+    let crc = crc32c::crc32c(&packed_zeros);
+    let mut bomb = prefix();
+    for _ in 0..frame_count {
+        bomb.push(0); // section 0
+        bomb.extend_from_slice(&(FRAME as u32).to_le_bytes());
+        bomb.extend_from_slice(&(packed_zeros.len() as u32).to_le_bytes());
+        bomb.extend_from_slice(&crc.to_le_bytes());
+        bomb.extend_from_slice(&packed_zeros);
+    }
+    bomb.extend_from_slice(END);
+    bomb.extend_from_slice(&(frame_count as u32).to_le_bytes());
+    bomb.extend_from_slice(&((frame_count as u64) * (FRAME as u64)).to_le_bytes());
+    for _ in 1..SECTIONS {
+        bomb.extend_from_slice(&0u64.to_le_bytes());
+    }
+    assert!(
+        matches!(decode(&bomb), Err(Error::Damaged("a snapshot too large"))),
+        "decompression bomb must be rejected before allocation"
+    );
 }
