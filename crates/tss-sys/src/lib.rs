@@ -17,6 +17,7 @@
 pub mod alloc;
 #[cfg(target_os = "macos")]
 pub mod bulk;
+pub mod disk;
 pub mod errno;
 #[cfg(target_os = "linux")]
 pub mod extents;

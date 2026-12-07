@@ -16,6 +16,7 @@ rustix = { workspace = true, features = ["mm", "param", "process"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # FIEMAP's and FIDEDUPERANGE's numbers and layouts, which libc lacks.
 linux-raw-sys = { version = "0.12", features = ["general", "ioctl"] }
+rustix = { workspace = true, features = ["fs", "mm", "param", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 # The native Windows backend's calls: listing a directory a buffer at a time,
