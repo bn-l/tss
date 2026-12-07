@@ -4,8 +4,9 @@
 # each is quit once its scan has finished, ncdu when its footer shows, tss
 # when its log says so. Three runs each, after one that warms the cache.
 # tss is measured three ways: keeping no scan (--no-cache); saving one, as
-# the first look at a folder does (--refresh); and showing the one saved
-# while a fresh scan runs, as every look after does.
+# the first look at a folder does (--refresh); and opening the one saved and
+# catching up with what changed since, as every look after does on macOS
+# (elsewhere tss keeps no scan, so only the first is measured there).
 #
 #   scripts/peak-mem.sh FIXTURE_PATH [--label NAME]
 #
@@ -37,12 +38,17 @@ for _ in 1 2 3; do
 done
 
 version=$("$tss" --version)
-for how in --no-cache --refresh ""; do
+hows=(--no-cache --refresh "")
+[[ $os == darwin ]] || hows=("")
+for how in "${hows[@]}"; do
     args=()
     [[ -n $how ]] && args=("$how")
+    # Reopening ends once caught up with what changed, not with a scan.
+    done_when="the scan finished"
+    [[ $os == darwin && -z $how ]] && done_when="caught up with the changes since the snapshot"
     for _ in 1 2 3; do
         : >"$TSS_LOG"
-        peak=$(python3 -I scripts/lib/peak_rss.py 3600 "log:$TSS_LOG:the scan finished" "$tss" "${args[@]}" "$tree")
+        peak=$(python3 -I scripts/lib/peak_rss.py 3600 "log:$TSS_LOG:$done_when" "$tss" "${args[@]}" "$tree")
         echo "tss${how:+ $how},$version,$label,$peak" | tee -a "$out"
     done
 done

@@ -213,6 +213,21 @@ Phase 8 changed both snapshot figures; see the next section.
 
 Phase 5's 65.9 MiB was measured before scans were saved (phase 7), so it compares with `--no-cache`.
 
+### After reopening by catching up (7 Dec, `PLAN_scan-cache-and-keys.md`)
+
+A later look on macOS now opens the saved scan and reads only the folders FSEvents says changed since, so it holds no second tree. Linux and Windows keep no scan, so a look there is always a scan: the Linux row is what `--no-cache` measured above (54.7 MiB), not yet measured again. Mac, `just mem large`, three runs each, median and range:
+
+| What | Mac, peak resident memory | vs ncdu |
+|---|---|---|
+| ncdu 2.9.2 | 49.1 MiB (49.1–49.1) | |
+| tss, keeping no scan (`--no-cache`) | 62.3 MiB (60.7–62.5) | 1.27× |
+| tss, a first look at a folder, saving its scan (`--refresh`) | 83.5 MiB (82.6–85.5) | 1.70× |
+| tss, a later look: the saved scan caught up with what changed (the default) | 71.5 MiB (71.4–71.5) | 1.46× |
+
+The later look fell 15.2 MiB, as no fresh tree is built behind the saved one. The first two rose 1.2 and 3.5 MiB since phase 8, from the audit fixes (`PLAN_audit-remediation.md`); which of them hasn't been measured.
+
+Reopening the large fixture after five files were added in five folders (`target/probe/reopen-time.sh`, three runs each): the snapshot loads in 0.03 s, and catching up, five folders read, ends 0.03 s after the interface opens. A full scan (`--refresh`) takes 2.3 to 3.0 s to its end. Both wall times in the harness include a 2 s wait for the terminal to answer the keyboard-protocol query, which a real terminal answers at once.
+
 What tss holds, measured (`just heap large` for the tree; `vmmap` and `ps` sampled every 10 ms for the rest):
 
 | Part | Size | Note |
