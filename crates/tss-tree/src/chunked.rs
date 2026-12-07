@@ -129,6 +129,17 @@ impl<T: Copy, const N: usize> Chunked<T, N> {
         }
     }
 
+    /// Frees every chunk wholly before `index`, reclaiming its memory while
+    /// keeping indices at or after `index` valid.
+    pub fn drop_chunks_before(&mut self, index: usize) {
+        let up_to = (index / N).min(self.chunks.len());
+        for chunk in &mut self.chunks[..up_to] {
+            if !chunk.is_empty() || chunk.capacity() > 0 {
+                *chunk = Vec::new();
+            }
+        }
+    }
+
     /// Bytes reserved, the unused end of the last chunk included.
     pub fn memory(&self) -> usize {
         self.chunks.iter().map(Vec::capacity).sum::<usize>() * size_of::<T>()

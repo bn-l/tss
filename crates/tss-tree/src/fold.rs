@@ -37,18 +37,21 @@ impl Tree {
             below.push(d);
         }
         let inside: HashSet<DirId> = below.iter().copied().chain([dir]).collect();
-        // Names inside name the folded folder now.
+        // Names inside name the folded folder now; their file records are gone,
+        // so clear their name hashes to 0.
         for link in self.links.values_mut() {
-            for slot in &mut link.dirs {
+            for (slot, hash) in link.dirs.iter_mut().zip(&mut link.name_hashes) {
                 if *slot != NONE && inside.contains(&DirId(*slot)) {
                     *slot = dir.0;
+                    *hash = 0;
                 }
             }
         }
         for names in self.more_names.values_mut() {
-            for d in names.iter_mut() {
+            for (d, hash) in names.iter_mut() {
                 if inside.contains(d) {
                     *d = dir;
+                    *hash = 0;
                 }
             }
         }
@@ -56,6 +59,7 @@ impl Tree {
         self.errors.retain(|d, _| !gone.contains(d));
         self.shared.retain(|d, _| !gone.contains(d));
         for d in below {
+            self.set_live(d, false);
             let r = &mut self.dirs[d.index()];
             r.parent = NONE;
             r.first_child = NONE;
@@ -88,30 +92,47 @@ impl Tree {
     }
 
     /// Moves every folder's files down over the holes folding and folders
-    /// scanned again left, freeing the rest. False, doing nothing, while a
-    /// folder's files are being sorted elsewhere, as they will need the
-    /// arena as it is.
+    /// scanned again left, freeing each old chunk and name block as soon as
+    /// its records are moved so compaction stays close to the memory limit.
+    /// False, doing nothing, while a folder's files are being sorted elsewhere,
+    /// as they will need the arena as it is.
     pub fn compact(&mut self) -> bool {
         if !self.closing.is_empty() {
             return false;
         }
+        let mut old_files = std::mem::take(&mut self.files);
+        let mut old_names = std::mem::replace(&mut self.file_names, Names::packed());
+        let old_big = std::mem::take(&mut self.big);
+        let old_order = std::mem::take(&mut self.close_order);
+
         let mut files = Chunked::default();
         let mut names = Names::packed();
         let mut big = HashMap::new();
         let mut order = Chunked::default();
-        for i in 0..self.close_order.len() {
-            let (start, d) = self.close_order[i];
+        for i in 0..old_order.len() {
+            let (start, d) = old_order[i];
+            if !self.is_live(d) {
+                continue;
+            }
             let r = self.dirs[d.index()];
-            if r.files_len == 0 || r.files_start != start || !self.is_within(d, DirId::ROOT) {
+            if r.files_len == 0 || r.files_start != start {
                 continue;
             }
             let at = u32::try_from(files.len()).expect("fewer than 2^32 files");
-            for (place, name) in (start..start + r.files_len).zip(self.file_names.from(start)) {
-                files.push(self.files[place as usize]);
-                names.push(&name);
-                if let Some(b) = self.big.get(&place) {
-                    big.insert(at + (place - start), *b);
+            let end = start + r.files_len;
+            let mut cur = start;
+            while cur < end {
+                let chunk_end = cur.saturating_add(crate::ARENA_CHUNK as u32).min(end);
+                for (place, name) in (cur..chunk_end).zip(old_names.from(cur)) {
+                    files.push(old_files[place as usize]);
+                    names.push(&name);
+                    if let Some(b) = old_big.get(&place) {
+                        big.insert(at + (place - start), *b);
+                    }
                 }
+                old_files.drop_chunks_before(chunk_end as usize);
+                old_names.drop_blocks_before(chunk_end);
+                cur = chunk_end;
             }
             self.dirs[d.index()].files_start = at;
             order.push((at, d));

@@ -223,15 +223,17 @@ const ARENA_CHUNK: usize = 65_536;
 
 /// A file with several names: where its names have been seen so far.
 ///
-/// Nearly every such file has two names, so the directories of the first
-/// two are kept here, with no allocation of their own; any more are in
-/// [`Tree::more_names`]. That keeps an entry to 48 bytes, key included.
+/// Nearly every such file has two names, so the directories and filename
+/// hashes of the first two are kept here, with no allocation of their own; any
+/// more are in [`Tree::more_names`].
 #[derive(Debug)]
 struct Link {
     allocated: u64,
     /// Its length, to count it again where a name remains after the folder
     /// holding another is taken out.
     apparent: u64,
+    /// FNV-1a 64-bit hashes of the first two filenames seen (0 when folded).
+    name_hashes: [u64; 2],
     /// How many names the file has in all, as `stat` says.
     nlink: u32,
     /// The directories of the first two names seen, as directory ids; the
@@ -258,18 +260,25 @@ pub struct HardLink {
     pub nlink: u32,
     /// The folder of each name seen.
     pub dirs: Vec<DirId>,
+    /// FNV-1a 64-bit hash of each name seen (matching `dirs` 1-to-1; 0 when folded).
+    pub name_hashes: Vec<u64>,
 }
 
 /// Hard links are keyed by (device index, inode).
 type LinkKey = (u16, u64);
+/// One observed name of a hard-linked file: its directory and FNV-1a name hash.
+type LinkEntry = (DirId, u64);
 
-const _: () = assert!(size_of::<(LinkKey, Link)>() == 48);
+const _: () = assert!(size_of::<(LinkKey, Link)>() == 64);
 
 /// A scanned tree.
 #[derive(Debug)]
 pub struct Tree {
     /// Indexed by directory id: 16,384 records, about 1 MiB, to a chunk.
     dirs: Chunked<DirRec, 16_384>,
+    /// Bitset of directories currently attached to the tree (not detached or
+    /// folded away), indexed by directory id.
+    live: Vec<u64>,
     /// 65,536 records, 1 MiB, to a chunk.
     files: Chunked<FileRec, ARENA_CHUNK>,
     file_names: Names,
@@ -285,9 +294,11 @@ pub struct Tree {
     /// still open, plus its unfinished subdirectories.
     pending: HashMap<DirId, u32>,
     links: HashMap<LinkKey, Link>,
-    /// The directories of a hard-linked file's third and later names.
-    more_names: HashMap<LinkKey, Vec<DirId>>,
+    /// The (directory, name_hash) pairs of a hard-linked file's third and later names.
+    more_names: HashMap<LinkKey, Vec<(DirId, u64)>>,
     devices: Vec<u64>,
+    /// Reverse lookup for `devices`, populated once `devices.len() > 16`.
+    device_map: HashMap<u64, u16>,
     errors: BTreeMap<DirId, (i32, Operation)>,
     /// (first file, directory) for every directory with files, in close
     /// order, which is also the order of their files in the arena. 131,072
@@ -302,6 +313,7 @@ impl Tree {
     pub fn new(name: &[u8], root: &RawEntry) -> Tree {
         let mut tree = Tree {
             dirs: Chunked::default(),
+            live: Vec::new(),
             files: Chunked::default(),
             file_names: Names::packed(),
             dir_names: Names::default(),
@@ -312,6 +324,7 @@ impl Tree {
             links: HashMap::new(),
             more_names: HashMap::new(),
             devices: Vec::new(),
+            device_map: HashMap::new(),
             errors: BTreeMap::new(),
             close_order: Chunked::default(),
             shared: HashMap::new(),
@@ -319,6 +332,30 @@ impl Tree {
         };
         tree.make_dir(DirId::ROOT, NONE, name, root);
         tree
+    }
+
+    pub(crate) fn set_live(&mut self, dir: DirId, alive: bool) {
+        let i = dir.index();
+        let word = i / 64;
+        if alive {
+            if self.live.len() <= word {
+                self.live.resize(word + 1, 0);
+            }
+            self.live[word] |= 1u64 << (i % 64);
+        } else if let Some(w) = self.live.get_mut(word) {
+            *w &= !(1u64 << (i % 64));
+        }
+    }
+
+    /// True when `dir` is currently attached to the tree (not detached, folded
+    /// away, or out of range).
+    pub fn is_live(&self, dir: DirId) -> bool {
+        let i = dir.index();
+        i < self.dirs.len()
+            && self
+                .live
+                .get(i / 64)
+                .is_some_and(|w| w & (1u64 << (i % 64)) != 0)
     }
 
     fn make_dir(&mut self, id: DirId, parent: u32, name: &[u8], e: &RawEntry) {
@@ -341,18 +378,38 @@ impl Tree {
             version: 1,
             ..DirRec::EMPTY
         };
+        self.set_live(id, true);
         self.pending.insert(id, 1);
+    }
+
+    /// The interned index of a device, or `None` if 65,536 distinct devices
+    /// have already been recorded.
+    pub fn try_device(&mut self, device: u64) -> Option<u16> {
+        if self.devices.len() <= 16 {
+            if let Some(i) = self.devices.iter().position(|&d| d == device) {
+                return Some(i as u16);
+            }
+        } else if let Some(&i) = self.device_map.get(&device) {
+            return Some(i);
+        }
+        let idx = u16::try_from(self.devices.len()).ok()?;
+        self.devices.push(device);
+        if self.devices.len() == 17 {
+            self.device_map = self
+                .devices
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| (d, i as u16))
+                .collect();
+        } else if self.devices.len() > 17 {
+            self.device_map.insert(device, idx);
+        }
+        Some(idx)
     }
 
     /// The interned index of a device.
     fn device(&mut self, device: u64) -> u16 {
-        match self.devices.iter().position(|&d| d == device) {
-            Some(i) => i as u16,
-            None => {
-                self.devices.push(device);
-                u16::try_from(self.devices.len() - 1).expect("fewer than 65,536 devices")
-            }
-        }
+        self.try_device(device).expect("fewer than 65,536 devices")
     }
 
     /// Applies one chunk of `dir`'s listing. `subdirs` holds the ids the
@@ -392,7 +449,7 @@ impl Tree {
                 add.apparent = add.apparent.saturating_add(e.apparent);
                 continue;
             }
-            if !(e.has_other_names() && self.another_name(dir, e)) {
+            if !(e.has_other_names() && self.another_name(dir, name, e)) {
                 add.allocated = add.allocated.saturating_add(e.allocated);
                 add.apparent = add.apparent.saturating_add(e.apparent);
             }
@@ -405,18 +462,21 @@ impl Tree {
     /// Notes a name of a file with several. Returns true if the file was
     /// seen before, after adding its size to the ancestors of `dir` that
     /// hold none of its other names.
-    fn another_name(&mut self, dir: DirId, e: &RawEntry) -> bool {
+    fn another_name(&mut self, dir: DirId, name: &[u8], e: &RawEntry) -> bool {
         let key = (self.device(e.device), e.inode);
+        let hash = tss_sys::fs::fnv1a64(name);
         let Some(link) = self.links.get(&key) else {
             let link = Link {
                 allocated: e.allocated,
                 apparent: e.apparent,
+                name_hashes: [hash, 0],
                 nlink: e.links,
                 dirs: [dir.0, NONE],
             };
             self.links.insert(key, link);
             return false;
         };
+        let (allocated, apparent) = (link.allocated, link.apparent);
         // The lowest directory at or above `dir` that already holds one of
         // the file's names: its size is counted there and above.
         let stop = std::iter::successors(Some(dir), |&a| self.parent(a))
@@ -425,33 +485,45 @@ impl Tree {
         while at != stop {
             let a = at.expect("stop is an ancestor of dir, or nothing");
             let rec = &mut self.dirs[a.index()];
-            rec.allocated = rec.allocated.saturating_add(e.allocated);
-            rec.apparent = rec.apparent.saturating_add(e.apparent);
+            rec.allocated = rec.allocated.saturating_add(allocated);
+            rec.apparent = rec.apparent.saturating_add(apparent);
             at = rec.parent();
         }
         let link = self.links.get_mut(&key).expect("just found");
         if link.dirs[1] == NONE {
             link.dirs[1] = dir.0;
+            link.name_hashes[1] = hash;
         } else {
-            self.more_names.entry(key).or_default().push(dir);
+            self.more_names.entry(key).or_default().push((dir, hash));
         }
         true
+    }
+
+    /// The `(dir, name_hash)` entries seen so far of the file `link`, keyed
+    /// by `key`.
+    pub(crate) fn link_entries<'a>(
+        &'a self,
+        key: &LinkKey,
+        link: &'a Link,
+    ) -> impl Iterator<Item = (DirId, u64)> + 'a {
+        let more = self.more_names.get(key).map_or(&[][..], Vec::as_slice);
+        link.dirs
+            .iter()
+            .zip(&link.name_hashes)
+            .filter(|&(&d, _)| d != NONE)
+            .map(|(&d, &h)| (DirId(d), h))
+            .chain(more.iter().copied())
     }
 
     /// The directories of the names seen so far of the file `link`, keyed
     /// by `key`.
     fn names_of<'a>(&'a self, key: &LinkKey, link: &'a Link) -> impl Iterator<Item = DirId> + 'a {
-        let more = self.more_names.get(key).map_or(&[][..], Vec::as_slice);
-        link.dirs
-            .iter()
-            .filter(|&&d| d != NONE)
-            .map(|&d| DirId(d))
-            .chain(more.iter().copied())
+        self.link_entries(key, link).map(|(d, _)| d)
     }
 
     fn stage(&mut self, dir: DirId, name: &[u8], e: &RawEntry) {
         let mut flags = FileFlags::default();
-        if e.links > 1 {
+        if e.has_other_names() {
             flags.insert(FileFlags::HARD_LINKED);
         }
         if e.flags.contains(EntryFlags::COMPRESSED) {
@@ -509,6 +581,7 @@ impl Tree {
             !self.flags(dir).contains(DirFlags::SCANNING),
             "{dir:?} is still being scanned"
         );
+        let descendants = self.top_down(dir);
         let t = self.totals(dir);
         let gone = Totals {
             allocated: t.allocated,
@@ -547,6 +620,9 @@ impl Tree {
         for d in shared {
             self.shared.remove(&d);
         }
+        for d in descendants {
+            self.set_live(d, false);
+        }
         let rec = &mut self.dirs[dir.index()];
         rec.parent = NONE;
         rec.next_sibling = NONE;
@@ -574,8 +650,8 @@ impl Tree {
         let keys: Vec<LinkKey> = self.links.keys().copied().collect();
         for key in keys {
             let link = &self.links[&key];
-            let (inside, outside): (Vec<DirId>, Vec<DirId>) =
-                self.names_of(&key, link).partition(|&d| self.is_within(d, dir));
+            let (inside, outside): (Vec<LinkEntry>, Vec<LinkEntry>) =
+                self.link_entries(&key, link).partition(|&(d, _)| self.is_within(d, dir));
             if inside.is_empty() {
                 continue;
             }
@@ -586,7 +662,7 @@ impl Tree {
             }
             let (allocated, apparent) = (link.allocated, link.apparent);
             let stop = std::iter::successors(Some(parent), |&a| self.parent(a))
-                .find(|&a| outside.iter().any(|&o| self.is_within(o, a)));
+                .find(|&a| outside.iter().any(|&(o, _)| self.is_within(o, a)));
             let mut at = stop;
             while let Some(a) = at {
                 let rec = &mut self.dirs[a.index()];
@@ -595,7 +671,8 @@ impl Tree {
                 at = rec.parent();
             }
             let link = self.links.get_mut(&key).expect("still there");
-            link.dirs = [outside[0].0, outside.get(1).map_or(NONE, |d| d.0)];
+            link.dirs = [outside[0].0.0, outside.get(1).map_or(NONE, |e| e.0.0)];
+            link.name_hashes = [outside[0].1, outside.get(1).map_or(0, |e| e.1)];
             if outside.len() > 2 {
                 self.more_names.insert(key, outside[2..].to_vec());
             } else {
@@ -604,16 +681,49 @@ impl Tree {
         }
     }
 
-    /// Puts `dir`, a rescan's root named `name` with attributes `root`,
-    /// into `parent`, to be scanned like any folder: `parent` and the
-    /// folders above it are being scanned again until it finishes.
-    pub fn attach(&mut self, parent: DirId, dir: DirId, name: &[u8], root: &RawEntry) {
-        self.make_dir(dir, parent.0, name, root);
-        self.dirs[dir.index()].next_sibling = self.dirs[parent.index()].first_child;
-        self.dirs[parent.index()].first_child = dir.0;
-        // Each folder above has one more piece unfinished; one that had
-        // finished is unfinished again, and so one more piece of its own
-        // parent's.
+    /// Removes only the hard-link entries directly inside `dir` (keeping any in
+    /// its subdirectories or outside `dir`), subtracting each link's size from
+    /// `dir` and its ancestors up to the lowest ancestor still holding a name.
+    fn forget_direct_links(&mut self, dir: DirId) {
+        let keys: Vec<LinkKey> = self.links.keys().copied().collect();
+        for key in keys {
+            let link = &self.links[&key];
+            let (here, kept): (Vec<LinkEntry>, Vec<LinkEntry>) =
+                self.link_entries(&key, link).partition(|&(d, _)| d == dir);
+            if here.is_empty() {
+                continue;
+            }
+            let (allocated, apparent) = (link.allocated, link.apparent);
+            let stop = std::iter::successors(Some(dir), |&a| self.parent(a))
+                .find(|&a| kept.iter().any(|&(k, _)| self.is_within(k, a)));
+            let mut at = Some(dir);
+            while at != stop {
+                let a = at.expect("stop is an ancestor of dir, or nothing");
+                let rec = &mut self.dirs[a.index()];
+                rec.allocated = rec.allocated.saturating_sub(allocated);
+                rec.apparent = rec.apparent.saturating_sub(apparent);
+                at = rec.parent();
+            }
+            if kept.is_empty() {
+                self.links.remove(&key);
+                self.more_names.remove(&key);
+            } else {
+                let link = self.links.get_mut(&key).expect("still there");
+                link.dirs = [kept[0].0.0, kept.get(1).map_or(NONE, |e| e.0.0)];
+                link.name_hashes = [kept[0].1, kept.get(1).map_or(0, |e| e.1)];
+                if kept.len() > 2 {
+                    self.more_names.insert(key, kept[2..].to_vec());
+                } else {
+                    self.more_names.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Marks `parent` and its ancestors as having one more unfinished piece so
+    /// a pending graft cannot be folded, detached, or relisted before its root
+    /// opens.
+    pub fn reserve_pending(&mut self, parent: DirId) {
         let mut at = parent;
         loop {
             if let Some(left) = self.pending.get_mut(&at) {
@@ -627,6 +737,19 @@ impl Tree {
                 None => break,
             }
         }
+    }
+
+    /// Releases one reservation acquired by [`Tree::reserve_pending`].
+    pub fn release_pending(&mut self, parent: DirId) {
+        self.settle(parent);
+    }
+
+    /// Attaches `dir` to `parent` using a reservation previously acquired with
+    /// [`Tree::reserve_pending`].
+    pub fn attach_reserved(&mut self, parent: DirId, dir: DirId, name: &[u8], root: &RawEntry) {
+        self.make_dir(dir, parent.0, name, root);
+        self.dirs[dir.index()].next_sibling = self.dirs[parent.index()].first_child;
+        self.dirs[parent.index()].first_child = dir.0;
         let own = Totals {
             allocated: root.allocated,
             apparent: root.apparent,
@@ -634,6 +757,14 @@ impl Tree {
             newest: root.mtime,
         };
         self.add_up(parent, own);
+    }
+
+    /// Puts `dir`, a rescan's root named `name` with attributes `root`,
+    /// into `parent`, to be scanned like any folder: `parent` and the
+    /// folders above it are being scanned again until it finishes.
+    pub fn attach(&mut self, parent: DirId, dir: DirId, name: &[u8], root: &RawEntry) {
+        self.reserve_pending(parent);
+        self.attach_reserved(parent, dir, name, root);
     }
 
     /// Takes the files at `places` out of `dir`, a listed folder, their
@@ -648,6 +779,9 @@ impl Tree {
     /// If `dir` is still being listed, or has no file at one of `places`.
     pub fn remove_files(&mut self, dir: DirId, places: &[u32]) -> bool {
         assert!(!self.staging.contains_key(&dir), "{dir:?} is still being listed");
+        let mut places = places.to_vec();
+        places.sort_unstable();
+        places.dedup();
         let files: Vec<File<'_>> = places.iter().map(|&p| self.file(dir, p)).collect();
         if files.iter().any(|f| f.flags.contains(FileFlags::HARD_LINKED)) {
             return false;
@@ -661,7 +795,7 @@ impl Tree {
         let r = self.dirs[dir.index()];
         let start = u32::try_from(self.files.len()).expect("fewer than 2^32 files");
         let mut kept = 0;
-        for place in (0..r.files_len).filter(|p| !places.contains(p)) {
+        for place in (0..r.files_len).filter(|p| places.binary_search(p).is_err()) {
             let from = r.files_start + place;
             let rec = self.files[from as usize];
             if let Some(big) = self.big.get(&from).copied() {
@@ -684,37 +818,56 @@ impl Tree {
 
     /// Puts in `batch`, folder `dir`'s whole listing read again, and `own`,
     /// its own attributes, in place of what it held (plan, section 10.4):
-    /// its files replaced, and its totals
+    /// its files replaced (including hard-linked files), and its totals
     /// and those above moved by the difference. Folders the listing still
-    /// holds stay as they are; those it doesn't, and those it holds that the
-    /// tree doesn't, are returned, to take out and to scan. The folder keeps
-    /// its id, so whatever shows it stays where it is.
+    /// holds with the same inode stay as they are; those it doesn't, and those
+    /// it holds that the tree doesn't (or whose inode changed), are returned,
+    /// to take out and to scan. The folder keeps its id, so whatever shows it
+    /// stays where it is.
     ///
-    /// None, changing nothing, if the folder is still being scanned, or a
-    /// file with several names is among its old or new files: what still
-    /// counts such a file takes a scan of the folder.
+    /// None, changing nothing, if the folder isn't live, is still being
+    /// scanned, is folded/excluded/unreadable/other-fs/firmlink, or isn't listed.
     pub fn relist(&mut self, dir: DirId, own: &RawEntry, batch: &EntryBatch) -> Option<Relisted> {
+        if !self.is_live(dir) {
+            return None;
+        }
         let r = self.dirs[dir.index()];
-        if r.flags.contains(DirFlags::SCANNING)
+        let blocked = DirFlags::SCANNING.bits()
+            | DirFlags::FOLDED.bits()
+            | DirFlags::OTHER_FS.bits()
+            | DirFlags::EXCLUDED.bits()
+            | DirFlags::FIRMLINK.bits()
+            | DirFlags::UNREADABLE.bits();
+        if r.flags.bits() & blocked != 0
             || !r.flags.contains(DirFlags::LISTED)
             || self.staging.contains_key(&dir)
+            || self.closing.contains_key(&dir)
         {
             return None;
         }
-        let old: Vec<Stats> = self.stats_at(dir, 0..self.file_count(dir) as u32).collect();
-        let linked_now = batch.iter().any(|(_, e)| !e.vanished() && !e.is_dir() && e.links > 1);
-        if linked_now || old.iter().any(|f| f.flags.contains(FileFlags::HARD_LINKED)) {
-            return None;
-        }
-        let gone_files = old.iter().fold(Totals::default(), |t, f| Totals {
-            allocated: t.allocated.saturating_add(f.allocated),
-            apparent: t.apparent.saturating_add(f.apparent),
-            items: t.items + 1,
-            newest: 0,
-        });
-        // Before anything is staged, which the folder would read as its files.
+        // Before anything is staged or modified, record `dir`'s own metadata
+        // sizes and the totals of its previous direct files.
         let then = self.own_of(dir);
+        let gone_files = self.stats_at(dir, 0..r.files_len).fold(Totals::default(), |t, f| {
+            if f.flags.contains(FileFlags::HARD_LINKED) {
+                Totals {
+                    items: t.items + 1,
+                    ..t
+                }
+            } else {
+                Totals {
+                    allocated: t.allocated.saturating_add(f.allocated),
+                    apparent: t.apparent.saturating_add(f.apparent),
+                    items: t.items + 1,
+                    newest: 0,
+                }
+            }
+        });
         let mut kept: HashMap<Vec<u8>, DirId> = self.children(dir).map(|c| (self.name(c).to_vec(), c)).collect();
+        self.take_up(dir, gone_files);
+        self.forget_direct_links(dir);
+        self.dirs[dir.index()].files_len = 0;
+
         let mut out = Relisted::default();
         let mut add = Totals::default();
         for (name, e) in batch.iter() {
@@ -722,20 +875,27 @@ impl Tree {
                 continue;
             }
             if e.is_dir() {
-                if kept.remove(name).is_none() {
-                    out.new.push((name.to_vec(), *e));
+                match kept.remove(name) {
+                    Some(child) if self.dirs[child.index()].inode == e.inode => {}
+                    Some(child) => {
+                        out.gone.push(child);
+                        out.new.push((name.to_vec(), *e));
+                    }
+                    None => {
+                        out.new.push((name.to_vec(), *e));
+                    }
                 }
                 continue;
             }
             add.items += 1;
-            add.allocated = add.allocated.saturating_add(e.allocated);
-            add.apparent = add.apparent.saturating_add(e.apparent);
             add.newest = add.newest.max(e.mtime);
+            if !(e.has_other_names() && self.another_name(dir, name, e)) {
+                add.allocated = add.allocated.saturating_add(e.allocated);
+                add.apparent = add.apparent.saturating_add(e.apparent);
+            }
             self.stage(dir, name, e);
         }
-        out.gone = kept.into_values().collect();
-        self.take_up(dir, gone_files);
-        self.dirs[dir.index()].files_len = 0;
+        out.gone.extend(kept.into_values());
         if let Some(staging) = self.staging.remove(&dir) {
             let staging = Arc::try_unwrap(staging).unwrap_or_else(|_| panic!("{dir:?}'s files are shared"));
             let start = u32::try_from(self.files.len()).expect("fewer than 2^32 files");
@@ -950,7 +1110,8 @@ impl Tree {
             }
             for (dir, count) in held {
                 if count < link.nlink {
-                    *self.shared.entry(dir).or_default() += link.allocated;
+                    let entry = self.shared.entry(dir).or_default();
+                    *entry = entry.saturating_add(link.allocated);
                 }
             }
         }
@@ -963,9 +1124,32 @@ impl Tree {
             if a == outer {
                 return true;
             }
+            if a.index() >= self.dirs.len() {
+                return false;
+            }
             at = self.dirs[a.index()].parent();
         }
         false
+    }
+
+    /// Every folder at and below `top`, breadth first, each after its parent.
+    pub fn top_down(&self, top: DirId) -> Vec<DirId> {
+        if !self.is_live(top) {
+            return Vec::new();
+        }
+        let mut order = vec![top];
+        let mut i = 0;
+        while i < order.len() {
+            let d = order[i];
+            order.extend(self.children(d));
+            i += 1;
+        }
+        order
+    }
+
+    /// Total records currently held in the file arena (live + holes).
+    pub fn file_arena_len(&self) -> usize {
+        self.files.len()
     }
 
     pub fn root(&self) -> DirId {
@@ -1078,17 +1262,21 @@ impl Tree {
     }
 
     /// Every file with several names: its device and inode, its sizes, how
-    /// many names it has, and the folders of those seen.
+    /// many names it has, and the folders (and name hashes) of those seen.
     pub fn hard_links(&self) -> Vec<HardLink> {
         self.links
             .iter()
-            .map(|(key, link)| HardLink {
-                device: self.devices[usize::from(key.0)],
-                inode: key.1,
-                allocated: link.allocated,
-                apparent: link.apparent,
-                nlink: link.nlink,
-                dirs: self.names_of(key, link).collect(),
+            .map(|(key, link)| {
+                let (dirs, name_hashes): (Vec<DirId>, Vec<u64>) = self.link_entries(key, link).unzip();
+                HardLink {
+                    device: self.devices[usize::from(key.0)],
+                    inode: key.1,
+                    allocated: link.allocated,
+                    apparent: link.apparent,
+                    nlink: link.nlink,
+                    dirs,
+                    name_hashes,
+                }
             })
             .collect()
     }
@@ -1288,6 +1476,9 @@ impl Tree {
     pub fn in_storage_order(&self) -> impl Iterator<Item = DirId> + '_ {
         (0..self.close_order.len()).filter_map(|i| {
             let (start, d) = self.close_order[i];
+            if !self.is_live(d) {
+                return None;
+            }
             let r = &self.dirs[d.index()];
             (r.files_len > 0 && r.files_start == start && !self.staging.contains_key(&d)).then_some(d)
         })
@@ -1299,7 +1490,7 @@ impl Tree {
     pub fn largest_files(&self, dir: DirId, k: usize) -> Vec<u32> {
         match self.staging.get(&dir) {
             Some(s) => s.largest(k),
-            None => (0..self.dirs[dir.index()].files_len.min(k as u32)).collect(),
+            None => (0..self.dirs[dir.index()].files_len.min(u32::try_from(k).unwrap_or(u32::MAX))).collect(),
         }
     }
 
@@ -1322,9 +1513,12 @@ impl Tree {
             .close_order
             .partition_point(|&(start, _)| start <= index)
             .checked_sub(1)?;
-        let (_, dir) = self.close_order[at];
+        let (start, dir) = self.close_order[at];
+        if !self.is_live(dir) {
+            return None;
+        }
         let r = &self.dirs[dir.index()];
-        (index < r.files_start + r.files_len).then_some(dir)
+        (r.files_start == start && index >= r.files_start && index < r.files_start + r.files_len).then_some(dir)
     }
 
     /// Bytes the tree holds, spare capacity included (plan, section 5.6).
@@ -1347,7 +1541,13 @@ impl Tree {
             (
                 "hard links and side tables",
                 self.links.capacity() * size_of::<(LinkKey, Link)>()
-                    + self.more_names.values().map(|m| m.capacity() * 4 + 48).sum::<usize>()
+                    + self
+                        .more_names
+                        .values()
+                        .map(|m| m.capacity() * size_of::<(DirId, u64)>() + 48)
+                        .sum::<usize>()
+                    + self.live.capacity() * 8
+                    + self.device_map.capacity() * 16
                     + (self.big.capacity() + self.pending.capacity() + self.shared.capacity()) * 48,
             ),
         ]

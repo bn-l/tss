@@ -283,3 +283,125 @@ fn a_file_too_big_for_its_record_reads_back_with_its_real_size() {
     assert!(f.flags.contains(FileFlags::OVERFLOW));
     assert_eq!(back.totals(DirId::ROOT), tree.totals(DirId::ROOT));
 }
+
+#[test]
+fn non_512_aligned_allocated_roundtrips_without_rounding_drift() {
+    // Arrange: a file with allocated = 17 bytes (e.g. inline extent / Windows / ncdu).
+    let root = tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        ..tss_scan::RawEntry::default()
+    };
+    let mut tree = Tree::new(b"root", &root);
+    let mut batch = tss_scan::EntryBatch::default();
+    batch.push(
+        b"tiny.txt",
+        tss_scan::RawEntry {
+            kind: tss_scan::EntryKind::File,
+            flags: tss_scan::EntryFlags::STATTED,
+            apparent: 17,
+            allocated: 17,
+            mtime: 100,
+            links: 1,
+            ..tss_scan::RawEntry::default()
+        },
+    );
+    tree.apply_chunk(DirId::ROOT, &batch, &[]);
+    tree.close_dir(DirId::ROOT, DirStatus::Listed);
+    tree.finish();
+
+    // Act
+    let sections = tree.to_sections().expect("sections");
+    let back = Tree::from_sections(&sections).expect("must not fail check_totals due to 512B rounding");
+
+    // Assert
+    let f = back.files(DirId::ROOT).swap_remove(0);
+    assert_eq!(f.allocated, 17);
+}
+
+#[test]
+fn crafted_snapshot_with_extra_file_names_or_folded_root_is_rejected_without_panic() {
+    // Arrange: a valid tree with 1 file, then craft `s.files` truncated to 0 files while
+    // `s.file_names` still holds 1 name (previously panicked indexing `live[i / 64]` OOB!).
+    let root = tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        ..tss_scan::RawEntry::default()
+    };
+    let mut tree = Tree::new(b"root", &root);
+    let mut batch = tss_scan::EntryBatch::default();
+    batch.push(
+        b"one.txt",
+        tss_scan::RawEntry {
+            kind: tss_scan::EntryKind::File,
+            flags: tss_scan::EntryFlags::STATTED,
+            apparent: 512,
+            allocated: 512,
+            mtime: 10,
+            links: 1,
+            ..tss_scan::RawEntry::default()
+        },
+    );
+    tree.apply_chunk(DirId::ROOT, &batch, &[]);
+    tree.close_dir(DirId::ROOT, DirStatus::Listed);
+    tree.finish();
+    let valid = tree.to_sections().expect("sections");
+
+    // Case 1: file_names has 1 name while files has 0 records.
+    let mut extra_names = valid.clone();
+    extra_names.files.clear();
+    set_u32(&mut extra_names.dirs, dir_at(0) + FILES_LEN, 0);
+    assert!(Tree::from_sections(&extra_names).is_err());
+
+    // Case 2: DirFlags::FOLDED set on DirId::ROOT.
+    let mut folded_root = valid;
+    let flags_off = dir_at(0) + 46;
+    let flags = u16::from_le_bytes(folded_root.dirs[flags_off..flags_off + 2].try_into().expect("2"));
+    let folded_flags = flags | DirFlags::FOLDED.bits();
+    folded_root.dirs[flags_off..flags_off + 2].copy_from_slice(&folded_flags.to_le_bytes());
+    folded_root.files.clear();
+    set_u32(&mut folded_root.dirs, dir_at(0) + FILES_LEN, 0);
+    // Rebuild empty file_names section so only FOLDED on root fails.
+    let empty_root_tree = {
+        let mut t = Tree::new(b"root", &root);
+        t.close_dir(DirId::ROOT, DirStatus::Listed);
+        t
+    };
+    folded_root.file_names = empty_root_tree.to_sections().expect("empty").file_names;
+    assert!(
+        Tree::from_sections(&folded_root).is_err(),
+        "FOLDED on DirId::ROOT must be rejected"
+    );
+}
+
+#[test]
+fn crafted_snapshot_oversized_root_name_folded_nonempty_and_deep_chain_are_rejected() {
+    let root = tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        ..tss_scan::RawEntry::default()
+    };
+    let mut tree = Tree::new(b"root", &root);
+    tree.close_dir(DirId::ROOT, DirStatus::Listed);
+    let base = tree.to_sections().expect("sections");
+
+    // Case 1: root name length == 65_536 (> MAX_NAME_LEN = 65_533) must be rejected without panic.
+    let mut long_root = base.clone();
+    long_root.dir_names.clear();
+    super::put_name(&mut long_root.dir_names, &vec![b'a'; 65_536]);
+    assert!(Tree::from_sections(&long_root).is_err());
+
+    // Case 2: FOLDED folder that still has a child must be rejected.
+    let mut parent_tree = Tree::new(b"root", &root);
+    let mut b = tss_scan::EntryBatch::default();
+    b.push(b"a", root);
+    parent_tree.apply_chunk(DirId::ROOT, &b, &[DirId(1)]);
+    let mut b2 = tss_scan::EntryBatch::default();
+    b2.push(b"b", root);
+    parent_tree.apply_chunk(DirId(1), &b2, &[DirId(2)]);
+    parent_tree.close_dir(DirId(2), DirStatus::Listed);
+    parent_tree.close_dir(DirId(1), DirStatus::Listed);
+    parent_tree.close_dir(DirId::ROOT, DirStatus::Listed);
+    let mut folded_with_child = parent_tree.to_sections().expect("sections");
+    let flags_off = dir_at(1) + 46;
+    let flags = u16::from_le_bytes(folded_with_child.dirs[flags_off..flags_off + 2].try_into().expect("2"));
+    folded_with_child.dirs[flags_off..flags_off + 2].copy_from_slice(&(flags | DirFlags::FOLDED.bits()).to_le_bytes());
+    assert!(Tree::from_sections(&folded_with_child).is_err());
+}

@@ -754,3 +754,147 @@ fn compacting_after_folding_frees_memory_and_leaves_every_folders_files_as_they_
     assert!(tree.memory() < before, "{} then {}", before, tree.memory());
     assert_eq!(readable(&tree), kept);
 }
+
+#[test]
+fn relist_rejects_special_dirs_detects_replaced_inode_and_handles_root_hard_links() {
+    // Arrange: root with hard-linked files + subdirs of every special state.
+    let dir_entry = |inode: u64| RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        flags: tss_scan::EntryFlags::STATTED,
+        inode,
+        device: 1,
+        allocated: 4096,
+        apparent: 64,
+        ..RawEntry::default()
+    };
+    let file_entry = |inode: u64, links: u32, alloc: u64| RawEntry {
+        kind: tss_scan::EntryKind::File,
+        flags: tss_scan::EntryFlags::STATTED,
+        links,
+        inode,
+        device: 1,
+        allocated: alloc,
+        apparent: alloc,
+        mtime: 100,
+        ..RawEntry::default()
+    };
+
+    let mut tree = Tree::new(b"root", &dir_entry(1));
+    let mut root_batch = EntryBatch::default();
+    root_batch.push(b"hl_root", file_entry(500, 2, 8192));
+    root_batch.push(b"sub_normal", dir_entry(10));
+    root_batch.push(b"sub_folded", dir_entry(11));
+    root_batch.push(b"sub_otherfs", dir_entry(12));
+    root_batch.push(b"sub_excluded", dir_entry(13));
+    root_batch.push(b"sub_firmlink", dir_entry(14));
+    root_batch.push(b"sub_unreadable", dir_entry(15));
+    let sub_ids = [DirId(1), DirId(2), DirId(3), DirId(4), DirId(5), DirId(6)];
+    tree.apply_chunk(DirId::ROOT, &root_batch, &sub_ids);
+
+    // Put the second hard link inside sub_normal, and a file inside sub_folded.
+    let mut normal_batch = EntryBatch::default();
+    normal_batch.push(b"hl_sub", file_entry(500, 2, 8192));
+    tree.apply_chunk(DirId(1), &normal_batch, &[]);
+    tree.close_dir(DirId(1), DirStatus::Listed);
+
+    let mut folded_batch = EntryBatch::default();
+    folded_batch.push(b"inner", file_entry(501, 1, 4096));
+    tree.apply_chunk(DirId(2), &folded_batch, &[]);
+    tree.close_dir(DirId(2), DirStatus::Listed);
+    tree.close_dir(DirId(3), DirStatus::OtherFs);
+    tree.close_dir(DirId(4), DirStatus::Excluded);
+    tree.close_dir(DirId(5), DirStatus::Firmlink);
+    tree.close_dir(
+        DirId(6),
+        DirStatus::Unreadable {
+            error: 13,
+            operation: Operation::Open,
+        },
+    );
+    tree.close_dir(DirId::ROOT, DirStatus::Listed);
+    tree.finish();
+    assert!(tree.fold(DirId(2)));
+
+    // Act & Assert 1: special dirs must be rejected by relist.
+    let empty = EntryBatch::default();
+    for blocked in [DirId(2), DirId(3), DirId(4), DirId(5), DirId(6)] {
+        assert!(
+            tree.relist(blocked, &dir_entry(11), &empty).is_none(),
+            "relist must reject special dir {blocked:?}"
+        );
+    }
+
+    // Act & Assert 2: relist DirId::ROOT removing hl_root, replacing sub_normal's inode,
+    // and keeping the other subdirs.
+    let mut new_root_batch = EntryBatch::default();
+    new_root_batch.push(b"plain", file_entry(600, 1, 4096));
+    new_root_batch.push(b"sub_normal", dir_entry(999)); // different inode!
+    new_root_batch.push(b"sub_folded", dir_entry(11));
+    new_root_batch.push(b"sub_otherfs", dir_entry(12));
+    new_root_batch.push(b"sub_excluded", dir_entry(13));
+    new_root_batch.push(b"sub_firmlink", dir_entry(14));
+    new_root_batch.push(b"sub_unreadable", dir_entry(15));
+    let relisted = tree
+        .relist(DirId::ROOT, &dir_entry(1), &new_root_batch)
+        .expect("relist on ROOT with hard links must succeed");
+    assert_eq!(relisted.gone, vec![DirId(1)]);
+    assert_eq!(relisted.new.len(), 1);
+    assert_eq!(relisted.new[0].0, b"sub_normal");
+    // hl_sub is still inside DirId(1), so ROOT still includes 8192 for hl_sub + 4096 for plain!
+    // After detaching DirId(1), hl_sub disappears cleanly too.
+    tree.detach(DirId(1));
+    tree.finish();
+    // Remaining: 7 dirs' own (root + 5 remaining subdirs = 6 * 4096) + plain (4096) + sub_folded/inner (4096) = 32768.
+    assert_eq!(tree.totals(DirId::ROOT).allocated, 6 * 4096 + 4096 + 4096);
+    assert!(tree.hard_links().is_empty());
+    assert!(!tree.is_live(DirId(1)));
+    // Snapshot roundtrip verifies check_totals() passes with zero negative own_sizes!
+    let s = tree.to_sections().expect("sections");
+    let _ = Tree::from_sections(&s).expect("valid tree after root hard-link relist");
+}
+
+#[test]
+fn remove_files_deduplicates_places_and_detached_dirs_leave_storage_order_and_dir_of_file() {
+    // Arrange
+    let dir_entry = |inode: u64| RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        flags: tss_scan::EntryFlags::STATTED,
+        inode,
+        device: 1,
+        ..RawEntry::default()
+    };
+    let file_entry = |inode: u64, alloc: u64| RawEntry {
+        kind: tss_scan::EntryKind::File,
+        flags: tss_scan::EntryFlags::STATTED,
+        links: 1,
+        inode,
+        device: 1,
+        allocated: alloc,
+        apparent: alloc,
+        ..RawEntry::default()
+    };
+    let mut tree = Tree::new(b"root", &dir_entry(1));
+    let mut b = EntryBatch::default();
+    b.push(b"a", file_entry(2, 4096));
+    b.push(b"b", file_entry(3, 8192));
+    b.push(b"sub", dir_entry(4));
+    tree.apply_chunk(DirId::ROOT, &b, &[DirId(1)]);
+    let mut sb = EntryBatch::default();
+    sb.push(b"c", file_entry(5, 4096));
+    tree.apply_chunk(DirId(1), &sb, &[]);
+    tree.close_dir(DirId(1), DirStatus::Listed);
+    tree.close_dir(DirId::ROOT, DirStatus::Listed);
+    tree.finish();
+
+    // Act: pass duplicate index [0, 0] (place 0 is the 8192-byte file b).
+    assert!(tree.remove_files(DirId::ROOT, &[0, 0]));
+    assert_eq!(tree.file_count(DirId::ROOT), 1);
+    assert_eq!(tree.totals(DirId::ROOT).allocated, 4096 + 4096);
+
+    // Detach DirId(1) and verify dir_of_file / in_storage_order no longer return it.
+    let sub_arena_idx = 0u32; // DirId(1) closed first so its file is at arena index 0.
+    assert_eq!(tree.dir_of_file(sub_arena_idx), Some(DirId(1)));
+    tree.detach(DirId(1));
+    assert_eq!(tree.dir_of_file(sub_arena_idx), None);
+    assert!(!tree.in_storage_order().any(|d| d == DirId(1)));
+}

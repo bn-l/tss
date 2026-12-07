@@ -26,6 +26,9 @@ const LONG: u8 = 255;
 /// Bytes in a block.
 const BLOCK: usize = 1 << 16;
 
+/// Longest name a block can hold (leaving 3 bytes for the length prefix).
+pub(crate) const MAX_NAME_LEN: usize = BLOCK - 3;
+
 /// Decompressed blocks a packed store keeps for reading: 4 MiB at most.
 /// Visible rows and tiles touch tens of blocks a frame.
 const CACHED: usize = 64;
@@ -212,6 +215,7 @@ impl Names {
 
     /// Stores `name`, returning its index.
     pub fn push(&mut self, name: &[u8]) -> u32 {
+        assert!(name.len() <= MAX_NAME_LEN, "a name longer than a block");
         let head = if name.len() < usize::from(LONG) { 1 } else { 3 };
         let full = match self.blocks.last() {
             Some(Block::Plain(b)) => b.len() + head + name.len() > BLOCK,
@@ -376,6 +380,35 @@ impl Names {
             }
         }
         self.count += other.count;
+    }
+
+    /// Frees every block wholly before `index` (respecting 64-name mark
+    /// alignment so [`Names::from`] at any index `>= index` stays valid).
+    pub fn drop_blocks_before(&mut self, index: u32) {
+        let up_to = if index >= self.count {
+            self.blocks.len()
+        } else {
+            self.marks
+                .get((index / 64) as usize)
+                .map_or(0, |&(b, _)| b as usize)
+                .min(self.blocks.len())
+        };
+        for block in &mut self.blocks[..up_to] {
+            match block {
+                Block::Plain(v) if !v.is_empty() || v.capacity() > 0 => *v = Vec::new(),
+                Block::Packed(b) if !b.is_empty() => *b = Box::default(),
+                _ => {}
+            }
+        }
+        if let Some(cache) = &self.cache {
+            let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.blocks.retain(|(b, _)| *b >= up_to);
+        }
+        LAST.with_borrow_mut(|last| {
+            if matches!(last, Some((id, b, _)) if *id == self.id && *b < up_to) {
+                *last = None;
+            }
+        });
     }
 
     /// Bytes held: the blocks, plain ones' unused ends included, the

@@ -3309,6 +3309,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tss-scan",
  "tss-sim",
+ "tss-sys",
  "zstd",
 ]
 

@@ -11,6 +11,7 @@ publish.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
 tss-scan.workspace = true
+tss-sys.workspace = true
 # File names, a block at a time (plan, section 5.4).
 zstd.workspace = true
 

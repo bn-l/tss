@@ -30,15 +30,20 @@ use crate::{Big, Link, LinkKey, Tree};
 
 /// The version of the sections' layout, records included: a snapshot of
 /// another is refused, not misread.
-pub const LAYOUT: u32 = 2;
+pub const LAYOUT: u32 = 3;
 
 /// A folder's bytes in its section: parent, file count and newest time,
 /// four bytes each; totals and inode, eight; device and flags, two; where
 /// its files start, four.
 const DIR_BYTES: usize = 3 * 4 + 4 * 8 + 2 * 2 + 4;
 
-/// The longest name: Windows names are UTF-16, up to 255 units.
-const NAME_MAX: usize = 510;
+/// The longest single component name: accommodates Windows 255 UTF-16 units
+/// encoded as WTF-8 (up to 765 bytes) while bounding hostile inputs.
+const NAME_MAX: usize = 1024;
+
+/// Maximum folder nesting depth accepted when reading a snapshot, preventing
+/// quadratic ancestor walks on crafted chains.
+const MAX_DEPTH: u32 = 32_768;
 
 /// The flags a finished folder may carry.
 const FINISHED: u16 = DirFlags::UNREADABLE.bits()
@@ -78,16 +83,10 @@ impl Tree {
             return None;
         }
         // Reachable folders, breadth first, and each one's new number.
-        let mut order = vec![DirId::ROOT];
+        let order = self.top_down(DirId::ROOT);
         let mut new = vec![NONE; self.dirs.len()];
-        new[0] = 0;
-        let mut i = 0;
-        while i < order.len() {
-            for c in self.children(order[i]) {
-                new[c.index()] = order.len() as u32;
-                order.push(c);
-            }
-            i += 1;
+        for (i, &d) in order.iter().enumerate() {
+            new[d.index()] = i as u32;
         }
         // Each section sized exactly first: grown as it filled, it held up
         // to twice its bytes, and while moving, its old copy too.
@@ -136,29 +135,30 @@ impl Tree {
             put_u64(rest, b.apparent);
             put_u64(rest, b.mtime as u64);
         }
-        let links: Vec<(&LinkKey, &Link, Vec<u32>)> = self
+        let links: Vec<_> = self
             .links
             .iter()
             .map(|(key, link)| {
-                let dirs: Vec<u32> = self
-                    .names_of(key, link)
-                    .map(|d| new[d.index()])
-                    .filter(|&d| d != NONE)
+                let entries: Vec<(u32, u64)> = self
+                    .link_entries(key, link)
+                    .map(|(d, h)| (new[d.index()], h))
+                    .filter(|&(d, _)| d != NONE)
                     .collect();
-                (key, link, dirs)
+                (key, link, entries)
             })
-            .filter(|(_, _, dirs)| !dirs.is_empty())
+            .filter(|(_, _, entries)| !entries.is_empty())
             .collect();
         put_u32(rest, links.len() as u32);
-        for ((device, inode), link, dirs) in links {
+        for ((device, inode), link, entries) in links {
             rest.extend_from_slice(&device.to_le_bytes());
             put_u64(rest, *inode);
             put_u64(rest, link.allocated);
             put_u64(rest, link.apparent);
             put_u32(rest, link.nlink);
-            put_u32(rest, dirs.len() as u32);
-            for d in dirs {
+            put_u32(rest, entries.len() as u32);
+            for (d, h) in entries {
                 put_u32(rest, d);
+                put_u64(rest, h);
             }
         }
         let errors: Vec<_> = self.errors.iter().filter(|(d, _)| new[d.index()] != NONE).collect();
@@ -184,7 +184,7 @@ impl Tree {
     pub fn from_sections(s: &Sections) -> Result<Tree, Invalid> {
         let mut rest = Reader(&s.rest);
         let devices: Vec<u64> = (0..rest.count(8)?).map(|_| rest.u64()).collect::<Result<_, _>>()?;
-        if devices.len() > usize::from(u16::MAX) {
+        if devices.len() > usize::from(u16::MAX) + 1 {
             return Err(Invalid("too many devices"));
         }
 
@@ -195,6 +195,7 @@ impl Tree {
             return Err(Invalid("no root, or too many folders"));
         }
         let mut dirs: Chunked<DirRec, 16_384> = Chunked::default();
+        let mut depths: Vec<u32> = Vec::with_capacity(n);
         let mut dir_names = Names::default();
         let mut names = Reader(&s.dir_names);
         for i in 0..n {
@@ -202,6 +203,11 @@ impl Tree {
             if (i == 0) != (parent == NONE) || (i > 0 && parent as usize >= i) {
                 return Err(Invalid("a folder before its parent"));
             }
+            let depth = if i == 0 { 0 } else { depths[parent as usize] + 1 };
+            if depth > MAX_DEPTH {
+                return Err(Invalid("folders nested too deeply"));
+            }
+            depths.push(depth);
             let rec = DirRec {
                 parent,
                 files_len: r.u32()?,
@@ -220,13 +226,16 @@ impl Tree {
             if rec.flags.bits() & !FINISHED != 0 || !rec.flags.contains(DirFlags::LISTED) {
                 return Err(Invalid("a folder not finished, or with unknown flags"));
             }
+            if rec.flags.contains(DirFlags::FOLDED) && (i == 0 || rec.files_len > 0) {
+                return Err(Invalid("a folder folded while holding contents or at the root"));
+            }
             if usize::from(rec.device) >= devices.len() {
                 return Err(Invalid("a folder on an unknown device"));
             }
             let name = names.bytes()?;
             if i > 0 {
                 single_name(name)?;
-            } else if name.is_empty() || name.len() > 64 << 10 {
+            } else if name.is_empty() || name.len() > crate::names::MAX_NAME_LEN {
                 return Err(Invalid("the root's path"));
             }
             dir_names.push(name);
@@ -237,6 +246,9 @@ impl Tree {
         // Each folder's children, worked out from the parents.
         for i in (1..n).rev() {
             let p = dirs[i].parent as usize;
+            if dirs[p].flags.contains(DirFlags::FOLDED) {
+                return Err(Invalid("a folder folded while holding contents or at the root"));
+            }
             dirs[i].next_sibling = dirs[p].first_child;
             dirs[p].first_child = i as u32;
         }
@@ -276,6 +288,9 @@ impl Tree {
         // Their names: a folder's files must each have one name; the
         // arena's holes, never shown, may have any.
         let file_names = Names::from_snapshot(&s.file_names, |i, name| {
+            if u64::from(i) >= start {
+                return Err(Invalid("the files don't match the folders' counts"));
+            }
             if live[i as usize / 64] & (1 << (i % 64)) == 0 {
                 return if name.len() > NAME_MAX {
                     Err(Invalid("a name that isn't one name"))
@@ -309,25 +324,32 @@ impl Tree {
 
         // Hard links.
         let mut links = HashMap::new();
-        let mut more_names: HashMap<LinkKey, Vec<DirId>> = HashMap::new();
-        for _ in 0..rest.count(38)? {
+        let mut more_names: HashMap<LinkKey, Vec<(DirId, u64)>> = HashMap::new();
+        for _ in 0..rest.count(46)? {
             let key = (rest.u16()?, rest.u64()?);
             let link = Link {
                 allocated: rest.u64()?,
                 apparent: rest.u64()?,
+                name_hashes: [0; 2],
                 nlink: rest.u32()?,
                 dirs: [NONE; 2],
             };
-            let names: Vec<u32> = (0..rest.count(4)?).map(|_| rest.u32()).collect::<Result<_, _>>()?;
-            if usize::from(key.0) >= devices.len() || names.is_empty() || names.iter().any(|&d| d as usize >= n) {
+            let entries: Vec<(u32, u64)> = (0..rest.count(12)?)
+                .map(|_| Ok((rest.u32()?, rest.u64()?)))
+                .collect::<Result<_, _>>()?;
+            if usize::from(key.0) >= devices.len()
+                || entries.is_empty()
+                || entries.iter().any(|&(d, _)| d as usize >= n)
+            {
                 return Err(Invalid("a hard link on an unknown device or in an unknown folder"));
             }
             let link = Link {
-                dirs: [names[0], names.get(1).copied().unwrap_or(NONE)],
+                dirs: [entries[0].0, entries.get(1).map_or(NONE, |e| e.0)],
+                name_hashes: [entries[0].1, entries.get(1).map_or(0, |e| e.1)],
                 ..link
             };
-            if names.len() > 2 {
-                more_names.insert(key, names[2..].iter().map(|&d| DirId(d)).collect());
+            if entries.len() > 2 {
+                more_names.insert(key, entries[2..].iter().map(|&(d, h)| (DirId(d), h)).collect());
             }
             if links.insert(key, link).is_some() {
                 return Err(Invalid("a hard link twice"));
@@ -357,8 +379,18 @@ impl Tree {
         for (from, _, d) in ranges {
             close_order.push((from, d));
         }
+        let mut dir_live = vec![u64::MAX; n.div_ceil(64)];
+        if !n.is_multiple_of(64) {
+            *dir_live.last_mut().expect("non-empty") = (1u64 << (n % 64)) - 1;
+        }
+        let device_map = if devices.len() > 16 {
+            devices.iter().enumerate().map(|(i, &d)| (d, i as u16)).collect()
+        } else {
+            HashMap::new()
+        };
         let mut tree = Tree {
             dirs,
+            live: dir_live,
             files,
             file_names,
             dir_names,
@@ -369,6 +401,7 @@ impl Tree {
             links,
             more_names,
             devices,
+            device_map,
             errors,
             close_order,
             shared: HashMap::new(),
@@ -415,15 +448,10 @@ impl Tree {
 /// Refuses anything but one name: empty, `.`, `..`, too long, or holding a
 /// separator or NUL would put the tree's paths somewhere else.
 fn single_name(name: &[u8]) -> Result<(), Invalid> {
-    let bad = name.is_empty()
-        || name == b"."
-        || name == b".."
-        || name.len() > NAME_MAX
-        || name.iter().any(|&b| b == b'/' || b == 0);
-    if bad {
-        Err(Invalid("a name that isn't one name"))
-    } else {
+    if tss_scan::names::is_valid_single_name(name, NAME_MAX) {
         Ok(())
+    } else {
+        Err(Invalid("a name that isn't one name"))
     }
 }
 
