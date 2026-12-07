@@ -5,7 +5,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-use crate::app::App;
+use crate::app::{App, Overlay};
 use crate::keys::{self, Scope};
 use crate::panes;
 use crate::strings;
@@ -14,6 +14,13 @@ use crate::ui::{self, Ink};
 
 /// The tallest the box grows, in rows.
 const MAX_H: u16 = 24;
+
+enum HelpLine {
+    Heading(String),
+    Row(String, String),
+    Note(String),
+    Blank,
+}
 
 /// The keys the help lists, from the table of bindings: `(keys, what they
 /// do)`, a group's title as `(title, "")`, a group's note as `("", note)`
@@ -48,14 +55,15 @@ pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect, scroll: usize) {
     // Each description wrapped beside its keys; a note across the box.
     let what_w = usize::from(w.saturating_sub(33)).max(10);
     let note_w = usize::from(w.saturating_sub(6)).max(10);
-    let mut lines: Vec<(String, String)> = Vec::new();
+    let mut lines: Vec<HelpLine> = Vec::new();
     for (k, v) in self::lines(app) {
         match (k.is_empty(), v.is_empty()) {
-            (_, true) => lines.push((k, String::new())),
-            (true, false) => lines.extend(text::wrap(v, note_w).into_iter().map(|l| (String::new(), l))),
+            (true, true) => lines.push(HelpLine::Blank),
+            (false, true) => lines.push(HelpLine::Heading(k)),
+            (true, false) => lines.extend(text::wrap(v, note_w).into_iter().map(HelpLine::Note)),
             (false, false) => {
                 for (i, l) in text::wrap(v, what_w).into_iter().enumerate() {
-                    lines.push((if i == 0 { k.clone() } else { String::new() }, l));
+                    lines.push(HelpLine::Row(if i == 0 { k.clone() } else { String::new() }, l));
                 }
             }
         }
@@ -75,27 +83,33 @@ pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect, scroll: usize) {
     );
     let rows = r.height.saturating_sub(4);
     app.regions.help_rows = rows;
-    let scroll = scroll.min(lines.len().saturating_sub(usize::from(rows)));
-    for (i, (k, v)) in lines.iter().enumerate().skip(scroll).take(usize::from(rows)) {
+    let max_scroll = lines.len().saturating_sub(usize::from(rows));
+    let scroll = scroll.min(max_scroll);
+    if matches!(app.overlay, Some(Overlay::Help { .. })) {
+        app.overlay = Some(Overlay::Help { scroll });
+    }
+    for (i, line) in lines.iter().enumerate().skip(scroll).take(usize::from(rows)) {
         let y = r.y + 2 + (i - scroll) as u16;
-        if v.is_empty() && !k.is_empty() {
-            ui::put(
-                buf,
-                r.x + 3,
-                y,
-                k,
-                w.saturating_sub(6),
-                Ink::new(th.text, th.panel).bold(),
-            );
-            continue;
+        match line {
+            HelpLine::Blank => {}
+            HelpLine::Heading(k) => {
+                ui::put(
+                    buf,
+                    r.x + 3,
+                    y,
+                    k,
+                    w.saturating_sub(6),
+                    Ink::new(th.text, th.panel).bold(),
+                );
+            }
+            HelpLine::Note(v) => {
+                ui::put(buf, r.x + 3, y, v, w.saturating_sub(6), Ink::new(th.faint, th.panel));
+            }
+            HelpLine::Row(k, v) => {
+                ui::put(buf, r.x + 3, y, k, 26, Ink::new(th.accent, th.panel));
+                ui::put(buf, r.x + 30, y, v, w.saturating_sub(33), Ink::new(th.dim, th.panel));
+            }
         }
-        if k.is_empty() && lines.get(i.wrapping_sub(1)).is_none_or(|(_, prev)| prev.is_empty()) {
-            // A note, under its group.
-            ui::put(buf, r.x + 3, y, v, w.saturating_sub(6), Ink::new(th.faint, th.panel));
-            continue;
-        }
-        ui::put(buf, r.x + 3, y, k, 26, Ink::new(th.accent, th.panel));
-        ui::put(buf, r.x + 30, y, v, w.saturating_sub(33), Ink::new(th.dim, th.panel));
     }
     let hidden = lines.len().saturating_sub(usize::from(rows));
     if hidden > 0 && rows > 0 {

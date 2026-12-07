@@ -58,7 +58,9 @@ impl Ink {
     }
 }
 
-/// Writes `s` at (x, y), at most `max` columns, by grapheme. Returns the column after it.
+/// Writes `s` at (x, y), at most `max` columns, by grapheme. Defensively skips
+/// control and BiDi/invisible characters so untrusted strings can never inject
+/// terminal escape sequences. Returns the column after it.
 pub fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: u16, ink: Ink) -> u16 {
     let limit = (x as u32 + max as u32).min(buf.area.right() as u32) as u16;
     if y >= buf.area.bottom() {
@@ -67,6 +69,9 @@ pub fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: u16, ink: Ink) -> u16
     let mut at = x;
     let style = ink.style();
     for g in s.graphemes(true) {
+        if g.chars().any(tss_scan::names::is_hidden_char) {
+            continue;
+        }
         let gw = text::width(g).max(1) as u16;
         if at + gw > limit {
             break;

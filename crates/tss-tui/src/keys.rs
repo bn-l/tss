@@ -127,6 +127,8 @@ pub enum Action {
     Keep,
     /// Sets a filter row back to any, or deletes a letter typed.
     Clear,
+    /// Clears every filter condition.
+    ClearFilter,
 }
 
 /// A key, as pressed.
@@ -275,6 +277,7 @@ pub static ROWS: &[Row] = &[
     row(Scope::All, TABS, |w| w.keys.tabs),
     row(Scope::All, &[(C('o'), A::Options)], |w| w.keys.options_open),
     row(Scope::All, &[(C('f'), A::Filter)], |w| w.keys.filter_open),
+    row(Scope::All, &[(C('x'), A::ClearFilter)], |w| w.keys.clear_filter),
     row(Scope::All, &[(C('!'), A::Errors)], |w| w.keys.errors_open),
     row(Scope::All, &[(C('i'), A::Info)], |w| w.keys.info),
     row(Scope::All, &[(C('r'), A::Rescan)], |w| w.keys.rescan),
@@ -311,7 +314,11 @@ pub static ROWS: &[Row] = &[
     ),
     pointer(
         Scope::Tree,
-        &[(Code(K::Backspace), A::ZoomOut), (C('u'), A::ZoomOut)],
+        &[
+            (Code(K::Backspace), A::ZoomOut),
+            (C('u'), A::ZoomOut),
+            (Code(K::Esc), A::ZoomOut),
+        ],
         |w| w.keys.right_click,
         |w| w.keys.zoom_out,
     ),
@@ -336,10 +343,8 @@ pub static ROWS: &[Row] = &[
         ],
         |w| w.keys.detail,
     ),
-    row(Scope::Tree, &[(C(' '), A::Mark)], |w| w.keys.mark),
-    row(Scope::Tree, &[(Code(K::Esc), A::ClearMarks)], |w| w.keys.clear_marks),
-    row(Scope::Tree, &[(C('y'), A::Copy)], |w| w.keys.copy),
-    row(Scope::Tree, &[(C('d'), A::Delete)], |w| w.keys.delete_open),
+    row(Scope::Tree, &[(C('y'), A::Copy)], |w| w.keys.tree_copy),
+    row(Scope::Tree, &[(C('d'), A::Delete)], |w| w.keys.tree_delete),
     // The ncdu list.
     row(Scope::Ncdu, ARROWS, |w| w.keys.navigate),
     row(
@@ -447,6 +452,7 @@ pub static ROWS: &[Row] = &[
         |w| w.keys.change_row,
     ),
     row(Scope::Filter, &[(Code(K::Backspace), A::Clear)], |w| w.keys.clear_row),
+    row(Scope::Filter, &[(C('x'), A::ClearFilter)], |w| w.keys.clear_filter),
     row(Scope::Filter, TABS, |w| w.keys.tabs_typing),
     row(
         Scope::Filter,

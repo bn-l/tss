@@ -37,7 +37,7 @@ toml = "1.2"
 divan = "0.1.21"
 proptest.workspace = true
 serde_json.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 tss-sim.workspace = true
 
 [[bench]]

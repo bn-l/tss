@@ -78,7 +78,7 @@ pub fn draw(app: &App, buf: &mut Buffer, r: Rect) {
         .map_or(0, |d| d.as_secs() as i64);
     line(
         if e.is_dir() { w_.newest } else { w_.modified },
-        text::age((now - e.mtime) / 86_400),
+        text::age(now.saturating_sub(e.mtime) / 86_400),
         normal,
         &mut y,
     );
@@ -89,6 +89,7 @@ pub fn draw(app: &App, buf: &mut Buffer, r: Rect) {
         (Flags::HARD_LINKED, w_.hardlink),
         (Flags::COMPRESSED, w_.compressed),
         (Flags::DATALESS, w_.dataless),
+        (Flags::FOLDED, w_.folded),
         (Flags::SCANNING, w_.scanning),
     ];
     let mut first = true;
@@ -115,23 +116,34 @@ pub fn draw(app: &App, buf: &mut Buffer, r: Rect) {
     y += 1;
     ui::put(buf, x, y, w_.by_type, w, Ink::new(th.faint, th.panel));
     y += 1;
-    let mut by: Vec<(FileClass, u64)> = FileClass::FILES.iter().map(|&c| (c, 0)).collect();
-    let mut stack = vec![d];
-    let mut seen = 0;
-    'walk: while let Some(d) = stack.pop() {
-        stack.extend(tree.children(d));
-        for place in 0..tree.file_count(d) as u32 {
-            seen += 1;
-            if seen > BY_TYPE {
-                break 'walk;
-            }
-            let f = model::file_entry(d, &tree.file(d, place));
-            if let Some(slot) = by.iter_mut().find(|s| s.0 == f.class()) {
-                slot.1 += f.allocated;
+    let version = tree.version(d);
+    let by = {
+        let mut cache = app.info_types.borrow_mut();
+        match &*cache {
+            Some(((cd, cv), cached)) if *cd == d && *cv == version => cached.clone(),
+            _ => {
+                let mut by: Vec<(FileClass, u64)> = FileClass::FILES.iter().map(|&c| (c, 0)).collect();
+                let mut stack = vec![d];
+                let mut seen = 0;
+                'walk: while let Some(dir) = stack.pop() {
+                    stack.extend(tree.children(dir));
+                    for place in 0..tree.file_count(dir) as u32 {
+                        seen += 1;
+                        if seen > BY_TYPE {
+                            break 'walk;
+                        }
+                        let f = model::file_entry(dir, &tree.file(dir, place));
+                        if let Some(slot) = by.iter_mut().find(|s| s.0 == f.class()) {
+                            slot.1 += f.allocated;
+                        }
+                    }
+                }
+                by.sort_by_key(|e| std::cmp::Reverse(e.1));
+                *cache = Some(((d, version), by.clone()));
+                by
             }
         }
-    }
-    by.sort_by_key(|e| std::cmp::Reverse(e.1));
+    };
     let total = by.iter().map(|e| e.1).sum::<u64>().max(1);
     for (c, bytes) in by.into_iter().filter(|e| e.1 > 0).take(8) {
         if y + 1 >= r.bottom() {

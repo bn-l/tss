@@ -57,13 +57,19 @@ pub fn foot_top(r: Rect, about: &str) -> u16 {
 /// `about` wrapped, a line above `keys`, at the foot of `r`. Text between
 /// backticks is code: drawn brighter, without the backticks.
 pub fn foot(th: &Theme, buf: &mut Buffer, r: Rect, about: &str, keys: &str) {
+    if r.width == 0 || r.height == 0 {
+        return;
+    }
     let keys_y = r.bottom().saturating_sub(1);
     ui::put(buf, r.x, keys_y, keys, r.width, Ink::new(th.faint, th.panel));
     let lines = text::wrap(about, r.width as usize);
-    let top = keys_y.saturating_sub(lines.len() as u16 + 1);
+    let top = keys_y.saturating_sub(lines.len() as u16 + 1).max(r.y);
     let mut code = false;
     for (i, line) in lines.iter().enumerate() {
         let y = top + i as u16;
+        if y >= keys_y {
+            break;
+        }
         let mut x = r.x;
         for (k, part) in line.split('`').enumerate() {
             code ^= k > 0;

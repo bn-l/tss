@@ -430,3 +430,53 @@ fn a_folded_folder_is_hatched_on_the_diagonals_and_nowhere_else() {
     }
     assert!(hatched > 3, "{hatched} hatched cells");
 }
+
+#[test]
+fn dominant_class_handles_staged_folder_with_out_of_order_largest_places() {
+    // Arrange: an open (staged) subfolder whose second file is larger than its first,
+    // so largest_files returns [1, 0] (previously panicked with `0 - 1` underflow in debug!).
+    let dir_e = tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        flags: tss_scan::EntryFlags::STATTED,
+        inode: 1,
+        device: 1,
+        ..tss_scan::RawEntry::default()
+    };
+    let mut tree = tss_tree::Tree::new(b"root", &dir_e);
+    let mut root_b = tss_scan::EntryBatch::default();
+    root_b.push(b"sub", tss_scan::RawEntry { inode: 2, ..dir_e });
+    tree.apply_chunk(DirId::ROOT, &root_b, &[DirId(1)]);
+    let mut sub_b = tss_scan::EntryBatch::default();
+    sub_b.push(
+        b"small.txt",
+        tss_scan::RawEntry {
+            kind: tss_scan::EntryKind::File,
+            flags: tss_scan::EntryFlags::STATTED,
+            links: 1,
+            allocated: 4096,
+            apparent: 100,
+            inode: 3,
+            device: 1,
+            ..tss_scan::RawEntry::default()
+        },
+    );
+    sub_b.push(
+        b"big.jpg",
+        tss_scan::RawEntry {
+            kind: tss_scan::EntryKind::File,
+            flags: tss_scan::EntryFlags::STATTED,
+            links: 1,
+            allocated: 65536,
+            apparent: 60000,
+            inode: 4,
+            device: 1,
+            ..tss_scan::RawEntry::default()
+        },
+    );
+    // Keep DirId(1) STAGED (not closed) so largest_files returns [1, 0]!
+    tree.apply_chunk(DirId(1), &sub_b, &[]);
+
+    // Act & Assert
+    let view = View::new(&tree, None, 0);
+    assert_eq!(dominant_class(view, DirId(1)), Some(FileClass::Image));
+}

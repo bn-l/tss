@@ -112,13 +112,10 @@ pub fn problems(app: &App) -> Vec<Problem> {
             })
             .collect()
     });
-    out.extend(app.engine.stalls().into_iter().map(|(path, since)| Problem {
+    out.extend(app.engine.stalled_for().into_iter().map(|(path, elapsed)| Problem {
         group: Group::TimedOut,
         path: names::escape(&path).into_owned(),
-        detail: strings::fill(
-            w.stuck,
-            &[("seconds", &format!("{:.0}", app.now - since.as_secs_f64()))],
-        ),
+        detail: strings::fill(w.stuck, &[("seconds", &format!("{:.0}", elapsed.as_secs_f64()))]),
         dir: None,
     }));
     out.sort_by(|a, b| (a.group, &a.path).cmp(&(b.group, &b.path)));

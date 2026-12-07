@@ -11,17 +11,6 @@
 tree = "Tree"
 ncdu = "ncdu"
 duplicates = "Duplicates"
-summary = "{size_mode} · {layout}"
-summary_no_tree = "{size_mode}"
-
-[layout]
-squarified = "squarified"
-spacemonger = "SpaceMonger"
-
-[size_mode]
-disk = "disk usage"
-apparent = "apparent size"
-count = "item count"
 
 [breadcrumb]
 here = "{size} · {items} items"
@@ -30,7 +19,8 @@ filter = "filter: {filter}"
 
 [status]
 scanning = "⟳ scanning {percent}% · {rate}/s · {items} items"
-cached = "from cache, {age} old · ⟳ scanning again {percent}%"
+catching_up = "⟳ catching up: {count} folder{s} changed since {age} ago"
+catching_up_check = "⟳ catching up since {age} ago"
 live = "● live"
 live_here = "● live: the folders on screen"
 items = "{count} items"
@@ -64,7 +54,7 @@ duplicates = [
 too_small = "tss: window too small"
 rescanning = "rescanning · demo: the simulated scan starts again"
 view_only = "opened from a file, which may describe another machine: view only"
-rescanning_cache = "this is the cached tree, being scanned again: wait for that to finish"
+rescan_busy = "wait until the current operation finishes to rescan"
 at_top = "already at the top"
 reveal = "reveal in the file manager: not in demo mode"
 shell_demo = "a shell here: not in demo mode"
@@ -101,6 +91,7 @@ filter_note = "On Include and Exclude, letters, numbers and `Space` are typed, a
 tabs = "Switch to the Tree, ncdu or Duplicates tab. Without the Tree (Simple mode, or a terminal without colour), `1` is ncdu and `2` is Duplicates. With `--show-only`, they do nothing."
 options_open = "Open the options. In a terminal without colour there's nothing to set, so it does nothing."
 filter_open = "Open the filter."
+clear_filter = "Clear the filter."
 errors_open = "Open the errors and warnings."
 info = "Show or hide the info panel."
 rescan = "Rescan the selected folder."
@@ -127,6 +118,8 @@ top = "Go to the top folder."
 detail = "Show more or fewer levels of folders."
 mark = "Mark or unmark the selected item."
 clear_marks = "Clear all marks."
+tree_copy = "Copy the path of the selected item."
+tree_delete = "Move the selected item to the Trash."
 copy = "Copy the paths of the marked items, or of the selected item when nothing is marked."
 delete_open = "Move the marked items, or the selected item when nothing is marked, to the Trash."
 navigate = "Navigate."
@@ -227,6 +220,7 @@ scanning = "wait until the scan finishes to delete"
 moved = "moved {count} item{s} ({size}) to the Trash"
 deleted = "deleted {count} item{s} ({size}) for good"
 refused = "not deleted: {name}: {why}"
+refused_count = "{count} refused"
 
 [options]
 title = "Options"
@@ -292,7 +286,7 @@ ages = [
 nothing_set = "Nothing set: everything shows."
 passing = "{count} file{s} · {size}"
 keys_typing = "type a pattern  ↑↓ choose  esc close"
-keys = "↑↓ choose  ←→ change  ⌫ clear  esc close"
+keys = "↑↓ choose  ←→ change  ⌫ clear  x clear all  esc close"
 summary_exclude = "not {patterns}"
 summary_bigger = "≥ {size}"
 summary_older = "older than {age}"
@@ -346,6 +340,7 @@ layout = "these folders' files aren't all at the same paths, so c and l can't pa
 only_here = "{folder} holds names its original lacks: {names}"
 more = " and {count} more"
 folded = "{count} folded folder{s} left out: open one to read it again"
+failed = "! {count} file{s} unreadable"
 
 [replace]
 title_clone = "Replace with clones"

@@ -37,9 +37,7 @@ impl Item {
 /// one folder never meet in practice. Only the interface's identities use
 /// it; nothing is ever decided by it alone.
 pub fn name_hash(name: &[u8]) -> u64 {
-    name.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
+    tss_sys::fs::fnv1a64(name)
 }
 
 /// What an entry is, as the interface draws it.
@@ -186,14 +184,15 @@ pub fn file_entry<'t>(dir: DirId, f: &File<'t>) -> Entry<'t> {
     }
 }
 
-/// The entry `item` names, if it is still there.
+/// The entry `item` names, if it is still live in the tree.
 pub fn entry(tree: &Tree, item: Item) -> Option<Entry<'_>> {
     match item {
-        Item::Dir(d) => (d.index() < tree.dir_capacity()).then(|| dir_entry(tree, d)),
-        Item::File { dir, name } => tree
-            .files_at(dir, 0..tree.file_count(dir) as u32)
-            .find(|f| name_hash(&f.name) == name)
-            .map(|f| file_entry(dir, &f)),
+        Item::Dir(d) => tree.is_live(d).then(|| dir_entry(tree, d)),
+        Item::File { dir, name } => tree.is_live(dir).then(|| {
+            tree.files_at(dir, 0..tree.file_count(dir) as u32)
+                .find(|f| name_hash(&f.name) == name)
+                .map(|f| file_entry(dir, &f))
+        })?,
     }
 }
 
@@ -244,9 +243,10 @@ impl<'t> View<'t> {
     }
 
     /// Whether filtered, folder `dir` shows: the filter keeps something
-    /// below it, or can't tell, as it is folded.
+    /// below it, or can't tell, as it (or a descendant) is folded.
     fn keeps(f: &Filtered, tree: &Tree, dir: DirId) -> bool {
-        f.sums(dir).files > 0 || tree.flags(dir).contains(DirFlags::FOLDED)
+        let s = f.sums(dir);
+        s.files > 0 || s.folded > 0 || tree.flags(dir).contains(DirFlags::FOLDED)
     }
 
     /// Folder `dir` as an entry, as the tabs show it.
@@ -414,4 +414,21 @@ pub fn dir_at(tree: &Tree, path: &std::path::Path) -> Option<DirId> {
             let name = tss_scan::names::to_bytes(part.as_os_str());
             tree.children(at).find(|&c| tree.name(c) == &*name)
         })
+}
+
+/// The folder at `path` in `tree`, or its nearest existing ancestor in `tree`
+/// (along with `true` if `path` itself was matched directly). Returns `None`
+/// if `path` is outside the scanned root.
+pub fn nearest_dir_at(tree: &Tree, path: &std::path::Path) -> Option<(DirId, bool)> {
+    let root = std::path::PathBuf::from(tss_scan::names::to_os(&tree.path(DirId::ROOT)));
+    let rel = path.strip_prefix(&root).ok()?;
+    let mut at = DirId::ROOT;
+    for part in rel.components() {
+        let name = tss_scan::names::to_bytes(part.as_os_str());
+        match tree.children(at).find(|&c| tree.name(c) == &*name) {
+            Some(child) => at = child,
+            None => return Some((at, false)),
+        }
+    }
+    Some((at, true))
 }

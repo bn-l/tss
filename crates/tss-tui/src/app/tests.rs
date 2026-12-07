@@ -1285,3 +1285,145 @@ fn the_status_bar_shows_the_memory_in_use_and_says_when_a_scan_went_over_its_lim
     assert!(!free.contains(STRINGS.status.over_limit));
     assert!(tight.contains(STRINGS.status.over_limit), "{tight}");
 }
+
+#[test]
+fn tree_tab_has_no_marks_esc_zooms_out_x_clears_filter_and_tab_bar_drops_summary() {
+    // Arrange
+    let mut app = app(Options::default());
+    let first_screen = text(&frame(&mut app));
+
+    // §1.3: "disk usage" / "squarified" summary is gone from the tab bar.
+    let bar: String = {
+        let buf = frame(&mut app);
+        (0..AREA.width).map(|x| buf[(x, 0)].symbol().to_owned()).collect()
+    };
+    assert!(
+        !bar.contains("disk usage") && !bar.contains("squarified"),
+        "tab bar must not show disk usage / squarified: {bar}"
+    );
+    let _ = first_screen;
+
+    // §1.1: Space does nothing on Tree tab.
+    assert!(app.selected.is_some());
+    press(&mut app, KeyCode::Char(' '));
+    assert!(app.marks.is_empty(), "Space must not mark anything on the Tree tab");
+
+    // §1.1: Esc zooms out on Tree tab, and at top folder does nothing (stays at root).
+    let folder = app
+        .map
+        .tiles()
+        .iter()
+        .find_map(|t| match t.node() {
+            Some(Item::Dir(d)) if t.depth == 1 => Some(d),
+            _ => None,
+        })
+        .expect("folder on map");
+    app.selected = Some(Item::Dir(folder));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.cwd, folder);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.cwd, DirId::ROOT, "Esc on Tree tab must go up a level");
+    // With an overlay open, Esc closes ONLY the overlay (stays inside folder).
+    app.open(folder, None);
+    frame(&mut app);
+    press(&mut app, KeyCode::Char('?'));
+    assert!(app.overlay.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.overlay, None);
+    assert_eq!(app.cwd, folder, "Esc with overlay open must only close overlay");
+    press(&mut app, KeyCode::Esc); // back to ROOT
+    assert_eq!(app.cwd, DirId::ROOT);
+
+    // §1.1: Marks made on ncdu tab do NOT affect d/y on Tree tab; ncdu Esc still clears marks.
+    press(&mut app, KeyCode::Char('2')); // ncdu
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.marks.len(), 2);
+    press(&mut app, KeyCode::Char('1')); // Tree
+    assert_eq!(app.acted_on().len(), 1, "Tree tab must act only on selected item, not ncdu marks");
+    press(&mut app, KeyCode::Char('2')); // ncdu
+    press(&mut app, KeyCode::Esc);
+    assert!(app.marks.is_empty(), "Esc on ncdu tab must still clear marks");
+
+    // §1.2: x clears all filter conditions, except on Include/Exclude where x is typed.
+    app.set_filter(tss_filter::Filter {
+        include: "*.rs".into(),
+        larger_than: 1 << 20,
+        ..tss_filter::Filter::default()
+    });
+    assert!(app.filter.conditions().is_active());
+    press(&mut app, KeyCode::Char('x'));
+    assert!(!app.filter.conditions().is_active(), "x must clear the filter");
+    press(&mut app, KeyCode::Char('f'));
+    press(&mut app, KeyCode::Down); // Include row
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(app.filter.conditions().include, "x", "x on Include row must be typed");
+    press(&mut app, KeyCode::Esc);
+}
+
+#[test]
+fn batched_delete_confirm_before_draw_and_ncdu_rapid_delete_and_help_end_down_are_safe() {
+    // Arrange: real folder with 3 files so we can test rapid delete + batched d,y.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("dir");
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        std::fs::write(root.join(name), vec![1u8; 8192]).expect("file");
+    }
+    let deleter = tss_delete::Deleter::new(
+        tss_delete::Mode::Folder(dir.path().join("trash")),
+        tss_delete::Protect::new(None, &root, &[]),
+        tss_delete::Journal::at(dir.path().join("journal.jsonl")),
+    );
+    let mut app = App::new(
+        real_scan(&root),
+        Options {
+            tab: Tab::Ncdu,
+            ..Options::default()
+        },
+    )
+    .with_changes(crate::delete::Changes {
+        deleter: Some(std::sync::Arc::new(deleter)),
+        replacer: None,
+        permanent: false,
+    });
+    frame(&mut app);
+
+    // Case 1 (Review #4): batched d then y WITHOUT a draw frame in between must NOT start deleting!
+    app.handle(&Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)));
+    app.handle(&Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)));
+    assert!(app.deleting.is_none(), "batched d,y without draw must not confirm deletion");
+    assert!(matches!(app.overlay, Some(Overlay::Delete { .. })));
+    press(&mut app, KeyCode::Esc);
+
+    // Case 2 (Crit #10): deleting 2 files within 0.1s (< RESORT_SECS) must not panic in ncdu::draw.
+    assert!(app.engine.forget_files(DirId::ROOT, &[0]));
+    app.now += 0.05;
+    frame(&mut app);
+    assert!(app.engine.forget_files(DirId::ROOT, &[0]));
+    app.now += 0.05;
+    frame(&mut app);
+
+    // Case 3: Help End + Down must not overflow/panic, and Up must move back immediately.
+    press(&mut app, KeyCode::Char('?'));
+    press(&mut app, KeyCode::End);
+    press(&mut app, KeyCode::Down);
+    let at_end = app.overlay.clone();
+    press(&mut app, KeyCode::Up);
+    assert_ne!(app.overlay, at_end, "Up after End in Help must scroll immediately");
+    press(&mut app, KeyCode::Esc);
+
+    // Case 4: ui::put must strip raw ESC sequences defensively.
+    let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
+    crate::ui::put(
+        &mut buf,
+        0,
+        0,
+        "ok\x1b]52;c;YQ==\x07!",
+        20,
+        crate::ui::Ink::new(app.theme.text, app.theme.bg),
+    );
+    let rendered = text(&buf);
+    assert!(!rendered.contains('\x1b') && !rendered.contains('\x07'), "{rendered:?}");
+}
