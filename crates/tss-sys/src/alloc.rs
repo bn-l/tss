@@ -104,9 +104,20 @@ unsafe impl GlobalAlloc for Pages {
         unsafe { System.alloc(layout) }
     }
 
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's promises about `layout` are passed on.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         // SAFETY: `block` came from the system allocator with `layout`.
         unsafe { System.dealloc(block, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: `ptr` came from the system allocator with `layout`, and
+        // `new_size` satisfies `GlobalAlloc::realloc`.
+        unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
@@ -151,7 +162,7 @@ pub fn reset_peak() {
 }
 
 fn grew(by: usize) {
-    let now = NOW.fetch_add(by, Ordering::Relaxed) + by;
+    let now = NOW.fetch_add(by, Ordering::Relaxed).saturating_add(by);
     PEAK.fetch_max(now, Ordering::Relaxed);
 }
 
@@ -159,15 +170,21 @@ fn grew(by: usize) {
 // allocator and returns what it returns; the counters only watch.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        grew(layout.size());
         // SAFETY: the caller's promises about `layout` are passed on.
-        unsafe { System.alloc(layout) }
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            grew(layout.size());
+        }
+        ptr
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        grew(layout.size());
         // SAFETY: as for `alloc`.
-        unsafe { System.alloc_zeroed(layout) }
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            grew(layout.size());
+        }
+        ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -177,12 +194,17 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // While moving, both blocks exist, so the peak counts both.
+        // While moving, both blocks exist, so the peak counts both on success.
         grew(new_size);
         // SAFETY: `ptr` was allocated by this allocator with `layout`, and
         // the caller's promises about `new_size` are passed on.
         let moved = unsafe { System.realloc(ptr, layout, new_size) };
-        NOW.fetch_sub(layout.size(), Ordering::Relaxed);
+        if moved.is_null() {
+            // Realloc failed: the old block is still alive and the new one was never made.
+            NOW.fetch_sub(new_size, Ordering::Relaxed);
+        } else {
+            NOW.fetch_sub(layout.size(), Ordering::Relaxed);
+        }
         moved
     }
 }
