@@ -22,6 +22,8 @@ pub mod errno;
 #[cfg(target_os = "linux")]
 pub mod extents;
 pub mod fs;
+#[cfg(target_os = "macos")]
+pub mod fsevents;
 pub mod identity;
 pub mod memory;
 pub mod priority;

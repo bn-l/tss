@@ -3294,6 +3294,8 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "linux-raw-sys",
+ "objc2-core-foundation",
+ "objc2-core-services",
  "proptest",
  "rustix",
  "tempfile",

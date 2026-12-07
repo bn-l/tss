@@ -13,6 +13,21 @@ tempfile.workspace = true
 libc = "0.2"
 rustix = { workspace = true, features = ["mm", "param", "process"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFBase",
+    "CFRunLoop",
+    "CFString",
+    "CFURL",
+    "CFUUID",
+] }
+objc2-core-services = { version = "0.3.2", default-features = false, features = [
+    "FSEvents",
+    "libc",
+] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # FIEMAP's and FIDEDUPERANGE's numbers and layouts, which libc lacks.
 linux-raw-sys = { version = "0.12", features = ["general", "ioctl"] }
