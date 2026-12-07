@@ -203,3 +203,152 @@ proptest! {
         let _ = import(json.as_slice(), None);
     }
 }
+
+#[test]
+fn ncdu_export_import_preserves_distinct_equal_size_hard_link_groups() {
+    // Arrange: two distinct hard-link groups in the SAME folder with identical
+    // apparent size (8192), one sparse (allocated=0) and one dense (allocated=8192).
+    let root = tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        ..tss_scan::RawEntry::default()
+    };
+    let mut tree = Tree::new(b"root", &root);
+    let mut batch = tss_scan::EntryBatch::default();
+    for (name, ino, alloc) in [
+        (b"dense_a".as_slice(), 100u64, 8192u64),
+        (b"dense_b".as_slice(), 100u64, 8192u64),
+        (b"sparse_a".as_slice(), 200u64, 0u64),
+        (b"sparse_b".as_slice(), 200u64, 0u64),
+    ] {
+        batch.push(
+            name,
+            tss_scan::RawEntry {
+                kind: tss_scan::EntryKind::File,
+                flags: tss_scan::EntryFlags::STATTED,
+                links: 2,
+                mtime: 10,
+                allocated: alloc,
+                apparent: 8192,
+                inode: ino,
+                device: 1,
+                error: 0,
+            },
+        );
+    }
+    tree.apply_chunk(DirId::ROOT, &batch, &[]);
+    tree.close_dir(DirId::ROOT, DirStatus::Listed);
+    tree.finish();
+    assert_eq!(tree.totals(DirId::ROOT).allocated, 8192);
+
+    // Act: export to ncdu JSON and import back.
+    let bytes = exported(&tree);
+    let back = import(bytes.as_slice(), None).expect("import");
+
+    // Assert: total allocation must stay 8192 AND exact per-filename hard-link
+    // grouping must survive (dense_a/dense_b share one inode; sparse_a/sparse_b share another).
+    assert_eq!(
+        back.totals(DirId::ROOT).allocated,
+        8192,
+        "equal-size hard-link groups swapped inodes on ncdu roundtrip: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let text = String::from_utf8(bytes).expect("utf-8");
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+    let entries = parsed[3].as_array().expect("root array");
+    let ino_of = |name: &str| {
+        entries
+            .iter()
+            .find(|e| e["name"].as_str() == Some(name))
+            .and_then(|e| e["ino"].as_u64())
+            .expect("entry with ino")
+    };
+    assert_eq!(ino_of("dense_a"), ino_of("dense_b"));
+    assert_eq!(ino_of("sparse_a"), ino_of("sparse_b"));
+    assert_ne!(ino_of("dense_a"), ino_of("sparse_a"));
+}
+
+#[test]
+fn ncdu_export_preserves_bytes_of_hard_links_inside_folded_folders() {
+    // Arrange: a folder containing two hard-linked names of the same file, then fold it.
+    let dir_entry = |inode: u64| tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        flags: tss_scan::EntryFlags::STATTED,
+        inode,
+        device: 1,
+        allocated: 4096,
+        apparent: 64,
+        ..tss_scan::RawEntry::default()
+    };
+    let mut tree = Tree::new(b"/root", &dir_entry(1));
+    let mut root_b = tss_scan::EntryBatch::default();
+    root_b.push(b"folded", dir_entry(2));
+    tree.apply_chunk(DirId::ROOT, &root_b, &[DirId(1)]);
+    let mut sub_b = tss_scan::EntryBatch::default();
+    for name in [b"a".as_slice(), b"b".as_slice()] {
+        sub_b.push(
+            name,
+            tss_scan::RawEntry {
+                kind: tss_scan::EntryKind::File,
+                flags: tss_scan::EntryFlags::STATTED,
+                links: 2,
+                allocated: 16_384,
+                apparent: 16_000,
+                inode: 55,
+                device: 1,
+                ..tss_scan::RawEntry::default()
+            },
+        );
+    }
+    tree.apply_chunk(DirId(1), &sub_b, &[]);
+    tree.close_dir(DirId(1), DirStatus::Listed);
+    tree.close_dir(DirId::ROOT, DirStatus::Listed);
+    tree.finish();
+    assert!(tree.fold(DirId(1)));
+    let want_alloc = tree.totals(DirId::ROOT).allocated;
+
+    // Act
+    let bytes = exported(&tree);
+    let back = import(bytes.as_slice(), None).expect("import");
+
+    // Assert: folded hard-linked file's 16_384 bytes were not lost on export.
+    assert_eq!(back.totals(DirId::ROOT).allocated, want_alloc);
+}
+
+#[test]
+fn ncdu_import_rejects_negative_unsigned_fields_and_maps_read_error_to_access() {
+    // Arrange & Act: negative asize must be rejected.
+    let neg = br#"[1,2,{},[{"name":"/root"},{"name":"f","asize":-5,"dsize":0}]]"#;
+    assert!(import(neg.as_slice(), None).is_err(), "negative asize must be rejected");
+
+    // Duplicate name key must be rejected.
+    let dup = br#"[1,2,{},[{"name":"/root"},{"name":"a","name":"b","asize":1,"dsize":0}]]"#;
+    assert!(import(dup.as_slice(), None).is_err(), "duplicate name key must be rejected");
+
+    // read_error:true must not report -1 ("scanner crashed").
+    let err_dir = br#"[1,2,{},[{"name":"/root"},[{"name":"locked","read_error":true}]]]"#;
+    let tree = import(err_dir.as_slice(), None).expect("valid ncdu");
+    let (_, code, _) = tree.errors().next().expect("recorded error");
+    assert_ne!(code, -1, "ncdu read_error must not use -1 (scanner crashed)");
+    assert_eq!(code, tss_sys::errno::ACCESS);
+
+    // Excessive nesting depth (> MAX_DEPTH) must return Error::Ncdu, not OOM/hang.
+    let too_deep = super::MAX_DEPTH + 5;
+    let mut json = Vec::with_capacity(too_deep * 20);
+    json.extend_from_slice(br#"[1,2,{},[{"name":"/r"}"#);
+    for _ in 0..too_deep {
+        json.extend_from_slice(br#",[{"name":"d"}"#);
+    }
+    json.extend(std::iter::repeat_n(b']', too_deep));
+    json.extend_from_slice(b"]]");
+    assert!(matches!(import(json.as_slice(), None), Err(Error::Ncdu { .. })));
+
+    // > 65,536 distinct devices must return Error::Ncdu, not panic.
+    let mut many_devs = Vec::with_capacity(70_000 * 32);
+    many_devs.extend_from_slice(br#"[1,2,{},[{"name":"/r","dev":0}"#);
+    for d in 1u64..=65_537 {
+        use std::io::Write;
+        write!(many_devs, r#",{{"name":"f{d}","dev":{d}}}"#).expect("write");
+    }
+    many_devs.extend_from_slice(b"]]");
+    assert!(matches!(import(many_devs.as_slice(), None), Err(Error::Ncdu { .. })));
+}

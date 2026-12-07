@@ -10,6 +10,15 @@ pub const TIMED_OUT: i32 = libc::ETIMEDOUT;
 #[cfg(not(unix))]
 pub const TIMED_OUT: i32 = 1460;
 
+/// Permission denied: used when an imported export marks a folder unreadable
+/// without recording a specific OS error code.
+#[cfg(unix)]
+pub const ACCESS: i32 = libc::EACCES;
+
+/// `ERROR_ACCESS_DENIED`.
+#[cfg(not(unix))]
+pub const ACCESS: i32 = 5;
+
 /// The identifier of error code `code`, if it is one tss knows.
 #[cfg(unix)]
 pub fn name(code: i32) -> Option<&'static str> {

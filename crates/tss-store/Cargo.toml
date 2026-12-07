@@ -15,15 +15,14 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tss-scan.workspace = true
+tss-sys.workspace = true
 tss-tree.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 tss-sim.workspace = true
-# Counting the heap a save and a load take.
-tss-sys.workspace = true
 
 [lints]
 workspace = true

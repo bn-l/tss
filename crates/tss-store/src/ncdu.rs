@@ -28,17 +28,29 @@ use crate::Error;
 ///
 /// If `out` can't be written to.
 pub fn export(tree: &Tree, out: &mut impl Write, now: i64) -> io::Result<()> {
-    let own = tree.own_sizes();
-    // Each folder's names of files with several, to give each such file
-    // its inode: a file is paired with a name in its folder of its length.
+    let mut own = tree.own_sizes();
+    // Each folder's names of files with several, to give each such file its
+    // inode: paired by exact filename hash (plus sizes), falling back when
+    // hashes were cleared by folding. For hard links whose names all lie
+    // inside folded folders (which emit no file entries), add their sizes back
+    // once to their first folded holder so their bytes are not lost on export.
     let mut links: HashMap<DirId, Vec<Slot>> = HashMap::new();
     for l in tree.hard_links() {
-        for d in &l.dirs {
-            links.entry(*d).or_default().push(Slot {
+        let all_folded = !l.dirs.is_empty() && l.dirs.iter().all(|&d| tree.flags(d).contains(DirFlags::FOLDED));
+        if all_folded {
+            let holder = &mut own[l.dirs[0].index()];
+            holder.0 = holder.0.saturating_add(l.allocated);
+            holder.1 = holder.1.saturating_add(l.apparent);
+            continue;
+        }
+        for (&d, &name_hash) in l.dirs.iter().zip(&l.name_hashes) {
+            links.entry(d).or_default().push(Slot {
                 device: l.device,
                 inode: l.inode,
                 nlink: l.nlink,
+                allocated: l.allocated,
                 apparent: l.apparent,
+                name_hash,
                 taken: false,
             });
         }
@@ -101,14 +113,25 @@ pub fn export(tree: &Tree, out: &mut impl Write, now: i64) -> io::Result<()> {
             if f.flags.contains(FileFlags::ERROR) {
                 out.write_all(br#","read_error":true"#)?;
             }
-            if f.flags.contains(FileFlags::HARD_LINKED)
-                && let Some(l) = here.iter_mut().find(|l| !l.taken && l.apparent == f.apparent)
-            {
-                l.taken = true;
-                if l.device != dev {
-                    write!(out, r#","dev":{}"#, l.device)?;
+            if f.flags.contains(FileFlags::HARD_LINKED) {
+                let hash = tss_sys::fs::fnv1a64(&f.name);
+                let found = here
+                    .iter()
+                    .position(|l| !l.taken && l.name_hash == hash && l.apparent == f.apparent && l.allocated == f.allocated)
+                    .or_else(|| {
+                        here.iter()
+                            .position(|l| !l.taken && l.name_hash == 0 && l.apparent == f.apparent && l.allocated == f.allocated)
+                    })
+                    .or_else(|| here.iter().position(|l| !l.taken && l.name_hash == hash))
+                    .or_else(|| here.iter().position(|l| !l.taken && l.apparent == f.apparent));
+                if let Some(idx) = found {
+                    let l = &mut here[idx];
+                    l.taken = true;
+                    if l.device != dev {
+                        write!(out, r#","dev":{}"#, l.device)?;
+                    }
+                    write!(out, r#","ino":{},"hlnkc":true,"nlink":{}"#, l.inode, l.nlink)?;
                 }
-                write!(out, r#","ino":{},"hlnkc":true,"nlink":{}"#, l.inode, l.nlink)?;
             }
             out.write_all(b"}")?;
         }
@@ -125,7 +148,9 @@ struct Slot {
     device: u64,
     inode: u64,
     nlink: u32,
+    allocated: u64,
     apparent: u64,
+    name_hash: u64,
     taken: bool,
 }
 
@@ -153,6 +178,8 @@ fn string(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 
 /// The longest name read, as ncdu's format allows.
 const NAME_MAX: usize = 32_768;
+/// Maximum folder nesting depth accepted on import.
+const MAX_DEPTH: usize = 32_768;
 /// Entries applied to the tree at once.
 const BATCH: usize = 4_096;
 
@@ -165,11 +192,11 @@ const BATCH: usize = 4_096;
 pub fn import(input: impl BufRead, root: Option<&[u8]>) -> Result<Tree, Error> {
     let mut p = Parser { input, at: 0 };
     p.expect(b'[')?;
-    if p.number()?.0 != 1 {
+    if p.unsigned()? != 1 {
         return Err(p.bad("a major version other than 1"));
     }
     p.expect(b',')?;
-    p.number()?;
+    p.unsigned()?;
     p.expect(b',')?;
     p.skip_value()?;
     p.expect(b',')?;
@@ -188,12 +215,14 @@ pub fn import(input: impl BufRead, root: Option<&[u8]>) -> Result<Tree, Error> {
             b',' => match p.token()? {
                 b'{' => {
                     let info = p.info()?;
-                    if !single_name(&info.name) {
+                    if !tss_scan::names::is_valid_single_name(&info.name, NAME_MAX) {
                         return Err(p.bad("a name that isn't one name"));
                     }
                     let top = open.last_mut().expect("a folder is open");
                     let kind = if info.notreg { EntryKind::Other } else { EntryKind::File };
-                    top.batch.push(&info.name, info.entry(kind, top.dev));
+                    let entry = info.entry(kind, top.dev);
+                    tree.try_device(entry.device).ok_or_else(|| p.bad("too many devices"))?;
+                    top.batch.push(&info.name, entry);
                     if top.batch.len() >= BATCH {
                         top.flush(&mut tree);
                     }
@@ -201,13 +230,18 @@ pub fn import(input: impl BufRead, root: Option<&[u8]>) -> Result<Tree, Error> {
                 b'[' => {
                     p.expect(b'{')?;
                     let info = p.info()?;
-                    if !single_name(&info.name) {
+                    if !tss_scan::names::is_valid_single_name(&info.name, NAME_MAX) {
                         return Err(p.bad("a name that isn't one name"));
+                    }
+                    if open.len() >= MAX_DEPTH {
+                        return Err(p.bad("folders nested too deeply"));
                     }
                     let id = DirId(next);
                     next = next.checked_add(1).ok_or_else(|| p.bad("too many folders"))?;
                     let top = open.last_mut().expect("a folder is open");
-                    top.batch.push(&info.name, info.entry(EntryKind::Dir, top.dev));
+                    let entry = info.entry(EntryKind::Dir, top.dev);
+                    tree.try_device(entry.device).ok_or_else(|| p.bad("too many devices"))?;
+                    top.batch.push(&info.name, entry);
                     top.subdirs.push(id);
                     // The folder is made in its parent's entries; its own
                     // come after.
@@ -256,7 +290,7 @@ impl Open {
             Some(b"frmlink") => DirStatus::Firmlink,
             Some(_) => DirStatus::Excluded,
             None if info.read_error => DirStatus::Unreadable {
-                error: -1,
+                error: tss_sys::errno::ACCESS,
                 operation: Operation::List,
             },
             None => DirStatus::Listed,
@@ -308,7 +342,7 @@ impl Info {
             kind,
             flags: EntryFlags::STATTED,
             error: if self.read_error && kind != EntryKind::Dir {
-                -1
+                tss_sys::errno::ACCESS
             } else {
                 0
             },
@@ -400,6 +434,15 @@ impl<R: BufRead> Parser<R> {
             return Err(self.bad("a number with an exponent"));
         }
         Ok((n, negative))
+    }
+
+    /// A non-negative integer field (rejects leading `-`).
+    fn unsigned(&mut self) -> Result<u64, Error> {
+        let (n, negative) = self.number()?;
+        if negative {
+            return Err(self.bad("a negative number where one can't be"));
+        }
+        Ok(n)
     }
 
     /// A string's bytes, after its opening quote: escapes undone, every
@@ -512,6 +555,7 @@ impl<R: BufRead> Parser<R> {
             nlink: 1,
             ..Info::default()
         };
+        let mut has_name = false;
         let mut key = Vec::new();
         loop {
             if self.token()? != b'"' {
@@ -523,14 +567,18 @@ impl<R: BufRead> Parser<R> {
             self.ws()?;
             match key.as_slice() {
                 b"name" => {
+                    if has_name {
+                        return Err(self.bad("a duplicate name key"));
+                    }
+                    has_name = true;
                     self.expect(b'"')?;
                     self.string(&mut info.name)?;
                 }
-                b"asize" => info.asize = self.number()?.0,
-                b"dsize" => info.dsize = self.number()?.0,
-                b"dev" => info.dev = Some(self.number()?.0),
-                b"ino" => info.ino = self.number()?.0,
-                b"nlink" => info.nlink = self.number()?.0,
+                b"asize" => info.asize = self.unsigned()?,
+                b"dsize" => info.dsize = self.unsigned()?,
+                b"dev" => info.dev = Some(self.unsigned()?),
+                b"ino" => info.ino = self.unsigned()?,
+                b"nlink" => info.nlink = self.unsigned()?,
                 b"mtime" => {
                     let (n, negative) = self.number()?;
                     info.mtime = i64::try_from(n).ok().map(|n| if negative { -n } else { n });
@@ -558,12 +606,6 @@ impl<R: BufRead> Parser<R> {
         }
         Ok(info)
     }
-}
-
-/// A name below the root must be one name: not `.` or `..`, and holding no
-/// `/`, any of which would put the tree's paths somewhere else.
-fn single_name(name: &[u8]) -> bool {
-    !(name == b"." || name == b".." || name.contains(&b'/'))
 }
 
 #[cfg(test)]
