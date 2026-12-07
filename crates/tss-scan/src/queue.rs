@@ -66,7 +66,7 @@ struct State {
     /// Who is asleep, so nobody is woken when nobody waits.
     waiting_for_room: usize,
     waiting_for_messages: bool,
-    /// A [`Waker`] was called since the last take.
+    /// A [`Waker`] was called since the last blocking wait.
     woken: bool,
 }
 
@@ -82,7 +82,8 @@ pub struct Disconnected;
 pub struct Sender(Arc<Shared>);
 
 impl Sender {
-    /// Queues `message`, first waiting for room while the queue is full.
+    /// Queues `message`, first waiting for room while the queue is non-empty
+    /// and at or above `capacity`.
     ///
     /// # Errors
     ///
@@ -93,7 +94,7 @@ impl Sender {
             _ => 1,
         };
         let mut state = self.0.lock();
-        while state.receiver && state.entries >= self.0.capacity {
+        while state.receiver && !state.messages.is_empty() && state.entries >= self.0.capacity {
             state.waiting_for_room += 1;
             state = self.0.drained.wait(state).expect("nothing panics holding the queue");
             state.waiting_for_room -= 1;
@@ -133,21 +134,45 @@ impl Drop for Sender {
 pub struct Receiver(Arc<Shared>);
 
 impl Receiver {
+    /// Non-blocking drain: moves every message currently waiting into `into`
+    /// without consuming a pending [`Waker`] signal.
+    ///
+    /// # Errors
+    ///
+    /// If no message is waiting and every sender is gone.
+    pub fn try_take(&self, into: &mut Vec<Message>) -> Result<(), Disconnected> {
+        let mut state = self.0.lock();
+        if state.messages.is_empty() {
+            return if state.senders == 0 { Err(Disconnected) } else { Ok(()) };
+        }
+        std::mem::swap(into, &mut state.messages);
+        state.entries = 0;
+        if state.waiting_for_room > 0 {
+            self.0.drained.notify_all();
+        }
+        Ok(())
+    }
+
     /// Moves every message waiting into `into`, which should be empty, in
     /// the order they were sent. If none is waiting, waits up to `timeout`
     /// for one, or for a [`Waker`]; after that, `into` stays empty.
+    ///
+    /// A zero `timeout` behaves like [`Receiver::try_take`] and preserves any
+    /// pending [`Waker`] signal for the next blocking call.
     ///
     /// # Errors
     ///
     /// If no message is waiting and every sender is gone.
     pub fn take(&self, into: &mut Vec<Message>, timeout: Duration) -> Result<(), Disconnected> {
+        if timeout.is_zero() {
+            return self.try_take(into);
+        }
         let mut state = self.0.lock();
-        let woken = std::mem::replace(&mut state.woken, false);
         if state.messages.is_empty() {
             if state.senders == 0 {
                 return Err(Disconnected);
             }
-            if woken {
+            if std::mem::replace(&mut state.woken, false) {
                 return Ok(());
             }
             state.waiting_for_messages = true;

@@ -235,3 +235,39 @@ fn a_wake_with_messages_waiting_still_hands_them_over() {
     // Assert
     assert_eq!(dirs(&taken), [1]);
 }
+
+#[test]
+fn zero_timeout_take_preserves_waker_for_subsequent_blocking_take() {
+    // Arrange
+    let (_send, receive) = bounded(4);
+    receive.waker().wake();
+
+    // Act: non-blocking poll first, then blocking wait.
+    let mut taken = Vec::new();
+    receive.take(&mut taken, Duration::ZERO).expect("open");
+    let started = Instant::now();
+    receive.take(&mut taken, Duration::from_millis(400)).expect("open");
+
+    // Assert: the wake from before the zero-timeout poll must still end the blocking take immediately.
+    assert!(
+        started.elapsed() < Duration::from_millis(150),
+        "zero-timeout take swallowed waker! waited {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn bounded_zero_capacity_still_accepts_a_single_message() {
+    // Arrange
+    let (send, receive) = bounded(0);
+
+    // Act
+    send.send(close(7)).expect("first message goes in even at capacity 0");
+    drop(send);
+    let mut taken = Vec::new();
+    receive.take(&mut taken, SOON).expect("received");
+
+    // Assert
+    assert_eq!(dirs(&taken), [7]);
+    assert_eq!(receive.take(&mut taken, SOON), Err(Disconnected));
+}
