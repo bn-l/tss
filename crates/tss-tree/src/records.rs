@@ -74,9 +74,9 @@ impl FileRec {
     /// A record for these values. Any that doesn't fit is set to 0 here and
     /// the overflow flag is set; the caller keeps the real values.
     pub(crate) fn new(kind: FileKind, mut flags: FileFlags, allocated: u64, apparent: u64, mtime: i64) -> FileRec {
-        let units = allocated.div_ceil(512);
+        let units = allocated / 512;
         let time = u32::try_from(mtime).ok();
-        let fits = units <= ALLOC_UNITS_MAX && apparent <= APPARENT_MAX && time.is_some();
+        let fits = allocated.is_multiple_of(512) && units <= ALLOC_UNITS_MAX && apparent <= APPARENT_MAX && time.is_some();
         let (units, apparent, time) = if fits {
             (units, apparent, time.unwrap_or(0))
         } else {
@@ -118,7 +118,7 @@ impl FileRec {
         FileFlags(((self.lo >> 43) & 0x1f) as u8)
     }
 
-    /// Allocated bytes, rounded up to 512. Meaningless with [`FileFlags::OVERFLOW`].
+    /// Allocated bytes, in 512-byte units. Meaningless with [`FileFlags::OVERFLOW`].
     pub(crate) fn allocated(&self) -> u64 {
         (self.lo & ALLOC_UNITS_MAX) * 512
     }
@@ -242,7 +242,7 @@ mod tests {
         let cases = [
             (FileKind::File, FileFlags::default(), 4096, 4000, 1_796_169_600),
             (FileKind::Symlink, FileFlags::COMPRESSED, 0, 12, 0),
-            (FileKind::Other, FileFlags::DATALESS, 511, 1, u32::MAX as i64),
+            (FileKind::Other, FileFlags::DATALESS, 512, 1, u32::MAX as i64),
             (
                 FileKind::File,
                 FileFlags::HARD_LINKED,
@@ -259,7 +259,7 @@ mod tests {
             // Assert
             assert_eq!(
                 (r.kind(), r.flags(), r.allocated(), r.apparent(), r.mtime()),
-                (kind, flags, allocated.div_ceil(512) * 512, apparent, mtime)
+                (kind, flags, allocated, apparent, mtime)
             );
         }
     }
@@ -267,6 +267,8 @@ mod tests {
     #[test]
     fn values_that_dont_fit_set_the_overflow_flag() {
         for (allocated, apparent, mtime) in [
+            (17, 17, 100),
+            (511, 1, 0),
             (ALLOC_UNITS_MAX * 512 + 1, 0, 0),
             (0, APPARENT_MAX + 1, 0),
             (0, 0, -1),
