@@ -70,6 +70,10 @@ impl Progress {
                     ));
                 }
                 self.shown = true;
+                // One line, whatever the width: a wrapped one would leave a
+                // trail of lines behind, as each is only cleared to its end.
+                let width = crossterm::terminal::size().map_or(80, |(cols, _)| usize::from(cols));
+                let text = tss_tui::text::truncate_end(&text, width.saturating_sub(1));
                 write!(err, "\r\x1b[2K{text}")
             }
             ProgressMode::Json => {

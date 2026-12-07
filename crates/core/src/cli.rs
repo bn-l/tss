@@ -91,8 +91,8 @@ pub struct Cli {
     #[arg(long, value_name = "N", requires = "demo", help_heading = "Demo")]
     pub seed: Option<u64>,
 
-    /// About how many entries the demo data has [default: 300000]
-    #[arg(long, value_name = "N", requires = "demo", help_heading = "Demo")]
+    /// About how many entries the demo data has, up to 100,000,000 [default: 300000]
+    #[arg(long, value_name = "N", requires = "demo", help_heading = "Demo", value_parser = clap::value_parser!(u64).range(1..=100_000_000))]
     pub entries: Option<u64>,
 
     /// Files in the demo's one very wide folder [default: a twelfth of the entries, at most 100000]

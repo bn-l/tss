@@ -6,7 +6,7 @@
 //! folder it keeps nothing of isn't printed, and nor is a file it hides.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::io::{self, Write};
 
 use serde_json::{Value as Json, json};
@@ -71,7 +71,7 @@ impl<W: Write> Printer<W> {
                 serde_json::to_writer_pretty(&mut self.out, &scan)?;
                 Ok(())
             }
-            Format::Csv => csv(&mut self.out, self.view, finished, filtered, first),
+            Format::Csv => csv(&mut self.out, self.view, root, finished, filtered, first),
             Format::Folded => match &finished.kept {
                 Kept::Tree(tree) => folded(&mut self.out, Measure { tree, filtered }),
                 Kept::Totals(_) => Err(io::Error::other("folded stacks need the whole tree: leave out -s")),
@@ -125,7 +125,8 @@ impl<W: Write> Printer<W> {
                     )?;
                 }
                 for (kind, waste, _, copies) in &groups {
-                    let original = tss_duplicates::original(copies, &rank.references, rank.first);
+                    // Kept: the original, and any copy in a reference folder.
+                    let removable = tss_duplicates::removable(copies, &rank.references, rank.first);
                     let clones = if tss_duplicates::clones(copies) {
                         "  already clones, frees nothing"
                     } else {
@@ -133,7 +134,7 @@ impl<W: Write> Printer<W> {
                     };
                     writeln!(self.out, "{:>11}  {kind} ×{}{clones}", size(*waste), copies.len())?;
                     for (i, c) in copies.iter().enumerate() {
-                        let star = if i == original { "★" } else { " " };
+                        let star = if removable.contains(&i) { " " } else { "★" };
                         writeln!(
                             self.out,
                             "    {star} {}",
@@ -154,6 +155,7 @@ impl<W: Write> Printer<W> {
                     .iter()
                     .map(|(kind, waste, each, copies)| {
                         let original = tss_duplicates::original(copies, &rank.references, rank.first);
+                        let removable = tss_duplicates::removable(copies, &rank.references, rank.first);
                         json!({
                             "kind": kind,
                             "waste": waste,
@@ -162,8 +164,20 @@ impl<W: Write> Printer<W> {
                             "copies": copies.iter().enumerate().map(|(i, c)| json!({
                                 "path": names::escape(&names::to_bytes(c.path.as_os_str())),
                                 "original": i == original,
+                                // The original, or in a reference folder.
+                                "kept": !removable.contains(&i),
                                 "modified": c.mtime,
                             })).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                let failed: Vec<Json> = report
+                    .failed
+                    .iter()
+                    .map(|(path, why)| {
+                        json!({
+                            "path": names::escape(&names::to_bytes(path.as_os_str())),
+                            "error": why,
                         })
                     })
                     .collect();
@@ -172,6 +186,7 @@ impl<W: Write> Printer<W> {
                     "waste": total,
                     "read": report.read,
                     "folded_left_out": report.folded,
+                    "unreadable": failed,
                     "groups": groups,
                 });
                 serde_json::to_writer_pretty(&mut self.out, &scan)?;
@@ -325,6 +340,7 @@ fn text(
 fn csv(
     out: &mut impl Write,
     view: View,
+    root: &[u8],
     finished: &Finished,
     filtered: Option<&Filtered>,
     first: bool,
@@ -337,7 +353,7 @@ fn csv(
         writeln!(out, "{kind},{a},{b},{items},{}", csv_field(&names::escape(path)))
     };
     let tree = match &finished.kept {
-        Kept::Totals(t) => return row(out, "folder", (t.allocated, t.apparent, Some(t.items)), b""),
+        Kept::Totals(t) => return row(out, "folder", (t.allocated, t.apparent, Some(t.items)), root),
         Kept::Tree(tree) => tree,
     };
     let m = Measure { tree, filtered };
@@ -424,9 +440,16 @@ struct Large {
     path: Vec<u8>,
 }
 
-/// The `n` largest files anywhere in the tree, largest first.
+/// A file by its size, then its place: ahead of another of the same size
+/// if the tree keeps it first.
+type Ranked = (u64, Reverse<(DirId, usize)>);
+
+/// The `n` largest files anywhere in the tree, largest first; files of the
+/// same size in the order the tree keeps them.
 fn largest(m: Measure<'_>, n: usize) -> Vec<Large> {
-    let mut heap: BinaryHeap<Reverse<(u64, DirId, usize)>> = BinaryHeap::with_capacity(n + 1);
+    // Room for what a tree can hold, not for any `n` asked: `--top` with a
+    // huge number is a list of every file.
+    let mut heap: BinaryHeap<Reverse<Ranked>> = BinaryHeap::with_capacity(n.min(4_096) + 1);
     let mut stack = vec![DirId::ROOT];
     while let Some(dir) = stack.pop() {
         stack.extend(m.children(dir));
@@ -436,24 +459,28 @@ fn largest(m: Measure<'_>, n: usize) -> Vec<Large> {
             if heap.len() == n && heap.peek().is_none_or(|Reverse(least)| f.allocated <= least.0) {
                 break;
             }
-            heap.push(Reverse((f.allocated, dir, i)));
+            heap.push(Reverse((f.allocated, Reverse((dir, i)))));
             if heap.len() > n {
                 heap.pop();
             }
         }
     }
-    let mut found: Vec<(u64, DirId, usize)> = heap.into_iter().map(|Reverse(x)| x).collect();
-    found.sort_by(|a, b| b.cmp(a));
+    let mut found: Vec<(u64, DirId, usize)> = heap
+        .into_iter()
+        .map(|Reverse((size, Reverse((dir, i))))| (size, dir, i))
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    // Each folder's files read once, however many of them made the list.
+    let mut files: HashMap<DirId, Vec<tss_tree::File<'_>>> = HashMap::new();
     found
         .into_iter()
         .map(|(_, dir, i)| {
-            let f = m.files(dir).swap_remove(i);
-            let folder = m.tree.path(dir);
+            let f = &files.entry(dir).or_insert_with(|| m.files(dir))[i];
             Large {
                 allocated: f.allocated,
                 apparent: f.apparent,
                 mtime: f.mtime,
-                path: names::join([folder.as_slice(), &f.name]),
+                path: names::join([m.tree.path(dir).as_slice(), &f.name]),
             }
         })
         .collect()
@@ -489,30 +516,62 @@ fn json_scan(view: View, root: &[u8], finished: &Finished, filtered: Option<&Fil
     scan
 }
 
-fn json_folder(m: Measure<'_>, dir: DirId, depth: usize) -> Json {
-    let tree = m.tree;
-    let (allocated, apparent, items) = m.totals(dir);
-    let mut folder = json!({
-        "path": names::escape(&tree.path(dir)),
-        "allocated": allocated,
-        "apparent": apparent,
-        "items": items,
-        "newest": tree.totals(dir).newest,
-        "shared": tree.shared(dir),
-        "complete": !partial(tree, dir),
-    });
-    if m.filtered.is_some() {
-        folder["filtered"] = Json::Bool(true);
+/// Folder `top`'s totals, and its folders' to `depth` levels below it.
+/// Built with a stack of its own, not by recursion, so a tree thousands of
+/// folders deep, asked for with `-d`, can't run out of stack.
+fn json_folder(m: Measure<'_>, top: DirId, depth: usize) -> Json {
+    /// A folder being built: its fields, its folders still to build, and
+    /// those built.
+    struct Open {
+        json: Json,
+        depth: usize,
+        kids: std::vec::IntoIter<DirId>,
+        built: Vec<Json>,
     }
-    if depth > 0 {
-        let mut kids = m.children(dir);
+    let open = |dir: DirId, depth: usize| {
+        let tree = m.tree;
+        let (allocated, apparent, items) = m.totals(dir);
+        let mut json = json!({
+            "path": names::escape(&tree.path(dir)),
+            "allocated": allocated,
+            "apparent": apparent,
+            "items": items,
+            "newest": tree.totals(dir).newest,
+            "shared": tree.shared(dir),
+            "complete": !partial(tree, dir),
+        });
+        if m.filtered.is_some() {
+            json["filtered"] = Json::Bool(true);
+        }
+        let mut kids = if depth > 0 { m.children(dir) } else { Vec::new() };
         kids.sort_by(|&a, &b| {
             let key = |d| (Reverse(m.allocated(d)), tree.name(d));
             key(a).cmp(&key(b))
         });
-        folder["folders"] = kids.into_iter().map(|k| json_folder(m, k, depth - 1)).collect();
+        Open {
+            json,
+            depth,
+            kids: kids.into_iter(),
+            built: Vec::new(),
+        }
+    };
+    let mut stack = vec![open(top, depth)];
+    loop {
+        let last = stack.last_mut().expect("the top folder stays until it is built");
+        if let Some(kid) = last.kids.next() {
+            let below = last.depth - 1;
+            stack.push(open(kid, below));
+            continue;
+        }
+        let mut done = stack.pop().expect("the folder just looked at");
+        if done.depth > 0 {
+            done.json["folders"] = Json::Array(done.built);
+        }
+        match stack.last_mut() {
+            Some(parent) => parent.built.push(done.json),
+            None => return done.json,
+        }
     }
-    folder
 }
 
 fn json_unreadable(u: &Unreadable) -> Json {

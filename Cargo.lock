@@ -3122,6 +3122,7 @@ version = "0.1.0"
 dependencies = [
  "cap-std",
  "clap",
+ "crossterm",
  "eyre",
  "portable-pty",
  "serde_json",
