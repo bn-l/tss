@@ -439,7 +439,8 @@ impl App {
         let Some(watch) = &self.watch else {
             return false;
         };
-        for folder in watch.changed() {
+        let changes = watch.changed();
+        for folder in changes.dirs {
             self.changed.entry(folder).or_insert(self.now);
         }
         let busy = self.scanning() || self.deleting.is_some() || self.replacing.is_some();

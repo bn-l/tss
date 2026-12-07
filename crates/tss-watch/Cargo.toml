@@ -8,13 +8,15 @@ publish.workspace = true
 
 [dependencies]
 crossbeam-channel.workspace = true
-# FSEvents on macOS, inotify on Linux, behind one interface; its events
-# come through a crossbeam channel.
-notify = { version = "9.0.0", features = ["crossbeam-channel"] }
 tracing.workspace = true
+tss-sys.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# inotify on Linux, ReadDirectoryChangesW on Windows.
+notify = { version = "9.0.0", features = ["crossbeam-channel"] }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 
 [lints]
 workspace = true
