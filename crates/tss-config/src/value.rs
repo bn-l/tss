@@ -106,24 +106,39 @@ impl Value for Threads {
     }
 }
 
-/// A length of time, given in whole seconds.
+/// The longest a length of time may be: a day.
+const SECS_MOST: u64 = 86_400;
+
+/// A length of time, given in whole seconds, from 1 to a day: none would
+/// give up on every folder at once, and much longer is never waited for.
 impl Value for Duration {
     const PLACEHOLDER: Option<&'static str> = Some("SECS");
 
     fn parse(text: &str) -> Result<Duration, String> {
-        text.parse()
-            .map(Duration::from_secs)
-            .map_err(|_| format!("{text:?} isn't a whole number of seconds"))
+        let secs: u64 = text
+            .parse()
+            .map_err(|_| format!("{text:?} isn't a whole number of seconds"))?;
+        seconds(secs)
     }
 
     fn from_json(json: &Json) -> Result<Duration, String> {
-        json.as_u64()
-            .map(Duration::from_secs)
-            .ok_or_else(|| format!("{json} isn't a whole number of seconds"))
+        let secs = json
+            .as_u64()
+            .ok_or_else(|| format!("{json} isn't a whole number of seconds"))?;
+        seconds(secs)
     }
 
     fn to_json(&self) -> Json {
         Json::from(self.as_secs())
+    }
+}
+
+/// `secs` seconds, if that is from 1 to a day.
+fn seconds(secs: u64) -> Result<Duration, String> {
+    if (1..=SECS_MOST).contains(&secs) {
+        Ok(Duration::from_secs(secs))
+    } else {
+        Err(format!("{secs} seconds isn't from 1 to {SECS_MOST}"))
     }
 }
 
@@ -342,15 +357,23 @@ impl Value for Paths {
         Paths(values.into_iter().flat_map(|p| p.0).collect())
     }
 
+    /// An empty path would stand for every path: it is refused.
     fn parse(text: &str) -> Result<Paths, String> {
+        if text.is_empty() {
+            return Err("an empty path".to_owned());
+        }
         Ok(Paths(vec![text.into()]))
     }
 
     fn from_json(json: &Json) -> Result<Paths, String> {
         json.as_array()
-            .and_then(|a| a.iter().map(|p| p.as_str().map(Into::into)).collect::<Option<Vec<_>>>())
+            .and_then(|a| {
+                a.iter()
+                    .map(|p| p.as_str().filter(|s| !s.is_empty()).map(Into::into))
+                    .collect::<Option<Vec<_>>>()
+            })
             .map(Paths)
-            .ok_or_else(|| format!("{json} isn't a list of paths"))
+            .ok_or_else(|| format!("{json} isn't a list of paths, none of them empty"))
     }
 
     fn to_json(&self) -> Json {
@@ -431,6 +454,19 @@ impl Value for Size {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryLimit(pub Option<u64>);
 
+impl MemoryLimit {
+    /// The least a limit may be: near nothing, an empty tree is already
+    /// over, and every folder closed would be folded again.
+    pub const LEAST: u64 = 64 << 10;
+
+    fn at_least_the_least(size: Size) -> Result<MemoryLimit, String> {
+        if size.0 < MemoryLimit::LEAST {
+            return Err(format!("{} bytes is below the least memory limit, 64K", size.0));
+        }
+        Ok(MemoryLimit(Some(size.0)))
+    }
+}
+
 impl Value for MemoryLimit {
     const PLACEHOLDER: Option<&'static str> = Some("SIZE|none");
 
@@ -438,14 +474,14 @@ impl Value for MemoryLimit {
         if text.trim().eq_ignore_ascii_case("none") {
             return Ok(MemoryLimit(None));
         }
-        Size::parse(text).map(|s| MemoryLimit(Some(s.0)))
+        Size::parse(text).and_then(MemoryLimit::at_least_the_least)
     }
 
     fn from_json(json: &Json) -> Result<MemoryLimit, String> {
         match json {
             Json::String(s) => MemoryLimit::parse(s),
             Json::Null => Ok(MemoryLimit(None)),
-            other => Size::from_json(other).map(|s| MemoryLimit(Some(s.0))),
+            other => Size::from_json(other).and_then(MemoryLimit::at_least_the_least),
         }
     }
 
@@ -516,5 +552,25 @@ mod tests {
         for bad in ["", "M", "12X", "1iB", "-3M", "99999999999P"] {
             assert!(Size::parse(bad).is_err(), "{bad:?} read as a size");
         }
+    }
+
+    #[test]
+    fn values_that_would_misbehave_are_refused_from_flags_and_the_file_alike() {
+        // Act
+        let stall = |t: &str| Duration::parse(t).is_ok();
+        let stall_json = |j: Json| Duration::from_json(&j).is_ok();
+        let limit = |t: &str| MemoryLimit::parse(t).map(|m| m.0);
+
+        // Assert: no stall timeout of nothing or past a day; no empty path;
+        // no memory limit near nothing.
+        assert!(stall("1") && stall("86400"));
+        assert!(!stall("0") && !stall("86401") && !stall("18446744073709551615"));
+        assert!(!stall_json(Json::from(0)) && stall_json(Json::from(30)));
+        assert!(Paths::parse("").is_err());
+        assert!(Paths::from_json(&serde_json::json!(["~/a", ""])).is_err());
+        assert_eq!(limit("none"), Ok(None));
+        assert_eq!(limit("64K"), Ok(Some(64 << 10)));
+        assert!(limit("0").is_err() && limit("20").is_err());
+        assert!(MemoryLimit::from_json(&Json::from(0)).is_err());
     }
 }

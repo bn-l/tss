@@ -53,8 +53,36 @@ const TRASH_VAR: &str = "TSS_TRASH_DIR";
 impl Locations {
     /// The locations for this process: each `TSS_*` variable that is set
     /// wins, and the platform's conventions decide the rest.
+    ///
+    /// As root they are root's own, from the user database: `sudo` can
+    /// pass on another user's `HOME` (macOS does by default) and XDG
+    /// folders, and files root wrote there would sit where that user can
+    /// put links (plan, section 10.2). Only the `TSS_*` variables, set on
+    /// purpose, still say where.
     pub fn from_env() -> Result<Locations, LocationError> {
-        Locations::resolve(Platform::current(), |name| std::env::var_os(name), std::env::home_dir())
+        Locations::for_user(
+            Platform::current(),
+            tss_sys::user::is_root(),
+            |name| std::env::var_os(name),
+            std::env::home_dir(),
+            tss_sys::user::root_home,
+        )
+    }
+
+    /// As [`Locations::from_env`] says, for a process that is `root` or
+    /// not, with its environment, home folder, and root's.
+    fn for_user(
+        platform: Platform,
+        root: bool,
+        var: impl Fn(&str) -> Option<OsString>,
+        home: Option<PathBuf>,
+        root_home: impl FnOnce() -> Option<PathBuf>,
+    ) -> Result<Locations, LocationError> {
+        if root {
+            let only_tss = |name: &str| name.starts_with("TSS_").then(|| var(name)).flatten();
+            return Locations::resolve(platform, only_tss, root_home());
+        }
+        Locations::resolve(platform, var, home)
     }
 
     /// The locations on `platform`, given its environment variables and home
@@ -310,5 +338,36 @@ mod tests {
             err.to_string(),
             "can't find your home folder, so set TSS_CACHE_DIR to say where tss should keep its cache"
         );
+    }
+
+    #[test]
+    fn as_root_the_files_are_in_roots_home_whatever_home_and_xdg_sudo_passed_on() {
+        // Arrange: sudo kept a user's HOME and XDG folders; TSS_LOG is set.
+        let vars: HashMap<&str, OsString> = [
+            ("XDG_CONFIG_HOME", "/home/a/.config"),
+            ("XDG_CACHE_HOME", "/home/a/.cache"),
+            ("XDG_STATE_HOME", "/home/a/.local/state"),
+            ("TSS_LOG", "/tmp/tss.log"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k, OsString::from(v)))
+        .collect();
+        let var = |name: &str| vars.get(name).cloned();
+
+        // Act
+        let root = Locations::for_user(Platform::Unix, true, var, Some("/home/a".into()), || {
+            Some("/root".into())
+        })
+        .expect("root's home");
+        let user = Locations::for_user(Platform::Unix, false, var, Some("/home/a".into()), || {
+            Some("/root".into())
+        })
+        .expect("the user's home");
+
+        // Assert: root's own folders, but the TSS_ variable still says where.
+        assert_eq!(root.config, Path::new("/root/.config/tss/config.json"));
+        assert_eq!(root.cache, Path::new("/root/.cache/tss"));
+        assert_eq!(root.log, Path::new("/tmp/tss.log"));
+        assert_eq!(user.cache, Path::new("/home/a/.cache/tss"));
     }
 }

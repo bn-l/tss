@@ -2,7 +2,7 @@
 //! group of settings.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as Json};
@@ -132,17 +132,16 @@ pub fn save<T: Value>(path: &Path, setting: &Setting<T>, value: &T) -> Result<()
         return Err(ConfigError::NotAnObject { path: path.to_owned() });
     };
     keys.insert(setting.key.to_owned(), value.to_json());
-    let written = (|| -> io::Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let mut text = serde_json::to_string_pretty(&Json::Object(groups)).map_err(io::Error::other)?;
-        text.push('\n');
-        let beside = path.with_extension("json.new");
-        fs::write(&beside, text)?;
-        fs::rename(&beside, path)
-    })();
-    written.map_err(|source| ConfigError::Write {
+    // Whole or not at all, never through a link planted where it goes.
+    let written = serde_json::to_string_pretty(&Json::Object(groups))
+        .map_err(io::Error::other)
+        .and_then(|text| {
+            tss_sys::fs::write_atomic(path, |out| {
+                out.write_all(text.as_bytes())?;
+                out.write_all(b"\n")
+            })
+        });
+    written.map(drop).map_err(|source| ConfigError::Write {
         path: path.to_owned(),
         source,
     })
