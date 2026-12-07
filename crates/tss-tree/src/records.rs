@@ -137,6 +137,14 @@ impl FileRec {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DirFlags(u16);
 
+impl std::ops::BitOr for DirFlags {
+    type Output = DirFlags;
+
+    fn bitor(self, other: DirFlags) -> DirFlags {
+        DirFlags(self.0 | other.0)
+    }
+}
+
 impl DirFlags {
     /// Still being listed or still has subdirectories being listed.
     pub const SCANNING: DirFlags = DirFlags(1);
@@ -168,6 +176,11 @@ impl DirFlags {
 
     pub const fn contains(self, other: DirFlags) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    /// Any of `other`'s flags set.
+    pub const fn intersects(self, other: DirFlags) -> bool {
+        self.0 & other.0 != 0
     }
 
     pub fn insert(&mut self, other: DirFlags) {

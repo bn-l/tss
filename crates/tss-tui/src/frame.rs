@@ -4,7 +4,6 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tss_layout::Algorithm;
 use tss_scan::{DirId, Total, names};
 use tss_tree::DirFlags;
 
@@ -109,7 +108,6 @@ fn map(app: &mut App, buf: &mut Buffer, r: Rect) {
         hover: app.hover,
         now: app.now,
         lit: None,
-        marks: &app.marks,
     };
     app.map.render(buf, tree, &ctx);
     if view.is_filtered() && view.dir_entry(app.cwd).items == 0 {
@@ -120,8 +118,8 @@ fn map(app: &mut App, buf: &mut Buffer, r: Rect) {
     }
 }
 
-/// The tab bar: tss's mark, the tabs as pills, the current one in the
-/// accent, and how sizes are measured at the right.
+/// The tab bar: tss's mark, and the tabs as pills, the current one in the
+/// accent.
 fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
     let th = app.theme.clone();
     let words = app.words;
@@ -156,21 +154,6 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
         );
         app.regions.tabs.push((start, end, tab));
         x = end;
-    }
-    let layout = match app.map_settings.algorithm {
-        Algorithm::Squarified => words.layout.squarified,
-        Algorithm::SpaceMonger => words.layout.spacemonger,
-    };
-    let size_mode = words.size_mode.disk;
-    // The layout is the tree's, so without a tree it isn't named.
-    let summary = if app.terminal().tree() {
-        strings::fill(words.tab.summary, &[("size_mode", &size_mode), ("layout", &layout)])
-    } else {
-        strings::fill(words.tab.summary_no_tree, &[("size_mode", &size_mode)])
-    };
-    let summary = format!("{summary} ");
-    if usize::from(x) + text::width(&summary) + 2 < usize::from(r.right()) {
-        ui::put_right(buf, r.right(), r.y, &summary, Ink::new(th.faint, bar));
     }
 }
 
@@ -255,11 +238,21 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
     let th = &app.theme;
     let words = app.words;
     ui::fill(buf, r, th.chrome);
-    let p = app.engine.progress();
     let mut x = r.x + 1;
-    if app.scanning() {
-        // Behind a cached tree, the fresh scan's progress.
-        let p = app.incoming.as_ref().map_or(p, tss_engine::Engine::progress);
+    if let Some(catch_up) = app.catch_up() {
+        let age = text::ago(wall_now() - catch_up.since);
+        let s = if catch_up.folders == 0 {
+            strings::fill(words.status.catching_up_check, &[("age", &age)])
+        } else {
+            strings::fill(
+                words.status.catching_up,
+                &[("age", &age), ("count", &text::count(catch_up.folders as u64))],
+            )
+        };
+        x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.warn, th.chrome).bold());
+    } else if app.scanning() {
+        // Behind the tree on screen, the fresh scan of everything's progress.
+        let p = app.incoming.as_ref().unwrap_or(&app.engine).progress();
         let percent = match p.total {
             Some(Total::Volume(all) | Total::Estimate { bytes: all, .. }) => {
                 format!("{:.0}", (p.allocated as f64 / all.max(1) as f64 * 100.0).min(99.0))
@@ -268,16 +261,10 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
         };
         let rate = text::count((p.entries as f64 / app.now.max(0.1)) as u64);
         let items = text::count(p.entries);
-        let s = match app.cached {
-            Some(ended) => {
-                let old = text::ago(wall_now() - ended);
-                strings::fill(words.status.cached, &[("age", &old), ("percent", &percent)])
-            }
-            None => strings::fill(
-                words.status.scanning,
-                &[("percent", &percent), ("rate", &rate), ("items", &items)],
-            ),
-        };
+        let s = strings::fill(
+            words.status.scanning,
+            &[("percent", &percent), ("rate", &rate), ("items", &items)],
+        );
         x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.warn, th.chrome).bold());
     } else {
         let items = app.engine.tree().map_or(0, |t| t.totals(DirId::ROOT).items);
@@ -306,8 +293,9 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
         };
         x = ui::put(buf, x + 2, r.y, live, 30, Ink::new(th.good, th.chrome));
     }
-    if p.unreadable > 0 {
-        let s = strings::fill(words.status.unreadable, &[("count", &p.unreadable)]);
+    let unread = app.engine.progress().unreadable;
+    if unread > 0 {
+        let s = strings::fill(words.status.unreadable, &[("count", &unread)]);
         let start = x + 2;
         x = ui::put(
             buf,

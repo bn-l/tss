@@ -173,11 +173,26 @@ fn a_tree_thousands_of_levels_deep_is_scanned_to_the_bottom() {
     drop(dir);
     let tree = s.tree();
 
-    // Act
+    // Act: the largest file, then every level's folder.
     let out = s.tss([OsStr::new("-t1"), OsStr::new("--format=json"), tree.as_os_str()]);
+    let depth = DEPTH.to_string();
+    let levels = s.tss([
+        OsStr::new("-d"),
+        OsStr::new(&depth),
+        OsStr::new("--format=json"),
+        tree.as_os_str(),
+    ]);
 
     // Assert
     assert!(out.status.success(), "{}", stderr(&out));
+    assert!(levels.status.success(), "{}", stderr(&levels));
+    // Read as text: a JSON reader stops at 128 levels of nesting.
+    let printed = stdout(&levels);
+    assert_eq!(printed.matches("\"path\":").count(), DEPTH + 1, "every level's folder");
+    assert!(
+        printed.contains(&format!("{}\",", "/d".repeat(DEPTH))),
+        "down to the bottom folder"
+    );
     let scan = &json(&out)[0];
     assert_eq!(scan["items"], DEPTH as u64 + 1, "every level and the file");
     let bottom = scan["largest_files"][0]["path"].as_str().expect("the bottom file");
@@ -187,6 +202,57 @@ fn a_tree_thousands_of_levels_deep_is_scanned_to_the_bottom() {
         &bottom[..80]
     );
     remove_deep(&top);
+}
+
+#[test]
+fn flags_that_cant_go_together_are_refused_before_anything_is_read_and_the_rest_print_what_they_should() {
+    // Arrange
+    let s = Sandbox::new();
+    fs::write(s.tree().join("a.bin"), vec![1u8; 2_000]).expect("a file");
+    let tree = s.tree();
+    let run = |args: &[&str]| s.tss(args.iter().map(OsStr::new).chain([tree.as_os_str()]));
+    let exported = s.state("out.json");
+    let exported_arg = exported.to_string_lossy().into_owned();
+
+    // Act
+    let refused = [
+        run(&["--duplicates", "--format", "csv"]),
+        run(&["-s", "--format", "folded"]),
+        run(&["-o", "out.txt"]),
+        run(&["--format", "ncdu-json", "--include", "*.bin"]),
+    ];
+    let recover = s.tss(["--read-only", "--recover"]);
+    let summary = run(&["-s", "--format", "csv"]);
+    let written = run(&["--format", "json", "-o", &exported_arg]);
+    let every = run(&["-t", "18446744073709551615", "--format", "json"]);
+
+    // Assert: each refusal says why, and nothing was read or printed.
+    for out in &refused {
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(out));
+        assert!(stdout(out).is_empty(), "{}", stdout(out));
+        assert!(!stderr(out).is_empty());
+    }
+    assert!(!s.log().contains("the scan finished"), "{}", s.log());
+    assert_eq!(recover.status.code(), Some(2));
+    assert!(stderr(&recover).contains("--read-only"), "{}", stderr(&recover));
+    let row = stdout(&summary).lines().nth(1).map(str::to_owned).unwrap_or_default();
+    assert!(
+        row.ends_with(&*tree.to_string_lossy()),
+        "the summary names its folder: {row}"
+    );
+    assert!(
+        written.status.success() && stdout(&written).is_empty(),
+        "{}",
+        stdout(&written)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&exported).expect("written").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the export is its owner's alone");
+    }
+    assert!(every.status.success(), "{}", stderr(&every));
+    assert_eq!(json(&every)[0]["largest_files"].as_array().map(Vec::len), Some(1));
 }
 
 /// A memory file system mounted over a folder, and unmounted with it.

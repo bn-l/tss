@@ -6,7 +6,7 @@
 //! During a scan they are sorted again at most twice a second, so the list
 //! stays readable; the cursor follows its item, not its row.
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -94,7 +94,16 @@ struct RowsKey {
 struct Rows {
     key: Option<RowsKey>,
     at: f64,
-    rows: Vec<Row>,
+    listed: Listed,
+}
+
+/// A folder's rows that show, sorted, each with its item: worked out once
+/// each time they change, not each frame or key, so a wide folder's names
+/// aren't all read again to move the cursor.
+#[derive(Debug, Default)]
+pub struct Listed {
+    pub rows: Vec<Row>,
+    pub items: Vec<Item>,
 }
 
 impl ListState {
@@ -127,7 +136,15 @@ impl ListState {
     }
 
     /// The rows of folder `dir` that show, sorted as the list is, at `now`.
-    pub fn rows(&self, view: View<'_>, dir: DirId, now: f64) -> Vec<Row> {
+    pub fn rows(&self, view: View<'_>, dir: DirId, now: f64) -> Ref<'_, [Row]> {
+        Ref::map(self.listed(view, dir, now), |l| l.rows.as_slice())
+    }
+
+    /// The same, each with its item. While the folder is scanned they are
+    /// sorted again at most every [`RESORT_SECS`]; otherwise as soon as it
+    /// changes, as deleting from it or reading it again does, so no row
+    /// outlives the file it names.
+    pub fn listed(&self, view: View<'_>, dir: DirId, now: f64) -> Ref<'_, Listed> {
         let key = self.key(view, dir);
         let mut cache = self.rows.borrow_mut();
         let stale = match &cache.key {
@@ -154,11 +171,12 @@ impl ListState {
                     key.hide_hidden,
                     key.largest,
                 );
-                !same_place || (k.version != key.version && now - cache.at >= RESORT_SECS)
+                let throttled = key.scanning && now - cache.at < RESORT_SECS;
+                !same_place || (k.version != key.version && !throttled)
             }
         };
         if stale {
-            cache.rows = if self.largest {
+            cache.listed = if self.largest {
                 largest(view, dir)
             } else {
                 self.sorted(view, dir)
@@ -166,10 +184,11 @@ impl ListState {
             cache.key = Some(key);
             cache.at = now;
         }
-        cache.rows.clone()
+        drop(cache);
+        Ref::map(self.rows.borrow(), |c| &c.listed)
     }
 
-    fn sorted(&self, view: View<'_>, dir: DirId) -> Vec<Row> {
+    fn sorted(&self, view: View<'_>, dir: DirId) -> Listed {
         let files = view
             .file_entries(dir)
             .into_iter()
@@ -195,14 +214,15 @@ impl ListState {
                 o
             }
         });
-        rows.into_iter().map(|(r, _)| r).collect()
+        let (rows, items) = rows.into_iter().map(|(r, e)| (r, e.item)).unzip();
+        Listed { rows, items }
     }
 }
 
 /// The largest files anywhere below `dir` that show. Each folder's files
 /// are kept largest first, so this reads only the first few of each
 /// (section 8.2).
-fn largest(view: View<'_>, dir: DirId) -> Vec<Row> {
+fn largest(view: View<'_>, dir: DirId) -> Listed {
     let tree = view.tree;
     let mut found: Vec<(u64, Row)> = Vec::new();
     let mut stack = vec![dir];
@@ -223,7 +243,9 @@ fn largest(view: View<'_>, dir: DirId) -> Vec<Row> {
         found.sort_by_key(|f| std::cmp::Reverse(f.0));
         found.truncate(LARGEST);
     }
-    found.into_iter().map(|(_, r)| r).collect()
+    let rows: Vec<Row> = found.into_iter().map(|(_, r)| r).collect();
+    let items = rows.iter().map(|r| r.entry(view).item).collect();
+    Listed { rows, items }
 }
 
 /// `dir/name`, from `top` down, made safe to print.
@@ -246,30 +268,38 @@ pub fn act(app: &mut App, action: Action) {
     let Some(view) = app.view() else {
         return;
     };
-    let rows = app.list.rows(view, app.cwd, app.now);
-    let items: Vec<Item> = rows.iter().map(|r| r.entry(view).item).collect();
-    let cur = app
-        .selected
-        .and_then(|s| items.iter().position(|&i| i == s))
-        .unwrap_or(0);
-    let last = items.len().saturating_sub(1);
-    let select = |app: &mut App, i: usize| {
-        if let Some(&item) = items.get(i) {
-            app.selected = Some(item);
-        }
+    // What the keys need of the rows, taken before anything changes them:
+    // the row the cursor moves to, and the one it is on.
+    let (moved, current) = {
+        let listed = app.list.listed(view, app.cwd, app.now);
+        let cur = app
+            .selected
+            .and_then(|s| listed.items.iter().position(|&i| i == s))
+            .unwrap_or(0);
+        let last = listed.items.len().saturating_sub(1);
+        let at = |i: usize| listed.rows.get(i).copied().zip(listed.items.get(i).copied());
+        let to = match action {
+            Action::Down => Some((cur + 1).min(last)),
+            Action::Up => Some(cur.saturating_sub(1)),
+            Action::PageDown => Some((cur + 20).min(last)),
+            Action::PageUp => Some(cur.saturating_sub(20)),
+            Action::Home => Some(0),
+            Action::End => Some(last),
+            _ => None,
+        };
+        (to.and_then(at), at(cur))
     };
     match action {
-        Action::Down => select(app, (cur + 1).min(last)),
-        Action::Up => select(app, cur.saturating_sub(1)),
-        Action::PageDown => select(app, (cur + 20).min(last)),
-        Action::PageUp => select(app, cur.saturating_sub(20)),
-        Action::Home => select(app, 0),
-        Action::End => select(app, last),
-        Action::Open => match (rows.get(cur), items.get(cur)) {
-            (Some(Row::Dir(d)), _) => app.open(*d, None),
-            (Some(Row::File { dir, .. }), Some(&item)) if app.list.largest => {
+        Action::Down | Action::Up | Action::PageDown | Action::PageUp | Action::Home | Action::End => {
+            if let Some((_, item)) = moved {
+                app.selected = Some(item);
+            }
+        }
+        Action::Open => match current {
+            Some((Row::Dir(d), _)) => app.open(d, None),
+            Some((Row::File { dir, .. }, item)) if app.list.largest => {
                 app.list.largest = false;
-                app.open(*dir, Some(item));
+                app.open(dir, Some(item));
             }
             _ => {}
         },
@@ -316,10 +346,13 @@ pub fn click(app: &mut App, i: usize, double: bool) {
     let Some(view) = app.view() else {
         return;
     };
-    let Some(&row) = app.list.rows(view, app.cwd, app.now).get(i) else {
+    let Some((row, item)) = ({
+        let listed = app.list.listed(view, app.cwd, app.now);
+        listed.rows.get(i).copied().zip(listed.items.get(i).copied())
+    }) else {
         return;
     };
-    app.selected = Some(row.entry(view).item);
+    app.selected = Some(item);
     if let (true, Row::Dir(d)) = (double, row) {
         app.open(d, None);
     }
@@ -343,17 +376,18 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         return;
     }
     let view = app.filter.view(tree);
-    let rows = app.list.rows(view, app.cwd, app.now);
-    let entries: Vec<Entry<'_>> = rows.iter().map(|r| r.entry(view)).collect();
-    let cur = app
-        .selected
-        .and_then(|s| entries.iter().position(|e| e.item == s))
-        .unwrap_or(0)
-        .min(entries.len().saturating_sub(1));
-    // The row the cursor shows is the one chosen, so the keys act on it.
-    if let Some(e) = entries.get(cur) {
-        app.selected = Some(e.item);
-    }
+    let (cur, chosen) = {
+        let listed = app.list.listed(view, app.cwd, app.now);
+        let cur = app
+            .selected
+            .and_then(|s| listed.items.iter().position(|&i| i == s))
+            .unwrap_or(0)
+            .min(listed.items.len().saturating_sub(1));
+        (cur, listed.items.get(cur).copied())
+    };
+    // The row the cursor shows is the one chosen, so the keys act on it;
+    // with nothing showing, nothing is.
+    app.selected = chosen;
     let body = usize::from(r.height - 2);
     if cur < app.list.scroll {
         app.list.scroll = cur;
@@ -361,7 +395,12 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         app.list.scroll = cur + 1 - body;
     }
     let scroll = app.list.scroll;
-    let largest = entries.first().map_or(1, |e| e.allocated).max(1);
+    let listed = app.list.listed(view, app.cwd, app.now);
+    let rows = &listed.rows;
+    // Only the rows on screen are read whole.
+    let shown = scroll.min(rows.len())..(scroll + body).min(rows.len());
+    let entries: Vec<(usize, Entry<'_>)> = shown.map(|i| (i, rows[i].entry(view))).collect();
+    let largest = rows.first().map_or(1, |r| r.entry(view).allocated).max(1);
     let here = view.dir_entry(app.cwd);
     let total = here.allocated.max(1);
 
@@ -386,10 +425,8 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     ui::put(buf, hx + 2, r.y, title, r.right().saturating_sub(hx + 2), head);
     app.regions.list = Some((Rect::new(r.x, r.y + 1, r.width, body as u16), scroll));
 
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    for (i, e) in entries.iter().enumerate().skip(scroll).take(body) {
+    let now_secs = tss_sys::time::unix_now();
+    for (i, e) in entries.iter().map(|(i, e)| (*i, e)) {
         let y = r.y + 1 + (i - scroll) as u16;
         let chosen = i == cur;
         let bg = if chosen { th.chrome_hi } else { th.bg };
@@ -426,7 +463,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             x = ui::put(buf, x, y, &format!("{items:>9}"), 9, Ink::new(th.dim, bg)) + 1;
         }
         if app.list.show_mtime {
-            let days = (now_secs - e.mtime) / 86_400;
+            let days = now_secs.saturating_sub(e.mtime) / 86_400;
             x = ui::put(buf, x, y, &format!("{:>11}", text::age(days)), 11, Ink::new(th.dim, bg)) + 1;
         }
         let (flag, colour) = flag(tree, e, &th);

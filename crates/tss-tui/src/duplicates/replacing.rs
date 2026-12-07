@@ -59,28 +59,32 @@ pub fn ask(app: &mut App, plan: Option<Plan>) {
     if app.changes.is_none() {
         return;
     }
-    if app.scanning() {
-        app.say(w.scanning);
-        return;
-    }
     if app.replacing.is_some() {
         app.say(w.busy);
         return;
     }
+    if app.mutating() {
+        app.say(w.scanning);
+        return;
+    }
     match plan {
-        Some(plan) if !plan.pairs.is_empty() => app.overlay = Some(Overlay::Replace(plan)),
+        Some(plan) if !plan.pairs.is_empty() => {
+            app.dialog_seen.set(false);
+            app.overlay = Some(Overlay::Replace(plan));
+        }
         _ => app.say(w.nothing),
     }
 }
 
-/// The keys while the dialog is open.
+/// The keys while the dialog is open. Unseen, or with the tree changing
+/// under it, it waits.
 pub fn key(app: &mut App, k: KeyEvent) {
     let Some(Overlay::Replace(plan)) = app.overlay.clone() else {
         return;
     };
     match keys::action(Scope::Dialog, &k) {
         Some(Action::Keep) => app.overlay = None,
-        Some(Action::Confirm) => {
+        Some(Action::Confirm) if app.dialog_seen.get() && !app.mutating() => {
             app.overlay = None;
             start(app, plan);
         }
@@ -201,7 +205,13 @@ fn finish(app: &mut App, r: &Replacing) {
     let said = strings::fill(template, &[("count", &done.len()), ("size", &text::size(freed))]);
     app.say(said);
     if r.plan.how == How::Link {
-        let mut holders: Vec<DirId> = done.iter().map(|(copy, _)| copy.dir).collect();
+        // Both ends of each new link: the original's folder didn't count a
+        // file with other names when it was scanned, so it is read again
+        // as much as the copy's, the top folder too.
+        let mut holders: Vec<DirId> = done
+            .iter()
+            .flat_map(|(copy, original)| [copy.dir, original.dir])
+            .collect();
         holders.sort_unstable();
         holders.dedup();
         let Some(tree) = app.tree() else {
@@ -210,12 +220,13 @@ fn finish(app: &mut App, r: &Replacing) {
         let tops: Vec<DirId> = holders
             .iter()
             .copied()
-            .filter(|&h| h != DirId::ROOT && !holders.iter().any(|&o| o != h && tree.is_within(h, o)))
+            .filter(|&h| !holders.iter().any(|&o| o != h && tree.is_within(h, o)))
             .collect();
         for h in tops {
-            app.rescan(h);
+            app.rescan_subtree(h);
         }
     }
+    app.after_tree_change();
 }
 
 /// The folder paths a plan's copies are in, as said in the dialog.
@@ -274,6 +285,8 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, plan: &Plan) {
     }
     let height = 5 + lines.len() as u16;
     let r = panes::centred(area, outer, height);
+    // Drawn whole: what it asks is on screen, so a key may confirm it.
+    app.dialog_seen.set(r.width >= outer && r.height >= height);
     if r.width < 8 || r.height < 6 {
         return;
     }

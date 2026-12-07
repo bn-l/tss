@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tracing::warn;
@@ -60,6 +60,8 @@ pub struct Deleting {
     holders: Vec<(DirId, std::path::PathBuf, (u64, u64))>,
     left: usize,
     done: usize,
+    /// How many were refused, each said as it was.
+    refused: usize,
     size: u64,
     permanent: bool,
 }
@@ -80,7 +82,7 @@ pub fn ask_for(app: &mut App, items: Vec<Item>, notes: Vec<String>) {
     if app.changes.is_none() {
         return;
     }
-    if app.scanning() {
+    if app.mutating() {
         app.say(words.scanning);
         return;
     }
@@ -88,6 +90,7 @@ pub fn ask_for(app: &mut App, items: Vec<Item>, notes: Vec<String>) {
         return;
     };
     summary.notes = notes;
+    app.dialog_seen.set(false);
     app.overlay = Some(Overlay::Delete {
         summary,
         typed: String::new(),
@@ -134,6 +137,9 @@ pub fn key(app: &mut App, k: KeyEvent) {
         return;
     };
     let permanent = app.changes.as_ref().is_some_and(|c| c.permanent);
+    let plain = !k
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
     let confirm = if permanent {
         match k.code {
             KeyCode::Esc => {
@@ -141,7 +147,7 @@ pub fn key(app: &mut App, k: KeyEvent) {
                 return;
             }
             KeyCode::Enter => typed == "delete",
-            KeyCode::Backspace | KeyCode::Char(_) => {
+            KeyCode::Backspace | KeyCode::Char(_) if plain => {
                 let mut typed = typed;
                 match k.code {
                     KeyCode::Char(c) => typed.push(c),
@@ -164,7 +170,8 @@ pub fn key(app: &mut App, k: KeyEvent) {
             _ => false,
         }
     };
-    if confirm {
+    // Unseen, or with the tree changing under it, it waits.
+    if confirm && app.dialog_seen.get() && !app.mutating() {
         app.overlay = None;
         start(app, summary);
     }
@@ -218,6 +225,7 @@ fn start(app: &mut App, summary: Summary) {
         holders,
         left: summary.items.len(),
         done: 0,
+        refused: 0,
         size: 0,
         permanent: changes.permanent,
     });
@@ -285,6 +293,7 @@ pub fn poll(app: &mut App) -> bool {
                         }
                     }
                     Err(why) => {
+                        d.refused += 1;
                         let name = app
                             .tree()
                             .and_then(|t| model::entry(t, item))
@@ -306,9 +315,10 @@ pub fn poll(app: &mut App) -> bool {
     for (dir, places) in gone_files {
         // A file with other names: what still counts it takes a scan.
         if !app.engine.forget_files(dir, &places) {
-            app.rescan(dir);
+            app.rescan_subtree(dir);
         }
     }
+    app.after_tree_change();
     if d.left > 0 {
         app.deleting = Some(d);
         return true;
@@ -326,14 +336,13 @@ pub fn poll(app: &mut App) -> bool {
         } else {
             app.words.delete.moved
         };
-        let said = strings::fill(template, &[("count", &d.done), ("size", &text::size(d.size))]);
+        let mut said = strings::fill(template, &[("count", &d.done), ("size", &text::size(d.size))]);
+        // Some refused, each said as it came: the count stays with the rest.
+        if d.refused > 0 {
+            said.push_str(" · ");
+            said.push_str(&strings::fill(app.words.delete.refused_count, &[("count", &d.refused)]));
+        }
         app.say(said);
-    }
-    if app
-        .selected
-        .is_some_and(|s| app.tree().and_then(|t| model::entry(t, s)).is_none())
-    {
-        app.selected = None;
     }
     false
 }
@@ -386,6 +395,8 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, typed: &
     .collect();
     let height = 8 + warnings.len() as u16 + if permanent { 2 } else { 0 };
     let r = panes::centred(area, outer, height);
+    // Drawn whole: what it asks is on screen, so a key may confirm it.
+    app.dialog_seen.set(r.width >= outer && r.height >= height);
     if r.width < 8 || r.height < 6 {
         return;
     }

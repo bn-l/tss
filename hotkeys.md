@@ -9,6 +9,7 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | `1` `2` `3` | Switch to the Tree, ncdu or Duplicates tab. Without the Tree (Simple mode, or a terminal without colour), `1` is ncdu and `2` is Duplicates. With `--show-only`, they do nothing. |
 | `o` | Open the options. In a terminal without colour there's nothing to set, so it does nothing. |
 | `f` | Open the filter. |
+| `x` | Clear the filter. |
 | `!` | Open the errors and warnings. |
 | `i` | Show or hide the info panel. |
 | `r` | Rescan the selected folder. |
@@ -27,15 +28,13 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | `←` `→` `↑` `↓`, `h` `j` `k` `l` | Select the next tile in that direction. |
 | Click | Select the tile. |
 | `Enter`, double-click | Zoom into the selected folder. |
-| `Backspace`, `u`, right-click | Zoom out to the folder above. |
+| `Backspace`, `u`, `Esc`, right-click | Zoom out to the folder above. |
 | Mouse wheel | Zoom in or out one level at the pointer. |
 | `[` `]`, `Alt-←` `Alt-→` | Go back or forward through the folders you visited. |
 | `g` | Go to the top folder. |
 | `+` `=` `-` | Show more or fewer levels of folders. |
-| `Space` | Mark or unmark the selected item. |
-| `Esc` | Clear all marks. |
-| `y` | Copy the paths of the marked items, or of the selected item when nothing is marked. |
-| `d` | Move the marked items, or the selected item when nothing is marked, to the Trash. |
+| `y` | Copy the path of the selected item. |
+| `d` | Move the selected item to the Trash. |
 
 ## ncdu
 
@@ -103,6 +102,7 @@ When deleting permanently (`--delete permanent`, or where there's no Trash), typ
 | `↑` `↓`, `j` `k` | Choose a row; on Include and Exclude, `j` and `k` are typed. |
 | `←` `→`, `h` `l` | Change the chosen row's value; on Include and Exclude, `h` and `l` are typed. |
 | `Backspace` | Set the row back to "any". |
+| `x` | Clear the filter. |
 | `1` `2` `3` | Switch tab, with the filter still open, except on Include and Exclude. |
 | `q` `f`, `Esc` | Close; on Include and Exclude, `q` and `f` are typed. |
 

@@ -322,6 +322,7 @@ pub fn key(app: &mut App, row: usize, k: KeyEvent) {
             Some(Action::Up) => row = row.saturating_sub(1),
             Some(Action::Down) => row = (row + 1).min(last),
             Some(Action::Clear) => c = picked(app, r, 0),
+            Some(Action::ClearFilter) => c = tss_filter::Filter::default(),
             Some(Action::Left) => c = stepped(app, r, -1),
             Some(Action::Right) => c = stepped(app, r, 1),
             _ => {}

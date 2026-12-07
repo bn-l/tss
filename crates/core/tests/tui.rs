@@ -13,6 +13,14 @@ use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
 const ROWS: u16 = 40;
 const COLS: u16 = 140;
 
+/// `--no-cache`, where tss keeps a scan cache (macOS); elsewhere it keeps
+/// none, and has no such flag.
+const NO_CACHE: &[&str] = if cfg!(target_os = "macos") {
+    &["--no-cache"]
+} else {
+    &[]
+};
+
 /// tss running in a pseudo-terminal, and what it has drawn.
 struct Session {
     screen: Arc<Mutex<vt100::Parser>>,
@@ -279,6 +287,24 @@ fn the_tree_alone_is_refused_without_colour_and_show_only_cant_go_with_tab() {
 }
 
 #[test]
+fn tab_on_the_command_line_wins_over_show_only_in_the_config_file() {
+    // Arrange: a config file that shows the ncdu tab alone.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    fs::write(dir.path().join("config.json"), r#"{"ui": {"show-only": "ncdu"}}"#).expect("a config file");
+
+    // Act
+    let mut s = Session::run(dir, &["--demo", "--tab", "duplicates"], &[]);
+    s.wait_for("Duplicates");
+    let shown = s.text();
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert: every tab, the one asked for on top.
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("1 Tree") && shown.contains("2 ncdu"), "{shown}");
+}
+
+#[test]
 fn a_folder_that_never_answers_is_skipped_the_rest_is_read_and_q_still_quits_at_once() {
     // Arrange: a demo tree whose Music folder never opens, a call stuck for
     // good; given up on at three stall timeouts, 3 s.
@@ -380,85 +406,125 @@ fn on_the_duplicates_tab_l_and_c_replace_copies_on_disk_through_the_dialog_and_t
     s.assert_given_back();
 }
 
-#[test]
-fn a_folder_opened_again_shows_its_cached_scan_at_once_then_the_fresh_one_with_what_changed() {
-    // Arrange: a tree, and a cache shared by the runs.
-    let dir = tempfile::tempdir().expect("a temporary folder");
-    let tree = dir.path().join("tree");
-    for d in ["music", "video"] {
-        fs::create_dir_all(tree.join(d)).expect("a folder");
-        fs::write(tree.join(d).join("a.bin"), vec![1u8; 300_000]).expect("a file");
+/// Waits up to 20 s for tss in `s` to have logged `what`.
+fn wait_logged(s: &Session, what: &str) {
+    let start = Instant::now();
+    while !s.log().contains(what) && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(s.log().contains(what), "never logged {what:?}:\n{}", s.log());
+}
+
+/// The snapshots saved in the scan cache at `cache`.
+fn snapshots(cache: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fs::read_dir(cache.join("scans")).map_or_else(
+        |_| Vec::new(),
+        |d| {
+            d.filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "tss"))
+                .collect()
+        },
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_opened_again_catches_up_reading_only_what_changed_and_ends_as_a_fresh_scan_sees_it() {
+    // Arrange: forty folders, and a cache shared by the runs. A first run
+    // saves its scan.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let tree = std::fs::canonicalize(dir.path()).expect("its real path").join("tree");
+    for d in 0..40 {
+        let folder = tree.join(format!("d{d:02}"));
+        fs::create_dir_all(&folder).expect("a folder");
+        fs::write(folder.join("f.bin"), vec![1u8; 10_000]).expect("a file");
+    }
+    fs::create_dir_all(tree.join("deep/a/b")).expect("folders");
+    fs::write(tree.join("deep/a/b/grows.bin"), vec![1u8; 10_000]).expect("a file");
+    fs::write(tree.join("big.bin"), vec![1u8; 3_000_000]).expect("the largest file");
     let cache = dir.path().join("cache");
     let cache_env = cache.to_string_lossy().into_owned();
     let path = tree.to_string_lossy().into_owned();
-    let run = |args: &[&str]| {
-        let s = Session::run(
-            tempfile::tempdir().expect("state"),
-            args,
-            &[("TSS_CACHE_DIR", &cache_env)],
-        );
-        let start = Instant::now();
-        while !s.log().contains("the scan finished") && start.elapsed() < Duration::from_secs(20) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        s
-    };
-    let snapshots = || {
-        fs::read_dir(cache.join("scans")).map_or(0, |d| {
-            d.filter_map(Result::ok)
-                .filter(|e| e.path().extension().is_some_and(|x| x == "tss"))
-                .count()
-        })
-    };
-
-    // Act: a first run, which saves its scan; a file added; a second run.
-    let mut first = run(&[&path]);
-    first.press(b"q");
-    assert_eq!(first.end(), 0);
-    let saved = snapshots();
-    fs::write(tree.join("video/new.bin"), vec![2u8; 2_000_000]).expect("a new file");
-    let mut second = Session::run(
+    let mut first = Session::run(
         tempfile::tempdir().expect("state"),
         &[&path],
         &[("TSS_CACHE_DIR", &cache_env)],
     );
-    let start = Instant::now();
-    while !second.log().contains("took the cached tree's place") && start.elapsed() < Duration::from_secs(20) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    second.press(b"2");
-    second.wait_for("video");
-    let fresh = second.text();
-    let log = second.log();
-    second.press(b"q");
-    let code = second.end();
-    let mut uncached = run(&["--no-cache", &path]);
-    uncached.press(b"q");
-    uncached.end();
+    wait_logged(&first, "the scan finished");
+    first.press(b"q");
+    assert_eq!(first.end(), 0);
+    let saved = snapshots(&cache);
 
-    // Assert: the second run opened from the cache, then took the fresh
-    // scan, with the new file; --no-cache left the cache as it was.
-    assert_eq!(code, 0, "{fresh}");
-    assert_eq!(saved, 1, "the first run saved its scan");
-    assert!(log.contains("scan cache hit"), "{log}");
-    assert!(log.contains("took the cached tree's place"), "{log}");
-    // The files, 2.49 MiB; folders' own blocks on top where the file
-    // system gives them some (ext4's 4 KiB each, APFS's none).
-    let total = fresh
-        .lines()
-        .find_map(|l| {
-            l.split_once(" MiB · 5 items")
-                .map(|(before, _)| before.rsplit(' ').next().unwrap_or(""))
-        })
-        .and_then(|n| n.parse::<f64>().ok());
-    assert!(
-        total.is_some_and(|t| (2.49..2.6).contains(&t)),
-        "the new file counted:\n{fresh}"
+    // Act: a file added, a folder deleted, a file three levels down grown
+    // in place, a folder renamed; then tss on the folder again.
+    fs::write(tree.join("d00/new.bin"), vec![2u8; 200_000]).expect("a new file");
+    fs::remove_dir_all(tree.join("d01")).expect("a folder deleted");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(tree.join("deep/a/b/grows.bin"))
+        .and_then(|mut f| f.write_all(&vec![3u8; 500_000]))
+        .expect("grown in place");
+    fs::rename(tree.join("d02"), tree.join("renamed")).expect("renamed");
+    // macOS takes about a second to record a change in its history; one
+    // made less than that before tss starts arrives as a live change, just
+    // after catching up, and this test is of the replay.
+    std::thread::sleep(Duration::from_secs(2));
+    let mut second = Session::run(
+        tempfile::tempdir().expect("state"),
+        &["--tab", "ncdu", &path],
+        &[("TSS_CACHE_DIR", &cache_env)],
     );
-    assert!(!uncached.log().contains("scan cache"), "--no-cache never looked");
-    assert_eq!(snapshots(), 1);
-    second.assert_given_back();
+    wait_logged(&second, "caught up with the changes since the snapshot");
+    let log = second.log();
+    // Once caught up, deleting works: the largest row is big.bin.
+    second.wait_for("big.bin");
+    second.press(b"d");
+    second.wait_for("Move 1 item");
+    second.press(b"y");
+    second.wait_for("moved 1 item");
+    second.press(b"q");
+    assert_eq!(second.end(), 0);
+
+    // Assert: it caught up from the snapshot, not by scanning again, and
+    // read only the few folders the changes named; what it saved is what a
+    // fresh scan finds.
+    assert_eq!(saved.len(), 1, "the first run saved its scan");
+    assert!(log.contains("catching up with the changes since the snapshot"), "{log}");
+    assert!(!log.contains("scanning afresh"), "{log}");
+    let folders: usize = log
+        .lines()
+        .find(|l| l.contains("caught up with the changes"))
+        .and_then(|l| l.split("folders=").nth(1))
+        .and_then(|n| n.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("how many folders it read");
+    assert!((1..=6).contains(&folders), "read {folders} of 44 folders:\n{log}");
+    assert!(!tree.join("big.bin").exists(), "deleted");
+    let reopened = every_folder(&[std::ffi::OsStr::new("-f"), saved[0].as_os_str()]);
+    let fresh = every_folder(&[tree.as_os_str()]);
+    assert_eq!(reopened, fresh);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn on_linux_no_scan_is_kept_and_there_is_no_cache_flag() {
+    // Arrange
+    let mut s = Session::start(&[]);
+
+    // Act
+    wait_logged(&s, "the scan finished");
+    s.press(b"q");
+    s.end();
+    let flag = std::process::Command::new(env!("CARGO_BIN_EXE_tss"))
+        .args(["--no-cache", "-n", "."])
+        .output()
+        .expect("tss runs");
+
+    // Assert
+    assert!(snapshots(&s._dir.path().join("cache")).is_empty());
+    assert!(!s._dir.path().join("cache/scans").exists());
+    assert_eq!(flag.status.code(), Some(2), "{}", String::from_utf8_lossy(&flag.stderr));
 }
 
 #[test]
@@ -513,7 +579,11 @@ fn a_file_written_into_the_watched_folder_shows_on_screen_within_a_second() {
     fs::create_dir_all(tree.join("music")).expect("a folder");
     fs::write(tree.join("music/a.flac"), vec![1u8; 300_000]).expect("a file");
     let path = tree.to_string_lossy().into_owned();
-    let mut s = Session::run(tempfile::tempdir().expect("state"), &["--no-cache", &path], &[]);
+    let mut s = Session::run(
+        tempfile::tempdir().expect("state"),
+        &[NO_CACHE, &[path.as_str()]].concat(),
+        &[],
+    );
     s.wait_for("2 items");
     // The breadcrumb says the count too, and may be read before the status
     // bar of the same frame has come.
@@ -563,7 +633,8 @@ fn a_delete_killed_part_way_is_finished_by_recover_and_no_file_is_lost_or_kept_t
         let path = tree.join("big").to_string_lossy().into_owned();
         let state = tempfile::tempdir().expect("state");
         let state_path = state.path().to_owned();
-        let mut s = Session::run(state, &["--tab", "ncdu", "--no-cache", "--no-watch", &path], &[]);
+        let args = [&["--tab", "ncdu", "--no-watch"], NO_CACHE, &[path.as_str()]].concat();
+        let mut s = Session::run(state, &args, &[]);
         s.wait_for("f00.bin");
         s.press(&b" j".repeat(60));
         s.press(b"d");
@@ -610,10 +681,11 @@ fn a_delete_killed_part_way_is_finished_by_recover_and_no_file_is_lost_or_kept_t
 
 /// Every folder's totals as `tss -n --format json -d 64` prints them, by
 /// path: a scan of `path`, or with `-f`, a saved one.
+#[cfg(target_os = "macos")]
 fn every_folder(args: &[&std::ffi::OsStr]) -> Vec<(String, serde_json::Value, serde_json::Value, serde_json::Value)> {
     let dir = tempfile::tempdir().expect("state");
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_tss"))
-        .args(["--progress", "none", "--no-cache", "-n", "--format", "json", "-d", "64"])
+        .args(["--progress", "none", "-n", "--format", "json", "-d", "64"])
         .args(args)
         .env("TSS_CACHE_DIR", dir.path().join("cache"))
         .env("TSS_LOG", dir.path().join("log"))
@@ -636,6 +708,7 @@ fn every_folder(args: &[&std::ffi::OsStr]) -> Vec<(String, serde_json::Value, se
     out
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_folder_changed_during_the_scan_is_in_the_saved_scan_and_a_reopened_one_as_a_fresh_scan_has_it() {
     // Arrange: a tree of some thousands of files.
@@ -679,16 +752,13 @@ fn a_folder_changed_during_the_scan_is_in_the_saved_scan_and_a_reopened_one_as_a
     assert_eq!(s.end(), 0);
     let first = every_folder(&[std::ffi::OsStr::new("-f"), saved().as_os_str()]);
     let fresh = every_folder(&[tree.as_os_str()]);
-    // Reopened from the cache, the fresh scan behind it takes over.
+    // Reopened from the cache, it catches up with what changed since.
     let mut again = Session::run(
         tempfile::tempdir().expect("state"),
         &[&path],
         &[("TSS_CACHE_DIR", &cache_env)],
     );
-    let start = Instant::now();
-    while !again.log().contains("took the cached tree's place") && start.elapsed() < Duration::from_secs(20) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_logged(&again, "caught up with the changes since the snapshot");
     again.press(b"q");
     assert_eq!(again.end(), 0);
     let reopened = every_folder(&[std::ffi::OsStr::new("-f"), saved().as_os_str()]);

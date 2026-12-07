@@ -19,8 +19,8 @@ filter = "filter: {filter}"
 
 [status]
 scanning = "⟳ scanning {percent}% · {rate}/s · {items} items"
-catching_up = "⟳ catching up: {count} folder{s} changed since {age} ago"
-catching_up_check = "⟳ catching up since {age} ago"
+catching_up = "⟳ catching up on the last {age}: {count} folder{s} changed"
+catching_up_check = "⟳ catching up on the last {age}"
 live = "● live"
 live_here = "● live: the folders on screen"
 items = "{count} items"

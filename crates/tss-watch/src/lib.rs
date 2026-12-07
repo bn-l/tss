@@ -65,10 +65,13 @@ impl Changes {
     }
 }
 
-/// Current macOS FSEvents event cursor, captured before a scan starts.
-#[cfg(target_os = "macos")]
-pub fn current_cursor() -> u64 {
-    tss_sys::fsevents::current_event_id()
+/// The OS's change cursor now, to take before a scan starts: macOS's
+/// FSEvents event id. Other systems keep no history to replay, so none.
+pub fn current_cursor() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    return Some(tss_sys::fsevents::current_event_id());
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 /// FSEvents volume history UUID for `path` (canonicalized first), or `None` on
@@ -567,7 +570,7 @@ mod tests {
         let deep = root.join("a/b/c");
         std::fs::create_dir_all(&deep).expect("deep");
         std::fs::write(deep.join("f.bin"), b"initial").expect("initial");
-        let cursor = current_cursor();
+        let cursor = current_cursor().expect("macOS keeps a cursor");
         assert!(volume_id(&root).is_some());
 
         // Act: mutate after cursor, then open stream from cursor.

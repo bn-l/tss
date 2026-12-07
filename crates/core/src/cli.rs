@@ -72,10 +72,12 @@ pub struct Cli {
     pub recover: bool,
 
     /// Don't open a folder from the scan cache, nor save its scan there
+    #[cfg(target_os = "macos")]
     #[arg(long, help_heading = "Scanning", conflicts_with = "refresh")]
     pub no_cache: bool,
 
-    /// Scan afresh this once, ignoring the scan cache, and save the result there
+    /// Scan afresh this once, not catching up from the scan cache, and save the result there
+    #[cfg(target_os = "macos")]
     #[arg(long, help_heading = "Scanning")]
     pub refresh: bool,
 

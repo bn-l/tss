@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
@@ -55,7 +55,7 @@ pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
     // Scan results applied since the last frame.
     let mut stale = false;
     let mut timings = Timings::default();
-    app.scanning_engine().wake_with(messages.waker());
+    app.set_waker(messages.waker());
     if let Some(watch) = &app.watch {
         let waker = messages.waker();
         watch.wake_with(move || waker.wake());
@@ -64,15 +64,28 @@ pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
     let mut was_scanning = true;
     loop {
         app.now = start.elapsed().as_secs_f64();
-        while let Ok((read, e)) = events.try_recv() {
-            timings.input(read);
-            app.handle(&e);
+        loop {
+            match events.try_recv() {
+                Ok((read, e)) => {
+                    timings.input(read);
+                    app.handle(&e);
+                }
+                Err(TryRecvError::Empty) => break,
+                // Nothing more can be read from the keyboard, so nothing
+                // could ever quit: tss does now.
+                Err(TryRecvError::Disconnected) => {
+                    warn!("the keyboard can no longer be read; closing");
+                    app.quit = true;
+                    break;
+                }
+            }
         }
         if app.quit {
             app.quitting();
             break;
         }
         carry_out(&mut app, &mut screen, &input)?;
+        app.tick();
         crate::delete::poll(&mut app);
         crate::duplicates::replacing::poll(&mut app);
         stale |= app.scanning_engine().take_sorted();
@@ -247,6 +260,9 @@ fn read_input(waker: queue::Waker) -> io::Result<Input> {
     let idle = Arc::new(AtomicBool::new(false));
     let (p, i) = (Arc::clone(&paused), Arc::clone(&idle));
     std::thread::Builder::new().name("tss-input".into()).spawn(move || {
+        // However the thread ends, it is idle from then on, so pausing
+        // never waits for it.
+        let _idle_at_end = SetOnDrop(Arc::clone(&i));
         loop {
             // Paused, it leaves the keyboard alone, to a shell.
             if p.load(Ordering::Acquire) {
@@ -277,6 +293,15 @@ fn read_input(waker: queue::Waker) -> io::Result<Input> {
 /// How long the thread reading the keyboard waits at a time, so it notices
 /// when it is paused.
 const POLL: Duration = Duration::from_millis(50);
+
+/// Sets its flag when dropped.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 /// The keyboard and mouse, as the thread reading them passes them on.
 struct Input {
@@ -351,9 +376,19 @@ struct Screen {
 
 impl Screen {
     fn open(mouse: bool) -> io::Result<Screen> {
-        let terminal = ratatui::try_init()?;
+        terminal::enable_raw_mode()?;
+        // From here, a step that fails gives back what the ones before it
+        // took, as dropping a `Screen` does.
+        let mut taken = Taken {
+            kitty_keys: false,
+            mouse: false,
+            armed: true,
+        };
+        execute!(stdout(), terminal::EnterAlternateScreen)?;
+        let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
         if mouse {
             execute!(stdout(), EnableMouseCapture)?;
+            taken.mouse = true;
         }
         // The kitty keyboard protocol, where the terminal has it, is how
         // ⌘-keys reach tss: other terminals keep them (section 8.7).
@@ -363,13 +398,21 @@ impl Screen {
                 stdout(),
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )?;
+            taken.kitty_keys = true;
         }
+        let size = terminal.size()?;
+        taken.armed = false;
+        // The loop's own panic ends tss, so the terminal is given back. A
+        // scan thread's is caught where it happens and tss goes on, so the
+        // terminal stays as it is.
         let earlier = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            give_back(kitty_keys, mouse);
+            if std::thread::current().name() == Some("main") {
+                give_back(kitty_keys, mouse);
+                ratatui::restore();
+            }
             earlier(info);
         }));
-        let size = terminal.size()?;
         info!(
             width = size.width,
             height = size.height,
@@ -411,14 +454,34 @@ impl Screen {
     fn draw(&mut self, app: &mut App) -> io::Result<Duration> {
         execute!(stdout(), BeginSynchronizedUpdate)?;
         let mut built = Duration::ZERO;
-        self.terminal.draw(|f| {
+        let drawn = self.terminal.draw(|f| {
             let started = Instant::now();
             let area = f.area();
             frame::render(app, f.buffer_mut(), area);
             built = started.elapsed();
-        })?;
+        });
+        // Ended whether or not the frame went out, so the terminal never
+        // waits on a frame that won't come.
         execute!(stdout(), EndSynchronizedUpdate)?;
+        drawn?;
         Ok(built)
+    }
+}
+
+/// What `Screen::open` has taken of the terminal so far, given back if it
+/// fails part way.
+struct Taken {
+    kitty_keys: bool,
+    mouse: bool,
+    armed: bool,
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if self.armed {
+            give_back(self.kitty_keys, self.mouse);
+            ratatui::restore();
+        }
     }
 }
 
@@ -430,8 +493,9 @@ impl Drop for Screen {
 }
 
 /// Turns off what `Screen::open` turned on, so the shell gets back the
-/// terminal it had.
+/// terminal it had: a frame cut off part way is ended too.
 fn give_back(kitty_keys: bool, mouse: bool) {
+    let _ = execute!(stdout(), EndSynchronizedUpdate);
     if kitty_keys {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }

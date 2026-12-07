@@ -144,7 +144,8 @@ pub static MEMORY_LIMIT: Setting<MemoryLimit> = Setting {
 };
 
 /// The most the scan cache holds (plan, section 10.2); in the config file
-/// only.
+/// only, and on macOS only, where scans are kept.
+#[cfg(target_os = "macos")]
 pub static CACHE_MAX: Setting<Size> = Setting {
     group: Group::Scan,
     key: "cache-max",
@@ -414,6 +415,7 @@ pub static ALL: &[&dyn Defined] = &[
     &EXCLUSIVE_SIZE,
     &STALL_TIMEOUT,
     &MEMORY_LIMIT,
+    #[cfg(target_os = "macos")]
     &CACHE_MAX,
     &MODE,
     &TAB,
@@ -564,6 +566,16 @@ impl Settings {
             .map(|s| ((s.group(), s.key()), s.resolve(matches, file, &mut warnings)))
             .collect();
         (Settings { values }, warnings)
+    }
+
+    /// True if `setting` was given on the command line.
+    pub fn given(matches: &ArgMatches, setting: &Setting<impl Value>) -> bool {
+        !setting.long.is_empty() && matches.value_source(setting.long) == Some(ValueSource::CommandLine)
+    }
+
+    /// Sets `setting` to `value`, over what the flags and file said.
+    pub fn set<T: Value>(&mut self, setting: &Setting<T>, value: T) {
+        self.values.insert((setting.group, setting.key), Box::new(value));
     }
 
     /// The value of `setting`.

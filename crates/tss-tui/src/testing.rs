@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use tss_engine::{Engine, Keep};
+use tss_scan::portable::Portable;
 use tss_scan::{DirId, DirIds, Message, Scan, ScanOptions};
 use tss_sim::memfs::MemFs;
 use tss_sim::{Shape, Tree, run_scan};
@@ -32,15 +33,36 @@ pub fn scan(seed: u64, entries: u64) -> (Engine, Arc<Tree>, Arc<DirIds>) {
 /// messages for the test to apply as the loop would.
 pub struct SimRescanner {
     pub sim: Arc<Tree>,
-    pub ids: Arc<DirIds>,
+    /// The ids of the scan rescans belong to: a fresh scan of everything's
+    /// once one has started.
+    pub ids: Mutex<Arc<DirIds>>,
     pub sent: Arc<Mutex<Vec<Message>>>,
     /// Each focus asked for.
     pub focused: Arc<Mutex<Vec<Vec<DirId>>>>,
 }
 
+impl SimRescanner {
+    fn ids(&self) -> Arc<DirIds> {
+        Arc::clone(&self.ids.lock().expect("the ids"))
+    }
+}
+
 impl Rescanner for SimRescanner {
     fn fresh(&self) -> DirId {
-        self.ids.next()
+        self.ids().next()
+    }
+
+    fn everything(&self, _estimate: Option<u64>) -> std::io::Result<Engine> {
+        // Scanned to its end on the spot: the loop then finds it finished.
+        let scan = Scan::new(
+            MemFs::new(Arc::clone(&self.sim)),
+            PathBuf::from("/"),
+            ScanOptions::default(),
+        );
+        let mut engine = Engine::new(b"home", Keep::Tree);
+        run_scan(&scan, 2, 1, |m| engine.apply(m));
+        *self.ids.lock().expect("the ids") = scan.ids();
+        Ok(engine)
     }
 
     fn start(&self, path: PathBuf, root: DirId) -> std::io::Result<()> {
@@ -51,7 +73,7 @@ impl Rescanner for SimRescanner {
             .find(tss_scan::names::to_bytes(inside.as_os_str()))
             .expect("a folder of the generated tree");
         let fs = MemFs::new(Arc::clone(&self.sim)).rooted_at(entry);
-        let scan = Scan::under(fs, path, ScanOptions::default(), Arc::clone(&self.ids), root);
+        let scan = Scan::under(fs, path, ScanOptions::default(), self.ids(), root);
         let mut sent = self.sent.lock().expect("the messages");
         run_scan(&scan, 1, 1, |m| sent.push(m));
         Ok(())
@@ -70,5 +92,55 @@ impl Rescanner for SimRescanner {
             .find(tss_scan::names::to_bytes(inside.as_os_str()))
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
         tss_scan::listing(&MemFs::new(Arc::clone(&self.sim)).rooted_at(entry), path)
+    }
+}
+
+/// An engine holding a scan of the real folder `root`, read with the
+/// portable backend, and the scan's ids, for rescans.
+pub fn on_disk(root: &std::path::Path) -> (Engine, Arc<DirIds>) {
+    let scan = Scan::new(Portable, root.to_owned(), ScanOptions::default());
+    let mut engine = Engine::new(&tss_scan::names::to_bytes(root.as_os_str()), Keep::Tree);
+    run_scan(&scan, 1, 1, |m| engine.apply(m));
+    assert!(engine.is_finished(), "the scan ended");
+    (engine, scan.ids())
+}
+
+/// Scans folders of a real folder again, on the spot, with the portable
+/// backend, keeping their messages for the test to apply as the loop
+/// would.
+pub struct DiskRescanner {
+    pub root: PathBuf,
+    pub ids: Mutex<Arc<DirIds>>,
+    pub sent: Arc<Mutex<Vec<Message>>>,
+}
+
+impl DiskRescanner {
+    fn ids(&self) -> Arc<DirIds> {
+        Arc::clone(&self.ids.lock().expect("the ids"))
+    }
+}
+
+impl Rescanner for DiskRescanner {
+    fn fresh(&self) -> DirId {
+        self.ids().next()
+    }
+
+    fn start(&self, path: PathBuf, root: DirId) -> std::io::Result<()> {
+        let scan = Scan::under(Portable, path, ScanOptions::default(), self.ids(), root);
+        let mut sent = self.sent.lock().expect("the messages");
+        run_scan(&scan, 1, 1, |m| sent.push(m));
+        Ok(())
+    }
+
+    fn focus(&self, _: &[DirId]) {}
+
+    fn list(&self, path: &std::path::Path) -> std::io::Result<(tss_scan::RawEntry, tss_scan::EntryBatch)> {
+        tss_scan::listing(&Portable, path)
+    }
+
+    fn everything(&self, _estimate: Option<u64>) -> std::io::Result<Engine> {
+        let (engine, ids) = on_disk(&self.root);
+        *self.ids.lock().expect("the ids") = ids;
+        Ok(engine)
     }
 }

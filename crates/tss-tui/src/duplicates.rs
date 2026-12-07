@@ -98,6 +98,9 @@ struct Listed {
     folder: bool,
     copies: Vec<Candidate>,
     original: usize,
+    /// The copies an action may take: all but the original, and but any in
+    /// a reference folder, which hold originals.
+    removable: Vec<usize>,
     waste: u64,
     size: u64,
     /// Its copies already share their data: removing them frees nothing.
@@ -240,14 +243,31 @@ impl Dupes {
             g.members.retain(|m| !gone(m.dir, &m.name));
         }
         self.groups.retain(|g| g.members.len() >= 2);
-        if let Item::Dir(x) = item {
-            for g in &mut self.folders {
-                g.dirs.retain(|&d| !tree.is_within(d, x));
-            }
-            self.folders.retain(|g| g.dirs.len() >= 2);
-            return !tree.is_within(self.top, x);
+        // A duplicate folder goes with it, and so does one it was in: that
+        // one no longer holds what its copies hold.
+        let (in_dir, top_gone) = match item {
+            Item::Dir(x) => (x, tree.is_within(self.top, x)),
+            Item::File { dir, .. } => (dir, false),
+        };
+        for g in &mut self.folders {
+            g.dirs
+                .retain(|&d| !tree.is_within(d, in_dir) && !tree.is_within(in_dir, d));
         }
-        true
+        self.folders.retain(|g| g.dirs.len() >= 2);
+        !top_gone
+    }
+
+    /// Folder `dir` was read again, its files changed: the copies found in
+    /// it, and the duplicate folders holding it, are no longer known to be.
+    pub fn changed(&mut self, tree: &Tree, dir: DirId) {
+        for g in &mut self.groups {
+            g.members.retain(|m| m.dir != dir);
+        }
+        self.groups.retain(|g| g.members.len() >= 2);
+        for g in &mut self.folders {
+            g.dirs.retain(|&d| !tree.is_within(dir, d));
+        }
+        self.folders.retain(|g| g.dirs.len() >= 2);
     }
 
     /// `copies` with what cloning them here made of their data.
@@ -432,6 +452,7 @@ fn listed(d: &Dupes, tree: &Tree) -> Vec<Listed> {
                 key: Key::Folders(g.dirs[0]),
                 folder: true,
                 original: tss_duplicates::original(&copies, &d.references, d.first),
+                removable: tss_duplicates::removable(&copies, &d.references, d.first),
                 waste: held.folders(&copies),
                 clones: tss_duplicates::clones(&copies),
                 copies,
@@ -448,6 +469,7 @@ fn listed(d: &Dupes, tree: &Tree) -> Vec<Listed> {
                 key: Key::Files(g.hash),
                 folder: false,
                 original: tss_duplicates::original(&copies, &d.references, d.first),
+                removable: tss_duplicates::removable(&copies, &d.references, d.first),
                 waste: held.files(&copies),
                 clones: tss_duplicates::clones(&copies),
                 copies,
@@ -464,16 +486,12 @@ fn listed(d: &Dupes, tree: &Tree) -> Vec<Listed> {
 }
 
 /// The group a line belongs to, and the copies an action on it takes: on
-/// a group's line, every copy but the original; on a copy's, that one.
+/// a group's line, every copy that may go; on a copy's, that one if it may.
+/// The original stays, and so does every copy in a reference folder.
 fn acted_on(lines: &[Row], cursor: usize, listed: &[Listed]) -> Option<(usize, Vec<usize>)> {
     match *lines.get(cursor)? {
-        Row::Group(g) => Some((
-            g,
-            (0..listed[g].copies.len())
-                .filter(|&c| c != listed[g].original)
-                .collect(),
-        )),
-        Row::Copy(g, c) => Some((g, if c == listed[g].original { Vec::new() } else { vec![c] })),
+        Row::Group(g) => Some((g, listed[g].removable.clone())),
+        Row::Copy(g, c) => Some((g, listed[g].removable.iter().copied().filter(|&r| r == c).collect())),
     }
 }
 
@@ -879,7 +897,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 let room = r.right().saturating_sub(x + 24);
                 let ink = Ink::new(if is_original { th.text } else { th.dim }, bg);
                 ui::put(buf, x, y, &text::truncate_middle(&path, usize::from(room)), room, ink);
-                let days = (now - copy.mtime) / 86_400;
+                let days = now.saturating_sub(copy.mtime) / 86_400;
                 let modified = strings::fill(w.modified, &[("age", &text::age(days))]);
                 ui::put_right(buf, r.right() - 2, y, &modified, Ink::new(th.faint, bg));
             }

@@ -438,7 +438,7 @@ fn r_scans_the_chosen_folder_again_and_it_comes_back_whole() {
     let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let rescanner = crate::testing::SimRescanner {
         sim,
-        ids,
+        ids: ids.into(),
         sent: std::sync::Arc::clone(&sent),
         focused: std::sync::Arc::default(),
     };
@@ -485,23 +485,222 @@ fn r_scans_the_chosen_folder_again_and_it_comes_back_whole() {
 }
 
 #[test]
-fn the_top_folder_and_a_folder_still_scanned_say_why_they_cant_be_scanned_again() {
-    // Arrange
+fn r_on_the_top_folder_scans_everything_again_behind_the_tree_then_takes_its_place_where_you_were() {
+    // Arrange: inside a folder at the top.
     let (engine, sim, ids) = crate::testing::scan(13, 2_000);
     let rescanner = crate::testing::SimRescanner {
         sim,
-        ids,
+        ids: ids.into(),
         sent: std::sync::Arc::default(),
         focused: std::sync::Arc::default(),
     };
     let mut app = App::new(engine, Options::default()).with_rescanner(Box::new(rescanner));
     frame(&mut app);
+    let tree = app.tree().expect("a tree");
+    let folder = tree
+        .children(DirId::ROOT)
+        .max_by_key(|&d| tree.totals(d).items)
+        .expect("a folder at the top");
+    let (path, totals) = (tree.path(folder), tree.totals(DirId::ROOT));
+    app.open(folder, None);
 
-    // Act
+    // Act: r on the top folder; its scan ends, as the loop would find.
     app.rescan(DirId::ROOT);
+    let behind = app.incoming.is_some();
+    app.scan_finished();
+
+    // Assert: the fresh tree took the old one's place, the view still in
+    // the same folder.
+    let tree = app.tree().expect("a tree");
+    assert!(behind, "scanned behind the tree on screen");
+    assert!(app.incoming.is_none());
+    assert_eq!(tree.path(app.cwd), path);
+    assert_eq!(tree.totals(DirId::ROOT), totals);
+}
+
+/// A real folder with a file three levels down, scanned, its watch fed by
+/// the test: the interface over it, the watch's feed, and the file.
+fn watched_on_disk(
+    dir: &std::path::Path,
+) -> (
+    App,
+    tss_watch::WatchFeed,
+    std::path::PathBuf,
+    std::sync::Arc<std::sync::Mutex<Vec<tss_scan::Message>>>,
+) {
+    let root = dir.join("home");
+    let deep = root.join("a/b/c");
+    std::fs::create_dir_all(&deep).expect("folders");
+    std::fs::write(deep.join("f.bin"), vec![1u8; 1_000]).expect("a file");
+    std::fs::write(root.join("top.bin"), vec![2u8; 1_000]).expect("a file");
+    let (engine, ids) = crate::testing::on_disk(&root);
+    let sent = std::sync::Arc::default();
+    let rescanner = crate::testing::DiskRescanner {
+        root: root.clone(),
+        ids: ids.into(),
+        sent: std::sync::Arc::clone(&sent),
+    };
+    let (watch, feed) = tss_watch::Watch::manual(&root, tss_watch::Reach::Whole);
+    let app = App::new(engine, Options::default())
+        .with_rescanner(Box::new(rescanner))
+        .with_watch(watch);
+    (app, feed, deep.join("f.bin"), sent)
+}
+
+/// Takes in what the watch has seen once it has stopped coming, and
+/// applies what that scans, as the loop does.
+fn settle_changes(app: &mut App, sent: &std::sync::Mutex<Vec<tss_scan::Message>>) {
+    app.watch_tick();
+    app.now += 1.0;
+    app.watch_tick();
+    for m in sent.lock().expect("the messages").drain(..) {
+        app.scanning_engine().apply(m);
+    }
+    app.scan_finished();
+}
+
+#[test]
+fn when_the_os_loses_track_of_changes_a_file_grown_deep_down_is_found_by_scanning_everything_again() {
+    // Arrange
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, feed, file, sent) = watched_on_disk(dir.path());
+    let before = app.tree().expect("a tree").totals(DirId::ROOT).apparent;
+
+    // Act: the file grows, and the OS says only that it lost track.
+    std::fs::write(&file, vec![1u8; 100_000]).expect("grown");
+    feed.send(tss_watch::Changes {
+        rescan_all: true,
+        ..tss_watch::Changes::default()
+    });
+    settle_changes(&mut app, &sent);
 
     // Assert
-    assert_eq!(app.message(), Some(tss_engine::RescanError::Root.to_string().as_str()));
+    let after = app.tree().expect("a tree").totals(DirId::ROOT).apparent;
+    assert_eq!(after, before + 99_000);
+    assert!(!app.scanning());
+}
+
+#[test]
+fn catching_up_reads_what_changed_holds_off_changes_and_saving_until_the_replay_ends_then_saves_where_it_reached() {
+    // Arrange: a snapshot's tree, up to date to cursor 10, catching up;
+    // each save asked for kept.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (app, feed, _, sent) = watched_on_disk(dir.path());
+    let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let saves = std::rc::Rc::clone(&saved);
+    let mut app = app
+        .catching_up(0, 10, false)
+        .on_finished(Box::new(move |_, settled| saves.borrow_mut().push(settled)));
+    let before = app.tree().expect("a tree").totals(DirId::ROOT).apparent;
+    let root = dir.path().join("home");
+
+    // Act: a change the replay names, up to cursor 20.
+    std::fs::write(root.join("top.bin"), vec![2u8; 5_000]).expect("grown");
+    feed.send(tss_watch::Changes {
+        dirs: [root.clone()].into(),
+        cursor: Some(20),
+        ..tss_watch::Changes::default()
+    });
+    settle_changes(&mut app, &sent);
+    let midway = (app.catch_up(), app.mutating(), saved.borrow().len());
+    // The replay ends at cursor 25.
+    feed.send(tss_watch::Changes {
+        history_done: true,
+        cursor: Some(25),
+        ..tss_watch::Changes::default()
+    });
+    settle_changes(&mut app, &sent);
+
+    // Assert: read in, but not saved nor open to changes until caught up;
+    // then saved as up to date to where the replay reached.
+    let after = app.tree().expect("a tree").totals(DirId::ROOT).apparent;
+    assert_eq!(after, before + 4_000);
+    let (catching, mutating, saves_midway) = midway;
+    assert!(catching.is_some_and(|c| c.folders == 1), "{catching:?}");
+    assert!(mutating && saves_midway == 0);
+    assert_eq!(app.catch_up(), None);
+    assert!(!app.mutating());
+    assert_eq!(
+        saved.borrow().last(),
+        Some(&Settled {
+            quitting: false,
+            cursor: Some(25)
+        })
+    );
+}
+
+#[test]
+fn while_a_delete_dialog_asks_a_click_behind_it_does_nothing_and_a_change_on_disk_waits_for_it() {
+    // Arrange: the dialog open on the top file.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (app, feed, _, sent) = watched_on_disk(dir.path());
+    let mut app = app.with_changes(crate::delete::Changes {
+        deleter: None,
+        replacer: None,
+        permanent: false,
+    });
+    frame(&mut app);
+    let tree = app.tree().expect("a tree");
+    let place = (0..tree.file_count(DirId::ROOT) as u32)
+        .find(|&p| tree.file(DirId::ROOT, p).name.as_ref() == b"top.bin")
+        .expect("top.bin");
+    app.selected = Some(model::file_entry(DirId::ROOT, &tree.file(DirId::ROOT, place)).item);
+    press(&mut app, KeyCode::Char('d'));
+    frame(&mut app);
+    let (asked, tab, before) = (
+        app.overlay.clone(),
+        app.tab,
+        app.tree().expect("a tree").totals(DirId::ROOT),
+    );
+    let &(x, _, _) = app.regions.tabs.get(1).expect("a second tab");
+
+    // Act: a click on the second tab, and the file grown on disk.
+    app.handle(&Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: x + 1,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    }));
+    std::fs::write(dir.path().join("home/top.bin"), vec![2u8; 50_000]).expect("grown");
+    feed.send(tss_watch::Changes {
+        dirs: [dir.path().join("home")].into(),
+        ..tss_watch::Changes::default()
+    });
+    settle_changes(&mut app, &sent);
+    let held = app.tree().expect("a tree").totals(DirId::ROOT);
+    press(&mut app, KeyCode::Esc);
+    settle_changes(&mut app, &sent);
+
+    // Assert: the dialog and the tab as they were, the tree too until the
+    // dialog closed; then the change came in.
+    assert!(matches!(asked, Some(Overlay::Delete { .. })));
+    assert_eq!(app.tab, tab);
+    assert_eq!(held, before);
+    let after = app.tree().expect("a tree").totals(DirId::ROOT);
+    assert_eq!(after.apparent, before.apparent + 49_000);
+}
+
+#[test]
+fn a_folder_whose_subfolders_the_os_lost_track_of_is_read_again_whole() {
+    // Arrange
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, feed, file, sent) = watched_on_disk(dir.path());
+    let before = app.tree().expect("a tree").totals(DirId::ROOT).apparent;
+    let a = dir.path().join("home/a");
+
+    // Act: the file three levels down grows; the OS names only `a`, as
+    // macOS does when it can't say which folder below changed.
+    std::fs::write(&file, vec![1u8; 50_000]).expect("grown");
+    feed.send(tss_watch::Changes {
+        subtrees: [a].into(),
+        ..tss_watch::Changes::default()
+    });
+    settle_changes(&mut app, &sent);
+
+    // Assert
+    let after = app.tree().expect("a tree").totals(DirId::ROOT).apparent;
+    assert_eq!(after, before + 49_000);
+    assert!(!app.scanning());
 }
 
 /// An engine holding a scan of the real folder `root`.
@@ -682,7 +881,7 @@ fn a_pattern_typed_in_the_filter_shows_only_what_it_keeps_on_both_tabs_and_in_th
     let view = app.view().expect("a tree");
     let rows = app.list.rows(view, DirId::ROOT, 1e9);
     assert!(!rows.is_empty());
-    for r in &rows {
+    for r in rows.iter() {
         let e = r.entry(view);
         match r {
             Row::Dir(d) => assert_eq!(e.allocated, ending_in(tree, *d, &ext), "{:?}", e.name),
@@ -886,10 +1085,13 @@ fn two_seconds_after_the_last_change_no_frame_is_due() {
     app.say("something");
     let animating = app.next_frame_in().is_some();
 
-    // Act: the virtual clock moves on, a frame drawn as the loop would.
+    // Act: the virtual clock moves on, each pass ticking and drawing a
+    // frame as the loop would.
     app.now += 2.0;
+    app.tick();
     frame(&mut app);
     app.now += MESSAGE_SECS;
+    app.tick();
     frame(&mut app);
 
     // Assert
@@ -905,7 +1107,7 @@ fn r_in_the_errors_scans_the_chosen_folder_again() {
     let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let rescanner = crate::testing::SimRescanner {
         sim,
-        ids,
+        ids: ids.into(),
         sent: std::sync::Arc::clone(&sent),
         focused: std::sync::Arc::default(),
     };
@@ -1010,7 +1212,7 @@ fn opening_a_folder_still_being_scanned_puts_it_and_whats_unread_below_it_first(
     let focused = Arc::new(Mutex::new(Vec::new()));
     let rescanner = crate::testing::SimRescanner {
         sim,
-        ids: scan.ids(),
+        ids: scan.ids().into(),
         sent: Arc::default(),
         focused: Arc::clone(&focused),
     };
@@ -1067,7 +1269,7 @@ fn a_mark_on_a_file_stays_on_it_through_its_folder_closing_a_filter_change_and_a
     let sent = Arc::new(Mutex::new(Vec::new()));
     let rescanner = crate::testing::SimRescanner {
         sim,
-        ids: scan.ids(),
+        ids: scan.ids().into(),
         sent: Arc::clone(&sent),
         focused: Arc::default(),
     };
@@ -1341,7 +1543,11 @@ fn tree_tab_has_no_marks_esc_zooms_out_x_clears_filter_and_tab_bar_drops_summary
     press(&mut app, KeyCode::Char(' '));
     assert_eq!(app.marks.len(), 2);
     press(&mut app, KeyCode::Char('1')); // Tree
-    assert_eq!(app.acted_on().len(), 1, "Tree tab must act only on selected item, not ncdu marks");
+    assert_eq!(
+        app.acted_on().len(),
+        1,
+        "Tree tab must act only on selected item, not ncdu marks"
+    );
     press(&mut app, KeyCode::Char('2')); // ncdu
     press(&mut app, KeyCode::Esc);
     assert!(app.marks.is_empty(), "Esc on ncdu tab must still clear marks");
@@ -1393,7 +1599,10 @@ fn batched_delete_confirm_before_draw_and_ncdu_rapid_delete_and_help_end_down_ar
     // Case 1 (Review #4): batched d then y WITHOUT a draw frame in between must NOT start deleting!
     app.handle(&Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)));
     app.handle(&Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)));
-    assert!(app.deleting.is_none(), "batched d,y without draw must not confirm deletion");
+    assert!(
+        app.deleting.is_none(),
+        "batched d,y without draw must not confirm deletion"
+    );
     assert!(matches!(app.overlay, Some(Overlay::Delete { .. })));
     press(&mut app, KeyCode::Esc);
 

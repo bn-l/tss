@@ -361,6 +361,12 @@ impl Treemap {
         self.flashes.clear();
         self.infos.clear();
         self.dominant.clear();
+        // Nothing laid out for the old ids stays to be pointed at or drawn
+        // before the next layout.
+        self.tiles.clear();
+        self.drawn.clear();
+        self.grid = Grid::default();
+        self.morph = None;
         self.key = None;
         self.pending = Some(Pending::Zoom);
     }
@@ -381,6 +387,12 @@ impl Treemap {
             || self.flashes.values().any(|&t| now - t < FLASH_SECS)
     }
 
+    /// True once a morph has run its time but its settled frame, which
+    /// ends it, hasn't been drawn.
+    pub fn settling(&self, now: f64) -> bool {
+        self.morph.as_ref().is_some_and(|m| now - m.start >= MORPH_SECS)
+    }
+
     pub fn tiles(&self) -> &[Tile<Item>] {
         &self.tiles
     }
@@ -399,7 +411,11 @@ impl Treemap {
         }
         let i = self.grid.at(i32::from(col - c.x), i32::from(row - c.y))?;
         match self.tiles[i].key {
-            TileKey::Node(n) | TileKey::Rest(n) => Some(n),
+            TileKey::Node(n) => Some(n),
+            // The "smaller" tile stands for the folder it is in, if that
+            // folder is a tile of its own; the folder on screen isn't, and
+            // choosing it would leave nothing for the arrows to move from.
+            TileKey::Rest(n) => self.tiles.iter().any(|t| t.key == TileKey::Node(n)).then_some(n),
         }
     }
 
@@ -549,11 +565,12 @@ fn dominant_class(view: View<'_>, dir: DirId) -> Option<FileClass> {
         let places = view.largest_files(d, FILES_EACH);
         seen += places.len();
         let (mut bytes, mut files) = ([0u64; 12], [0u32; 12]);
-        // The places come largest first, mostly a run from the start.
+        // The places come largest first, mostly a run from the start, read
+        // in one go; a folder's files still arriving may come in any order.
         let run = places
             .first()
             .zip(places.last())
-            .filter(|(a, b)| (**b - **a) as usize + 1 == places.len());
+            .filter(|_| places.windows(2).all(|w| w[1] == w[0] + 1));
         let mut count = |f: &tss_tree::File<'_>| {
             let class = model::file_entry(d, f).class() as usize;
             bytes[class] += f.allocated;

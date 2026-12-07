@@ -10,8 +10,9 @@ mod demo;
 mod logging;
 mod output;
 mod progress;
+mod snapshots;
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use clap::ArgMatches;
 use eyre::WrapErr;
 use tracing::{error, info, warn};
 use tss_config::settings::{
-    BACKGROUND, CACHE_MAX, COLOR, COLOR_MODE, DELETE, DUPLICATES_MIN_SIZE, DUPLICATES_ORIGINAL, DUPLICATES_PARANOID,
+    BACKGROUND, COLOR, COLOR_MODE, DELETE, DUPLICATES_MIN_SIZE, DUPLICATES_ORIGINAL, DUPLICATES_PARANOID,
     DUPLICATES_REFERENCE, DUPLICATES_SAME_LAYOUT, EXCLUSIVE_SIZE, FOLLOW_SYMLINKS, FPS, GLYPHS, MEMORY_LIMIT, MODE,
     MOUSE, NCDU_BARS, NCDU_FOLDERS_FIRST, NCDU_HIDDEN, NCDU_REVERSE, NCDU_SHOW_ITEMS, NCDU_SHOW_MODIFIED, NCDU_SORT,
     ONE_FILE_SYSTEM, PROTECT, READ_ONLY, SCAN_EXCLUDE_FIRMLINKS, SCAN_EXCLUDE_KERNFS, SHOW_ONLY, STALL_TIMEOUT, TAB,
@@ -31,7 +32,7 @@ use tss_config::{ConfigFile, Delete, Fps, Hidden, Locations, Settings, ShowOnly,
 use tss_engine::{Engine, Finished, Keep, ScanError};
 use tss_scan::{Backend, DirId, DirIds, Message, Native, Scan, ScanOptions, Total, error_text, names, queue};
 
-use cli::Cli;
+use cli::{Cli, Format};
 use output::Printer;
 use progress::Progress;
 
@@ -78,22 +79,31 @@ fn run(cli: &Cli, matches: &ArgMatches) -> eyre::Result<ExitCode> {
         }
         (false, None) => ConfigFile::read(&locations.config)?,
     };
-    let (settings, warnings) = Settings::resolve(matches, file.as_ref());
+    let (mut settings, warnings) = Settings::resolve(matches, file.as_ref());
+    // `--tab` names the tab to start on; a `show-only` from the config file,
+    // which would hide it, gives way. Both on the command line conflict.
+    if Settings::given(matches, &TAB) && !Settings::given(matches, &SHOW_ONLY) {
+        settings.set(&SHOW_ONLY, ShowOnly::All);
+    }
     for w in &warnings {
         warn!("{w}");
         eprintln!("tss: {w}");
     }
 
     if cli.recover {
+        eyre::ensure!(
+            !settings.get(&READ_ONLY),
+            "--recover finishes deletions a crash interrupted, which --read-only forbids"
+        );
         return recover(cli, &settings, &locations);
     }
     // A pattern that doesn't compile is refused before anything is read.
     let filter = cli.filter();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let matcher = filter.compile(now)?;
+    let matcher = filter.compile(tss_sys::time::unix_now())?;
     let shown = cli.interactive() && io::stdout().is_terminal();
+    if !shown {
+        check_flags(cli, filter.is_active())?;
+    }
     // Changes made in the interface are saved, unless no config file is
     // to be read.
     let config = (!cli.no_config).then(|| cli.config.clone().unwrap_or_else(|| locations.config.clone()));
@@ -119,11 +129,15 @@ fn run(cli: &Cli, matches: &ArgMatches) -> eyre::Result<ExitCode> {
     };
     let mut progress = Progress::new(cli.progress);
     let matcher = filter.is_active().then_some(matcher);
-    let mut printer = Printer::new(io::stdout().lock(), cli.format, view, matcher)?;
+    // With -o the scan goes to the file, and nothing to stdout.
+    let mut printer = match &cli.output {
+        Some(_) => None,
+        None => match printer(cli, matcher)? {
+            Some(printer) => Some(printer),
+            None => return Ok(ExitCode::SUCCESS),
+        },
+    };
     let mut code = 0;
-    if cli.output.is_some() {
-        eyre::ensure!(cli.paths().len() == 1, "-o writes one folder's scan: give one PATH");
-    }
     for path in cli.paths() {
         let root = names::to_bytes(path.as_os_str()).into_owned();
         match scan(&path, &root, &settings, keep, &mut progress) {
@@ -160,9 +174,20 @@ fn run(cli: &Cli, matches: &ArgMatches) -> eyre::Result<ExitCode> {
                             references: home_relative(&settings.get(&DUPLICATES_REFERENCE).0),
                             first: tss_tui::duplicates::first_of(settings.get(&DUPLICATES_ORIGINAL)),
                         };
-                        printer.duplicates(&root, tree, &report, &rank)
+                        // A copy that couldn't be read is said, as an
+                        // unreadable folder is: its group may be missing.
+                        for (path, why) in &report.failed {
+                            code = code.max(1);
+                            eprintln!(
+                                "! couldn't read {}: {why}",
+                                names::escape(&names::to_bytes(path.as_os_str()))
+                            );
+                        }
+                        printer
+                            .as_mut()
+                            .map_or(Ok(()), |p| p.duplicates(&root, tree, &report, &rank))
                     }
-                    _ => printer.scan(&root, &finished),
+                    _ => printer.as_mut().map_or(Ok(()), |p| p.scan(&root, &finished)),
                 };
                 if quietly(printed)? {
                     return Ok(ExitCode::from(code));
@@ -170,14 +195,7 @@ fn run(cli: &Cli, matches: &ArgMatches) -> eyre::Result<ExitCode> {
                 if !finished.unreadable.is_empty() {
                     code = code.max(1);
                 }
-                for u in &finished.unreadable {
-                    eprintln!(
-                        "! {} {}: {}",
-                        u.operation.doing(),
-                        names::escape(&u.path),
-                        error_text(u.error)
-                    );
-                }
+                say_unreadable(&finished.unreadable);
             }
             Err(e) => {
                 error!("{e}");
@@ -186,7 +204,9 @@ fn run(cli: &Cli, matches: &ArgMatches) -> eyre::Result<ExitCode> {
             }
         }
     }
-    quietly(printer.end())?;
+    if let Some(printer) = printer {
+        quietly(printer.end())?;
+    }
     Ok(ExitCode::from(code))
 }
 
@@ -202,28 +222,12 @@ fn interact(
         eyre::bail!("the interface shows one folder at a time; give one, or print several with -n");
     };
     let root = names::to_bytes(path.as_os_str()).into_owned();
-    // The scan cache, under the folder's canonical path: `tss .` and its
-    // full path are the same folder.
-    let cache = (!cli.no_cache).then(|| scan_cache(settings, locations));
-    let canonical =
-        std::fs::canonicalize(path).map_or_else(|_| root.clone(), |p| names::to_bytes(p.as_os_str()).into_owned());
-    let found = result_options(settings);
-    let cached = cache
-        .as_ref()
-        .filter(|_| !cli.refresh)
-        .and_then(|c| c.load(&canonical, found));
-    let scan_started = unix_now();
-    // Watching starts with the scan, so a change to a folder already read
-    // isn't missed (plan, section 10.4).
-    let watch = if cli.no_watch {
-        None
-    } else {
-        tss_watch::Watch::start(path)
-            .inspect_err(|e| warn!("can't watch for changes: {e}"))
-            .ok()
-    };
-    let started = start_native(path, &root, settings, Keep::Tree).map_err(|e| eyre::eyre!("{e}"))?;
-    find_total(path, started.send.clone());
+    // Taken before anything is read, so a change made while the scan runs
+    // is caught up with next time.
+    let cursor = tss_watch::current_cursor();
+    let started_at = tss_sys::time::unix_now();
+    let mut snapshots = snapshots::Snapshots::open(cli, settings, locations, path);
+    let reopened = snapshots.as_mut().and_then(|s| s.reopen(path));
     let options = interface_options(cli, settings, config, false)?;
     let changes = tss_tui::delete::Changes {
         deleter: Some(Arc::new(deleter(settings, locations, path))),
@@ -233,53 +237,52 @@ fn interact(
         ))),
         permanent: settings.get(&DELETE) == Delete::Permanent,
     };
+    let hashes = Arc::new(hash_cache(locations));
     let reading = tss_duplicates::Reading {
-        cache: Some(Arc::new(hash_cache(locations))),
+        cache: Some(Arc::clone(&hashes)),
         paranoid: settings.get(&DUPLICATES_PARANOID),
         spinning: tss_duplicates::order::spinning(path),
     };
-    let app = match cached {
-        Some((header, tree)) => tss_tui::App::new(tss_engine::Engine::loaded(&root, tree), options)
-            .with_cached(started.engine, header.ended),
-        None => tss_tui::App::new(started.engine, options),
+    let (app, rescanner, receive) = match reopened {
+        // The snapshot, caught up with what changed since: nothing else is
+        // scanned. With `--no-watch` the watch stops once caught up.
+        Some(r) => {
+            let (rescanner, receive) = rescans_of_loaded(&r.tree, path, &root, settings);
+            let app = tss_tui::App::new(Engine::loaded(&root, r.tree), options)
+                .with_watch(r.watch)
+                .catching_up(r.since, r.cursor, cli.no_watch);
+            (app, rescanner, receive)
+        }
+        None => {
+            // Watching starts with the scan, so a change to a folder already
+            // read isn't missed (plan, section 10.4).
+            let watch = if cli.no_watch {
+                None
+            } else {
+                tss_watch::Watch::start(path)
+                    .inspect_err(|e| warn!("can't watch for changes: {e}"))
+                    .ok()
+            };
+            let started = start_native(path, &root, settings, Keep::Tree).map_err(|e| eyre::eyre!("{e}"))?;
+            let known = snapshots.as_ref().and_then(snapshots::Snapshots::estimate);
+            find_total(path, started.send.clone(), known, scan_options(settings));
+            let app = tss_tui::App::new(started.engine, options).with_cursor(cursor);
+            let app = match watch {
+                Some(watch) => app.with_watch(watch),
+                None => app,
+            };
+            (app, started.rescanner, started.receive)
+        }
     };
     let saves: Saves = Arc::default();
-    let app = match watch {
-        Some(watch) => app.with_watch(watch),
-        None => app,
-    };
-    let mut save = cache.map(|cache| {
-        let saves = Arc::clone(&saves);
-        // A tree changing as it is watched is saved at most this often, and
-        // as tss quits.
-        let mut last: Option<(std::time::Instant, (u32, usize))> = None;
-        move |tree: &tss_tree::Tree, quitting: bool| {
-            let state = (tree.version(DirId::ROOT), tree.dir_capacity());
-            let recent = last.is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(30));
-            if last.is_some_and(|(_, saved)| saved == state) || (recent && !quitting) {
-                return;
-            }
-            last = Some((std::time::Instant::now(), state));
-            let header = tss_store::Header {
-                tss: env!("CARGO_PKG_VERSION").into(),
-                root: canonical.clone(),
-                options: found,
-                started: scan_started,
-                ended: unix_now(),
-                cursor: None,
-                volume_id: None,
-                allocated: Some(tree.totals(DirId::ROOT).allocated),
-            };
-            save_scan(&cache, header, tree, &saves);
-        }
-    });
-    let app = app.on_finished(Box::new(move |tree, quitting| {
+    let mut save = snapshots.map(|s| s.saver(started_at, Arc::clone(&saves)));
+    let app = app.on_finished(Box::new(move |tree, settled| {
         if let Some(save) = &mut save {
-            save(tree, quitting);
+            save(tree, settled);
         }
         // What the scan's short-lived buffers leave the allocator holding
         // goes back to the OS while the tree is browsed (plan, section 12.8).
-        if !quitting {
+        if !settled.quitting {
             let freed = tss_sys::alloc::release_freed();
             info!(
                 freed,
@@ -288,7 +291,7 @@ fn interact(
         }
     }));
     let app = app
-        .with_rescanner(Box::new(started.rescanner))
+        .with_rescanner(Box::new(rescanner))
         .with_changes(changes)
         .with_finder(Box::new(move || {
             tss_duplicates::Finder::start(
@@ -297,12 +300,26 @@ fn interact(
                 reading.clone(),
             )
         }));
-    tss_tui::run(app, started.receive).wrap_err("running the interface")?;
+    tss_tui::run(app, receive).wrap_err("running the interface")?;
     // A snapshot cut off by exiting would be lost: the one before stays.
     for save in std::mem::take(&mut *saves.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
         let _ = save.join();
     }
+    save_hashes(&hashes);
     Ok(ExitCode::SUCCESS)
+}
+
+/// Waits, a while at most, for the Duplicates tab's readers to finish
+/// saving the hashes they found, each on a thread of its own as they stop,
+/// then saves whatever is left: exiting part way through would lose them.
+fn save_hashes(hashes: &Arc<tss_duplicates::HashCache>) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while Arc::strong_count(hashes) > 1 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Err(e) = hashes.save() {
+        warn!("can't save the hash cache: {e}");
+    }
 }
 
 /// How the interface starts, as the settings and flags say.
@@ -395,26 +412,14 @@ fn home_relative(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
     let home = std::env::home_dir();
     paths
         .iter()
-        .map(|p| match (p.strip_prefix("~"), &home) {
-            (Ok(rest), Some(home)) => home.join(rest),
-            _ => p.clone(),
-        })
+        .map(|p| tss_sys::fs::expand_home(p, home.as_deref()))
         .collect()
 }
 
 /// The paths deleting refuses, for a scan of `root`.
 fn protect(settings: &Settings, root: &Path) -> tss_delete::Protect {
-    let home = std::env::home_dir();
-    let extra: Vec<std::path::PathBuf> = settings
-        .get(&PROTECT)
-        .0
-        .iter()
-        .map(|p| match (p.strip_prefix("~"), &home) {
-            (Ok(rest), Some(home)) => home.join(rest),
-            _ => p.clone(),
-        })
-        .collect();
-    tss_delete::Protect::new(home.as_deref(), root, &extra)
+    let extra = home_relative(&settings.get(&PROTECT).0);
+    tss_delete::Protect::new(std::env::home_dir().as_deref(), root, &extra)
 }
 
 /// Where deletions are written down before they happen.
@@ -429,38 +434,95 @@ const REPLACE_JOURNAL: &str = "replace-journal.jsonl";
 /// says: a snapshot (`.tss`), or an ncdu export (`.json`, or `.json.zst`
 /// compressed).
 fn write_output(file: &Path, path: &Path, settings: &Settings, tree: &tss_tree::Tree) -> eyre::Result<()> {
-    let name = file
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if name.ends_with(".tss") {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        let header = tss_store::Header {
-            tss: env!("CARGO_PKG_VERSION").into(),
-            root: names::to_bytes(canonical.as_os_str()).into_owned(),
-            options: result_options(settings),
-            started: unix_now(),
-            ended: unix_now(),
-            cursor: None,
-            volume_id: None,
-            allocated: Some(tree.totals(DirId::ROOT).allocated),
-        };
-        tss_store::save(file, &header, tree)?;
-    } else if name.ends_with(".json") || name.ends_with(".json.zst") {
-        let out = io::BufWriter::new(std::fs::File::create(file)?);
-        if name.ends_with(".zst") {
+    let now = tss_sys::time::unix_now();
+    /// The ncdu export of `tree` into `out`, compressed if `packed`.
+    fn export(tree: &tss_tree::Tree, out: &mut impl io::Write, packed: bool, now: i64) -> io::Result<()> {
+        if packed {
             let mut packed = zstd::stream::write::Encoder::new(out, 3)?;
-            tss_store::ncdu::export(tree, &mut packed, unix_now())?;
-            packed.finish()?.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            tss_store::ncdu::export(tree, &mut packed, now)?;
+            packed.finish()?.flush()
         } else {
-            let mut out = out;
-            tss_store::ncdu::export(tree, &mut out, unix_now())?;
-            out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            tss_store::ncdu::export(tree, out, now)
         }
-    } else {
-        eyre::bail!("-o writes a snapshot (.tss) or an ncdu export (.json or .json.zst)");
+    }
+    match Written::of(file)? {
+        Written::Snapshot => {
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+            let header = tss_store::Header {
+                tss: env!("CARGO_PKG_VERSION").into(),
+                root: names::to_bytes(canonical.as_os_str()).into_owned(),
+                options: result_options(settings),
+                started: now,
+                ended: now,
+                cursor: None,
+                volume_id: None,
+                allocated: Some(tree.totals(DirId::ROOT).allocated),
+            };
+            tss_store::save(file, &header, tree)?;
+        }
+        Written::Ncdu { packed } => {
+            // A pipe or a device is written to as it is; a file whole or
+            // not at all, its owner's alone, as tss's own files are.
+            if std::fs::metadata(file).is_ok_and(|m| !m.is_file()) {
+                let mut out = io::BufWriter::new(std::fs::File::create(file)?);
+                export(tree, &mut out, packed, now)?;
+                out.flush()?;
+            } else {
+                tss_sys::fs::write_atomic(file, |out| export(tree, out, packed, now))?;
+            }
+        }
     }
     info!(path = %file.display(), "the scan written");
+    Ok(())
+}
+
+/// What `-o` writes, told by the file's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Written {
+    /// A snapshot, `.tss`.
+    Snapshot,
+    /// An ncdu export, `.json`, or compressed with zstd, `.json.zst`.
+    Ncdu { packed: bool },
+}
+
+impl Written {
+    fn of(file: &Path) -> eyre::Result<Written> {
+        let name = file.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        if name.ends_with(".tss") {
+            Ok(Written::Snapshot)
+        } else if name.ends_with(".json") {
+            Ok(Written::Ncdu { packed: false })
+        } else if name.ends_with(".json.zst") {
+            Ok(Written::Ncdu { packed: true })
+        } else {
+            eyre::bail!("-o writes a snapshot (.tss) or an ncdu export (.json or .json.zst)")
+        }
+    }
+}
+
+/// Refuses flags that can't go together, before anything is read: a scan
+/// of a large tree shouldn't end in "can't print that".
+fn check_flags(cli: &Cli, filtered: bool) -> eyre::Result<()> {
+    if let Some(file) = &cli.output {
+        eyre::ensure!(cli.paths().len() == 1, "-o writes one folder's scan: give one PATH");
+        Written::of(file)?;
+    }
+    if cli.duplicates {
+        eyre::ensure!(
+            matches!(cli.format, Format::Text | Format::Json),
+            "--duplicates prints text or json"
+        );
+    }
+    if cli.view().summary {
+        eyre::ensure!(
+            !matches!(cli.format, Format::Folded | Format::NcduJson),
+            "-s prints totals, and folded stacks and ncdu exports need the whole tree: leave out -s"
+        );
+    }
+    if cli.format == Format::NcduJson {
+        eyre::ensure!(cli.paths().len() == 1, "an ncdu export holds one folder: give one PATH");
+        eyre::ensure!(!filtered, "an ncdu export holds everything, so it can't be filtered");
+    }
     Ok(())
 }
 
@@ -489,66 +551,55 @@ fn open_input(
     }
     let finished = engine.finish().map_err(|e| eyre::eyre!("{e}"))?;
     let matcher = cli.filter().is_active().then_some(matcher);
-    let mut printer = Printer::new(io::stdout().lock(), cli.format, cli.view(), matcher)?;
+    let Some(mut printer) = printer(cli, matcher)? else {
+        return Ok(ExitCode::SUCCESS);
+    };
     if !quietly(printer.scan(&root, &finished))? {
         quietly(printer.end())?;
     }
+    say_unreadable(&finished.unreadable);
     Ok(ExitCode::from(u8::from(!finished.unreadable.is_empty())))
 }
 
-/// The scans of folders opened before (plan, section 10.2).
-fn scan_cache(settings: &Settings, locations: &Locations) -> tss_store::cache::Cache {
-    tss_store::cache::Cache::at(locations.cache.join("scans"), settings.get(&CACHE_MAX).0)
+/// What prints the results on stdout; none if their reader has gone.
+fn printer(cli: &Cli, matcher: Option<tss_filter::Matcher>) -> eyre::Result<Option<Printer<io::StdoutLock<'static>>>> {
+    match Printer::new(io::stdout().lock(), cli.format, cli.view(), matcher) {
+        Ok(printer) => Ok(Some(printer)),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(None),
+        Err(e) => Err(e).wrap_err("writing the results"),
+    }
 }
 
-/// A hash of the settings that change what a scan finds, which a cached
-/// scan must have been made with to stand in for one now.
+/// Says on stderr, as `du` does, each folder that couldn't be read.
+fn say_unreadable(unreadable: &[tss_engine::Unreadable]) {
+    for u in unreadable {
+        eprintln!(
+            "! {} {}: {}",
+            u.operation.doing(),
+            names::escape(&u.path),
+            error_text(u.error)
+        );
+    }
+}
+
+/// A hash of the settings that change what a scan finds, which a snapshot
+/// must have been made with to stand in for a scan now. The memory limit
+/// is among them: a tree folded under one has folders it hasn't kept.
 fn result_options(settings: &Settings) -> u64 {
     let said = format!(
-        "x={} L={} kernfs={} firmlinks={} exclusive={}",
+        "x={} L={} kernfs={} firmlinks={} exclusive={} limit={:?}",
         settings.get(&ONE_FILE_SYSTEM),
         settings.get(&FOLLOW_SYMLINKS),
         settings.get(&SCAN_EXCLUDE_KERNFS),
         settings.get(&SCAN_EXCLUDE_FIRMLINKS),
         settings.get(&EXCLUSIVE_SIZE),
+        settings.get(&MEMORY_LIMIT).0,
     );
-    // FNV-1a: the same from run to run.
-    said.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
+    tss_sys::fs::fnv1a64(said.as_bytes())
 }
 
 /// Snapshots being saved, for tss to wait for before it exits.
 type Saves = Arc<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>>;
-
-/// Saves `tree`, just scanned, to the scan cache: the tree's sections are
-/// taken here, in a moment; compressing and writing them, on a thread of
-/// their own, added to `saves`.
-fn save_scan(cache: &tss_store::cache::Cache, header: tss_store::Header, tree: &tss_tree::Tree, saves: &Saves) {
-    let Some(sections) = tree.to_sections() else {
-        return;
-    };
-    let cache = cache.clone();
-    let saving = std::thread::Builder::new().name("tss-save".into()).spawn(move || {
-        if let Err(e) = cache.save_sections(&header, &sections) {
-            warn!("can't save the scan to the cache: {e}");
-        }
-    });
-    match saving {
-        Ok(handle) => saves
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(handle),
-        Err(e) => warn!("can't start saving the scan: {e}"),
-    }
-}
-
-/// Seconds since 1970, now.
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
 
 /// The hashes the Duplicates tab remembers between runs (plan, section 9.4).
 fn hash_cache(locations: &Locations) -> tss_duplicates::HashCache {
@@ -562,29 +613,34 @@ fn recover(cli: &Cli, settings: &Settings, locations: &Locations) -> eyre::Resul
         .wrap_err("reading the journal of deletions")?;
     let replaced = tss_duplicates::replace::recover(&locations.cache.join(REPLACE_JOURNAL))
         .wrap_err("reading the journal of replaced duplicates")?;
+    // Paths made safe to print: a name can hold what a terminal obeys.
+    let shown = |p: &Path| names::escape(&names::to_bytes(p.as_os_str())).into_owned();
+    let mut lines = Vec::new();
     if found.is_empty() && replaced.is_empty() {
-        println!("Nothing was interrupted.");
+        lines.push("Nothing was interrupted.".to_owned());
     }
     for r in &replaced {
-        let path = r.copy.display();
-        if r.removed {
-            println!("left {path} as it was, and removed the unfinished replacement beside it");
+        let path = shown(&r.copy);
+        lines.push(if r.removed {
+            format!("left {path} as it was, and removed the unfinished replacement beside it")
         } else {
-            println!("{path} was replaced, or left as it was");
-        }
+            format!("{path} was replaced, or left as it was")
+        });
     }
     let mut code = 0;
     for r in &found {
-        let path = r.target.path.display();
-        match &r.result {
-            Ok(()) => println!("finished deleting {path}"),
-            Err(tss_delete::Refused::Gone) => println!("{path} was deleted already"),
+        let path = shown(&r.target.path);
+        lines.push(match &r.result {
+            Ok(()) => format!("finished deleting {path}"),
+            Err(tss_delete::Refused::Gone) => format!("{path} was deleted already"),
             Err(why) => {
                 code = 1;
-                println!("left {path}: {why}");
+                format!("left {path}: {why}")
             }
-        }
+        });
     }
+    let mut out = io::stdout().lock();
+    quietly(lines.iter().try_for_each(|l| writeln!(out, "{l}")))?;
     Ok(ExitCode::from(code))
 }
 
@@ -599,19 +655,22 @@ fn quietly(written: io::Result<()>) -> eyre::Result<bool> {
 }
 
 /// Finds a total for the scan of `path` on a thread of its own, and sends
-/// it as a message: the volume's used space if `path` is the top of a
-/// volume, else an estimate (plan, section 4.7). Without one, progress
-/// shows no percentage, so failing to find one is only logged.
+/// it as a message (plan, section 4.7): the volume's used space if `path`
+/// is the top of a volume; else the last snapshot's total, `known`, if
+/// there is one; else an estimate, read as the scan reads, with `options`.
+/// Without one, progress shows no percentage, so failing to find one is
+/// only logged.
 #[allow(
     clippy::default_constructed_unit_structs,
     reason = "the native backends keep state, but the portable one, native elsewhere, is a unit struct"
 )]
-fn find_total(path: &Path, send: queue::Sender) {
+fn find_total(path: &Path, send: queue::Sender, known: Option<u64>, options: ScanOptions) {
     let path = path.to_owned();
     let found = std::thread::Builder::new().name("tss-total".into()).spawn(move || {
         let total = tss_scan::volume(&path)
             .map(Total::Volume)
-            .or_else(|| tss_scan::estimate(&Native::default(), &path, &ScanOptions::default(), ESTIMATE_FOR, 1));
+            .or(known.map(|bytes| Total::Estimate { bytes, error: 0 }))
+            .or_else(|| tss_scan::estimate(&Native::default(), &path, &options, ESTIMATE_FOR, 1));
         if let Some(total) = total {
             // The scan may be over already, with nobody left to tell.
             let _ = send.send(Message::Total { total });
@@ -641,7 +700,9 @@ struct Started<B: Backend> {
 /// Starts scans of folders again for the interface (plan, section 8.7):
 /// with the first scan's settings, its ids, and into its queue.
 struct Rescanner<B: Backend> {
-    ids: Arc<DirIds>,
+    /// The ids of the scan rescans belong to: a fresh scan of everything's
+    /// once one has started.
+    ids: std::sync::Mutex<Arc<DirIds>>,
     send: queue::Sender,
     options: ScanOptions,
     threads: usize,
@@ -649,6 +710,23 @@ struct Rescanner<B: Backend> {
     backends: Backends<B>,
     /// The first scan and every rescan still running, for the user's focus.
     scans: std::sync::Mutex<Vec<Arc<Scan<B>>>>,
+    /// The scanned folder, and its name as tss keeps it.
+    path: std::path::PathBuf,
+    root: Vec<u8>,
+    limit: Option<u64>,
+}
+
+impl<B: Backend> Rescanner<B> {
+    fn ids(&self) -> Arc<DirIds> {
+        Arc::clone(&self.ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// Keeps `scan` for the user's focus, with whichever others still run.
+    fn keep(&self, scan: Arc<Scan<B>>) {
+        let mut scans = self.scans.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        scans.retain(|s| !s.is_done());
+        scans.push(scan);
+    }
 }
 
 impl<B> tss_tui::Rescanner for Rescanner<B>
@@ -658,25 +736,19 @@ where
     B::Listing: 'static,
 {
     fn fresh(&self) -> DirId {
-        self.ids.next()
+        self.ids().next()
     }
 
     fn start(&self, path: std::path::PathBuf, root: DirId) -> io::Result<()> {
         let backend = (self.backends)(&path)?;
-        let scan = Arc::new(Scan::under(
-            backend,
-            path,
-            self.options.clone(),
-            Arc::clone(&self.ids),
-            root,
-        ));
+        let scan = Arc::new(Scan::under(backend, path, self.options.clone(), self.ids(), root));
         tss_scan::start(Arc::clone(&scan), self.threads, self.stall, self.send.clone())?;
-        self.scans.lock().expect("no panic holding the scans").push(scan);
+        self.keep(scan);
         Ok(())
     }
 
     fn focus(&self, dirs: &[DirId]) {
-        let mut scans = self.scans.lock().expect("no panic holding the scans");
+        let mut scans = self.scans.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         scans.retain(|s| !s.is_done());
         for s in scans.iter() {
             s.focus(dirs);
@@ -686,29 +758,100 @@ where
     fn list(&self, path: &Path) -> io::Result<(tss_scan::RawEntry, tss_scan::EntryBatch)> {
         tss_scan::listing(&(self.backends)(path)?, path)
     }
+
+    fn everything(&self, estimate: Option<u64>) -> io::Result<Engine> {
+        let backend = (self.backends)(&self.path)?;
+        let scan = Arc::new(Scan::new(backend, self.path.clone(), self.options.clone()));
+        tss_scan::start(Arc::clone(&scan), self.threads, self.stall, self.send.clone())?;
+        *self.ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = scan.ids();
+        if let Some(bytes) = estimate {
+            // Its messages go to the fresh engine, this first among them.
+            let _ = self.send.send(Message::Total {
+                total: Total::Estimate { bytes, error: 0 },
+            });
+        }
+        let mut engine = Engine::new(&self.root, Keep::Tree).with_limit(self.limit);
+        engine.give_batches_back(scan.batches());
+        self.keep(scan);
+        Ok(engine)
+    }
 }
 
 /// Starts scanning `path` on the disk, whose name as tss keeps it is
 /// `root`.
-#[allow(
-    clippy::default_constructed_unit_structs,
-    reason = "the native backends keep state, but the portable one, native elsewhere, is a unit struct"
-)]
 fn start_native(path: &Path, root: &[u8], settings: &Settings, keep: Keep) -> Result<Started<Native>, ScanError> {
-    let threads = match settings.get(&THREADS) {
-        Threads::Auto => tss_scan::default_threads(path),
-        Threads::Count(n) => n.get(),
-    };
-    let exclusive = settings.get(&EXCLUSIVE_SIZE);
     start(
-        Native::default().exclusive_size(exclusive),
-        Box::new(move |_| Ok(Native::default().exclusive_size(exclusive))),
+        native(settings),
+        native_backends(settings),
         path,
         root,
         settings,
         keep,
-        threads,
+        threads(path, settings),
     )
+}
+
+/// The native backend, as the settings say.
+#[allow(
+    clippy::default_constructed_unit_structs,
+    reason = "the native backends keep state, but the portable one, native elsewhere, is a unit struct"
+)]
+fn native(settings: &Settings) -> Native {
+    Native::default().exclusive_size(settings.get(&EXCLUSIVE_SIZE))
+}
+
+/// What each rescan reads with: the native backend, as the settings say.
+#[allow(
+    clippy::default_constructed_unit_structs,
+    reason = "the native backends keep state, but the portable one, native elsewhere, is a unit struct"
+)]
+fn native_backends(settings: &Settings) -> Backends<Native> {
+    let exclusive = settings.get(&EXCLUSIVE_SIZE);
+    Box::new(move |_| Ok(Native::default().exclusive_size(exclusive)))
+}
+
+/// The threads a scan of `path` reads with.
+fn threads(path: &Path, settings: &Settings) -> usize {
+    match settings.get(&THREADS) {
+        Threads::Auto => tss_scan::default_threads(path),
+        Threads::Count(n) => n.get(),
+    }
+}
+
+/// What every scan of the tree reads with, as the settings say.
+fn scan_options(settings: &Settings) -> ScanOptions {
+    ScanOptions {
+        one_file_system: settings.get(&ONE_FILE_SYSTEM),
+        follow_symlinks: settings.get(&FOLLOW_SYMLINKS),
+        background: settings.get(&BACKGROUND),
+        exclude_kernfs: settings.get(&SCAN_EXCLUDE_KERNFS),
+        exclude_firmlinks: settings.get(&SCAN_EXCLUDE_FIRMLINKS),
+    }
+}
+
+/// Rescans for a tree read back from a snapshot, with nothing scanned:
+/// ids past every one the tree has, and a queue of their own.
+fn rescans_of_loaded(
+    tree: &tss_tree::Tree,
+    path: &Path,
+    root: &[u8],
+    settings: &Settings,
+) -> (Rescanner<Native>, queue::Receiver) {
+    let (send, receive) = queue::bounded(QUEUE);
+    let next = DirId(u32::try_from(tree.dir_capacity()).unwrap_or(u32::MAX));
+    let rescanner = Rescanner {
+        ids: std::sync::Mutex::new(Arc::new(DirIds::starting_at(next))),
+        send,
+        options: scan_options(settings),
+        threads: threads(path, settings),
+        stall: settings.get(&STALL_TIMEOUT),
+        backends: native_backends(settings),
+        scans: std::sync::Mutex::default(),
+        path: path.to_owned(),
+        root: root.to_owned(),
+        limit: settings.get(&MEMORY_LIMIT).0,
+    };
+    (rescanner, receive)
 }
 
 /// Starts scanning `path` with `backend` on `threads` threads, whose name
@@ -727,23 +870,20 @@ where
     B::Dir: 'static,
     B::Listing: 'static,
 {
-    let options = ScanOptions {
-        one_file_system: settings.get(&ONE_FILE_SYSTEM),
-        follow_symlinks: settings.get(&FOLLOW_SYMLINKS),
-        background: settings.get(&BACKGROUND),
-        exclude_kernfs: settings.get(&SCAN_EXCLUDE_KERNFS),
-        exclude_firmlinks: settings.get(&SCAN_EXCLUDE_FIRMLINKS),
-    };
+    let options = scan_options(settings);
     let scan = Arc::new(Scan::new(backend, path.to_owned(), options.clone()));
     let (send, receive) = queue::bounded(QUEUE);
     let rescanner = Rescanner {
-        ids: scan.ids(),
+        ids: std::sync::Mutex::new(scan.ids()),
         send: send.clone(),
         options,
         threads,
         stall: settings.get(&STALL_TIMEOUT),
         backends,
         scans: std::sync::Mutex::new(vec![Arc::clone(&scan)]),
+        path: path.to_owned(),
+        root: root.to_owned(),
+        limit: settings.get(&MEMORY_LIMIT).0,
     };
     let start = Instant::now();
     if let Err(e) = tss_scan::start(Arc::clone(&scan), threads, settings.get(&STALL_TIMEOUT), send.clone()) {
@@ -785,7 +925,7 @@ fn scan(
     // The estimate reads the tree too, so it runs only for progress that
     // someone sees. The queue ends once every sender is gone.
     if progress.is_shown() {
-        find_total(path, send);
+        find_total(path, send, None, scan_options(settings));
     } else {
         drop(send);
     }

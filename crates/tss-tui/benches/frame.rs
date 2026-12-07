@@ -4,7 +4,7 @@
 //!
 //!   cargo bench -p tss-tui --bench frame
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
@@ -117,7 +117,6 @@ fn paint(bencher: Bencher) {
         false,
     );
     let theme = Theme::new(Look::default(), Terminal::default());
-    let marks = BTreeSet::new();
     let ctx = PaintCtx {
         theme: &theme,
         words: &STRINGS,
@@ -125,7 +124,6 @@ fn paint(bencher: Bencher) {
         hover: None,
         now: 10.0,
         lit: None,
-        marks: &marks,
     };
     let mut buf = Buffer::empty(AREA);
     bencher.bench_local(|| map.render(&mut buf, tree, &ctx));

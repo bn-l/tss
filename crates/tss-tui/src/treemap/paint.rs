@@ -15,7 +15,7 @@
 //! Where the bevel's shades or blocks can't be shown (16 colours, ASCII),
 //! the tiles are whole cells with ASCII lines between them (`_` and `!`).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect as Cells;
@@ -45,8 +45,6 @@ pub struct PaintCtx<'a> {
     /// What a filter lets through; everything else dims. `None` lets all
     /// through.
     pub lit: Option<&'a HashSet<Item>>,
-    /// Marked items, whose names show a ●.
-    pub marks: &'a BTreeSet<Item>,
 }
 
 /// Paints `draw` into `buf` at `cells`, on `canvas`, a buffer kept between
@@ -670,11 +668,6 @@ impl Painter<'_> {
                     words.map.unreadable.to_owned()
                 } else {
                     text::size(d.weight)
-                };
-                let x = if self.ctx.marks.contains(&n) {
-                    put(buf, cells, canvas, self.w, x, first, "● ", self.ctx.theme.accent, true)
-                } else {
-                    x
                 };
                 put(buf, cells, canvas, self.w, x, first, &cut, fg, d.is_dir());
                 if last > first && text::width(&size) <= max {

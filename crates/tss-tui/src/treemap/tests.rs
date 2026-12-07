@@ -39,7 +39,6 @@ fn draw(tree: &Tree, theme: &Theme, selected: Option<Item>) -> (Treemap, Buffer)
         hover: None,
         now: 10.0,
         lit: None,
-        marks: &std::collections::BTreeSet::new(),
     };
     map.render(&mut buf, tree, &ctx);
     (map, buf)
@@ -313,7 +312,6 @@ fn a_morph_moves_every_tile_steadily_to_its_place_and_ends() {
     let engine = scanned(5, 3_000);
     let tree = engine.tree().expect("a tree");
     let theme = Theme::new(Look::default(), Terminal::default());
-    let marks = std::collections::BTreeSet::new();
     let ctx = |now| PaintCtx {
         theme: &theme,
         words: &STRINGS,
@@ -321,7 +319,6 @@ fn a_morph_moves_every_tile_steadily_to_its_place_and_ends() {
         hover: None,
         now,
         lit: None,
-        marks: &marks,
     };
     let settings = |algorithm| MapSettings {
         algorithm,
