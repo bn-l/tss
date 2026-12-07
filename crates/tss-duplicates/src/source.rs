@@ -12,7 +12,7 @@ use crate::cache::Stamp;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Identity {
     pub device: u64,
-    pub inode: u64,
+    pub inode: u128,
 }
 
 /// A file opened, and what it is.
@@ -20,6 +20,9 @@ pub struct Identity {
 pub struct Opened<F> {
     pub file: F,
     pub identity: Identity,
+    /// Actual length of the open file when known by the source, used to reject
+    /// files that grew or shrank since scanning.
+    pub len: Option<u64>,
     /// When it last changed, where the source knows: what a remembered
     /// hash is checked against.
     pub stamp: Option<Stamp>,
@@ -65,42 +68,57 @@ impl Source for Disk {
     type File = File;
 
     fn open(&self, path: &Path) -> io::Result<Opened<File>> {
-        let file = File::open(path)?;
+        let file = tss_sys::fs::open_read_nofollow_nonblock(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
         #[cfg(target_os = "macos")]
         if let Err(e) = rustix::fs::fcntl_nocache(&file, true) {
             tracing::debug!(path = %path.display(), "reading through the cache: F_NOCACHE refused: {e}");
         }
-        let meta = file.metadata()?;
+        let fid = tss_sys::identity::from_file(&file)?;
+        let identity = Identity {
+            device: fid.device,
+            inode: fid.inode,
+        };
         #[cfg(unix)]
-        let (identity, stamp) = {
+        let stamp = {
             use std::os::unix::fs::MetadataExt;
             let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
-            (
-                Identity {
-                    device: meta.dev(),
-                    inode: meta.ino(),
-                },
-                Some(Stamp {
-                    modified: ns(meta.mtime(), meta.mtime_nsec()),
-                    changed: ns(meta.ctime(), meta.ctime_nsec()),
-                }),
-            )
+            Some(Stamp {
+                modified: ns(meta.mtime(), meta.mtime_nsec()),
+                changed: ns(meta.ctime(), meta.ctime_nsec()),
+            })
         };
         #[cfg(not(unix))]
-        let (identity, stamp) = {
-            let _ = meta;
-            (Identity { device: 0, inode: 0 }, None)
-        };
-        Ok(Opened { file, identity, stamp })
+        let stamp = None;
+        Ok(Opened {
+            file,
+            identity,
+            len: Some(meta.len()),
+            stamp,
+        })
     }
 
     fn read_at(&self, file: &mut File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let mut filled = 0;
         while filled < buf.len() {
-            #[cfg(unix)]
-            let n = std::os::unix::fs::FileExt::read_at(file, &mut buf[filled..], offset + filled as u64)?;
-            #[cfg(windows)]
-            let n = std::os::windows::fs::FileExt::seek_read(file, &mut buf[filled..], offset + filled as u64)?;
+            let res = {
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::FileExt::read_at(file, &mut buf[filled..], offset + filled as u64)
+                }
+                #[cfg(windows)]
+                {
+                    std::os::windows::fs::FileExt::seek_read(file, &mut buf[filled..], offset + filled as u64)
+                }
+            };
+            let n = match res {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             if n == 0 {
                 break;
             }
@@ -128,11 +146,15 @@ impl Source for Disk {
         };
         #[cfg(target_os = "linux")]
         return match tss_sys::extents::physical(std::os::fd::AsFd::as_fd(file)) {
-            // Where its data lies: clones' lies in the same places.
+            // Where its data lies: clones' lies in the same places at the same
+            // logical offsets (preventing sparse-file holes at different
+            // offsets from matching).
             Ok(Some(extents)) if !extents.is_empty() => {
                 let mut h = blake3::Hasher::new();
                 for e in &extents {
-                    h.update(&e.at.to_le_bytes()).update(&e.len.to_le_bytes());
+                    h.update(&e.logical.to_le_bytes())
+                        .update(&e.at.to_le_bytes())
+                        .update(&e.len.to_le_bytes());
                 }
                 let id = u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().expect("8 bytes"));
                 Some((identity.device, id))

@@ -7,8 +7,8 @@
 //!
 //! A folder's hash adds up its files' hashes, as 256-bit numbers, so it is
 //! worked out bottom-up in one pass whatever order the files come in; the
-//! file count and total length go into it too. With the same layout asked
-//! for (`--duplicates-same-layout`), a second sum goes in: of each file's
+//! file count and total file-only length go into it too. With the same layout
+//! asked for (`--duplicates-same-layout`), a second sum goes in: of each file's
 //! hash with its name, and each subfolder's with its name, so folders match
 //! only with the same names at the same paths.
 
@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use tss_scan::names;
-use tss_tree::{DirFlags, DirId, FileKind, Tree};
+use tss_tree::{DirFlags, DirId, FileFlags, FileKind, Tree};
 
 use crate::{Candidate, Group};
 
@@ -24,7 +24,8 @@ use crate::{Candidate, Group};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderGroup {
     pub dirs: Vec<DirId>,
-    /// Bytes on disk of one of them.
+    /// Freeable bytes on disk of one of them (excluding bytes shared with hard
+    /// links outside the folder).
     pub allocated: u64,
     /// Files in each.
     pub files: u64,
@@ -43,7 +44,7 @@ impl FolderGroup {
                     name: tree.name(dir).to_vec(),
                     path: std::path::PathBuf::from(tss_scan::names::to_os(&tree.path(dir))),
                     size: t.apparent,
-                    allocated: t.allocated,
+                    allocated: t.allocated.saturating_sub(tree.shared(dir)),
                     mtime: t.newest,
                     data: None,
                 }
@@ -67,7 +68,8 @@ pub type Key = (DirId, Vec<u8>);
 /// Folders at or below `top` whose every file of at least `min_size` bytes
 /// has a copy in `groups`, read completely, holding something, and sharing
 /// their count and length of files with another such folder: those that
-/// could be copies. A folder holding a file without a copy can't be.
+/// could be copies. A folder holding a file without a copy, or an incomplete,
+/// folded, excluded, other-fs, firmlink, or dataless entry, can't be.
 pub fn running(tree: &Tree, top: DirId, groups: &[Group], min_size: u64) -> Running {
     let copied: HashSet<Key> = groups
         .iter()
@@ -79,14 +81,24 @@ pub fn running(tree: &Tree, top: DirId, groups: &[Group], min_size: u64) -> Runn
     let mut sig: HashMap<DirId, (u64, u64, bool)> = HashMap::new();
     for &d in order.iter().rev() {
         let flags = tree.flags(d);
-        let mut possible = ![DirFlags::UNREADABLE, DirFlags::ERROR_BELOW, DirFlags::SCANNING]
-            .into_iter()
-            .any(|f| flags.contains(f));
+        let mut possible = ![
+            DirFlags::UNREADABLE,
+            DirFlags::ERROR_BELOW,
+            DirFlags::SCANNING,
+            DirFlags::FOLDED,
+            DirFlags::OTHER_FS,
+            DirFlags::EXCLUDED,
+            DirFlags::FIRMLINK,
+        ]
+        .into_iter()
+        .any(|f| flags.contains(f));
         let (mut files, mut bytes) = (0u64, 0u64);
         for f in tree.files_at(d, 0..tree.file_count(d) as u32) {
             files += 1;
             bytes = bytes.saturating_add(f.apparent);
-            possible &= f.kind == FileKind::File && (f.apparent < min_size || copied.contains(&(d, f.name.to_vec())));
+            possible &= f.kind == FileKind::File
+                && !f.flags.contains(FileFlags::DATALESS)
+                && (f.apparent < min_size || copied.contains(&(d, f.name.to_vec())));
         }
         for c in tree.children(d) {
             let (cf, cb, cp) = sig[&c];
@@ -119,7 +131,7 @@ pub fn running(tree: &Tree, top: DirId, groups: &[Group], min_size: u64) -> Runn
             stack.extend(tree.children(d));
             let folder = tree.path(d);
             for file in tree.files_at(d, 0..tree.file_count(d) as u32) {
-                if file.apparent < min_size {
+                if file.apparent < min_size && !file.flags.contains(FileFlags::DATALESS) {
                     let path = tss_scan::names::join([folder.as_slice(), &file.name]);
                     small.push(Candidate {
                         dir: d,
@@ -147,10 +159,11 @@ pub fn folder_groups(
     same_layout: bool,
 ) -> Vec<FolderGroup> {
     let wanted: HashSet<DirId> = running.iter().copied().collect();
-    // Each folder's sum of its files' hashes and their count, children
-    // first; none if a file wasn't read, so it can't be shown to match. And
-    // the sum of its entries' hashes with their names.
-    let mut sums: HashMap<DirId, Option<([u64; 4], u64)>> = HashMap::new();
+    // Each folder's (hash_sum, file_count, file_only_bytes), children first;
+    // none if a file wasn't read, so it can't be shown to match. Using file-only
+    // bytes avoids per-directory metadata (`st_size`) breaking layout-independent
+    // matching when two duplicate folders have different subdirectory counts.
+    let mut sums: HashMap<DirId, Option<([u64; 4], u64, u64)>> = HashMap::new();
     let mut layouts: HashMap<DirId, [u64; 4]> = HashMap::new();
     let named = |kind: &[u8], name: &[u8], h: &[u8]| {
         words(
@@ -168,19 +181,23 @@ pub fn folder_groups(
         .filter(|d| tree.parent(*d).is_none_or(|p| !wanted.contains(&p)));
     for t in tops {
         for &d in top_down(tree, t).iter().rev() {
-            let mut sum = Some(([0u64; 4], 0u64));
+            let mut sum = Some(([0u64; 4], 0u64, 0u64));
             let mut layout = [0u64; 4];
             for f in tree.files_at(d, 0..tree.file_count(d) as u32) {
                 let h = hashes.get(&(d, f.name.to_vec()));
                 if same_layout && let Some(h) = h {
                     layout = add(layout, named(b"f", &f.name, h.as_bytes()));
                 }
-                sum = sum.zip(h).map(|((s, n), h)| (add(s, words(h)), n + 1));
+                sum = sum
+                    .zip(h)
+                    .map(|((s, n, b), h)| (add(s, words(h)), n + 1, b.saturating_add(f.apparent)));
             }
             for c in tree.children(d) {
-                sum = sum.zip(sums[&c]).map(|((s, n), (cs, cn))| (add(s, cs), n + cn));
+                sum = sum
+                    .zip(sums[&c])
+                    .map(|((s, n, b), (cs, cn, cb))| (add(s, cs), n + cn, b.saturating_add(cb)));
                 // A folder with no files is no part of the layout.
-                if same_layout && sums[&c].is_some_and(|(_, n)| n > 0) {
+                if same_layout && sums[&c].is_some_and(|(_, n, _)| n > 0) {
                     let bytes: Vec<u8> = layouts[&c].iter().flat_map(|w| w.to_le_bytes()).collect();
                     layout = add(layout, named(b"d", tree.name(c), &bytes));
                 }
@@ -191,7 +208,7 @@ pub fn folder_groups(
     }
     let mut by_hash: HashMap<blake3::Hash, Vec<(DirId, u64)>> = HashMap::new();
     for &d in running {
-        let Some((sum, files)) = sums[&d] else {
+        let Some((sum, files, file_bytes)) = sums[&d] else {
             continue;
         };
         let mut h = blake3::Hasher::new();
@@ -199,7 +216,7 @@ pub fn folder_groups(
             h.update(&w.to_le_bytes());
         }
         h.update(&files.to_le_bytes())
-            .update(&tree.totals(d).apparent.to_le_bytes());
+            .update(&file_bytes.to_le_bytes());
         for w in layouts[&d] {
             h.update(&w.to_le_bytes());
         }
@@ -214,8 +231,9 @@ pub fn folder_groups(
             members.retain(|&(d, _)| !all.iter().any(|&o| o != d && tree.is_within(d, o)));
             (members.len() >= 2).then(|| {
                 members.sort_unstable();
+                let first = members[0].0;
                 FolderGroup {
-                    allocated: tree.totals(members[0].0).allocated,
+                    allocated: tree.totals(first).allocated.saturating_sub(tree.shared(first)),
                     files: members[0].1,
                     dirs: members.into_iter().map(|m| m.0).collect(),
                 }

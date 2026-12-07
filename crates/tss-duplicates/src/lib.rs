@@ -24,13 +24,13 @@ pub mod replace;
 mod runner;
 mod source;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 pub use cache::HashCache;
 pub use folders::{FolderGroup, folder_groups};
 pub use lockstep::{Lockstep, PARANOID_MEMORY, lockstep, whole};
-pub use original::{First, original};
+pub use original::{First, is_referenced, is_referenced_path, original, removable};
 pub use runner::{Finder, Found, Job, Reading};
 pub use source::{Disk, Identity, Opened, Source};
 use tss_scan::names;
@@ -86,30 +86,67 @@ pub fn waste(copies: &[Candidate]) -> u64 {
     waste_held(copies, |_| None)
 }
 
-/// As [`waste`], where `held` names the listed folder group, if any, one of
-/// whose folders holds a copy. Removing that group's extra folders leaves
-/// one of each of their copies, so the copies one group holds count as one.
-pub fn waste_held(copies: &[Candidate], held: impl Fn(&Candidate) -> Option<usize>) -> u64 {
-    /// What a copy's bytes are stored as, once the folder groups are dealt
-    /// with.
+/// As [`waste`], where `held` returns `Some((folder_group_idx, member_idx))`
+/// when a copy sits inside one of a listed folder group's member folders.
+///
+/// Removing a folder group's extra folders keeps one member folder per group
+/// (preserving any intra-folder duplicate copies inside that kept folder) while
+/// unifying clone `data` identities across kept and outside copies.
+pub fn waste_held(copies: &[Candidate], held: impl Fn(&Candidate) -> Option<(usize, usize)>) -> u64 {
+    let mut outside_data: HashSet<(u64, u64)> = HashSet::new();
+    let mut group_members: HashMap<usize, HashMap<usize, Vec<usize>>> = HashMap::new();
+    let mut outside_indices = Vec::new();
+
+    for (i, c) in copies.iter().enumerate() {
+        match held(c) {
+            Some((g, m)) => group_members.entry(g).or_default().entry(m).or_default().push(i),
+            None => {
+                if let Some(d) = c.data {
+                    outside_data.insert(d);
+                }
+                outside_indices.push(i);
+            }
+        }
+    }
+
+    // For each folder group, keep one representative member folder (preferring
+    // one whose copies already share clone data with an outside copy so shared
+    // clones are never double-counted, tie-broken by lowest member index).
+    let mut kept_indices = outside_indices;
+    for members in group_members.into_values() {
+        let chosen = members
+            .iter()
+            .max_by_key(|&(&m, idxs)| {
+                let shared = idxs
+                    .iter()
+                    .filter(|&&i| copies[i].data.is_some_and(|d| outside_data.contains(&d)))
+                    .count();
+                (shared, std::cmp::Reverse(m))
+            })
+            .map(|(_, idxs)| idxs);
+        if let Some(idxs) = chosen {
+            kept_indices.extend_from_slice(idxs);
+        }
+    }
+
     #[derive(PartialEq, Eq, Hash)]
     enum Stored {
-        Held(usize),
         Data((u64, u64)),
         Own(usize),
     }
     let mut stored: HashMap<Stored, u64> = HashMap::new();
-    for (i, c) in copies.iter().enumerate() {
-        let key = match (held(c), c.data) {
-            (Some(g), _) => Stored::Held(g),
-            (None, Some(d)) => Stored::Data(d),
-            (None, None) => Stored::Own(i),
+    for i in kept_indices {
+        let c = &copies[i];
+        let key = match c.data {
+            Some(d) => Stored::Data(d),
+            None => Stored::Own(i),
         };
         let size = stored.entry(key).or_default();
         *size = (*size).max(c.allocated);
     }
-    let total: u64 = stored.values().sum();
-    total.saturating_sub(stored.values().copied().max().unwrap_or(0))
+    let total = stored.values().fold(0u64, |acc, &v| acc.saturating_add(v));
+    let max = stored.values().copied().max().unwrap_or(0);
+    total.saturating_sub(max)
 }
 
 /// What removing each listed group's extra copies frees beyond what the
@@ -117,8 +154,8 @@ pub fn waste_held(copies: &[Candidate], held: impl Fn(&Candidate) -> Option<usiz
 /// it (plan, section 9.1).
 pub struct Held<'a> {
     tree: &'a Tree,
-    /// Each listed folder, and its group.
-    folders: HashMap<DirId, usize>,
+    /// Each listed folder -> `(group_index, member_index_within_group)`.
+    folders: HashMap<DirId, (usize, usize)>,
 }
 
 impl<'a> Held<'a> {
@@ -135,11 +172,12 @@ impl<'a> Held<'a> {
 
     /// Lists folder group `g`, the `i`th.
     pub fn add(&mut self, i: usize, g: &FolderGroup) {
-        self.folders.extend(g.dirs.iter().map(|&d| (d, i)));
+        self.folders
+            .extend(g.dirs.iter().enumerate().map(|(m, &d)| (d, (i, m))));
     }
 
-    /// The group one of whose folders is `dir` or above it.
-    fn holding(&self, dir: DirId) -> Option<usize> {
+    /// The `(group, member)` one of whose folders is `dir` or above it.
+    fn holding(&self, dir: DirId) -> Option<(usize, usize)> {
         std::iter::successors(Some(dir), |&d| self.tree.parent(d)).find_map(|d| self.folders.get(&d).copied())
     }
 
@@ -217,7 +255,7 @@ pub fn size_groups(tree: &Tree, top: DirId, min_size: u64) -> SizeGroups {
             continue;
         }
         out.bound = out.bound.saturating_add((group.len() as u64 - 1).saturating_mul(size));
-        out.to_read = out.to_read.saturating_add(group.len() as u64 * size);
+        out.to_read = out.to_read.saturating_add((group.len() as u64).saturating_mul(size));
         out.candidates += group.len();
         out.groups.push(group);
     }
@@ -235,6 +273,8 @@ pub struct Report {
     pub read: u64,
     /// Folders left out, folded by the memory limit.
     pub folded: usize,
+    /// Candidate files that could not be opened or read, or changed length.
+    pub failed: Vec<(PathBuf, String)>,
 }
 
 /// Finds every copy at or below `top`, waiting for `finder`'s readers:
@@ -251,9 +291,11 @@ pub fn find(tree: &Tree, top: DirId, min_size: u64, same_layout: bool, finder: &
         finder.give(Job::Group(g));
     }
     let mut groups = Vec::new();
+    let mut failed = Vec::new();
     for _ in 0..jobs {
         if let Some(Found::Group { result, .. }) = finder.next() {
             groups.extend(result.groups);
+            failed.extend(result.failed.into_iter().map(|(p, e)| (p, e.to_string())));
         }
     }
     let running = folders::running(tree, top, &groups, min_size);
@@ -262,8 +304,9 @@ pub fn find(tree: &Tree, top: DirId, min_size: u64, same_layout: bool, finder: &
         .flat_map(|g| g.members.iter().map(|m| ((m.dir, m.name.clone()), g.hash)))
         .collect();
     for _ in 0..finder.give_whole(running.small) {
-        if let Some(Found::Hashed(hashed)) = finder.next() {
+        if let Some(Found::Hashed { hashed, failed: f }) = finder.next() {
             hashes.extend(hashed.into_iter().map(|(c, h)| ((c.dir, c.name), h)));
+            failed.extend(f.into_iter().map(|(p, e)| (p, e.to_string())));
         }
     }
     let folders = folder_groups(tree, &running.folders, &hashes, same_layout);
@@ -281,6 +324,7 @@ pub fn find(tree: &Tree, top: DirId, min_size: u64, same_layout: bool, finder: &
         files,
         read: finder.read(),
         folded,
+        failed,
     }
 }
 

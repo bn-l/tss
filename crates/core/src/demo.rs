@@ -137,11 +137,12 @@ impl tss_duplicates::Source for Generated {
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         let identity = tss_duplicates::Identity {
             device: tss_sim::memfs::DEVICE,
-            inode: inode.index() as u64,
+            inode: inode.index() as u128,
         };
         Ok(tss_duplicates::Opened {
             file: (f.size, f.content.clone()),
             identity,
+            len: Some(f.size),
             // Made up: nothing to remember.
             stamp: None,
         })

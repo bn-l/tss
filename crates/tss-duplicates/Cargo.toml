@@ -24,7 +24,7 @@ tss-tree.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 tss-engine.workspace = true
 tss-sim.workspace = true
 

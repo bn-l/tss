@@ -100,11 +100,13 @@ impl Source for SimSource {
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         let identity = Identity {
             device: 1,
-            inode: f.0.index() as u64,
+            inode: f.0.index() as u128,
         };
+        let len = Some(f.1.min(CAP));
         Ok(Opened {
             file: f,
             identity,
+            len,
             stamp: None,
         })
     }
@@ -323,10 +325,12 @@ impl Source for Bytes {
             .get(path)
             .cloned()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        let inode = self.0.keys().position(|p| p == path).unwrap_or(0) as u64;
+        let inode = self.0.keys().position(|p| p == path).unwrap_or(0) as u128;
+        let len = Some(bytes.len() as u64);
         Ok(Opened {
             file: (bytes, 0),
             identity: Identity { device: 1, inode },
+            len,
             stamp: None,
         })
     }
@@ -698,7 +702,7 @@ fn folders_pair_up_file_by_file_only_when_every_file_is_at_the_same_path() {
         std::fs::write(root.join(d).join("sub/b.txt"), b"small and the same").expect("a file");
         std::fs::write(root.join(d).join("sub/empty"), b"").expect("a file");
     }
-    let scan = Scan::new(tss_scan::portable::Portable, root.clone(), ScanOptions::default());
+    let scan = Scan::new(tss_scan::Native::default(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
     tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
@@ -1146,6 +1150,58 @@ mod linux {
         assert!(before > 0, "the written file was cached to begin with");
         assert_eq!(after, 0, "{before} bytes were cached before reading");
     }
+
+    #[test]
+    fn non_root_user_can_share_a_copys_data_via_fideduperange() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        // Re-entry path when spawned as uid 65534 (nobody) below.
+        if let Ok(root_str) = std::env::var("TSS_NON_ROOT_DEDUPE_DIR") {
+            let root = PathBuf::from(root_str);
+            let replacer = Replacer::new(
+                Protect::new(None, &root, &[]),
+                Journal::at(root.join("journal.jsonl")),
+            );
+            replacer
+                .replace(&seen(&root.join("b.bin")), &seen(&root.join("a.bin")), How::Clone)
+                .expect("non-root FIDEDUPERANGE must succeed");
+            return;
+        }
+
+        // Arrange: mount XFS and chown to nobody (65534:65534), then invoke this
+        // test binary as uid 65534 to exercise non-root FMODE_WRITE check.
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("chmod dir");
+        let root = dir.path().join("mnt");
+        let Some(_mounted) = Mounted::new("xfs", &dir.path().join("image"), &root) else {
+            return;
+        };
+        let bytes: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 239) as u8).collect();
+        fs::write(root.join("a.bin"), &bytes).expect("a");
+        fs::write(root.join("b.bin"), &bytes).expect("b");
+        for p in [&root, &root.join("a.bin"), &root.join("b.bin")] {
+            let _ = std::os::unix::fs::chown(p, Some(65534), Some(65534));
+        }
+
+        // Act
+        let status = Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "--exact",
+                "tests::linux::non_root_user_can_share_a_copys_data_via_fideduperange",
+                "--nocapture",
+            ])
+            .env("TSS_NON_ROOT_DEDUPE_DIR", &root)
+            .uid(65534)
+            .gid(65534)
+            .status()
+            .expect("spawn non-root helper");
+
+        // Assert
+        assert!(status.success(), "non-root FIDEDUPERANGE failed with {status}");
+        Command::new("sync").status().expect("sync");
+        assert_eq!(data(&root.join("a.bin")), data(&root.join("b.bin")));
+    }
 }
 
 #[test]
@@ -1166,7 +1222,7 @@ fn with_the_same_layout_asked_for_folders_match_only_with_the_same_names_and_a_m
         std::fs::write(root.join(d).join(name), b"the same small file").expect("a file");
         std::fs::write(root.join(d).join("inner/c.dat"), &inner).expect("a file");
     }
-    let scan = Scan::new(tss_scan::portable::Portable, root.clone(), ScanOptions::default());
+    let scan = Scan::new(tss_scan::Native::default(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
     tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
@@ -1222,6 +1278,7 @@ impl Source for Zeros {
         Ok(Opened {
             file: (),
             identity: Identity { device: 1, inode },
+            len: None,
             stamp: None,
         })
     }
@@ -1282,7 +1339,7 @@ fn a_copy_inside_a_copied_folder_counts_once_with_its_folder_and_a_group_held_by
         std::fs::write(root.join(d).join("inner/c.dat"), &inner).expect("a file");
     }
     std::fs::write(root.join("z.bin"), &big).expect("a file");
-    let scan = Scan::new(tss_scan::portable::Portable, root.clone(), ScanOptions::default());
+    let scan = Scan::new(tss_scan::Native::default(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
     tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
@@ -1376,4 +1433,565 @@ fn a_folded_folders_files_are_left_out_and_counted_as_left_out() {
         after.candidates,
         before.candidates
     );
+}
+
+#[test]
+fn layout_independent_folders_match_despite_different_subdir_count() {
+    // Arrange: dir_a/file.bin (0 subdirs) vs dir_b/sub/file.bin (1 subdir whose
+    // own directory metadata adds bytes to tree.totals(dir_b).apparent).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("home");
+    let big: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 247) as u8).collect();
+    std::fs::create_dir_all(root.join("dir_a")).expect("dir_a");
+    std::fs::create_dir_all(root.join("dir_b/sub/deep")).expect("dir_b/sub/deep");
+    std::fs::write(root.join("dir_a/file.bin"), &big).expect("a file");
+    std::fs::write(root.join("dir_b/sub/deep/file.bin"), &big).expect("b file");
+    let scan = Scan::new(tss_scan::Native::default(), root.clone(), ScanOptions::default());
+    let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
+    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    engine.wait_sorted();
+    let tree = engine.tree().expect("a tree");
+
+    // Act
+    let (_, found, _, _) = find_hashed(tree, &Disk, MIN_SIZE);
+
+    // Assert
+    assert_eq!(
+        found.len(),
+        1,
+        "layout-independent duplicate folders with different subdir counts must match: {found:?}"
+    );
+    assert_eq!(found[0].dirs.len(), 2);
+}
+
+#[test]
+fn folders_running_excludes_excluded_other_fs_firmlink_folded_and_dataless() {
+    use tss_scan::{DirStatus, EntryBatch, EntryFlags, EntryKind, RawEntry};
+    use tss_tree::DirId;
+
+    let make_file = |_name: &[u8], flags: EntryFlags| -> RawEntry {
+        RawEntry {
+            kind: EntryKind::File,
+            flags: EntryFlags::STATTED | flags,
+            error: 0,
+            links: 1,
+            mtime: 100,
+            allocated: 2 << 20,
+            apparent: 2 << 20,
+            inode: 10,
+            device: 1,
+        }
+    };
+
+    let dir_raw = |inode: u64| RawEntry {
+        kind: EntryKind::Dir,
+        flags: EntryFlags::STATTED,
+        error: 0,
+        links: 2,
+        mtime: 100,
+        allocated: 0,
+        apparent: 0,
+        inode,
+        device: 1,
+    };
+
+    // Arrange: folder `clean` has a 2 MiB file; `with_excluded` has the same file plus an
+    // EXCLUDED child folder; `with_dataless` has the same file plus a DATALESS small file.
+    let mut tree = Tree::new(b"root", &dir_raw(1));
+    let (clean, with_excluded, with_dataless, ex) = (DirId(1), DirId(2), DirId(3), DirId(4));
+    let mut root_batch = EntryBatch::default();
+    root_batch.push(b"clean", dir_raw(2));
+    root_batch.push(b"with_excluded", dir_raw(3));
+    root_batch.push(b"with_dataless", dir_raw(4));
+    tree.apply_chunk(DirId::ROOT, &root_batch, &[clean, with_excluded, with_dataless]);
+
+    let mut b_clean = EntryBatch::default();
+    b_clean.push(b"f.bin", make_file(b"f.bin", EntryFlags::default()));
+    tree.apply_chunk(clean, &b_clean, &[]);
+    tree.close_dir(clean, DirStatus::Listed);
+
+    let mut b_ex = EntryBatch::default();
+    b_ex.push(b"f.bin", make_file(b"f.bin", EntryFlags::default()));
+    b_ex.push(b"ignored", dir_raw(5));
+    tree.apply_chunk(with_excluded, &b_ex, &[ex]);
+    tree.close_dir(ex, DirStatus::Excluded);
+    tree.close_dir(with_excluded, DirStatus::Listed);
+
+    let mut b_dl = EntryBatch::default();
+    b_dl.push(b"f.bin", make_file(b"f.bin", EntryFlags::default()));
+    b_dl.push(
+        b"cloud.txt",
+        RawEntry {
+            kind: EntryKind::File,
+            flags: EntryFlags::STATTED | EntryFlags::DATALESS,
+            error: 0,
+            links: 1,
+            mtime: 100,
+            allocated: 0,
+            apparent: 100,
+            inode: 11,
+            device: 1,
+        },
+    );
+    tree.apply_chunk(with_dataless, &b_dl, &[]);
+    tree.close_dir(with_dataless, DirStatus::Listed);
+    tree.close_dir(DirId::ROOT, DirStatus::Listed);
+    tree.finish();
+
+    let groups = vec![Group {
+        size: 2 << 20,
+        hash: blake3::hash(b"same"),
+        members: [clean, with_excluded, with_dataless]
+            .into_iter()
+            .map(|d| Candidate {
+                dir: d,
+                name: b"f.bin".to_vec(),
+                path: PathBuf::from("f.bin"),
+                size: 2 << 20,
+                allocated: 2 << 20,
+                mtime: 100,
+                data: None,
+            })
+            .collect(),
+    }];
+
+    // Act
+    let running = folders::running(&tree, DirId::ROOT, &groups, MIN_SIZE);
+
+    // Assert: neither `with_excluded` nor `with_dataless` may be considered a duplicate folder.
+    assert!(
+        !running.folders.contains(&with_excluded),
+        "folder with EXCLUDED child must not be in running"
+    );
+    assert!(
+        !running.folders.contains(&with_dataless),
+        "folder with DATALESS file must not be in running"
+    );
+    assert!(running.small.is_empty(), "DATALESS small file must not be queued for hashing");
+}
+
+#[test]
+fn grown_file_after_scan_is_rejected_and_does_not_match_or_poison_cache() {
+    // Arrange: two 2 MiB files scanned at 2 MiB, then b.bin grows by 5 bytes.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bytes = vec![7u8; 2 << 20];
+    let a_path = dir.path().join("a.bin");
+    let b_path = dir.path().join("b.bin");
+    std::fs::write(&a_path, &bytes).expect("a");
+    std::fs::write(&b_path, &bytes).expect("b");
+    let make_cand = |p: &Path| Candidate {
+        path: p.to_owned(),
+        name: p.file_name().expect("name").as_encoded_bytes().to_vec(),
+        size: bytes.len() as u64,
+        allocated: bytes.len() as u64,
+        ..candidate("x", 0)
+    };
+    let cands = vec![make_cand(&a_path), make_cand(&b_path)];
+    // Grow b.bin after scanning!
+    let mut grown = bytes.clone();
+    grown.extend_from_slice(b"EXTRA");
+    std::fs::write(&b_path, &grown).expect("grow b");
+    let cache = HashCache::at(dir.path().join("hashes.bin"));
+
+    // Act
+    let result = lockstep(
+        &Disk,
+        cands,
+        &mut Vec::new(),
+        &AtomicU64::new(0),
+        &|| true,
+        Some(&cache),
+        false,
+    );
+
+    // Assert
+    assert!(result.groups.is_empty(), "grown file must not match unchanged file");
+    assert_eq!(result.failed.len(), 1, "grown file must be recorded as failed");
+}
+
+#[test]
+fn intra_folder_duplicates_inside_kept_folder_are_still_reported() {
+    // Arrange: x/ and y/ are duplicate folders, AND each contains TWO copies (a.bin, b.bin)
+    // of the same 2 MiB file. Deleting y/ leaves both x/a.bin and x/b.bin behind!
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("home");
+    let big: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 229) as u8).collect();
+    for d in ["x", "y"] {
+        std::fs::create_dir_all(root.join(d)).expect("dir");
+        std::fs::write(root.join(d).join("a.bin"), &big).expect("a");
+        std::fs::write(root.join(d).join("b.bin"), &big).expect("b");
+    }
+    let scan = Scan::new(tss_scan::Native::default(), root.clone(), ScanOptions::default());
+    let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
+    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    engine.wait_sorted();
+    let tree = engine.tree().expect("a tree");
+    let finder = Finder::start(Arc::new(Disk), 2, Reading::default()).expect("finder");
+
+    // Act
+    let report = crate::find(tree, tss_tree::DirId::ROOT, MIN_SIZE, false, &finder);
+
+    // Assert
+    assert_eq!(report.folders.len(), 1);
+    assert_eq!(
+        report.files.len(),
+        1,
+        "intra-folder duplicate inside kept folder x must still be reported"
+    );
+    let held = Held::new(tree, &report.folders);
+    assert!(held.files(&report.files[0].members) > 0);
+}
+
+#[test]
+fn replace_never_deletes_pre_existing_file_at_beside_path() {
+    use tss_delete::{Journal, Protect};
+
+    // Arrange
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bytes = vec![11u8; 4096];
+    let orig_path = dir.path().join("original");
+    let copy_path = dir.path().join("copy");
+    std::fs::write(&orig_path, &bytes).expect("orig");
+    std::fs::write(&copy_path, &bytes).expect("copy");
+    let bystander = replace::beside(&copy_path);
+    std::fs::write(&bystander, b"DO NOT DELETE").expect("bystander");
+
+    let seen = |p: &Path| {
+        let m = std::fs::metadata(p).expect("meta");
+        Candidate {
+            dir: tss_tree::DirId::ROOT,
+            name: p.file_name().expect("name").as_encoded_bytes().to_vec(),
+            size: m.len(),
+            allocated: m.len(),
+            mtime: tss_sys::time::unix_seconds(m.modified().expect("time")),
+            path: p.to_owned(),
+            data: None,
+        }
+    };
+    let replacer = replace::Replacer::new(
+        Protect::new(None, &dir.path().join("root"), &[]),
+        Journal::at(dir.path().join("journal.jsonl")),
+    );
+
+    // Act
+    replacer
+        .replace(&seen(&copy_path), &seen(&orig_path), replace::How::Link)
+        .expect("replace should pick another free name and succeed");
+
+    // Assert
+    assert_eq!(
+        std::fs::read(&bystander).expect("bystander must still exist"),
+        b"DO NOT DELETE"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn replace_hard_link_refuses_wider_permissions_on_original() {
+    use std::os::unix::fs::PermissionsExt;
+    use tss_delete::{Journal, Protect};
+
+    // Arrange: copy is private (0600), original is world-readable (0644).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bytes = vec![42u8; 4096];
+    let orig_path = dir.path().join("original");
+    let copy_path = dir.path().join("copy");
+    std::fs::write(&orig_path, &bytes).expect("orig");
+    std::fs::write(&copy_path, &bytes).expect("copy");
+    std::fs::set_permissions(&orig_path, std::fs::Permissions::from_mode(0o644)).expect("0644");
+    std::fs::set_permissions(&copy_path, std::fs::Permissions::from_mode(0o600)).expect("0600");
+
+    let seen = |p: &Path| {
+        let m = std::fs::metadata(p).expect("meta");
+        Candidate {
+            dir: tss_tree::DirId::ROOT,
+            name: p.file_name().expect("name").as_encoded_bytes().to_vec(),
+            size: m.len(),
+            allocated: m.len(),
+            mtime: tss_sys::time::unix_seconds(m.modified().expect("time")),
+            path: p.to_owned(),
+            data: None,
+        }
+    };
+    let replacer = replace::Replacer::new(
+        Protect::new(None, &dir.path().join("root"), &[]),
+        Journal::at(dir.path().join("journal.jsonl")),
+    );
+
+    // Act
+    let result = replacer.replace(&seen(&copy_path), &seen(&orig_path), replace::How::Link);
+
+    // Assert
+    assert!(result.is_err(), "hard-linking 0600 copy to 0644 original must be refused");
+}
+
+#[test]
+fn finder_handles_empty_group_and_worker_panic_without_deadlock() {
+    struct PanickingSource;
+    impl Source for PanickingSource {
+        type File = ();
+        fn open(&self, _path: &Path) -> io::Result<Opened<()>> {
+            panic!("simulated worker panic");
+        }
+        fn read_at(&self, _: &mut (), _: u64, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    // Arrange
+    let finder = Finder::start(Arc::new(PanickingSource), 1, Reading::default()).expect("finder");
+
+    // Act: empty group + panicking group
+    finder.give(Job::Group(Vec::new()));
+    finder.give(Job::Group(vec![candidate("a", 10), candidate("b", 10)]));
+
+    // Assert: both return cleanly without hanging or crashing the receiver.
+    let first = finder.next();
+    let second = finder.next();
+    assert!(first.is_some());
+    assert!(second.is_some());
+}
+
+#[test]
+fn replace_refuses_when_original_mutates_between_compare_and_rename() {
+    use tss_delete::{Journal, Protect};
+
+    // Arrange
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bytes = vec![55u8; 4096];
+    let orig_path = dir.path().join("original");
+    let copy_path = dir.path().join("copy");
+    std::fs::write(&orig_path, &bytes).expect("orig");
+    std::fs::write(&copy_path, &bytes).expect("copy");
+    let seen = |p: &Path| {
+        let m = std::fs::metadata(p).expect("meta");
+        Candidate {
+            dir: tss_tree::DirId::ROOT,
+            name: p.file_name().expect("name").as_encoded_bytes().to_vec(),
+            size: m.len(),
+            allocated: m.len(),
+            mtime: tss_sys::time::unix_seconds(m.modified().expect("time")),
+            path: p.to_owned(),
+            data: None,
+        }
+    };
+    let replacer = replace::Replacer::new(
+        Protect::new(None, &dir.path().join("root"), &[]),
+        Journal::at(dir.path().join("journal.jsonl")),
+    );
+
+    // Act: mutate `original` right after `make()` and before `rename()`.
+    let orig_clone = orig_path.clone();
+    let result = replacer.replace_with_hook(
+        &seen(&copy_path),
+        &seen(&orig_path),
+        replace::How::Link,
+        move || {
+            let mut mutated = vec![99u8; 4096];
+            mutated[0] = 1;
+            std::fs::write(&orig_clone, &mutated).expect("mutate original");
+        },
+    );
+
+    // Assert: replacement refused and `copy` preserved intact with original bytes.
+    assert!(
+        matches!(result, Err(replace::Refused::Changed(_))),
+        "mutated original must be caught before rename, got {result:?}"
+    );
+    assert_eq!(std::fs::read(&copy_path).expect("copy intact"), bytes);
+}
+
+#[test]
+fn replace_recover_refuses_relative_temp_path() {
+    use tss_delete::hex;
+
+    // Arrange
+    let dir = tempfile::tempdir().expect("tempdir");
+    let journal = dir.path().join("journal.jsonl");
+    let raw = serde_json::json!({
+        "intent": 1,
+        "replace": hex(&dir.path().join("copy")),
+        "original": hex(&dir.path().join("orig")),
+        "temp": hex(Path::new(".relative_temp")),
+        "how": "link",
+    });
+    std::fs::write(&journal, format!("{raw}\n")).expect("journal");
+
+    // Act
+    let err = replace::recover(&journal).expect_err("relative temp must be refused");
+
+    // Assert
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn lockstep_handles_500_identical_files_without_hitting_fd_limit() {
+    // Arrange: 500 identical 4 KiB files (exceeds default macOS RLIMIT_NOFILE=256).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let payload = vec![0xABu8; 4096];
+    let mut cands = Vec::with_capacity(500);
+    for i in 0..500 {
+        let p = dir.path().join(format!("f_{i:04}.bin"));
+        std::fs::write(&p, &payload).expect("write");
+        cands.push(Candidate {
+            dir: tss_tree::DirId::ROOT,
+            name: format!("f_{i:04}.bin").into_bytes(),
+            path: p,
+            size: payload.len() as u64,
+            allocated: payload.len() as u64,
+            mtime: 0,
+            data: None,
+        });
+    }
+
+    // Act
+    let res = lockstep(
+        &Disk,
+        cands,
+        &mut Vec::new(),
+        &AtomicU64::new(0),
+        &|| true,
+        None,
+        false,
+    );
+
+    // Assert
+    assert!(res.failed.is_empty(), "unexpected failures: {:?}", res.failed);
+    assert_eq!(res.groups.len(), 1);
+    assert_eq!(res.groups[0].members.len(), 500);
+}
+
+#[test]
+fn original_and_removable_protect_all_copies_inside_reference_folders_across_path_forms() {
+    // Arrange: two copies inside ref_dir (one referenced via `sub/..`), one outside.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ref_dir = dir.path().join("refs");
+    let sub = ref_dir.join("sub");
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&sub).expect("sub");
+    std::fs::create_dir_all(&other).expect("other");
+
+    let mk = |path: PathBuf, mtime: i64| Candidate {
+        path,
+        mtime,
+        ..candidate("x", 10)
+    };
+    let members = [
+        mk(other.join("oldest.bin"), 10),
+        mk(ref_dir.join("one.bin"), 200),
+        mk(sub.join("..").join("two.bin"), 300),
+    ];
+    let canon_ref = std::fs::canonicalize(&ref_dir).expect("canon");
+
+    // Act
+    let keep = original(&members, std::slice::from_ref(&canon_ref), First::Oldest);
+    let to_remove = removable(&members, std::slice::from_ref(&canon_ref), First::Oldest);
+
+    // Assert: kept original is inside refs, AND NEITHER copy inside refs is removable!
+    assert_eq!(keep, 1);
+    assert_eq!(to_remove, vec![0]);
+
+    // When ALL copies are inside reference folders, nothing is proposed for removal.
+    let all_ref = [members[1].clone(), members[2].clone()];
+    assert!(removable(&all_ref, &[canon_ref], First::Oldest).is_empty());
+}
+
+#[test]
+fn waste_held_unifies_clone_data_across_held_and_outside_copies() {
+    // Arrange: X/a and Y/a are in duplicate folder group 0; Z/out is outside,
+    // and Z/out is a clone of X/a (sharing data id (1, 99)).
+    let x_a = Candidate {
+        dir: tss_tree::DirId(1),
+        allocated: 1000,
+        data: Some((1, 99)),
+        ..candidate("a", 1000)
+    };
+    let y_a = Candidate {
+        dir: tss_tree::DirId(2),
+        allocated: 1000,
+        data: Some((1, 100)),
+        ..candidate("a", 1000)
+    };
+    let z_out = Candidate {
+        dir: tss_tree::DirId(3),
+        allocated: 1000,
+        data: Some((1, 99)),
+        ..candidate("out", 1000)
+    };
+    let copies = [x_a, y_a, z_out];
+
+    // Act: X is (group 0, member 0), Y is (group 0, member 1), Z is outside (None).
+    let waste = waste_held(&copies, |c| match c.dir.0 {
+        1 => Some((0, 0)),
+        2 => Some((0, 1)),
+        _ => None,
+    });
+
+    // Assert: keeping X leaves X/a and Z/out sharing data (1, 99) => 0 extra waste.
+    assert_eq!(waste, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn find_surfaces_unreadable_candidates_in_report_failed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Arrange: two files of the same size, one unreadable (mode 000).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("root");
+    let bytes = vec![13u8; 2 << 20];
+    let ok_path = root.join("ok.bin");
+    let locked_path = root.join("locked.bin");
+    std::fs::write(&ok_path, &bytes).expect("ok");
+    std::fs::write(&locked_path, &bytes).expect("locked");
+    let scan = Scan::new(tss_scan::Native::default(), root.clone(), ScanOptions::default());
+    let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
+    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    engine.wait_sorted();
+    let tree = engine.tree().expect("tree");
+
+    std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let unreadable = std::fs::File::open(&locked_path).is_err();
+    let finder = Finder::start(Arc::new(Disk), 1, Reading::default()).expect("finder");
+
+    // Act
+    let report = crate::find(tree, tss_tree::DirId::ROOT, MIN_SIZE, false, &finder);
+
+    // Restore permissions for cleanup.
+    std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o600)).expect("restore");
+
+    // Assert
+    if unreadable {
+        assert_eq!(report.failed.len(), 1, "unreadable file must surface in Report.failed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hash_cache_save_replaces_symlink_without_touching_target() {
+    use std::os::unix::fs::symlink;
+
+    // Arrange
+    let dir = tempfile::tempdir().expect("tempdir");
+    let victim = dir.path().join("victim.txt");
+    std::fs::write(&victim, b"precious").expect("victim");
+    let cache_path = dir.path().join("hashes.bin");
+    symlink(&victim, &cache_path).expect("symlink");
+    let cache = HashCache::at(cache_path.clone());
+    cache.put(
+        cache::Key {
+            identity: Identity { device: 1, inode: 2 },
+            size: 10,
+            stamp: cache::Stamp { modified: 1, changed: 1 },
+        },
+        blake3::hash(b"hello"),
+    );
+
+    // Act
+    cache.save().expect("save");
+
+    // Assert
+    assert_eq!(std::fs::read(&victim).expect("victim"), b"precious");
+    assert!(!std::fs::symlink_metadata(&cache_path).expect("meta").file_type().is_symlink());
 }

@@ -9,14 +9,11 @@
 //! stale hash (fclones documents this), which is why every action compares
 //! the bytes again first (section 9.6).
 //!
-//! The file is the entries one after another, 92 bytes each, behind a magic
-//! number: written whole to a temporary name and renamed, mode 0600, like
-//! the scan cache. An entry unused for [`KEEP_DAYS`] is dropped. It loads
-//! on first use, on a reader thread, and saves when last dropped or asked.
-//!
-//! Only whole files' hashes are kept. rmlint also keeps how far lockstep
-//! got with files that split off early; a BLAKE3 hasher's state can't be
-//! written down to go on from, so those are read again.
+//! The file is the entries one after another, 100 bytes each, behind a magic
+//! number: written whole to a temporary name and renamed, mode 0600, via
+//! `tss_sys::fs::write_atomic`. An entry unused for [`KEEP_DAYS`] is dropped.
+//! It loads on first use, on a reader thread, and saves when last dropped or
+//! asked.
 
 use std::collections::HashMap;
 use std::fs;
@@ -29,10 +26,10 @@ use tracing::{debug, warn};
 
 use crate::Identity;
 
-/// The file's first bytes, and the version of its layout.
-const MAGIC: &[u8; 8] = b"tsshash1";
-/// Device, inode, length, two times, the hash, the day last used.
-const RECORD: usize = 8 * 3 + 16 * 2 + 32 + 4;
+/// The file's first bytes, and the version of its layout (128-bit inodes).
+const MAGIC: &[u8; 8] = b"tsshash2";
+/// Device (8), inode (16), length (8), two times (32), hash (32), day (4).
+const RECORD: usize = 8 + 16 + 8 + 16 * 2 + 32 + 4;
 /// Entries unused this many days are dropped.
 pub const KEEP_DAYS: u32 = 90;
 
@@ -127,19 +124,7 @@ impl HashCache {
         for (key, (hash, used)) in self.entries().iter().filter(|(_, (_, used))| *used >= oldest) {
             encode(&mut out, key, hash, *used);
         }
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let temp = self.path.with_extension(format!("tmp-{}", std::process::id()));
-        let mut file = fs::OpenOptions::new();
-        file.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
-        let written = file
-            .open(&temp)
-            .and_then(|mut f| f.write_all(&out).and_then(|()| f.sync_all()));
-        if let Err(e) = written.and_then(|()| fs::rename(&temp, &self.path)) {
-            let _ = fs::remove_file(&temp);
+        if let Err(e) = tss_sys::fs::write_atomic(&self.path, |w| w.write_all(&out)) {
             self.dirty.store(true, Ordering::Relaxed);
             return Err(e);
         }
@@ -175,19 +160,20 @@ fn encode(out: &mut Vec<u8>, key: &Key, hash: &blake3::Hash, used: u32) {
 
 fn decode(r: &[u8; RECORD]) -> (Key, (blake3::Hash, u32)) {
     let u64_at = |i: usize| u64::from_le_bytes(r[i..i + 8].try_into().expect("8 bytes"));
+    let u128_at = |i: usize| u128::from_le_bytes(r[i..i + 16].try_into().expect("16 bytes"));
     let i128_at = |i: usize| i128::from_le_bytes(r[i..i + 16].try_into().expect("16 bytes"));
     let key = Key {
         identity: Identity {
             device: u64_at(0),
-            inode: u64_at(8),
+            inode: u128_at(8),
         },
-        size: u64_at(16),
+        size: u64_at(24),
         stamp: Stamp {
-            modified: i128_at(24),
-            changed: i128_at(40),
+            modified: i128_at(32),
+            changed: i128_at(48),
         },
     };
-    let hash = blake3::Hash::from_bytes(r[56..88].try_into().expect("32 bytes"));
-    let used = u32::from_le_bytes(r[88..92].try_into().expect("4 bytes"));
+    let hash = blake3::Hash::from_bytes(r[64..96].try_into().expect("32 bytes"));
+    let used = u32::from_le_bytes(r[96..100].try_into().expect("4 bytes"));
     (key, (hash, used))
 }

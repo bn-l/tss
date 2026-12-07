@@ -8,14 +8,18 @@
 //! files isn't held to one core while the other readers have nothing.
 
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use tracing::warn;
 
-use crate::{Candidate, HashCache, Lockstep, Source, lockstep, whole};
+use crate::lockstep::whole_until;
+use crate::{Candidate, HashCache, Lockstep, Source, lockstep};
 
 /// Work for a reader.
 #[derive(Debug)]
@@ -32,8 +36,11 @@ pub enum Found {
     /// A size group hashed: its copies, and the most it could have
     /// wasted, from its sizes.
     Group { bound: u64, result: Lockstep },
-    /// Small files' hashes; those that couldn't be read are left out.
-    Hashed(Vec<(Candidate, blake3::Hash)>),
+    /// Small files' hashes, plus those that couldn't be read.
+    Hashed {
+        hashed: Vec<(Candidate, blake3::Hash)>,
+        failed: Vec<(PathBuf, io::Error)>,
+    },
 }
 
 /// What the readers share with whoever started them.
@@ -114,9 +121,16 @@ impl Finder {
                     if !control.go() {
                         return;
                     }
-                    let found = match job {
+                    let is_group = matches!(&job, Job::Group(_));
+                    let run = catch_unwind(AssertUnwindSafe(|| match job {
                         Job::Group(group) => {
-                            let bound = (group.len() as u64).saturating_sub(1).saturating_mul(group[0].size);
+                            let Some(first) = group.first() else {
+                                return Found::Group {
+                                    bound: 0,
+                                    result: Lockstep::default(),
+                                };
+                            };
+                            let bound = (group.len() as u64).saturating_sub(1).saturating_mul(first.size);
                             let result = pool.install(|| {
                                 lockstep(
                                     &*source,
@@ -130,18 +144,42 @@ impl Finder {
                             });
                             Found::Group { bound, result }
                         }
-                        Job::Whole(files) => Found::Hashed(
-                            files
-                                .into_iter()
-                                .filter_map(|c| match whole(&*source, &c, &mut buf, &control.read, cache.as_deref()) {
-                                    Ok(h) => Some((c, h)),
+                        Job::Whole(files) => {
+                            let mut hashed = Vec::new();
+                            let mut failed = Vec::new();
+                            let use_cache = (!paranoid).then_some(cache.as_deref()).flatten();
+                            for c in files {
+                                if !control.go() {
+                                    break;
+                                }
+                                match whole_until(&*source, &c, &mut buf, &control.read, use_cache, &|| control.go()) {
+                                    Ok(Some(h)) => hashed.push((c, h)),
+                                    Ok(None) => break,
                                     Err(e) => {
                                         warn!(path = %c.path.display(), "can't read a small file of a possible copy: {e}");
-                                        None
+                                        failed.push((c.path, e));
                                     }
-                                })
-                                .collect(),
-                        ),
+                                }
+                            }
+                            Found::Hashed { hashed, failed }
+                        }
+                    }));
+                    let found = match run {
+                        Ok(found) => found,
+                        Err(_) => {
+                            warn!("a duplicate reader panicked; continuing without that job");
+                            let err = (PathBuf::from("<worker>"), io::Error::other("duplicate reader panicked"));
+                            if is_group {
+                                let mut result = Lockstep::default();
+                                result.failed.push(err);
+                                Found::Group { bound: 0, result }
+                            } else {
+                                Found::Hashed {
+                                    hashed: Vec::new(),
+                                    failed: vec![err],
+                                }
+                            }
+                        }
                     };
                     if give.send(found).is_err() {
                         return;
@@ -203,22 +241,35 @@ impl Finder {
     pub fn read(&self) -> u64 {
         self.control.read.load(Ordering::Relaxed)
     }
+
+    /// Detaches the hash cache from the finder and starts saving it on a
+    /// background thread, returning a join handle so the application can wait
+    /// for the save before exiting.
+    pub fn save_cache(&mut self) -> Option<JoinHandle<()>> {
+        let cache = self.cache.take()?;
+        let to_save = Arc::clone(&cache);
+        match std::thread::Builder::new().name("tss-hash-save".into()).spawn(move || {
+            if let Err(e) = to_save.save() {
+                warn!("can't save the hash cache: {e}");
+            }
+        }) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                warn!("can't start saving the hash cache: {e}");
+                if let Err(e) = cache.save() {
+                    warn!("can't save the hash cache: {e}");
+                }
+                None
+            }
+        }
+    }
 }
 
 impl Drop for Finder {
     /// Stops the readers, and saves the hashes they found on a thread of
-    /// its own, so the interface doesn't wait on the disk.
+    /// its own if [`Finder::save_cache`] was not already called.
     fn drop(&mut self) {
         self.control.stopped.store(true, Ordering::Release);
-        if let Some(cache) = self.cache.take() {
-            let saving = std::thread::Builder::new().name("tss-hash-save".into()).spawn(move || {
-                if let Err(e) = cache.save() {
-                    warn!("can't save the hash cache: {e}");
-                }
-            });
-            if let Err(e) = saving {
-                warn!("can't start saving the hash cache: {e}");
-            }
-        }
+        let _ = self.save_cache();
     }
 }

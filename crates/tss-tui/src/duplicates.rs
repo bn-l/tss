@@ -394,7 +394,7 @@ fn take_in(d: &mut Dupes, tree: &Tree) -> bool {
                 }
                 d.groups.extend(result.groups);
             }
-            Found::Hashed(hashed) => {
+            Found::Hashed { hashed, failed: _ } => {
                 d.out -= 1;
                 for (c, h) in hashed {
                     d.hashes.insert((c.dir, c.name), h);
