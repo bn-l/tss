@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tss_scan::{Backend, Child, EntryBatch, EntryFlags, EntryKind, RawEntry};
 
@@ -81,9 +82,16 @@ pub struct MemFs {
     root: EntryId,
 }
 
-/// An open folder of a [`MemFs`].
-#[derive(Clone, Copy, Debug)]
-pub struct MemDir(pub EntryId);
+/// An open folder of a [`MemFs`]. Holds a one-shot listing cursor (matching
+/// native OS directory handles, which do not rewind on a second `list()`).
+#[derive(Debug)]
+pub struct MemDir(pub EntryId, AtomicUsize);
+
+impl MemDir {
+    fn new(id: EntryId) -> MemDir {
+        MemDir(id, AtomicUsize::new(0))
+    }
+}
 
 /// The position in a folder's listing.
 #[derive(Clone, Copy, Debug)]
@@ -219,9 +227,13 @@ impl Backend for MemFs {
     /// refused as opening it as a child would be.
     fn open_root(&self, _path: &Path) -> io::Result<(MemDir, RawEntry)> {
         match (&self.tree.entry(self.root).kind, self.faults.get(self.root)) {
+            (_, Some(Fault::PanicOnOpen)) => panic!("opening root panics, as planted"),
+            (_, Some(Fault::HangOnOpen)) => hang(),
             (_, Some(Fault::DenyOpen)) => Err(error(EACCES)),
+            (_, Some(Fault::Vanish)) => Err(error(ENOENT)),
             (Kind::Dir(d), _) if d.unreadable => Err(error(EACCES)),
-            _ => Ok((MemDir(self.root), self.stat(self.root))),
+            (Kind::Dir(_), _) => Ok((MemDir::new(self.root), self.stat(self.root))),
+            _ => Err(error(ENOTDIR)),
         }
     }
 
@@ -234,7 +246,7 @@ impl Backend for MemFs {
             (_, Some(Fault::DenyOpen)) => Err(error(EACCES)),
             (_, Some(Fault::Vanish)) => Err(error(ENOENT)),
             (Kind::Dir(d), _) if d.unreadable => Err(error(EACCES)),
-            (Kind::Dir(_), _) => Ok(MemDir(child)),
+            (Kind::Dir(_), _) => Ok(MemDir::new(child)),
             _ => Err(error(ENOTDIR)),
         }
     }
@@ -246,20 +258,25 @@ impl Backend for MemFs {
     }
 
     fn list(&self, dir: &MemDir) -> io::Result<MemListing> {
-        Ok(MemListing { dir: dir.0, next: 0 })
+        Ok(MemListing {
+            dir: dir.0,
+            next: dir.1.load(Ordering::Acquire),
+        })
     }
 
-    fn read_batch(&self, _dir: &MemDir, listing: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
+    fn read_batch(&self, dir: &MemDir, listing: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
         let children = self.tree.children(listing.dir);
         let end = children.len().min(listing.next + BATCH);
         for (at, &child) in children.iter().enumerate().take(end).skip(listing.next) {
             if self.faults.get(listing.dir) == Some(Fault::FailAfter(at)) {
                 listing.next = at;
+                dir.1.store(at, Ordering::Release);
                 return Err(error(EIO));
             }
             if self.faults.get(listing.dir) == Some(Fault::HangAfter(at)) && at > listing.next {
                 // What was read before it hung still goes.
                 listing.next = at;
+                dir.1.store(at, Ordering::Release);
                 return Ok(true);
             }
             if self.faults.get(listing.dir) == Some(Fault::HangAfter(at)) {
@@ -279,6 +296,7 @@ impl Backend for MemFs {
             out.push(&self.tree.entry(child).name, e);
         }
         listing.next = end;
+        dir.1.store(end, Ordering::Release);
         if self.faults.get(listing.dir) == Some(Fault::FailAfter(end)) && end < children.len() {
             return Err(error(EIO));
         }
