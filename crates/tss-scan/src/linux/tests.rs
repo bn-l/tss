@@ -254,3 +254,21 @@ fn only_real_disks_that_say_they_spin_count_as_spinning() {
     assert!(sys.spins(253, 0), "a mapped device on a spinning disk spins");
     assert!(!sys.spins(7, 7), "a device sysfs doesn't know doesn't spin");
 }
+
+#[test]
+fn followed_symlink_to_proc_is_marked_system() {
+    // Arrange
+    let tmp = tempfile::tempdir().expect("tempdir");
+    symlink("/proc", tmp.path().join("to_proc")).expect("symlink");
+    let backend = Getdents::default();
+    let (root, _) = backend.open_root(tmp.path()).expect("open");
+
+    // Act
+    let followed = backend.follow(&root, b"to_proc").expect("follow");
+
+    // Assert
+    assert!(
+        followed.flags.contains(EntryFlags::SYSTEM),
+        "followed symlink to /proc must be marked EntryFlags::SYSTEM"
+    );
+}
