@@ -3,10 +3,12 @@
 //!
 //! - Each item is checked against what the scan recorded before anything
 //!   is touched: a folder by its inode; a file by its kind, length and
-//!   modification time. An item that changed since is refused.
+//!   modification time (plus exact identity and sub-second timestamps when
+//!   captured). An item that changed since is refused.
 //! - Protected paths are refused whatever is asked: `/`, the home folder,
 //!   the scan's root, system folders, cloud-synced folders, credentials and
-//!   tool configuration, and what the config file adds.
+//!   tool configuration, any ancestor containing one, and what the config
+//!   file adds.
 //! - Intent is written to a journal, and synced, before anything is touched;
 //!   [`recover`] finishes or reports what a crash interrupted.
 //! - Items go to the Trash by default; to a folder standing in for it during
@@ -15,9 +17,11 @@
 mod journal;
 mod protect;
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use journal::{Journal, Recovered, hex, unhex};
 pub use protect::Protect;
@@ -41,11 +45,49 @@ pub enum Kind {
     Other,
 }
 
+/// Exact on-disk identity and sub-second timestamps captured at delete-target
+/// creation time, catching same-second, same-size rewrites without bloating
+/// `tss-tree`'s packed `FileRec`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exact {
+    pub device: u64,
+    pub inode: u128,
+    pub mtime_ns: Option<i128>,
+    pub ctime_ns: Option<i128>,
+}
+
 /// An item to delete: where it is, and what the scan saw there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub path: PathBuf,
     pub expect: Expect,
+    /// Optional exact identity and sub-second timestamps captured from disk.
+    pub exact: Option<Exact>,
+}
+
+impl Target {
+    /// Builds a target from scan-time metadata alone.
+    pub fn new(path: PathBuf, expect: Expect) -> Target {
+        Target {
+            path,
+            expect,
+            exact: None,
+        }
+    }
+
+    /// Verifies `expect` against disk right now and captures its exact
+    /// `(device, inode, mtime_ns, ctime_ns)` snapshot so same-second,
+    /// same-size rewrites before deletion or recovery are caught.
+    ///
+    /// # Errors
+    ///
+    /// If `path` is gone, unreadable, or already differs from `expect`.
+    pub fn capture(path: PathBuf, expect: Expect) -> Result<Target, Refused> {
+        let mut target = Target::new(path, expect);
+        check(&target)?;
+        target.exact = read_exact(&target.path).ok();
+        Ok(target)
+    }
 }
 
 /// Where deleted items go.
@@ -97,14 +139,29 @@ impl Deleter {
             return Err(Refused::Protected(why));
         }
         check(t)?;
+        let abs_path = protect::journal_path(&t.path);
+        let abs = Target {
+            exact: t.exact.or_else(|| read_exact(&abs_path).ok()),
+            path: abs_path,
+            expect: t.expect,
+        };
         let id = self
             .journal
-            .intend(journal::deleting(t, &self.mode))
+            .intend(journal::deleting(&abs, &self.mode))
             .map_err(|e| Refused::Failed(format!("can't write the journal: {e}")))?;
-        act(&t.path, &self.mode)?;
-        self.journal
-            .done(id)
-            .map_err(|e| Refused::Failed(format!("deleted, but can't write the journal: {e}")))
+        // Re-check right before acting to narrow the TOCTOU window after journal sync.
+        let outcome = check(&abs).and_then(|()| act(&abs.path, &abs.expect, &self.mode));
+        match outcome {
+            Ok(()) => self
+                .journal
+                .done(id)
+                .map_err(|e| Refused::Failed(format!("deleted, but can't write the journal: {e}"))),
+            Err(err) => {
+                // Close the intent so a clean failure is not later executed by `--recover`.
+                let _ = self.journal.failed(id);
+                Err(err)
+            }
+        }
     }
 }
 
@@ -119,12 +176,22 @@ pub fn recover(path: &Path, protect: &Protect) -> io::Result<Vec<Recovered>> {
     let journal = Journal::at(path.to_owned());
     let mut out = Vec::new();
     for (target, mode) in journal.interrupted()?.iter().filter_map(journal::read_deleting) {
-        let result = if !target.path.exists() && fs::symlink_metadata(&target.path).is_err() {
-            Err(Refused::Gone)
-        } else if let Some(why) = protect.refuses(&target.path) {
-            Err(Refused::Protected(why))
+        let result = if !target.path.is_absolute()
+            || matches!(&mode, Mode::Folder(f) if !f.is_absolute())
+        {
+            Err(Refused::Failed("refusing relative path in journal".into()))
         } else {
-            check(&target).and_then(|()| act(&target.path, &mode))
+            match fs::symlink_metadata(&target.path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Refused::Gone),
+                Err(e) => Err(Refused::Failed(e.to_string())),
+                Ok(_) => {
+                    if let Some(why) = protect.refuses(&target.path) {
+                        Err(Refused::Protected(why))
+                    } else {
+                        check(&target).and_then(|()| act(&target.path, &target.expect, &mode))
+                    }
+                }
+            }
         };
         out.push(Recovered { target, result });
     }
@@ -132,18 +199,26 @@ pub fn recover(path: &Path, protect: &Protect) -> io::Result<Vec<Recovered>> {
     Ok(out)
 }
 
-/// `Ok` if `t` is still what the scan saw.
+/// `Ok` if `t` is still what the scan (and optional exact snapshot) saw.
 fn check(t: &Target) -> Result<(), Refused> {
     let meta = fs::symlink_metadata(&t.path).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => Refused::Gone,
         _ => Refused::Failed(e.to_string()),
     })?;
+    let now_id = tss_sys::identity::from_metadata(&meta)
+        .or_else(|| tss_sys::identity::from_path_nofollow(&t.path).ok());
+
     match t.expect {
         Expect::Dir { inode } => {
-            if !meta.is_dir() {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(Refused::Changed("it isn't a folder any more"));
             }
-            if identity(&meta).is_some_and(|now| now != inode) {
+            if inode != 0 && now_id.is_some_and(|id| fold_inode(id.inode) != inode) {
+                return Err(Refused::Changed("another folder has its name"));
+            }
+            if let (Some(ex), Some(id)) = (t.exact, now_id)
+                && (id.device != ex.device || id.inode != ex.inode)
+            {
                 return Err(Refused::Changed("another folder has its name"));
             }
         }
@@ -161,59 +236,131 @@ fn check(t: &Target) -> Result<(), Refused> {
             if meta.len() != size {
                 return Err(Refused::Changed("its length changed"));
             }
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64);
+            let modified = meta.modified().ok().map(tss_sys::time::unix_seconds);
             if modified.is_some_and(|m| m != mtime) {
                 return Err(Refused::Changed("it was modified"));
+            }
+            if let Some(ex) = t.exact {
+                if let Some(id) = now_id
+                    && (id.device != ex.device || id.inode != ex.inode)
+                {
+                    return Err(Refused::Changed("another file has its name"));
+                }
+                let now_mtime_ns = meta.modified().ok().map(tss_sys::time::unix_nanos);
+                if ex.mtime_ns.is_some() && now_mtime_ns != ex.mtime_ns {
+                    return Err(Refused::Changed("it was modified"));
+                }
+                let now_ctime_ns = ctime_nanos(&meta);
+                if ex.ctime_ns.is_some() && now_ctime_ns != ex.ctime_ns {
+                    return Err(Refused::Changed("it was modified"));
+                }
             }
         }
     }
     Ok(())
 }
 
+fn read_exact(path: &Path) -> io::Result<Exact> {
+    let meta = fs::symlink_metadata(path)?;
+    let id = match tss_sys::identity::from_metadata(&meta) {
+        Some(id) => id,
+        None => tss_sys::identity::from_path_nofollow(path)?,
+    };
+    Ok(Exact {
+        device: id.device,
+        inode: id.inode,
+        mtime_ns: meta.modified().ok().map(tss_sys::time::unix_nanos),
+        ctime_ns: ctime_nanos(&meta),
+    })
+}
+
+fn fold_inode(inode: u128) -> u64 {
+    (inode as u64) ^ ((inode >> 64) as u64)
+}
+
 #[cfg(unix)]
-fn identity(meta: &fs::Metadata) -> Option<u64> {
+fn ctime_nanos(meta: &fs::Metadata) -> Option<i128> {
     use std::os::unix::fs::MetadataExt;
-    Some(meta.ino())
+    Some(i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()))
 }
 
 #[cfg(not(unix))]
-fn identity(_meta: &fs::Metadata) -> Option<u64> {
+fn ctime_nanos(_meta: &fs::Metadata) -> Option<i128> {
     None
 }
 
+static TRASH_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Deletes `path` the `mode`'s way.
-fn act(path: &Path, mode: &Mode) -> Result<(), Refused> {
+fn act(path: &Path, expect: &Expect, mode: &Mode) -> Result<(), Refused> {
     let failed = |e: String| Refused::Failed(e);
     match mode {
         Mode::Trash => trash::delete(path).map_err(|e| failed(e.to_string())),
         Mode::Folder(folder) => {
             fs::create_dir_all(folder).map_err(|e| failed(e.to_string()))?;
-            let name = path.file_name().map_or_else(|| "item".into(), |n| n.to_os_string());
+            let name = path.file_name().map_or_else(|| OsString::from("item"), OsString::from);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             let mut into = folder.join(&name);
-            if into.exists() {
-                let mut unique = name;
-                unique.push(format!(".{stamp}"));
-                into = folder.join(unique);
+            if fs::symlink_metadata(&into).is_ok() {
+                let prefix = truncate_name(&name, 190);
+                let mut found = None;
+                for _ in 0..1024 {
+                    let seq = TRASH_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let mut unique = prefix.clone();
+                    unique.push(format!(".{stamp}.{seq}"));
+                    let candidate = folder.join(unique);
+                    if fs::symlink_metadata(&candidate).is_err() {
+                        found = Some(candidate);
+                        break;
+                    }
+                }
+                into = found.ok_or_else(|| failed(format!("can't find a free name in {}", folder.display())))?;
             }
             fs::rename(path, &into).map_err(|e| failed(format!("can't move it to {}: {e}", folder.display())))
         }
         Mode::Permanent => {
             let meta = fs::symlink_metadata(path).map_err(|e| failed(e.to_string()))?;
-            if meta.is_dir() {
-                fs::remove_dir_all(path)
-            } else {
-                fs::remove_file(path)
+            match expect {
+                Expect::Dir { .. } => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(Refused::Changed("it isn't a folder any more"));
+                    }
+                    fs::remove_dir_all(path)
+                }
+                Expect::File { .. } => {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::FileTypeExt;
+                        if meta.file_type().is_symlink_dir() {
+                            return fs::remove_dir(path).map_err(|e| failed(e.to_string()));
+                        }
+                    }
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        return Err(Refused::Changed("it is another kind of file"));
+                    }
+                    fs::remove_file(path)
+                }
             }
             .map_err(|e| failed(e.to_string()))
         }
     }
+}
+
+fn truncate_name(name: &OsString, max_bytes: usize) -> OsString {
+    if name.len() <= max_bytes {
+        return name.clone();
+    }
+    let lossy = name.to_string_lossy();
+    let mut end = 0;
+    for (idx, ch) in lossy.char_indices() {
+        if idx + ch.len_utf8() > max_bytes {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    OsString::from(&lossy[..end])
 }
 
 #[cfg(test)]

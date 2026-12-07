@@ -35,7 +35,8 @@ impl Setup {
         let meta = fs::symlink_metadata(&path).expect("there");
         let expect = if meta.is_dir() {
             Expect::Dir {
-                inode: identity(&meta).unwrap_or(0),
+                inode: tss_sys::identity::from_path_nofollow(&path)
+                    .map_or(0, |id| fold_inode(id.inode)),
             }
         } else {
             Expect::File {
@@ -43,13 +44,11 @@ impl Setup {
                 size: meta.len(),
                 mtime: meta
                     .modified()
-                    .expect("a time")
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("after 1970")
-                    .as_secs() as i64,
+                    .map(tss_sys::time::unix_seconds)
+                    .expect("a time"),
             }
         };
-        Target { path, expect }
+        Target::new(path, expect)
     }
 }
 
@@ -174,4 +173,358 @@ fn an_interrupted_deletion_is_finished_if_unchanged_and_reported_if_not_and_twic
     );
     assert!(file.path.exists() && !folder.path.exists());
     assert!(second.is_empty());
+}
+
+#[test]
+fn protect_refuses_ancestors_of_protected_folders() {
+    // Arrange
+    let s = Setup::new();
+    let protect = Protect::new(
+        Some(&s.path("home")),
+        &s.path("scan"),
+        &[s.path("docs/taxes")],
+    );
+
+    // Act & Assert
+    assert!(
+        protect.refuses(&s.path("home/Library")).is_some(),
+        "~/Library contains Keychains / Mobile Documents / CloudStorage"
+    );
+    assert!(
+        protect.refuses(Path::new("/usr")).is_some(),
+        "/usr contains /usr/bin and /usr/lib"
+    );
+    assert!(
+        protect.refuses(Path::new("/private")).is_some(),
+        "/private contains /private/etc"
+    );
+    assert!(
+        protect.refuses(&s.path("docs")).is_some(),
+        "docs contains config-protected docs/taxes"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn protect_refuses_symlink_trailing_slash_dotdot_and_symlinked_protected_tree() {
+    use std::os::unix::fs::symlink;
+
+    // Arrange
+    let s = Setup::new();
+    fs::create_dir_all(s.path("real_ssh")).expect("real_ssh");
+    fs::write(s.path("real_ssh/id_ed25519"), b"secret").expect("key");
+    fs::create_dir_all(s.path("home")).expect("home");
+    symlink(s.path("real_ssh"), s.path("home/.ssh")).expect("symlinked .ssh");
+    symlink(s.path("home/.ssh"), s.path("scan/link_to_ssh")).expect("link to ssh");
+    fs::create_dir_all(s.path("scan/sub")).expect("sub");
+    let protect = Protect::new(Some(&s.path("home")), &s.path("scan"), &[]);
+
+    // Act & Assert
+    // Deleting the symlink itself (no trailing slash) is allowed.
+    assert!(protect.refuses(&s.path("scan/link_to_ssh")).is_none());
+    // Trailing slash follows the symlink to the protected folder: must be refused.
+    let mut with_slash = s.path("scan/link_to_ssh").into_os_string();
+    with_slash.push("/");
+    assert!(
+        protect.refuses(Path::new(&with_slash)).is_some(),
+        "symlink with trailing slash targets protected folder"
+    );
+    // Child through symlink must be refused.
+    assert!(protect.refuses(&s.path("scan/link_to_ssh/id_ed25519")).is_some());
+    // `..` resolving to scan root must be refused.
+    assert!(protect.refuses(&s.path("scan/sub/..")).is_some());
+    // Real canonical target of a symlinked ~/.ssh must be refused.
+    assert!(protect.refuses(&s.path("real_ssh/id_ed25519")).is_some());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn protect_is_case_insensitive_and_covers_private_var_tmp_on_macos() {
+    // Arrange
+    let s = Setup::new();
+    let protect = Protect::new(Some(&s.path("home")), &s.path("scan"), &[]);
+
+    // Act & Assert
+    assert!(protect.refuses(&s.path("home/.SSH")).is_some());
+    assert!(protect.refuses(&s.path("home/.SSH/id_ed25519")).is_some());
+    assert!(protect.refuses(Path::new("/private/tmp")).is_some());
+    assert!(protect.refuses(Path::new("/private/var")).is_some());
+}
+
+#[test]
+fn failed_deletion_closes_journal_intent_so_recover_does_not_delete_it() {
+    // Arrange: trash destination is a regular file so Mode::Folder fails cleanly.
+    let s = Setup::new();
+    fs::write(s.path("not-a-dir"), b"blocker").expect("blocker");
+    let journal_path = s.path("journal.jsonl");
+    let protect = Protect::new(Some(&s.path("home")), &s.path("scan"), &[]);
+    let deleter = Deleter::new(
+        Mode::Folder(s.path("not-a-dir")),
+        protect.clone(),
+        Journal::at(journal_path.clone()),
+    );
+    let file = s.seen("scan/doomed.txt");
+
+    // Act
+    let err = deleter.delete(&file).expect_err("must fail");
+    assert!(matches!(err, Refused::Failed(_)));
+    // Later, blocker is gone and recover runs: the previously failed file MUST NOT be deleted.
+    fs::remove_file(s.path("not-a-dir")).expect("remove blocker");
+    let recovered = recover(&journal_path, &protect).expect("recover");
+
+    // Assert
+    assert!(recovered.is_empty(), "failed delete must not stay open in journal");
+    assert!(file.path.exists(), "file must still exist after recover");
+}
+
+#[cfg(unix)]
+#[test]
+fn recover_reports_failed_not_gone_for_unreadable_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Arrange
+    let s = Setup::new();
+    let secret_dir = s.path("scan/locked");
+    fs::create_dir_all(&secret_dir).expect("locked dir");
+    let file_path = secret_dir.join("file.txt");
+    fs::write(&file_path, b"hello").expect("file");
+    let target = s.seen("scan/locked/file.txt");
+    let journal_path = s.path("journal.jsonl");
+    let journal = Journal::at(journal_path.clone());
+    journal
+        .intend(journal::deleting(&target, &Mode::Folder(s.path("trash"))))
+        .expect("intent");
+
+    // Lock the parent directory so stat fails with PermissionDenied.
+    fs::set_permissions(&secret_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    // Skip assertion only if running as root where mode 000 still allows search.
+    let is_unreadable = fs::symlink_metadata(&file_path).is_err();
+    let protect = Protect::new(None, &s.path("scan"), &[]);
+
+    // Act
+    let recovered = recover(&journal_path, &protect).expect("recover");
+
+    // Restore permissions before assertions so TempDir cleans up cleanly.
+    fs::set_permissions(&secret_dir, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+
+    // Assert
+    if is_unreadable {
+        assert_eq!(recovered.len(), 1);
+        assert!(
+            matches!(recovered[0].result, Err(Refused::Failed(_))),
+            "expected Refused::Failed, got {:?}",
+            recovered[0].result
+        );
+    }
+}
+
+#[test]
+fn check_catches_modified_pre_1970_file() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    // Arrange
+    let s = Setup::new();
+    let path = s.path("scan/doomed.txt");
+    let old_time = UNIX_EPOCH - Duration::from_secs(86_400);
+    let newer_old_time = UNIX_EPOCH - Duration::from_secs(43_200);
+    if fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open")
+        .set_modified(old_time)
+        .is_err()
+    {
+        return;
+    }
+    let target = Target::new(
+        path.clone(),
+        Expect::File {
+            kind: Kind::File,
+            size: 12,
+            mtime: -86_400,
+        },
+    );
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open")
+        .set_modified(newer_old_time)
+        .expect("set_modified");
+
+    // Act
+    let result = s.deleter().delete(&target);
+
+    // Assert
+    assert_eq!(result, Err(Refused::Changed("it was modified")));
+    assert!(path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn journal_refuses_symlink_and_leaves_target_untouched() {
+    use std::os::unix::fs::symlink;
+
+    // Arrange
+    let s = Setup::new();
+    let victim = s.path("victim.txt");
+    fs::write(&victim, b"precious").expect("victim");
+    let link = s.path("journal.jsonl");
+    symlink(&victim, &link).expect("symlink");
+    let journal = Journal::at(link);
+
+    // Act
+    let res = journal.intend(serde_json::json!({ "kind": "test" }));
+
+    // Assert
+    assert!(res.is_err(), "symlink journal must be refused");
+    assert_eq!(fs::read(&victim).expect("victim"), b"precious");
+}
+
+#[test]
+fn recover_refuses_relative_path_planted_in_journal() {
+    // Arrange
+    let s = Setup::new();
+    let journal_path = s.path("journal.jsonl");
+    let mode = Mode::Folder(s.path("trash"));
+    let raw = serde_json::json!({
+        "intent": 1,
+        "path": hex(Path::new("relative_decoy.txt")),
+        "kind": "file",
+        "expect": { "kind": "file", "size": 5, "mtime": 0 },
+        "mode": { "folder": hex(&s.path("trash")) },
+    });
+    fs::write(&journal_path, format!("{raw}\n")).expect("write journal");
+    let protect = Protect::new(None, &s.path("scan"), &[]);
+
+    // Act
+    let recovered = recover(&journal_path, &protect).expect("recover");
+
+    // Assert
+    assert_eq!(recovered.len(), 1);
+    assert!(
+        matches!(recovered[0].result, Err(Refused::Failed(_))),
+        "relative path in journal must be refused, got {:?}",
+        recovered[0].result
+    );
+    let _ = mode;
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_mode_does_not_overwrite_broken_symlink_in_trash() {
+    use std::os::unix::fs::symlink;
+
+    // Arrange
+    let s = Setup::new();
+    fs::create_dir_all(s.path("trash")).expect("trash");
+    let broken = s.path("trash/doomed.txt");
+    symlink(s.path("does-not-exist"), &broken).expect("broken symlink");
+    let file = s.seen("scan/doomed.txt");
+
+    // Act
+    s.deleter().delete(&file).expect("delete");
+
+    // Assert: the broken symlink must still be a symlink pointing to does-not-exist!
+    assert!(
+        fs::symlink_metadata(&broken)
+            .expect("broken link still there")
+            .file_type()
+            .is_symlink(),
+        "broken symlink in trash was overwritten!"
+    );
+    assert!(!file.path.exists());
+}
+
+#[test]
+fn journal_concurrent_appends_stay_valid_jsonl_and_deleting_stores_absolute_paths() {
+    use std::sync::Arc;
+
+    // Arrange
+    let s = Setup::new();
+    let journal = Arc::new(Journal::at(s.path("concurrent.jsonl")));
+
+    // Act
+    let handles: Vec<_> = (0..8)
+        .map(|t| {
+            let j = Arc::clone(&journal);
+            std::thread::spawn(move || {
+                for i in 0..20u64 {
+                    let id = j
+                        .intend(serde_json::json!({ "worker": t, "seq": i }))
+                        .expect("intend");
+                    j.done(id).expect("done");
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("thread");
+    }
+
+    // Assert
+    let content = fs::read_to_string(s.path("concurrent.jsonl")).expect("read");
+    let lines: Vec<_> = content.lines().collect();
+    assert_eq!(lines.len(), 8 * 20 * 2);
+    for line in lines {
+        serde_json::from_str::<serde_json::Value>(line).expect("valid JSON line");
+    }
+    assert!(journal.interrupted().expect("interrupted").is_empty());
+
+    // Relative paths are always absolutized when creating a deleting record.
+    let rel = Target::new(
+        PathBuf::from("rel_dir/file.txt"),
+        Expect::File {
+            kind: Kind::File,
+            size: 1,
+            mtime: 0,
+        },
+    );
+    let rec = journal::deleting(&rel, &Mode::Folder(PathBuf::from("rel_trash")));
+    let (decoded, mode) = journal::read_deleting(&rec).expect("decoded");
+    assert!(decoded.path.is_absolute());
+    assert!(matches!(mode, Mode::Folder(f) if f.is_absolute()));
+}
+
+#[test]
+fn same_second_same_size_rewrite_is_caught_by_exact_snapshot() {
+    // Arrange: capture exact disk identity + sub-second timestamps at dialog open time.
+    let s = Setup::new();
+    let seen = s.seen("scan/doomed.txt");
+    let captured = Target::capture(seen.path.clone(), seen.expect).expect("capture");
+    assert!(captured.exact.is_some());
+
+    // Rewrite with the exact same 12-byte length via atomic swap (changes inode & ctime
+    // even on coarse-timestamp filesystems).
+    let tmp = s.path("scan/doomed.tmp");
+    fs::write(&tmp, b"DIFFERENT12!").expect("write tmp");
+    fs::rename(&tmp, &captured.path).expect("swap");
+
+    // Act
+    let result = s.deleter().delete(&captured);
+
+    // Assert
+    assert!(
+        matches!(result, Err(Refused::Changed(_))),
+        "same-second same-size swap must be refused, got {result:?}"
+    );
+    assert_eq!(fs::read(&captured.path).expect("still intact"), b"DIFFERENT12!");
+}
+
+#[test]
+fn permanent_mode_never_removes_directory_when_file_was_expected() {
+    // Arrange
+    let s = Setup::new();
+    let dir_path = s.path("scan/stuff");
+    let file_expect = Expect::File {
+        kind: Kind::File,
+        size: 0,
+        mtime: 0,
+    };
+
+    // Act: call `act` directly to simulate TOCTOU replacement of file by directory.
+    let result = act(&dir_path, &file_expect, &Mode::Permanent);
+
+    // Assert
+    assert_eq!(result, Err(Refused::Changed("it is another kind of file")));
+    assert!(s.path("scan/stuff/inner/x").exists());
 }

@@ -242,7 +242,7 @@ fn target(app: &App, item: Item) -> Option<Target> {
             }
         }
     };
-    Some(Target { path, expect })
+    Some(Target::new(path, expect))
 }
 
 /// Takes in what the deleting thread has done: each item deleted leaves

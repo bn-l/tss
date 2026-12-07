@@ -5,14 +5,16 @@
 //! journal of its own. One JSON object a line; paths as the hex of their
 //! bytes ([`hex`]), so any name survives.
 
-use std::fs::{self, OpenOptions};
+use std::collections::HashSet;
+use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value as Json, json};
 
-use crate::{Expect, Kind, Mode, Refused, Target};
+use crate::protect::journal_path;
+use crate::{Exact, Expect, Kind, Mode, Refused, Target};
 
 /// What recovery did with an interrupted deletion.
 #[derive(Debug, PartialEq, Eq)]
@@ -41,12 +43,18 @@ impl Journal {
     }
 
     fn append(&self, record: &Json) -> io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
+        let existed = fs::symlink_metadata(&self.path).is_ok();
+        let mut f = tss_sys::fs::open_append_nofollow(&self.path)?;
+        let mut buf = Vec::with_capacity(256);
+        serde_json::to_writer(&mut buf, record)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        buf.push(b'\n');
+        f.write_all(&buf)?;
+        f.sync_all()?;
+        if !existed {
+            sync_parent_dir(&self.path);
         }
-        let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
-        writeln!(f, "{record}")?;
-        f.sync_all()
+        Ok(())
     }
 
     /// Writes down `record`, a JSON object saying what is about to be done,
@@ -63,29 +71,37 @@ impl Journal {
         self.append(&json!({ "done": id }))
     }
 
+    /// Writes down that intent `id` failed cleanly without completing, so a
+    /// future recovery will not re-execute it.
+    pub fn failed(&self, id: u64) -> io::Result<()> {
+        self.append(&json!({ "failed": id }))
+    }
+
     /// The intents written and never finished.
     pub fn interrupted(&self) -> io::Result<Vec<Json>> {
-        let file = match fs::File::open(&self.path) {
+        let file = match tss_sys::fs::open_read_nofollow(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
         let mut intents: Vec<Json> = Vec::new();
-        let mut done = Vec::new();
+        let mut finished = HashSet::new();
         for line in BufReader::new(file).lines() {
             // A line cut off by the crash says nothing; it is left out.
             let Ok(record) = serde_json::from_str::<Json>(&line?) else {
                 continue;
             };
             if let Some(id) = record["done"].as_u64() {
-                done.push(id);
+                finished.insert(id);
+            } else if let Some(id) = record["failed"].as_u64() {
+                finished.insert(id);
             } else if record["intent"].is_u64() {
                 intents.push(record);
             }
         }
         Ok(intents
             .into_iter()
-            .filter(|r| r["intent"].as_u64().is_some_and(|id| !done.contains(&id)))
+            .filter(|r| r["intent"].as_u64().is_some_and(|id| !finished.contains(&id)))
             .collect())
     }
 
@@ -98,20 +114,52 @@ impl Journal {
     }
 }
 
-/// The intent to delete `t` the `mode`'s way.
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
+
+/// The intent to delete `t` the `mode`'s way. Paths are normalized to absolute
+/// paths so recovery from another working directory never hits an unrelated
+/// relative path.
 pub(crate) fn deleting(t: &Target, mode: &Mode) -> Json {
+    let abs_path = journal_path(&t.path);
     let (kind, expect) = match t.expect {
         Expect::Dir { inode } => ("dir", json!({ "inode": inode })),
-        Expect::File { kind, size, mtime } => {
-            ("file", json!({ "kind": kind_word(kind), "size": size, "mtime": mtime }))
-        }
+        Expect::File { kind, size, mtime } => (
+            "file",
+            json!({ "kind": kind_word(kind), "size": size, "mtime": mtime }),
+        ),
     };
     let mode = match mode {
         Mode::Trash => json!("trash"),
-        Mode::Folder(f) => json!({ "folder": hex(f) }),
+        Mode::Folder(f) => json!({ "folder": hex(&journal_path(f)) }),
         Mode::Permanent => json!("permanent"),
     };
-    json!({ "path": hex(&t.path), "kind": kind, "expect": expect, "mode": mode })
+    let mut obj = json!({
+        "path": hex(&abs_path),
+        "kind": kind,
+        "expect": expect,
+        "mode": mode,
+    });
+    if let Some(ex) = t.exact {
+        obj["exact"] = json!({
+            "device": ex.device,
+            "inode": ex.inode.to_string(),
+            "mtime_ns": ex.mtime_ns.map(|n| n.to_string()),
+            "ctime_ns": ex.ctime_ns.map(|n| n.to_string()),
+        });
+    }
+    obj
 }
 
 /// What a deletion's intent says: the target and the way.
@@ -138,7 +186,32 @@ pub(crate) fn read_deleting(r: &Json) -> Option<(Target, Mode)> {
         Json::String(s) if s == "permanent" => Mode::Permanent,
         m => Mode::Folder(unhex(m["folder"].as_str()?)?),
     };
-    Some((Target { path, expect }, mode))
+    let exact = r.get("exact").and_then(read_exact);
+    Some((Target { path, expect, exact }, mode))
+}
+
+fn read_exact(v: &Json) -> Option<Exact> {
+    if v.is_null() {
+        return None;
+    }
+    let device = v["device"].as_u64()?;
+    let inode = v["inode"].as_str()?.parse::<u128>().ok()?;
+    let mtime_ns = match &v["mtime_ns"] {
+        Json::Null => None,
+        Json::String(s) => Some(s.parse::<i128>().ok()?),
+        _ => return None,
+    };
+    let ctime_ns = match &v["ctime_ns"] {
+        Json::Null => None,
+        Json::String(s) => Some(s.parse::<i128>().ok()?),
+        _ => return None,
+    };
+    Some(Exact {
+        device,
+        inode,
+        mtime_ns,
+        ctime_ns,
+    })
 }
 
 fn kind_word(k: Kind) -> &'static str {
@@ -150,7 +223,7 @@ fn kind_word(k: Kind) -> &'static str {
 }
 
 /// A path's bytes as hex, so no name is lost.
-pub fn hex(path: &std::path::Path) -> String {
+pub fn hex(path: &Path) -> String {
     tss_scan::names::to_bytes(path.as_os_str())
         .iter()
         .map(|b| format!("{b:02x}"))
