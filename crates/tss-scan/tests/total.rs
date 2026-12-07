@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tss_scan::{Total, estimate, volume};
+use tss_scan::{ScanOptions, Total, estimate, volume};
 use tss_sim::memfs::MemFs;
 use tss_sim::{EntryId, Kind, Shape, Tree};
 
@@ -47,6 +47,7 @@ fn the_estimate_is_unbiased_and_its_interval_holds_the_true_total_nearly_every_t
         let got = estimate(
             &MemFs::new(Arc::clone(&sim)),
             Path::new("/"),
+            &ScanOptions::default(),
             Duration::from_secs(30),
             seed,
         );
@@ -81,4 +82,47 @@ fn a_folder_that_isnt_the_top_of_a_volume_has_no_volume_total() {
 
     // Assert
     assert_eq!(total, None);
+}
+
+#[test]
+fn estimate_on_native_backend_is_accurate_not_2000x_too_low() {
+    // Arrange: a real directory tree with 4 subdirs holding 16 x 64 KiB files (~1 MiB).
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let payload = vec![0x5Au8; 64 << 10];
+    let mut expected = 0u64;
+    for sub in ["a", "b", "c", "d"] {
+        let dir = tmp.path().join(sub);
+        std::fs::create_dir(&dir).expect("subdir");
+        for i in 0..4 {
+            let file = dir.join(format!("f{i}.bin"));
+            std::fs::write(&file, &payload).expect("file");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                expected += std::fs::metadata(&file).expect("meta").blocks() * 512;
+            }
+            #[cfg(not(unix))]
+            {
+                expected += payload.len() as u64;
+            }
+        }
+    }
+
+    // Act
+    let got = estimate(
+        &tss_scan::Native::default(),
+        tmp.path(),
+        &ScanOptions::default(),
+        Duration::from_secs(5),
+        1,
+    );
+
+    // Assert: within 2x of true size (broken non-rewinding bug produced ~1/2000th!).
+    let Some(Total::Estimate { bytes, .. }) = got else {
+        panic!("expected an estimate");
+    };
+    assert!(
+        bytes >= expected / 2 && bytes <= expected * 2,
+        "native estimate {bytes} is nowhere near true allocated bytes {expected}"
+    );
 }

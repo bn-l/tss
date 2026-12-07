@@ -13,7 +13,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::{Backend, Child, EntryBatch};
+use crate::{Backend, Child, EntryBatch, EntryFlags, ScanOptions};
 
 /// A total for a scan, before it ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,40 +64,67 @@ pub fn volume(_path: &Path) -> Option<u64> {
     None
 }
 
-/// Estimates the bytes below `root`, walking for at most `budget`. `seed`
-/// chooses the paths. `None` if the root can't be read or no walk finished.
-pub fn estimate<B: Backend>(backend: &B, root: &Path, budget: Duration, seed: u64) -> Option<Total> {
+/// Estimates the bytes below `root`, walking for at most `budget` while
+/// honoring `options` (`-x`, kernfs, firmlinks). `seed` chooses the paths.
+/// `None` if the root can't be read or no walk finished.
+pub fn estimate<B: Backend>(
+    backend: &B,
+    root: &Path,
+    options: &ScanOptions,
+    budget: Duration,
+    seed: u64,
+) -> Option<Total> {
     let start = Instant::now();
     let (top, entry) = backend.open_root(root).ok()?;
+    let root_device = entry.device;
+    let mut batch = EntryBatch::default();
+
+    // Native directory handles (`getdents64`, `getattrlistbulk`, `windir`) do
+    // not rewind on a second `list()` call. Reading `root` once up front avoids
+    // 1,999 empty walks AND saves 1,999 redundant root reads while keeping the
+    // Monte Carlo expectation exact.
+    let (top_bytes, top_subdirs) = list(backend, &top, &mut batch, options, root_device)?;
+    if top_subdirs.is_empty() {
+        return Some(Total::Estimate {
+            bytes: entry.allocated.saturating_add(top_bytes),
+            error: 0,
+        });
+    }
+
     let mut random = seed | 1;
     let mut walks: Vec<f64> = Vec::new();
-    let mut batch = EntryBatch::default();
     while walks.len() < MOST_WALKS && start.elapsed() < budget {
-        let (mut sum, mut weight) = (0.0, 1.0);
-        let mut here: Option<B::Dir> = None;
-        loop {
-            let dir = here.as_ref().unwrap_or(&top);
-            let Some((bytes, subdirs)) = list(backend, dir, &mut batch) else {
-                break;
-            };
-            sum += weight * bytes as f64;
-            if subdirs.is_empty() {
-                break;
-            }
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            let next = &subdirs[(random % subdirs.len() as u64) as usize];
-            weight *= subdirs.len() as f64;
-            // A folder that won't open adds nothing below it, as in a scan.
-            let child = Child {
-                name: &next.name,
-                device: next.device,
-                link: false,
-            };
-            match backend.open_child(dir, child) {
-                Ok(next) => here = Some(next),
-                Err(_) => break,
+        let mut sum = top_bytes as f64;
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        let first = &top_subdirs[(random % top_subdirs.len() as u64) as usize];
+        let mut weight = top_subdirs.len() as f64;
+        let child = Child {
+            name: &first.name,
+            device: first.device,
+            link: false,
+        };
+        if let Ok(mut here) = backend.open_child(&top, child) {
+            while let Some((bytes, subdirs)) = list(backend, &here, &mut batch, options, root_device) {
+                sum += weight * bytes as f64;
+                if subdirs.is_empty() {
+                    break;
+                }
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let next = &subdirs[(random % subdirs.len() as u64) as usize];
+                weight *= subdirs.len() as f64;
+                let child = Child {
+                    name: &next.name,
+                    device: next.device,
+                    link: false,
+                };
+                match backend.open_child(&here, child) {
+                    Ok(next_dir) => here = next_dir,
+                    Err(_) => break,
+                }
             }
         }
         walks.push(sum);
@@ -109,7 +136,7 @@ pub fn estimate<B: Backend>(backend: &B, root: &Path, budget: Duration, seed: u6
     let mean = walks.iter().sum::<f64>() / n;
     let spread = (walks.iter().map(|w| (w - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)).sqrt();
     Some(Total::Estimate {
-        bytes: entry.allocated + mean as u64,
+        bytes: entry.allocated.saturating_add(mean as u64),
         error: (1.96 * spread / n.sqrt()) as u64,
     })
 }
@@ -122,8 +149,14 @@ struct Subdir {
 }
 
 /// Lists `dir`: the bytes of every entry in it, and the subfolders that
-/// could be read.
-fn list<B: Backend>(backend: &B, dir: &B::Dir, batch: &mut EntryBatch) -> Option<(u64, Vec<Subdir>)> {
+/// could be read under `options`.
+fn list<B: Backend>(
+    backend: &B,
+    dir: &B::Dir,
+    batch: &mut EntryBatch,
+    options: &ScanOptions,
+    root_device: u64,
+) -> Option<(u64, Vec<Subdir>)> {
     let mut listing = backend.list(dir).ok()?;
     let (mut bytes, mut subdirs, mut read) = (0u64, Vec::new(), 0);
     loop {
@@ -132,13 +165,25 @@ fn list<B: Backend>(backend: &B, dir: &B::Dir, batch: &mut EntryBatch) -> Option
         if batch
             .entries()
             .iter()
-            .any(|e| e.error == 0 && !e.flags.contains(crate::EntryFlags::STATTED))
+            .any(|e| e.error == 0 && !e.flags.contains(EntryFlags::STATTED))
         {
             backend.stat_batch(dir, batch).ok()?;
         }
         for (name, e) in batch.iter().filter(|(_, e)| e.error == 0) {
             bytes = bytes.saturating_add(e.allocated);
             if e.is_dir() {
+                if options.exclude_kernfs && e.flags.contains(EntryFlags::SYSTEM) {
+                    continue;
+                }
+                if options.exclude_firmlinks && e.flags.contains(EntryFlags::FIRMLINKED) {
+                    continue;
+                }
+                if options.one_file_system
+                    && (e.flags.contains(EntryFlags::MOUNT_POINT)
+                        || (e.flags.contains(EntryFlags::STATTED) && e.device != root_device))
+                {
+                    continue;
+                }
                 subdirs.push(Subdir {
                     name: name.into(),
                     device: e.device,

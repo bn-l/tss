@@ -607,7 +607,7 @@ fn find_total(path: &Path, send: queue::Sender) {
     let found = std::thread::Builder::new().name("tss-total".into()).spawn(move || {
         let total = tss_scan::volume(&path)
             .map(Total::Volume)
-            .or_else(|| tss_scan::estimate(&Native::default(), &path, ESTIMATE_FOR, 1));
+            .or_else(|| tss_scan::estimate(&Native::default(), &path, &ScanOptions::default(), ESTIMATE_FOR, 1));
         if let Some(total) = total {
             // The scan may be over already, with nobody left to tell.
             let _ = send.send(Message::Total { total });
