@@ -74,10 +74,18 @@ impl Rect {
     /// (mapsize). With `rows` the top and bottom edges land on whole cells
     /// (even subcells).
     fn snapped(f: FRect, rows: bool) -> Rect {
-        let r = |v: f64| (v + 0.5).floor() as i32;
-        let ry = |v: f64| if rows { 2 * (v / 2.0 + 0.5).floor() as i32 } else { r(v) };
+        const BOUND: f64 = (i32::MAX / 2) as f64;
+        let clamp = |v: f64| if v.is_finite() { v.clamp(-BOUND, BOUND) } else { 0.0 };
+        let r = |v: f64| (clamp(v) + 0.5).floor() as i32;
+        let ry = |v: f64| {
+            if rows {
+                2 * (clamp(v) / 2.0 + 0.5).floor() as i32
+            } else {
+                r(v)
+            }
+        };
         let (x0, y0, x1, y1) = (r(f.x0), ry(f.y0), r(f.x1), ry(f.y1));
-        Rect::new(x0, y0, x1 - x0, y1 - y0)
+        Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
     }
 }
 
@@ -348,15 +356,20 @@ impl<S: Source> Pass<'_, S> {
         let wants_open = (depth < p.detail || roomy || self.src.force_open(k)) && !self.src.keep_closed(k);
         let big = is_root || (rect.w >= p.header_min_w && rect.h >= p.header_min_h);
         // Only a folder that opens gets a header; a closed one is labelled
-        // like a file. The header starts on a whole row.
+        // like a file. The header starts on a whole row and never exceeds rect.
         let (header, content) = if is_root || !(wants_open && big) {
             (None, rect)
         } else {
             let hy = rect.y + (rect.y & 1);
-            (
-                Some(Rect::new(rect.x, hy, rect.w, 2)),
-                Rect::new(rect.x, hy + 2, rect.w, (rect.bottom() - hy - 2).max(0)),
-            )
+            let hh = (rect.bottom() - hy).clamp(0, 2);
+            if hh == 0 {
+                (None, rect)
+            } else {
+                (
+                    Some(Rect::new(rect.x, hy, rect.w, hh)),
+                    Rect::new(rect.x, hy + hh, rect.w, (rect.bottom() - hy - hh).max(0)),
+                )
+            }
         };
         self.tiles.push(tile(TileKind::Dir {
             header,
@@ -364,12 +377,14 @@ impl<S: Source> Pass<'_, S> {
             open: false,
             chain: Vec::new(),
         }));
-        if !(wants_open && big) || content.h < p.min_h {
+        let min_w = p.min_w.max(1);
+        let min_h = p.min_h.max(1);
+        if !(wants_open && big) || content.w < min_w || content.h < min_h {
             return;
         }
         let area = content.w as f64 * content.h as f64;
-        let min_area = f64::from(p.min_w * p.min_h);
-        let most = (area / min_area) as usize + 1;
+        let min_area = f64::from(min_w) * f64::from(min_h);
+        let most = ((area / min_area) as usize).saturating_add(1);
 
         // Merge chains of folders that each hold just one folder.
         let mut at = k;
@@ -381,8 +396,8 @@ impl<S: Source> Pass<'_, S> {
             if is_root || kids.is_empty() || !kids[0].is_dir || self.src.keep_closed(kids[0].key) {
                 break rest;
             }
-            let total: u64 = kids.iter().map(|c| c.weight).sum::<u64>() + rest.weight;
-            if (total - kids[0].weight) as f64 > p.chain_share * total as f64 {
+            let total: u64 = kids.iter().map(|c| c.weight).fold(rest.weight, u64::saturating_add);
+            if total == 0 || total.saturating_sub(kids[0].weight) as f64 > p.chain_share * total as f64 {
                 break rest;
             }
             at = kids[0].key;
@@ -396,7 +411,11 @@ impl<S: Source> Pass<'_, S> {
             self.l.kids = kids;
             return;
         }
-        let total = kids.iter().map(|c| c.weight).sum::<u64>() + rest.weight;
+        let total = kids.iter().map(|c| c.weight).fold(rest.weight, u64::saturating_add);
+        if total == 0 {
+            self.l.kids = kids;
+            return;
+        }
         let mut shown = kids
             .iter()
             .take_while(|c| area * c.weight as f64 / total as f64 >= min_area)
@@ -406,8 +425,11 @@ impl<S: Source> Pass<'_, S> {
             shown += 1;
         }
         let small = Rest {
-            count: (kids.len() - shown) as u64 + rest.count,
-            weight: kids[shown..].iter().map(|c| c.weight).sum::<u64>() + rest.weight,
+            count: ((kids.len() - shown) as u64).saturating_add(rest.count),
+            weight: kids[shown..]
+                .iter()
+                .map(|c| c.weight)
+                .fold(rest.weight, u64::saturating_add),
         };
         kids.truncate(shown);
         let frects = self.split(at, &mut kids, small.count > 0, small.weight, content);
@@ -449,8 +471,13 @@ impl<S: Source> Pass<'_, S> {
         let l = &mut *self.l;
         let fr = FRect::from(content);
         let mut frects = std::mem::take(&mut l.frects);
+        let expected_items = kids.len() + usize::from(rest);
         let same = |r: &Rows<S::Key>| {
-            r.rest == rest && r.keys.len() == kids.len() && kids.iter().all(|c| r.keys.contains(&c.key))
+            !r.rows.is_empty()
+                && r.rows.last().is_some_and(|last| last.end == expected_items)
+                && r.rest == rest
+                && r.keys.len() == kids.len()
+                && kids.iter().all(|c| r.keys.contains(&c.key))
         };
         let earlier = (p.stable && p.algorithm == Algorithm::Squarified)
             .then(|| l.last.get(&folder))
@@ -478,14 +505,16 @@ impl<S: Source> Pass<'_, S> {
                 Vec::new()
             }
         };
-        l.next.insert(
-            folder,
-            Rows {
-                keys: kids.iter().map(|c| c.key).collect(),
-                rest,
-                rows,
-            },
-        );
+        if p.algorithm == Algorithm::Squarified && !rows.is_empty() {
+            l.next.insert(
+                folder,
+                Rows {
+                    keys: kids.iter().map(|c| c.key).collect(),
+                    rest,
+                    rows,
+                },
+            );
+        }
         frects
     }
 }

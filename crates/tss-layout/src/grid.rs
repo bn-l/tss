@@ -26,14 +26,18 @@ pub struct Grid {
 impl Grid {
     /// The grid of `tiles`, laid out in `cols` by `rows` cells.
     pub fn new<K>(tiles: &[Tile<K>], cols: u16, rows: u16) -> Grid {
+        let (cols_u, rows_u) = (usize::from(cols), usize::from(rows));
         let (cols, rows) = (i32::from(cols), i32::from(rows));
-        let mut cells = vec![0; (cols * rows) as usize];
+        let mut cells = vec![0; cols_u * rows_u];
         // Parents come first, so a deeper tile overwrites its parent.
         for (i, t) in tiles.iter().enumerate() {
+            if t.rect.is_empty() {
+                continue;
+            }
             let (top, bottom) = cell_rows(t.rect);
             for row in top.max(0)..=bottom.min(rows - 1) {
                 for col in t.rect.x.max(0)..t.rect.right().min(cols) {
-                    cells[(row * cols + col) as usize] = i as u32 + 1;
+                    cells[row as usize * cols_u + col as usize] = i as u32 + 1;
                 }
             }
         }
@@ -45,7 +49,7 @@ impl Grid {
         if col < 0 || row < 0 || col >= self.cols || row >= self.rows {
             return None;
         }
-        self.cells[(row * self.cols + col) as usize]
+        self.cells[row as usize * self.cols as usize + col as usize]
             .checked_sub(1)
             .map(|i| i as usize)
     }
@@ -95,7 +99,11 @@ impl Grid {
                         None => break,
                     }
                 }
-                if j != from && !is_ancestor(tiles, j, from) && tiles[j].depth > 0 {
+                if j != from
+                    && !is_ancestor(tiles, j, from)
+                    && tiles[j].depth > 0
+                    && matches!(tiles[j].key, TileKey::Node(_))
+                {
                     return Some(j);
                 }
             }

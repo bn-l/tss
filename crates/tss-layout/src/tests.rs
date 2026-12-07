@@ -423,3 +423,83 @@ fn the_grid_finds_the_deepest_tile_under_a_cell() {
     assert_eq!(grid.at(80, 0), None);
     assert_eq!(grid.at(-1, 0), None);
 }
+
+#[test]
+fn switching_spacemonger_to_squarified_with_stable_does_not_panic_and_produces_tiles() {
+    // Arrange: run SpaceMonger first, then switch to Squarified with stable = true.
+    let tree = flat(&[500, 300, 200]);
+    let area = Rect::new(0, 0, 120, 60);
+    let mut layouter = Layouter::default();
+    let sm = Params {
+        algorithm: Algorithm::SpaceMonger,
+        stable: true,
+        ..fine()
+    };
+    let sq = Params {
+        algorithm: Algorithm::Squarified,
+        stable: true,
+        ..fine()
+    };
+
+    // Act
+    let first = layouter.layout(&tree, 0, 1000, area, &sm);
+    let second = layouter.layout(&tree, 0, 1000, area, &sq);
+
+    // Assert
+    assert_eq!(first.iter().filter(|t| t.parent == Some(0)).count(), 3);
+    assert_eq!(second.iter().filter(|t| t.parent == Some(0)).count(), 3);
+    assert_tiles_cover(&second, area);
+}
+
+#[test]
+fn extreme_dynamic_range_zero_weights_and_empty_grid_tiles_stay_finite_and_valid() {
+    // Case 1: squarify and resquarify with huge dynamic range (1e17 vs 1.0) and zero tail.
+    let weights = [1e17, 1.0, 0.0];
+    let r = FRect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: 100.0,
+        y1: 50.0,
+    };
+    let mut out = Vec::new();
+    let mut rows = Vec::new();
+    split::squarify(&weights, r, 1.0, PHI, &mut out, &mut rows);
+    assert_eq!(out.len(), weights.len());
+    for fr in &out {
+        assert!(
+            fr.x0.is_finite() && fr.y0.is_finite() && fr.x1.is_finite() && fr.y1.is_finite(),
+            "non-finite rect from squarify: {fr:?}"
+        );
+    }
+    let mut out2 = Vec::new();
+    split::resquarify(&[1e17, 1.0, 0.0], &rows, r, &mut out2);
+    assert_eq!(out2.len(), weights.len());
+    for fr in &out2 {
+        assert!(
+            fr.x0.is_finite() && fr.y0.is_finite() && fr.x1.is_finite() && fr.y1.is_finite(),
+            "non-finite rect from resquarify: {fr:?}"
+        );
+    }
+
+    // Case 2: Grid ignores empty odd-y tiles (h == 0) instead of overwriting the cell above.
+    let tiles = vec![
+        Tile {
+            key: TileKey::Node(1u32),
+            parent: None,
+            rect: Rect::new(0, 0, 10, 4),
+            depth: 1,
+            weight: 100,
+            kind: TileKind::File,
+        },
+        Tile {
+            key: TileKey::Node(2u32),
+            parent: None,
+            rect: Rect::new(0, 1, 10, 0), // odd y, h == 0!
+            depth: 1,
+            weight: 1,
+            kind: TileKind::File,
+        },
+    ];
+    let grid = Grid::new(&tiles, 10, 2);
+    assert_eq!(grid.at(0, 0), Some(0), "empty odd-y tile must not overwrite cell row 0");
+}
