@@ -26,6 +26,8 @@ use std::path::Path;
 const ATTR_CMN_ERROR: u32 = 0x2000_0000;
 /// From `<sys/attr.h>`: the fork attributes are the extended common ones.
 const FSOPT_ATTR_CMN_EXTENDED: u64 = 0x20;
+/// From `<sys/attr.h>`: an autofs trigger mount point (`DIR_MNTSTATUS_TRIGGER`).
+const DIR_MNTSTATUS_TRIGGER: u32 = 0x0000_0002;
 
 /// BSD flags, from `<sys/stat.h>`: stored compressed; a cloud placeholder
 /// whose data isn't on this disk; a firmlink.
@@ -246,7 +248,8 @@ fn record(buf: &[u8], at: usize) -> Result<(Entry<'_>, usize), Malformed> {
         e.file_id = Some(u64::from_ne_bytes(f.bytes::<8>("file id")?));
     }
     if has(dir, libc::ATTR_DIR_MOUNTSTATUS) {
-        e.mount_point = f.u32("mount status")? & libc::DIR_MNTSTATUS_MNTPOINT != 0;
+        let status = f.u32("mount status")?;
+        e.mount_point = status & (libc::DIR_MNTSTATUS_MNTPOINT | DIR_MNTSTATUS_TRIGGER) != 0;
     }
     if has(file, libc::ATTR_FILE_LINKCOUNT) {
         e.links = Some(f.u32("link count")?);

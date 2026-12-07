@@ -140,7 +140,13 @@ impl Backend for Bulk {
                     io::Error::new(io::ErrorKind::InvalidData, what)
                 })?;
                 let mut entry = match raw(&e, self.exclusive) {
-                    Some(entry) if entry.kind == EntryKind::Dir && entry.error == 0 => own_sizes(dir, e.name, entry),
+                    Some(entry)
+                        if entry.kind == EntryKind::Dir
+                            && entry.error == 0
+                            && !entry.flags.contains(EntryFlags::MOUNT_POINT) =>
+                    {
+                        own_sizes(dir, e.name, entry)
+                    }
                     Some(entry) => entry,
                     None => stat_instead(dir, e.name),
                 };
@@ -252,6 +258,8 @@ fn own_sizes(dir: &OwnedFd, name: &[u8], entry: RawEntry) -> RawEntry {
             RawEntry {
                 allocated: own.allocated,
                 apparent: own.apparent,
+                device: own.device,
+                inode: own.inode,
                 ..entry
             }
         }

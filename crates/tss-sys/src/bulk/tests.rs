@@ -288,7 +288,9 @@ mod properties {
             file_id: r.file_id,
             mtime: r.mtime,
             flags: r.flags,
-            mount_point: r.mount_status.is_some_and(|m| m & libc::DIR_MNTSTATUS_MNTPOINT != 0),
+            mount_point: r
+                .mount_status
+                .is_some_and(|m| m & (libc::DIR_MNTSTATUS_MNTPOINT | DIR_MNTSTATUS_TRIGGER) != 0),
             links: r.links,
             allocated: unsigned(r.allocated),
             size: unsigned(r.size),
