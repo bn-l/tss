@@ -372,8 +372,7 @@ fn is_drive_root(path: &Path) -> bool {
     let mut comps = path.components();
     matches!(
         (comps.next(), comps.next(), comps.next()),
-        (Some(Component::Prefix(_)), Some(Component::RootDir), None)
-            | (Some(Component::RootDir), None, None)
+        (Some(Component::Prefix(_)), Some(Component::RootDir), None) | (Some(Component::RootDir), None, None)
     )
 }
 
@@ -385,8 +384,7 @@ fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
                 _ => x == y,
             },
             (Component::Prefix(x), Component::Prefix(y)) => {
-                x.as_os_str().to_string_lossy().to_lowercase()
-                    == y.as_os_str().to_string_lossy().to_lowercase()
+                x.as_os_str().to_string_lossy().to_lowercase() == y.as_os_str().to_string_lossy().to_lowercase()
             }
             _ => a == b,
         }

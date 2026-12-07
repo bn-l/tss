@@ -76,7 +76,8 @@ impl FileRec {
     pub(crate) fn new(kind: FileKind, mut flags: FileFlags, allocated: u64, apparent: u64, mtime: i64) -> FileRec {
         let units = allocated / 512;
         let time = u32::try_from(mtime).ok();
-        let fits = allocated.is_multiple_of(512) && units <= ALLOC_UNITS_MAX && apparent <= APPARENT_MAX && time.is_some();
+        let fits =
+            allocated.is_multiple_of(512) && units <= ALLOC_UNITS_MAX && apparent <= APPARENT_MAX && time.is_some();
         let (units, apparent, time) = if fits {
             (units, apparent, time.unwrap_or(0))
         } else {

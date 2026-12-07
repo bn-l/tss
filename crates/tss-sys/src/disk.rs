@@ -43,7 +43,9 @@ fn spins_below(sys: &Path, major: u32, minor: u32, depth: u32) -> Option<bool> {
         return Some(false);
     }
     let mut dev = std::fs::canonicalize(sys.join(format!("dev/block/{major}:{minor}"))).ok()?;
-    if dev.join("partition").exists() || (!dev.join("queue/rotational").exists() && dev.parent().is_some_and(|p| p.join("queue/rotational").exists())) {
+    if dev.join("partition").exists()
+        || (!dev.join("queue/rotational").exists() && dev.parent().is_some_and(|p| p.join("queue/rotational").exists()))
+    {
         dev.pop();
     }
     let shown = dev.to_string_lossy();

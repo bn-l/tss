@@ -322,7 +322,10 @@ fn ncdu_import_rejects_negative_unsigned_fields_and_maps_read_error_to_access() 
 
     // Duplicate name key must be rejected.
     let dup = br#"[1,2,{},[{"name":"/root"},{"name":"a","name":"b","asize":1,"dsize":0}]]"#;
-    assert!(import(dup.as_slice(), None).is_err(), "duplicate name key must be rejected");
+    assert!(
+        import(dup.as_slice(), None).is_err(),
+        "duplicate name key must be rejected"
+    );
 
     // read_error:true must not report -1 ("scanner crashed").
     let err_dir = br#"[1,2,{},[{"name":"/root"},[{"name":"locked","read_error":true}]]]"#;

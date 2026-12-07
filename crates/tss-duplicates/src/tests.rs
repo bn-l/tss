@@ -1159,10 +1159,7 @@ mod linux {
         // Re-entry path when spawned as uid 65534 (nobody) below.
         if let Ok(root_str) = std::env::var("TSS_NON_ROOT_DEDUPE_DIR") {
             let root = PathBuf::from(root_str);
-            let replacer = Replacer::new(
-                Protect::new(None, &root, &[]),
-                Journal::at(root.join("journal.jsonl")),
-            );
+            let replacer = Replacer::new(Protect::new(None, &root, &[]), Journal::at(root.join("journal.jsonl")));
             replacer
                 .replace(&seen(&root.join("b.bin")), &seen(&root.join("a.bin")), How::Clone)
                 .expect("non-root FIDEDUPERANGE must succeed");
@@ -1567,7 +1564,10 @@ fn folders_running_excludes_excluded_other_fs_firmlink_folded_and_dataless() {
         !running.folders.contains(&with_dataless),
         "folder with DATALESS file must not be in running"
     );
-    assert!(running.small.is_empty(), "DATALESS small file must not be queued for hashing");
+    assert!(
+        running.small.is_empty(),
+        "DATALESS small file must not be queued for hashing"
+    );
 }
 
 #[test]
@@ -1722,7 +1722,10 @@ fn replace_hard_link_refuses_wider_permissions_on_original() {
     let result = replacer.replace(&seen(&copy_path), &seen(&orig_path), replace::How::Link);
 
     // Assert
-    assert!(result.is_err(), "hard-linking 0600 copy to 0644 original must be refused");
+    assert!(
+        result.is_err(),
+        "hard-linking 0600 copy to 0644 original must be refused"
+    );
 }
 
 #[test]
@@ -1782,16 +1785,11 @@ fn replace_refuses_when_original_mutates_between_compare_and_rename() {
 
     // Act: mutate `original` right after `make()` and before `rename()`.
     let orig_clone = orig_path.clone();
-    let result = replacer.replace_with_hook(
-        &seen(&copy_path),
-        &seen(&orig_path),
-        replace::How::Link,
-        move || {
-            let mut mutated = vec![99u8; 4096];
-            mutated[0] = 1;
-            std::fs::write(&orig_clone, &mutated).expect("mutate original");
-        },
-    );
+    let result = replacer.replace_with_hook(&seen(&copy_path), &seen(&orig_path), replace::How::Link, move || {
+        let mut mutated = vec![99u8; 4096];
+        mutated[0] = 1;
+        std::fs::write(&orig_clone, &mutated).expect("mutate original");
+    });
 
     // Assert: replacement refused and `copy` preserved intact with original bytes.
     assert!(
@@ -1845,15 +1843,7 @@ fn lockstep_handles_500_identical_files_without_hitting_fd_limit() {
     }
 
     // Act
-    let res = lockstep(
-        &Disk,
-        cands,
-        &mut Vec::new(),
-        &AtomicU64::new(0),
-        &|| true,
-        None,
-        false,
-    );
+    let res = lockstep(&Disk, cands, &mut Vec::new(), &AtomicU64::new(0), &|| true, None, false);
 
     // Assert
     assert!(res.failed.is_empty(), "unexpected failures: {:?}", res.failed);
@@ -1983,7 +1973,10 @@ fn hash_cache_save_replaces_symlink_without_touching_target() {
         cache::Key {
             identity: Identity { device: 1, inode: 2 },
             size: 10,
-            stamp: cache::Stamp { modified: 1, changed: 1 },
+            stamp: cache::Stamp {
+                modified: 1,
+                changed: 1,
+            },
         },
         blake3::hash(b"hello"),
     );

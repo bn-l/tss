@@ -117,10 +117,13 @@ pub fn export(tree: &Tree, out: &mut impl Write, now: i64) -> io::Result<()> {
                 let hash = tss_sys::fs::fnv1a64(&f.name);
                 let found = here
                     .iter()
-                    .position(|l| !l.taken && l.name_hash == hash && l.apparent == f.apparent && l.allocated == f.allocated)
+                    .position(|l| {
+                        !l.taken && l.name_hash == hash && l.apparent == f.apparent && l.allocated == f.allocated
+                    })
                     .or_else(|| {
-                        here.iter()
-                            .position(|l| !l.taken && l.name_hash == 0 && l.apparent == f.apparent && l.allocated == f.allocated)
+                        here.iter().position(|l| {
+                            !l.taken && l.name_hash == 0 && l.apparent == f.apparent && l.allocated == f.allocated
+                        })
                     })
                     .or_else(|| here.iter().position(|l| !l.taken && l.name_hash == hash))
                     .or_else(|| here.iter().position(|l| !l.taken && l.apparent == f.apparent));

@@ -215,8 +215,7 @@ pub fn folder_groups(
         for w in sum {
             h.update(&w.to_le_bytes());
         }
-        h.update(&files.to_le_bytes())
-            .update(&file_bytes.to_le_bytes());
+        h.update(&files.to_le_bytes()).update(&file_bytes.to_le_bytes());
         for w in layouts[&d] {
             h.update(&w.to_le_bytes());
         }

@@ -81,7 +81,11 @@ pub fn squarify(weights: &[f64], r: FRect, aspect: f64, ratio: f64, out: &mut Ve
     if n == 0 {
         return;
     }
-    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect
+    } else {
+        1.0
+    };
     let ratio = if ratio.is_finite() && ratio > 0.0 { ratio } else { PHI };
     let (mut x0, mut y0, x1, y1) = (r.x0, r.y0, r.x1, r.y1);
     let suffix = suffix_sums(weights);
@@ -235,7 +239,11 @@ fn spread(ws: &[f64], a: f64, b: f64, make: impl Fn(f64, f64) -> FRect, out: &mu
 pub fn bisect(weights: &[f64], r: FRect, aspect: f64, out: &mut Vec<FRect>) {
     out.clear();
     out.resize(weights.len(), r);
-    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect
+    } else {
+        1.0
+    };
     bisect_into(weights, 0, r, aspect, out);
 }
 

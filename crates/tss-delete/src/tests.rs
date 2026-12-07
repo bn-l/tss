@@ -35,17 +35,13 @@ impl Setup {
         let meta = fs::symlink_metadata(&path).expect("there");
         let expect = if meta.is_dir() {
             Expect::Dir {
-                inode: tss_sys::identity::from_path_nofollow(&path)
-                    .map_or(0, |id| fold_inode(id.inode)),
+                inode: tss_sys::identity::from_path_nofollow(&path).map_or(0, |id| fold_inode(id.inode)),
             }
         } else {
             Expect::File {
                 kind: Kind::File,
                 size: meta.len(),
-                mtime: meta
-                    .modified()
-                    .map(tss_sys::time::unix_seconds)
-                    .expect("a time"),
+                mtime: meta.modified().map(tss_sys::time::unix_seconds).expect("a time"),
             }
         };
         Target::new(path, expect)
@@ -179,11 +175,7 @@ fn an_interrupted_deletion_is_finished_if_unchanged_and_reported_if_not_and_twic
 fn protect_refuses_ancestors_of_protected_folders() {
     // Arrange
     let s = Setup::new();
-    let protect = Protect::new(
-        Some(&s.path("home")),
-        &s.path("scan"),
-        &[s.path("docs/taxes")],
-    );
+    let protect = Protect::new(Some(&s.path("home")), &s.path("scan"), &[s.path("docs/taxes")]);
 
     // Act & Assert
     assert!(
@@ -449,9 +441,7 @@ fn journal_concurrent_appends_stay_valid_jsonl_and_deleting_stores_absolute_path
             let j = Arc::clone(&journal);
             std::thread::spawn(move || {
                 for i in 0..20u64 {
-                    let id = j
-                        .intend(serde_json::json!({ "worker": t, "seq": i }))
-                        .expect("intend");
+                    let id = j.intend(serde_json::json!({ "worker": t, "seq": i })).expect("intend");
                     j.done(id).expect("done");
                 }
             })

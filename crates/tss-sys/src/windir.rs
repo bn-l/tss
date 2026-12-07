@@ -165,11 +165,7 @@ pub fn entries(buf: &[u8]) -> Entries<'_> {
 
 /// As [`entries`], parsing the record layout described by `mode`.
 pub fn entries_with(buf: &[u8], mode: ReadMode) -> Entries<'_> {
-    Entries {
-        buf,
-        at: Some(0),
-        mode,
-    }
+    Entries { buf, at: Some(0), mode }
 }
 
 /// The entries of a buffer: see [`entries`].
@@ -274,11 +270,11 @@ mod calls {
         UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO,
-        FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-        FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-        FileFullDirectoryInfo, FileIdBothDirectoryInfo, FileIdExtdDirectoryInfo, FileIdInfo, FileRemoteProtocolInfo,
-        FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_ID_BOTH_DIR_INFO,
+        FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_REMOTE_PROTOCOL_INFO,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileFullDirectoryInfo,
+        FileIdBothDirectoryInfo, FileIdExtdDirectoryInfo, FileIdInfo, FileRemoteProtocolInfo, FileStandardInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -457,9 +453,7 @@ mod calls {
             };
             // SAFETY: `buf` is writable for `len` bytes, 8-byte aligned as the
             // directory-info structs need, and `dir` is open for the call.
-            let ok = unsafe {
-                GetFileInformationByHandleEx(dir.as_raw_handle(), class, buf.as_mut_ptr().cast(), len)
-            };
+            let ok = unsafe { GetFileInformationByHandleEx(dir.as_raw_handle(), class, buf.as_mut_ptr().cast(), len) };
             if ok != 0 {
                 // SAFETY: `buf`'s memory, `len` bytes, is initialised, and any byte
                 // is a valid `u8`; the view borrows `buf` as long as it lives.

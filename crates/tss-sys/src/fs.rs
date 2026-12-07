@@ -93,10 +93,7 @@ pub fn open_read_nofollow(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
+        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
     }
     #[cfg(not(unix))]
     {

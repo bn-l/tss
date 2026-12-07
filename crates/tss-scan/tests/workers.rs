@@ -777,10 +777,10 @@ fn a_folder_put_first_while_already_queued_is_opened_once() {
             }
         });
 
-    // Assert: `check` finds no folder closed twice or read after closing.
-    assert!(focuses > 3, "seed {seed}: the focus moved");
-    let read = check(&sim, &log);
-    check_contents(&sim, &read);
+        // Assert: `check` finds no folder closed twice or read after closing.
+        assert!(focuses > 3, "seed {seed}: the focus moved");
+        let read = check(&sim, &log);
+        check_contents(&sim, &read);
     }
 }
 
@@ -854,7 +854,10 @@ fn stuck_stat_task_is_abandoned_and_scan_finishes_cleanly() {
                 timed_out += 1;
             }
         }
-        assert!(started.elapsed() < Duration::from_secs(5), "scan hung on stuck Task::Stat!");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "scan hung on stuck Task::Stat!"
+        );
     }
     let _ = receive.try_take(&mut taken);
     for m in taken.drain(..) {
@@ -883,8 +886,12 @@ fn replaced_worker_with_low_handle_cap_does_not_livelock() {
     let mut faults = Faults::default();
     faults.set(victim, Fault::HangOnOpen);
     let scan = Arc::new(
-        Scan::new(MemFs::with_faults(Arc::clone(&sim), faults), PathBuf::from("/"), ScanOptions::default())
-            .with_handle_cap(1),
+        Scan::new(
+            MemFs::with_faults(Arc::clone(&sim), faults),
+            PathBuf::from("/"),
+            ScanOptions::default(),
+        )
+        .with_handle_cap(1),
     );
     let (send, receive) = tss_scan::queue::bounded(4_096);
 
@@ -904,7 +911,10 @@ fn replaced_worker_with_low_handle_cap_does_not_livelock() {
                 }
             }
         }
-        assert!(started.elapsed() < Duration::from_secs(5), "handle_cap livelocked after worker replacement!");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "handle_cap livelocked after worker replacement!"
+        );
     }
     let _ = receive.try_take(&mut taken);
     for m in taken.drain(..) {

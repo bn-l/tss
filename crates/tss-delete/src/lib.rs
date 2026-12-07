@@ -176,9 +176,7 @@ pub fn recover(path: &Path, protect: &Protect) -> io::Result<Vec<Recovered>> {
     let journal = Journal::at(path.to_owned());
     let mut out = Vec::new();
     for (target, mode) in journal.interrupted()?.iter().filter_map(journal::read_deleting) {
-        let result = if !target.path.is_absolute()
-            || matches!(&mode, Mode::Folder(f) if !f.is_absolute())
-        {
+        let result = if !target.path.is_absolute() || matches!(&mode, Mode::Folder(f) if !f.is_absolute()) {
             Err(Refused::Failed("refusing relative path in journal".into()))
         } else {
             match fs::symlink_metadata(&target.path) {
@@ -205,8 +203,8 @@ fn check(t: &Target) -> Result<(), Refused> {
         io::ErrorKind::NotFound => Refused::Gone,
         _ => Refused::Failed(e.to_string()),
     })?;
-    let now_id = tss_sys::identity::from_metadata(&meta)
-        .or_else(|| tss_sys::identity::from_path_nofollow(&t.path).ok());
+    let now_id =
+        tss_sys::identity::from_metadata(&meta).or_else(|| tss_sys::identity::from_path_nofollow(&t.path).ok());
 
     match t.expect {
         Expect::Dir { inode } => {

@@ -83,11 +83,7 @@ pub fn volume_id(path: &Path) -> Option<String> {
 type Wake = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
 
 fn fire_wake(wake: &Wake) {
-    if let Some(w) = wake
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-    {
+    if let Some(w) = wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
         w();
     }
 }
@@ -250,11 +246,7 @@ impl Watch {
         })
         .map_err(io::Error::other)?;
 
-        let reach = if cfg!(windows) {
-            Reach::Whole
-        } else {
-            Reach::Followed
-        };
+        let reach = if cfg!(windows) { Reach::Whole } else { Reach::Followed };
         if reach == Reach::Whole {
             watcher
                 .watch(&canonical_root, RecursiveMode::Recursive)
@@ -389,7 +381,9 @@ impl Watch {
                         }
                         tss_sys::fsevents::Event::RescanAll { id } => {
                             bump_cursor(&mut out.cursor, id);
-                            warn!("FSEvents reported lost/wrapped/root-changed events; the whole tree will be read again");
+                            warn!(
+                                "FSEvents reported lost/wrapped/root-changed events; the whole tree will be read again"
+                            );
                             out.rescan_all = true;
                         }
                         tss_sys::fsevents::Event::HistoryDone { id } => {
@@ -455,8 +449,7 @@ fn bump_cursor(slot: &mut Option<u64>, id: u64) {
 }
 
 fn canonical_or_abs(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path)
-        .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_owned()))
+    std::fs::canonicalize(path).unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_owned()))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -467,9 +460,7 @@ fn is_mutation_event(kind: &notify::EventKind) -> bool {
         kind,
         EventKind::Create(_)
             | EventKind::Remove(_)
-            | EventKind::Modify(
-                ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Metadata(_) | ModifyKind::Any
-            )
+            | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Metadata(_) | ModifyKind::Any)
             | EventKind::Any
     )
 }
@@ -534,7 +525,11 @@ mod tests {
         }
 
         // Assert
-        assert!(seen.contains(&root.join("music")), "expected {:?} in {seen:?}", root.join("music"));
+        assert!(
+            seen.contains(&root.join("music")),
+            "expected {:?} in {seen:?}",
+            root.join("music")
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -556,7 +551,10 @@ mod tests {
         let changes = watch.changed();
 
         // Assert: zero mutation events!
-        assert!(changes.dirs.is_empty(), "read-only access triggered events: {changes:?}");
+        assert!(
+            changes.dirs.is_empty(),
+            "read-only access triggered events: {changes:?}"
+        );
         assert!(!changes.rescan_all);
     }
 

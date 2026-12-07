@@ -89,10 +89,7 @@ pub fn wtf8_to_utf16(bytes: &[u8]) -> Vec<u16> {
 
 /// Encodes WTF-8 bytes into little-endian UTF-16 bytes.
 pub fn wtf8_to_utf16le(bytes: &[u8]) -> Vec<u8> {
-    wtf8_to_utf16(bytes)
-        .into_iter()
-        .flat_map(u16::to_le_bytes)
-        .collect()
+    wtf8_to_utf16(bytes).into_iter().flat_map(u16::to_le_bytes).collect()
 }
 
 /// `name` as tss keeps it.
@@ -127,7 +124,9 @@ pub fn is_valid_single_name(name: &[u8], max_len: usize) -> bool {
     if name.is_empty() || name == b"." || name == b".." || name.len() > max_len {
         return false;
     }
-    !name.iter().any(|&b| b == b'/' || b == 0 || (cfg!(windows) && b == b'\\'))
+    !name
+        .iter()
+        .any(|&b| b == b'/' || b == 0 || (cfg!(windows) && b == b'\\'))
 }
 
 /// True when `name` is a dotfile (starts with `.`).

@@ -46,8 +46,7 @@ impl Journal {
         let existed = fs::symlink_metadata(&self.path).is_ok();
         let mut f = tss_sys::fs::open_append_nofollow(&self.path)?;
         let mut buf = Vec::with_capacity(256);
-        serde_json::to_writer(&mut buf, record)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        serde_json::to_writer(&mut buf, record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         buf.push(b'\n');
         f.write_all(&buf)?;
         f.sync_all()?;
@@ -135,10 +134,9 @@ pub(crate) fn deleting(t: &Target, mode: &Mode) -> Json {
     let abs_path = journal_path(&t.path);
     let (kind, expect) = match t.expect {
         Expect::Dir { inode } => ("dir", json!({ "inode": inode })),
-        Expect::File { kind, size, mtime } => (
-            "file",
-            json!({ "kind": kind_word(kind), "size": size, "mtime": mtime }),
-        ),
+        Expect::File { kind, size, mtime } => {
+            ("file", json!({ "kind": kind_word(kind), "size": size, "mtime": mtime }))
+        }
     };
     let mode = match mode {
         Mode::Trash => json!("trash"),

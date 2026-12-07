@@ -120,8 +120,7 @@ fn comp_eq_ci(a: Component<'_>, b: Component<'_>) -> bool {
             _ => x == y,
         },
         (Component::Prefix(x), Component::Prefix(y)) => {
-            x.as_os_str().to_string_lossy().to_lowercase()
-                == y.as_os_str().to_string_lossy().to_lowercase()
+            x.as_os_str().to_string_lossy().to_lowercase() == y.as_os_str().to_string_lossy().to_lowercase()
         }
         _ => a == b,
     }
@@ -134,9 +133,7 @@ pub fn is_referenced_path(path: &Path, references: &[PathBuf]) -> bool {
         return false;
     }
     let norm = normalize(path);
-    references
-        .iter()
-        .any(|r| starts_with_norm(&norm, &normalize(r)))
+    references.iter().any(|r| starts_with_norm(&norm, &normalize(r)))
 }
 
 /// True when `candidate` lies inside any of `references`.

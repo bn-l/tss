@@ -478,7 +478,12 @@ fn pending_graft_protects_parent_and_cancel_graft_unwinds_cleanly() {
     // Arrange: a finished tree with one child folder.
     let sim = Arc::new(tss_sim::generate(&Shape::new(9, 100)));
     let mut engine = scan(MemFs::new(Arc::clone(&sim)), Keep::Tree, 1);
-    let child = engine.tree().expect("tree").children(DirId::ROOT).next().expect("child");
+    let child = engine
+        .tree()
+        .expect("tree")
+        .children(DirId::ROOT)
+        .next()
+        .expect("child");
     let fresh = DirId(engine.tree().expect("tree").dir_capacity() as u32 + 10);
 
     // Act 1: rescan detaches child and marks parent (ROOT) as SCANNING before Message::Root arrives.

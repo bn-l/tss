@@ -351,11 +351,7 @@ impl Tree {
     /// away, or out of range).
     pub fn is_live(&self, dir: DirId) -> bool {
         let i = dir.index();
-        i < self.dirs.len()
-            && self
-                .live
-                .get(i / 64)
-                .is_some_and(|w| w & (1u64 << (i % 64)) != 0)
+        i < self.dirs.len() && self.live.get(i / 64).is_some_and(|w| w & (1u64 << (i % 64)) != 0)
     }
 
     fn make_dir(&mut self, id: DirId, parent: u32, name: &[u8], e: &RawEntry) {
@@ -395,12 +391,7 @@ impl Tree {
         let idx = u16::try_from(self.devices.len()).ok()?;
         self.devices.push(device);
         if self.devices.len() == 17 {
-            self.device_map = self
-                .devices
-                .iter()
-                .enumerate()
-                .map(|(i, &d)| (d, i as u16))
-                .collect();
+            self.device_map = self.devices.iter().enumerate().map(|(i, &d)| (d, i as u16)).collect();
         } else if self.devices.len() > 17 {
             self.device_map.insert(device, idx);
         }
@@ -501,11 +492,7 @@ impl Tree {
 
     /// The `(dir, name_hash)` entries seen so far of the file `link`, keyed
     /// by `key`.
-    pub(crate) fn link_entries<'a>(
-        &'a self,
-        key: &LinkKey,
-        link: &'a Link,
-    ) -> impl Iterator<Item = (DirId, u64)> + 'a {
+    pub(crate) fn link_entries<'a>(&'a self, key: &LinkKey, link: &'a Link) -> impl Iterator<Item = (DirId, u64)> + 'a {
         let more = self.more_names.get(key).map_or(&[][..], Vec::as_slice);
         link.dirs
             .iter()
@@ -650,8 +637,9 @@ impl Tree {
         let keys: Vec<LinkKey> = self.links.keys().copied().collect();
         for key in keys {
             let link = &self.links[&key];
-            let (inside, outside): (Vec<LinkEntry>, Vec<LinkEntry>) =
-                self.link_entries(&key, link).partition(|&(d, _)| self.is_within(d, dir));
+            let (inside, outside): (Vec<LinkEntry>, Vec<LinkEntry>) = self
+                .link_entries(&key, link)
+                .partition(|&(d, _)| self.is_within(d, dir));
             if inside.is_empty() {
                 continue;
             }
@@ -1490,7 +1478,10 @@ impl Tree {
     pub fn largest_files(&self, dir: DirId, k: usize) -> Vec<u32> {
         match self.staging.get(&dir) {
             Some(s) => s.largest(k),
-            None => (0..self.dirs[dir.index()].files_len.min(u32::try_from(k).unwrap_or(u32::MAX))).collect(),
+            None => (0..self.dirs[dir.index()]
+                .files_len
+                .min(u32::try_from(k).unwrap_or(u32::MAX)))
+                .collect(),
         }
     }
 

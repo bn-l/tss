@@ -252,7 +252,8 @@ unsafe extern "C-unwind" fn callback(
         // CoreServices passes `num_events` C-string pointers, flags, and ids (without UseCFTypes).
         let state = unsafe { &*(info as *const CallbackState) };
         // SAFETY: `event_paths` is a `const char* const*` array of length `num_events`.
-        let paths = unsafe { std::slice::from_raw_parts(event_paths.as_ptr().cast::<*const libc::c_char>(), num_events) };
+        let paths =
+            unsafe { std::slice::from_raw_parts(event_paths.as_ptr().cast::<*const libc::c_char>(), num_events) };
         // SAFETY: `event_flags` has length `num_events`.
         let flags = unsafe { std::slice::from_raw_parts(event_flags.as_ptr(), num_events) };
         // SAFETY: `event_ids` has length `num_events`.
@@ -334,7 +335,9 @@ mod tests {
         while !saw_done && std::time::Instant::now() < deadline {
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
                 match ev {
-                    Event::Dir { path, .. } | Event::Subtree { path, .. } if path == deep || deep.starts_with(&path) => {
+                    Event::Dir { path, .. } | Event::Subtree { path, .. }
+                        if path == deep || deep.starts_with(&path) =>
+                    {
                         saw_deep = true;
                     }
                     Event::HistoryDone { .. } => saw_done = true,
