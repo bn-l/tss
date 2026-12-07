@@ -15,7 +15,7 @@ use std::io;
 use std::os::windows::io::{AsHandle, OwnedHandle};
 use std::path::Path;
 
-use tss_sys::windir::{self, Entry, Own};
+use tss_sys::windir::{self, Entry, Own, ReadMode};
 
 use crate::names;
 use crate::{Backend, Child, EntryBatch, EntryFlags, EntryKind, RawEntry};
@@ -61,9 +61,8 @@ pub struct Dir {
 
 impl Backend for DirInfo {
     type Dir = Dir;
-    /// Nothing: the listing goes on from the handle's own position, which
-    /// only the worker listing the folder moves.
-    type Listing = ();
+    /// Directory-info layout accepted by this volume (`IdExtd` → `IdBoth` → `Full`).
+    type Listing = ReadMode;
 
     fn open_root(&self, path: &Path) -> io::Result<(Dir, RawEntry)> {
         let handle = windir::open_root(path)?;
@@ -71,7 +70,7 @@ impl Backend for DirInfo {
         let remote = windir::remote(handle.as_handle());
         let dir = Dir {
             handle,
-            device: u64::from(own.volume),
+            device: own.volume,
             remote,
         };
         Ok((dir, from_own(&own)))
@@ -82,7 +81,7 @@ impl Backend for DirInfo {
         let handle = windir::open_in(parent.handle.as_handle(), &wide, true, child.link)?;
         // A link being followed may lead to another volume.
         let device = if child.link {
-            u64::from(windir::own(handle.as_handle())?.volume)
+            windir::own(handle.as_handle())?.volume
         } else {
             parent.device
         };
@@ -99,14 +98,14 @@ impl Backend for DirInfo {
         Ok(from_own(&windir::own(handle.as_handle())?))
     }
 
-    fn list(&self, _dir: &Dir) -> io::Result<()> {
-        Ok(())
+    fn list(&self, _dir: &Dir) -> io::Result<ReadMode> {
+        Ok(ReadMode::default())
     }
 
-    fn read_batch(&self, dir: &Dir, _listing: &mut (), out: &mut EntryBatch) -> io::Result<bool> {
+    fn read_batch(&self, dir: &Dir, listing: &mut ReadMode, out: &mut EntryBatch) -> io::Result<bool> {
         FILLED.with_borrow_mut(|buf| {
             let words = if dir.remote { REMOTE_BUFFER } else { BUFFER } / 8;
-            let Some(entries) = windir::read(dir.handle.as_handle(), &mut buf[..words])? else {
+            let Some(entries) = windir::read(dir.handle.as_handle(), &mut buf[..words], listing)? else {
                 return Ok(false);
             };
             for e in entries {
@@ -166,8 +165,8 @@ fn from_own(own: &Own) -> RawEntry {
         mtime: own.modified,
         allocated: own.allocated,
         apparent: own.size,
-        inode: own.file_index,
-        device: u64::from(own.volume),
+        inode: (own.file_id as u64) ^ ((own.file_id >> 64) as u64),
+        device: own.volume,
     }
 }
 
