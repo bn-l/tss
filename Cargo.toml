@@ -58,6 +58,8 @@ crossbeam-deque = "0.8"
 # preserve_order: a config file tss rewrites keeps its keys in their order.
 serde_json = { version = "1", features = ["preserve_order"] }
 strsim = "0.11"
+# Atomic temporary files, shared through tss-sys.
+tempfile = "3"
 # Snapshots, exports and the tree's file names.
 zstd = "0.14.5"
 

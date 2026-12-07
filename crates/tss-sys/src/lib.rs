@@ -20,6 +20,10 @@ pub mod bulk;
 pub mod errno;
 #[cfg(target_os = "linux")]
 pub mod extents;
+pub mod fs;
+pub mod identity;
 pub mod memory;
 pub mod priority;
+pub mod time;
+pub mod user;
 pub mod windir;
