@@ -963,12 +963,14 @@ fn late_returning_skipped_open_root_does_not_emit_root_message() {
         }
     }
 
-    // Arrange: open_root takes 700ms while give-up triggers at 3 * 100ms = 300ms.
+    // Arrange: open_root takes 1.5 s. Give-up comes at 3 * 100 ms after the
+    // watchdog first sees the call, and it looks every 250 ms: by 800 ms at
+    // the latest, well before the call returns.
     let sim = Arc::new(tss_sim::generate(&Shape::new(13, 200)));
     let scan = Arc::new(Scan::new(
         DelayedRoot {
             fs: MemFs::new(Arc::clone(&sim)),
-            delay: Duration::from_millis(700),
+            delay: Duration::from_millis(1_500),
         },
         PathBuf::from("/"),
         ScanOptions::default(),
