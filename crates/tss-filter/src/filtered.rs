@@ -17,6 +17,8 @@ pub struct Sums {
     pub allocated: u64,
     pub apparent: u64,
     pub files: u64,
+    /// Folded folders at or below this folder (not excluded by a folder pattern).
+    pub folded: u32,
 }
 
 impl Sums {
@@ -24,6 +26,7 @@ impl Sums {
         self.allocated = self.allocated.saturating_add(other.allocated);
         self.apparent = self.apparent.saturating_add(other.apparent);
         self.files += other.files;
+        self.folded = self.folded.saturating_add(other.folded);
     }
 
     pub(crate) fn count(&mut self, f: &Stats) {
@@ -31,6 +34,7 @@ impl Sums {
             allocated: f.allocated,
             apparent: f.apparent,
             files: 1,
+            folded: 0,
         });
     }
 }
@@ -111,6 +115,11 @@ impl Filtered {
         let mut sums = vec![Sums::default(); order.len()];
         for (i, s) in found {
             sums[i].add(s);
+        }
+        for (i, &d) in order.iter().enumerate() {
+            if !within[i].excluded && tree.flags(d).contains(tss_tree::DirFlags::FOLDED) {
+                sums[i].folded = 1;
+            }
         }
         // Children come after their parents, so going backwards each
         // folder is complete before it is added to its parent.

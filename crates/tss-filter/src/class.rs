@@ -53,6 +53,9 @@ impl FileClass {
 
     /// Classifies a file by the extension of its name.
     pub fn from_name(name: &[u8]) -> FileClass {
+        if name.eq_ignore_ascii_case(b".ds_store") {
+            return FileClass::System;
+        }
         let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
             return FileClass::Other;
         };

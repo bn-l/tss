@@ -56,7 +56,7 @@ pub struct BadPattern {
 impl Filter {
     /// True when some condition is set.
     pub fn is_active(&self) -> bool {
-        let says = |text: &str| text.split(',').any(|p| !p.trim().is_empty());
+        let says = |text: &str| !patterns::split_patterns(text).is_empty();
         says(&self.include)
             || says(&self.exclude)
             || self.class.is_some()
@@ -214,7 +214,14 @@ pub fn parse_age(text: &str) -> Result<u32, String> {
         "" => return Err(format!("{text:?} needs a unit: d, w, mo or y")),
         u => return Err(format!("{u:?} isn't a unit of age: d, w, mo or y")),
     };
-    let total = (n * days).floor();
+    if !n.is_finite() || n < 0.0 {
+        return Err(format!("{text:?} isn't an age such as 30d, 2w, 6mo or 1y"));
+    }
+    let scaled = n * days;
+    if scaled > 0.0 && scaled < 1.0 {
+        return Err(format!("{text:?} must be at least 1 day"));
+    }
+    let total = scaled.floor();
     if !(0.0..=f64::from(u32::MAX)).contains(&total) {
         return Err(format!("{text:?} is too long ago"));
     }

@@ -396,3 +396,96 @@ fn a_folder_made_since_keeps_nothing_until_filtered_again() {
     // Assert
     assert_eq!(got, Sums::default());
 }
+
+#[test]
+fn ds_store_braces_char_ranges_and_sub_day_age_are_handled_correctly() {
+    // .DS_Store is classified as System, not Other.
+    assert_eq!(FileClass::from_name(b".DS_Store"), FileClass::System);
+    assert_eq!(FileClass::from_name(b".ds_store"), FileClass::System);
+
+    // Brace expansion with commas must not be split on the inner comma.
+    let brace = Filter {
+        include: "*.{jpg,png}, *.mp4".into(),
+        ..Filter::default()
+    };
+    let m = brace.compile(NOW).expect("brace pattern must compile");
+    assert!(m.keeps_name(Within::default(), None, FileKind::File, b"photo.JPG"));
+    assert!(m.keeps_name(Within::default(), None, FileKind::File, b"icon.png"));
+    assert!(m.keeps_name(Within::default(), None, FileKind::File, b"clip.mp4"));
+    assert!(!m.keeps_name(Within::default(), None, FileKind::File, b"note.txt"));
+
+    // Character range spanning uppercase into punctuation like [A-_] must not invert on case-folding.
+    let range = Filter {
+        include: "[A-_]*".into(),
+        ..Filter::default()
+    };
+    let m = range.compile(NOW).expect("[A-_] must compile without inverting range");
+    assert!(m.keeps_name(Within::default(), None, FileKind::File, b"_under"));
+    assert!(m.keeps_name(Within::default(), None, FileKind::File, b"Hello"));
+
+    // Positive sub-day age that would floor to 0 must be rejected, not silently disable the filter.
+    assert!(parse_age("0.5d").is_err(), "0.5d must not silently floor to 0");
+}
+
+#[test]
+fn folded_directories_propagate_folded_count_up_to_ancestors_unless_excluded() {
+    // Arrange: a tree with root -> parent -> folded_child, then fold folded_child.
+    let dir = |ino: u64| tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        flags: tss_scan::EntryFlags::STATTED,
+        inode: ino,
+        device: 1,
+        ..tss_scan::RawEntry::default()
+    };
+    let mut tree = Tree::new(b"root", &dir(1));
+    let mut b1 = tss_scan::EntryBatch::default();
+    b1.push(b"parent", dir(2));
+    tree.apply_chunk(DirId::ROOT, &b1, &[DirId(1)]);
+    let mut b2 = tss_scan::EntryBatch::default();
+    b2.push(b"folded_child", dir(3));
+    tree.apply_chunk(DirId(1), &b2, &[DirId(2)]);
+    let mut b3 = tss_scan::EntryBatch::default();
+    b3.push(
+        b"big.bin",
+        tss_scan::RawEntry {
+            kind: tss_scan::EntryKind::File,
+            flags: tss_scan::EntryFlags::STATTED,
+            links: 1,
+            allocated: 4096,
+            apparent: 4096,
+            inode: 4,
+            device: 1,
+            ..tss_scan::RawEntry::default()
+        },
+    );
+    tree.apply_chunk(DirId(2), &b3, &[]);
+    tree.close_dir(DirId(2), tss_scan::DirStatus::Listed);
+    tree.close_dir(DirId(1), tss_scan::DirStatus::Listed);
+    tree.close_dir(DirId::ROOT, tss_scan::DirStatus::Listed);
+    tree.finish();
+    assert!(tree.fold(DirId(2)));
+
+    // Act 1: filter by extension (*.rs) — folded_child has unknown contents so folded == 1 up to root.
+    let matcher = Filter {
+        include: "*.rs".into(),
+        ..Filter::default()
+    }
+    .compile(NOW)
+    .expect("valid");
+    let filtered = Filtered::new(&tree, matcher);
+    assert_eq!(filtered.sums(DirId(2)).folded, 1);
+    assert_eq!(filtered.sums(DirId(1)).folded, 1);
+    assert_eq!(filtered.sums(DirId::ROOT).folded, 1);
+
+    // Act 2: exclude folded_child/ explicitly — folded count drops to 0.
+    let excl = Filter {
+        exclude: "folded_child/".into(),
+        ..Filter::default()
+    }
+    .compile(NOW)
+    .expect("valid");
+    let filtered_excl = Filtered::new(&tree, excl);
+    assert_eq!(filtered_excl.sums(DirId(2)).folded, 0);
+    assert_eq!(filtered_excl.sums(DirId(1)).folded, 0);
+    assert_eq!(filtered_excl.sums(DirId::ROOT).folded, 0);
+}
