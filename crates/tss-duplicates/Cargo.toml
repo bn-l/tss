@@ -21,6 +21,11 @@ tss-delete.workspace = true
 tss-scan.workspace = true
 tss-sys.workspace = true
 tss-tree.workspace = true
+# The `sim` feature: files' contents from a generated tree in memory.
+tss-sim = { workspace = true, optional = true }
+
+[features]
+sim = ["dep:tss-sim"]
 
 [dev-dependencies]
 proptest.workspace = true

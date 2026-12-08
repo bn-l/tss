@@ -82,13 +82,14 @@ pub fn run(cli: &Cli, settings: &Settings, config: Option<PathBuf>) -> eyre::Res
         replacer: None,
         permanent: settings.get(&DELETE) == Delete::Permanent,
     };
-    let generated = Generated(Arc::clone(&sim));
+    // The Duplicates tab reads the generated files' contents.
+    let generated = Arc::new(tss_duplicates::sim::SimSource::new(Arc::clone(&sim), ROOT.as_bytes()));
     let app = tss_tui::App::new(engine, options)
         .with_rescanner(Box::new(started.rescanner))
         .with_changes(changes)
         .with_finder(Box::new(move || {
             tss_duplicates::Finder::start(
-                Arc::new(generated.clone()),
+                Arc::clone(&generated),
                 tss_duplicates::order::readers(),
                 tss_duplicates::Reading::default(),
             )
@@ -110,47 +111,6 @@ fn test_faults(sim: &Tree) -> Faults {
         faults.set(entry, Fault::HangOnOpen);
     }
     faults
-}
-
-/// The demo's files' contents, for the Duplicates tab: read from the
-/// generated tree, as its paths, under [`ROOT`], name them.
-#[derive(Clone)]
-struct Generated(Arc<Tree>);
-
-impl tss_duplicates::Source for Generated {
-    type File = (u64, tss_sim::Content);
-
-    fn open(&self, path: &Path) -> io::Result<tss_duplicates::Opened<Self::File>> {
-        let bytes = names::to_bytes(path.as_os_str());
-        let inside = bytes.strip_prefix(ROOT.as_bytes()).unwrap_or(&bytes);
-        let id = self
-            .0
-            .find(inside)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        let inode = match self.0.entry(id).kind {
-            Kind::HardLink(to) => to,
-            _ => id,
-        };
-        let f = self
-            .0
-            .file(inode)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let identity = tss_duplicates::Identity {
-            device: tss_sim::memfs::DEVICE,
-            inode: inode.index() as u128,
-        };
-        Ok(tss_duplicates::Opened {
-            file: (f.size, f.content.clone()),
-            identity,
-            len: Some(f.size),
-            // Made up: nothing to remember.
-            stamp: None,
-        })
-    }
-
-    fn read_at(&self, (size, content): &mut Self::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        Ok(content.read_at(*size, offset, buf))
-    }
 }
 
 /// Bytes on disk of every file a scan can reach, each counted once.

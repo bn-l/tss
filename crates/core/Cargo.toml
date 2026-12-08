@@ -27,7 +27,8 @@ zstd.workspace = true
 tss-tui.workspace = true
 tss-filter.workspace = true
 tss-delete.workspace = true
-tss-duplicates.workspace = true
+# sim: demo mode reads the generated files' contents.
+tss-duplicates = { workspace = true, features = ["sim"] }
 tss-scan.workspace = true
 # Demo mode's tree and in-memory file system.
 tss-sim.workspace = true

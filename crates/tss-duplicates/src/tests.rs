@@ -1,45 +1,17 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
 
 use tss_engine::{Engine, Keep};
 use tss_scan::{Scan, ScanOptions};
 use tss_sim::memfs::MemFs;
-use tss_sim::{Content, EntryId, Kind, PlantedKind, Shape, Tree as Sim};
+use tss_sim::{EntryId, PlantedKind, Shape, Tree as Sim};
 use tss_tree::Tree;
 
 use super::*;
-
-/// Files' contents from a generated tree, every byte read counted by the
-/// file it came from.
-struct SimSource {
-    sim: Arc<Sim>,
-    read: Mutex<HashMap<EntryId, u64>>,
-}
-
-impl SimSource {
-    fn new(sim: Arc<Sim>) -> SimSource {
-        SimSource {
-            sim,
-            read: Mutex::default(),
-        }
-    }
-
-    /// The file a path names: the scan's root is `home`. Its contents are
-    /// its real ones, cut at [`CAP`].
-    fn file(&self, path: &Path) -> Option<(EntryId, u64, Content)> {
-        let inside = path.strip_prefix("home").ok()?;
-        let id = self.sim.find(tss_scan::names::to_bytes(inside.as_os_str()))?;
-        let inode = match self.sim.entry(id).kind {
-            Kind::HardLink(to) => to,
-            _ => id,
-        };
-        let f = self.sim.file(inode)?;
-        Some((inode, f.size, f.content.clone()))
-    }
-}
+use crate::sim::SimSource;
 
 /// A backend reporting no file longer than [`CAP`]: generated files claim
 /// real sizes, gigabytes of mostly zeros, too many to hash in a test.
@@ -88,34 +60,6 @@ impl tss_scan::Backend for Capped {
         self.0.stat_batch(dir, batch)?;
         Capped::cap(batch);
         Ok(())
-    }
-}
-
-impl Source for SimSource {
-    type File = (EntryId, u64, Content);
-
-    fn open(&self, path: &Path) -> io::Result<Opened<Self::File>> {
-        let f = self
-            .file(path)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        let identity = Identity {
-            device: 1,
-            inode: f.0.index() as u128,
-        };
-        let len = Some(f.1.min(CAP));
-        Ok(Opened {
-            file: f,
-            identity,
-            len,
-            stamp: None,
-        })
-    }
-
-    fn read_at(&self, (id, size, content): &mut Self::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let room = CAP.saturating_sub(offset).min(buf.len() as u64) as usize;
-        let n = content.read_at(*size, offset, &mut buf[..room]);
-        *self.read.lock().expect("the counts").entry(*id).or_default() += n as u64;
-        Ok(n)
     }
 }
 
@@ -180,7 +124,7 @@ fn every_planted_copy_is_found_and_nothing_else_is_matched() {
         let sim = Arc::new(tss_sim::generate(&Shape::new(seed, 4_000)));
         let engine = scanned(&sim);
         let tree = engine.tree().expect("a tree");
-        let source = SimSource::new(Arc::clone(&sim));
+        let source = SimSource::new(Arc::clone(&sim), b"home").capped(CAP);
 
         // Act
         let (groups, folder_groups, _) = find(tree, &source, 1);
@@ -294,14 +238,14 @@ fn no_file_is_read_more_than_once() {
     // Arrange
     let sim = Arc::new(tss_sim::generate(&Shape::new(3, 4_000)));
     let engine = scanned(&sim);
-    let source = SimSource::new(Arc::clone(&sim));
+    let source = SimSource::new(Arc::clone(&sim), b"home").capped(CAP);
 
     // Act
     find(engine.tree().expect("a tree"), &source, 1);
 
     // Assert: no file's bytes were read more than its length, though some
     // were in several groups' running (the small files inside folders).
-    let read = source.read.lock().expect("the counts");
+    let read = source.read();
     assert!(!read.is_empty());
     for (&id, &bytes) in read.iter() {
         let size = sim.file(id).expect("a file").size.min(CAP);

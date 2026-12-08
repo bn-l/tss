@@ -22,6 +22,8 @@ pub mod order;
 mod original;
 pub mod replace;
 mod runner;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
 mod source;
 
 use std::collections::{HashMap, HashSet};
