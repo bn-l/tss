@@ -1,16 +1,15 @@
 //! tss's one theme (plan, section 7.4), as the playground's `accepted` and
 //! `accepted-fallbacks` pages draw it, in whatever the terminal can show.
 //!
-//! The interface is in Sonokai, the terminal's own colours. The tree's
-//! colours and the ncdu bars are the user's choice ([`Look`]); when both are
-//! purple, the accent is the lavender too, so the whole app is purple. In 16
-//! colours, or ASCII, the map is drawn with lines between its tiles instead
-//! of the fine bevel; without colour there is no map at all.
+//! The interface is in Sonokai, the terminal's own colours. The ncdu bars
+//! are the user's choice ([`Look`]): purple bars make the whole app purple,
+//! the accent lavender too, and type-coloured bars give each file type its
+//! own hue.
 //!
 //! xtask's `look` test checks every value here against the playground's
 //! `Theme::for_terminal`, for every look in every terminal.
 
-pub use tss_config::{Mode, NcduBars, TreeColours};
+pub use tss_config::NcduBars;
 use tss_filter::FileClass;
 
 use crate::color::{Lch, Rgb};
@@ -39,31 +38,9 @@ pub struct Terminal {
     pub ascii: bool,
 }
 
-impl Terminal {
-    /// Whether the Tree can be shown: without colour its tiles can't be told
-    /// apart.
-    pub fn tree(self) -> bool {
-        self.palette != Palette::None
-    }
-
-    /// What the screen shows in `mode`: Simple sends no colour, whatever the
-    /// terminal can show.
-    pub fn in_mode(self, mode: Mode) -> Terminal {
-        match mode {
-            Mode::Simple => Terminal {
-                palette: Palette::None,
-                ..self
-            },
-            Mode::Flashy => self,
-        }
-    }
-}
-
 /// What the user chose in the options (plan, section 8.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Look {
-    pub mode: Mode,
-    pub tree: TreeColours,
     pub ncdu: NcduBars,
 }
 
@@ -112,61 +89,24 @@ pub struct Theme {
     pub warn: Rgb,
     /// Each file class's colour, in [`FileClass::FILES`] order.
     pub classes: [Lch; 11],
-    /// Open folders' ground: hue, chroma, lightness at depth 0, and the
-    /// change per level.
-    pub folder_h: f64,
-    pub folder_c: f64,
-    pub folder_l: f64,
-    pub folder_step: f64,
-    /// Open folders' title bars: lightness at depth 0, change per level.
-    pub header_l: f64,
-    pub header_step: f64,
-    /// Every closed folder's colour, with the purple tree.
-    pub kind_folder: Option<Lch>,
+    /// A folder's colour.
+    pub folder: Lch,
     /// The ncdu rows' colours, folders then files, when they don't follow
     /// the file types.
     pub list_kind: Option<(Lch, Lch)>,
-    /// Text on light and on dark tiles.
-    pub ink_dark: Rgb,
-    pub ink_light: Rgb,
-    /// Closed folders and files coloured by kind, SpaceSniffer's way, each
-    /// level `level_contrast` darker.
-    pub by_kind: bool,
-    pub level_contrast: f64,
     pub bars: Bars,
-    /// The map drawn with ASCII lines between its tiles, where the fine
-    /// bevel's shades or blocks can't be shown.
-    pub lines: bool,
     pub palette: Palette,
     pub ascii: bool,
 }
 
 impl Theme {
-    /// How far Spotlight pulls every tile but the selected one towards the
-    /// background.
-    pub const SPOTLIGHT: f64 = 0.55;
-    /// The fine bevel: lightness added along each tile's top and left, and
-    /// taken off along its bottom and right.
-    pub const BEVEL_LIGHT: f64 = 0.09;
-    pub const BEVEL_DARK: f64 = 0.09;
-    /// How much lighter than their tile the small items' dots are.
-    pub const REST_DOTS: f64 = 0.06;
-    /// A folder folded by the memory limit is hatched: every
-    /// `HATCH_EVERY`th diagonal of pixels across it this much darker
-    /// (plan, section 5.6).
-    pub const HATCH: f64 = 0.07;
-    pub const HATCH_EVERY: i32 = 8;
-    /// The dots of the small items' tile.
-    pub const REST_GLYPH: &str = "⠿";
-
     /// The theme for `look`, as `terminal` can show it.
     pub fn new(look: Look, terminal: Terminal) -> Theme {
         use sonokai::*;
-        let mut t = Theme::chosen(look);
-        let term = terminal.in_mode(look.mode);
-        let few = matches!(term.palette, Palette::Ansi16 | Palette::None);
-        t.lines = term.ascii || few;
-        if term.ascii || term.palette == Palette::None {
+        let purple = look.ncdu != NcduBars::Type;
+        let mut t = Theme::chosen(look, purple);
+        let few = matches!(terminal.palette, Palette::Ansi16 | Palette::None);
+        if terminal.ascii || terminal.palette == Palette::None {
             t.bars = Bars::Classic;
         }
         if few {
@@ -176,39 +116,38 @@ impl Theme {
             // secondary text.
             let c = Lch::from_rgb;
             (t.panel, t.chrome, t.chrome_hi, t.dim, t.faint) = (BG0, BG0, BLACK, GREY, GREY);
-            (t.header_l, t.header_step, t.folder_step, t.folder_c) = (c(GREY).l, 0.0, 0.0, 0.0);
-            t.level_contrast = 0.0;
-            t.classes = match look.tree {
-                TreeColours::Purple => [c(FG); 11],
-                TreeColours::Type => [
+            t.classes = if purple {
+                [c(FG); 11]
+            } else {
+                [
                     RED, PURPLE, PURPLE, YELLOW, GREEN, BLUE, ORANGE, GREEN, GREY, GREY, GREY,
                 ]
-                .map(c),
+                .map(c)
             };
-            if look.tree == TreeColours::Purple {
-                t.kind_folder = Some(c(PURPLE));
-            }
+            t.folder = if purple {
+                c(PURPLE)
+            } else {
+                Lch::new(0.50, 0.03, Lch::from_rgb(BG0).h)
+            };
             if look.ncdu == NcduBars::Purple {
                 t.list_kind = Some((c(PURPLE), c(PURPLE)));
             }
-            let both = look.tree == TreeColours::Purple && look.ncdu == NcduBars::Purple;
-            t.accent = if both { PURPLE } else { YELLOW };
+            t.accent = if look.ncdu == NcduBars::Purple { PURPLE } else { YELLOW };
         }
-        t.palette = term.palette;
-        t.ascii = term.ascii;
+        t.palette = terminal.palette;
+        t.ascii = terminal.ascii;
         t
     }
 
-    /// The look in full colour.
-    fn chosen(look: Look) -> Theme {
+    /// The look in full colour: `purple` files and folders, or each file
+    /// type its own hue.
+    fn chosen(look: Look, purple: bool) -> Theme {
         let mut t = Theme::interface();
-        let purple = t.classes[FileClass::Audio as usize];
-        let lavender = Lch::new(0.86, 0.04, purple.h);
-        if look.tree == TreeColours::Purple {
+        let violet = t.classes[FileClass::Audio as usize];
+        let lavender = Lch::new(0.86, 0.04, violet.h);
+        if purple {
             t.classes = [lavender; 11];
-            t.kind_folder = Some(purple);
-            t.by_kind = true;
-            t.level_contrast = 0.03;
+            t.folder = violet;
         }
         t.bars = match look.ncdu {
             NcduBars::Classic => Bars::Classic,
@@ -216,22 +155,17 @@ impl Theme {
         };
         if look.ncdu == NcduBars::Purple {
             t.list_kind = Some((lavender, lavender));
-        }
-        if look.tree == TreeColours::Purple && look.ncdu == NcduBars::Purple {
             t.accent = lavender.to_rgb();
             t.accent_text = sonokai::BLACK;
         }
         t
     }
 
-    /// Sonokai's interface, with tiles of one lightness and chroma in a hue
-    /// for each file type, and open folders shaded from the background.
+    /// Sonokai's interface, with files of one lightness and chroma in a hue
+    /// for each file type.
     fn interface() -> Theme {
         use sonokai::*;
         let bg = Lch::from_rgb(BG0);
-        // The studies set folders' lightness against a darker background;
-        // it moves with the background's.
-        let shift = |l: f64| l - Lch::new(0.17, 0.012, 265.0).to_rgb().lightness() + BG0.lightness();
         Theme {
             bg: BG0,
             panel: BG1,
@@ -250,92 +184,20 @@ impl Theme {
                 FileClass::System => Lch::new(0.70 - 0.04, 0.105 * 0.45, 255.0),
                 c => Lch::new(0.70, 0.105, class_hue(c)),
             }),
-            folder_h: bg.h,
-            folder_c: bg.c,
-            folder_l: shift(0.27),
-            folder_step: -0.02,
-            header_l: shift(0.38),
-            header_step: -0.025,
-            kind_folder: None,
+            folder: Lch::new(0.50, bg.c.max(0.02) * 1.5, bg.h),
             list_kind: None,
-            ink_dark: BLACK,
-            ink_light: FG,
-            by_kind: false,
-            level_contrast: 0.0,
             bars: Bars::Braille,
-            lines: false,
             palette: Palette::Rgb,
             ascii: false,
         }
     }
 
-    /// True when output is limited to the terminal's 16 colours.
-    pub fn ansi(&self) -> bool {
-        self.palette == Palette::Ansi16
-    }
-
-    /// The colour of a tile of `class`.
+    /// The colour of an item of `class`.
     pub fn class_lch(&self, class: FileClass) -> Lch {
         match class {
-            FileClass::Folder => self.closed_folder(),
+            FileClass::Folder => self.folder,
             c => self.classes[c as usize],
         }
-    }
-
-    /// A folder too small to open.
-    pub fn closed_folder(&self) -> Lch {
-        if self.by_kind {
-            return self
-                .kind_folder
-                .unwrap_or(Lch::new(self.folder_l + 0.16, self.folder_c * 1.6, self.folder_h));
-        }
-        Lch::new(0.50, self.folder_c.max(0.02) * 1.5, self.folder_h)
-    }
-
-    /// The ground of an open folder at `depth`, between and around its
-    /// children.
-    pub fn folder_body(&self, depth: u16) -> Lch {
-        let d = f64::from(depth.min(6));
-        Lch::new(self.folder_l + self.folder_step * d, self.folder_c, self.folder_h)
-    }
-
-    /// The title bar of an open folder at `depth`.
-    pub fn folder_header(&self, depth: u16) -> Lch {
-        let d = f64::from(depth.min(6));
-        Lch::new(self.header_l + self.header_step * d, self.folder_c * 1.6, self.folder_h)
-    }
-
-    /// Text that reads on `bg`.
-    pub fn text_on(&self, bg: Rgb) -> Rgb {
-        // In 16 colours the grey bands take black text too.
-        let light = if self.ansi() { 0.55 } else { 0.62 };
-        if bg.lightness() > light {
-            self.ink_dark
-        } else {
-            self.ink_light
-        }
-    }
-
-    /// Secondary text, such as a size, on `bg`.
-    pub fn subtext_on(&self, bg: Rgb) -> Rgb {
-        if self.ansi() {
-            // No shades between: black on light tiles, the palette's grey on dark.
-            return if bg.lightness() > 0.55 {
-                self.ink_dark
-            } else {
-                sonokai::GREY
-            };
-        }
-        if bg.lightness() > 0.62 {
-            self.ink_dark.mix(bg, 0.3)
-        } else {
-            self.ink_light.mix(bg, 0.25)
-        }
-    }
-
-    /// A tile a filter pushes into the background.
-    pub fn dimmed(&self) -> Lch {
-        Lch::new(0.30, 0.012, 262.0)
     }
 }
 

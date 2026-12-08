@@ -1,10 +1,10 @@
-//! What the interface reads of the tree: a folder's children as both tabs
+//! What the interface reads of the tree: a folder's children as the tabs
 //! show them, folders and files alike.
 //!
 //! A file is known by its folder and a hash of its name. Its place among its
 //! folder's files changes when the folder closes and its files are sorted,
-//! and again after a rescan; its name doesn't. So the selection, marks and
-//! the treemap's animations keep following it (plan, section 5.3).
+//! and again after a rescan; its name doesn't. So the selection and marks
+//! keep following it (plan, section 5.3).
 
 use tss_filter::{FileClass, Filtered};
 use tss_scan::DirId;

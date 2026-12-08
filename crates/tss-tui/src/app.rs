@@ -3,16 +3,15 @@
 //! what each key and click does.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use tracing::{info, warn};
-use tss_config::settings::{NCDU_REVERSE, NCDU_SORT, TREE_DETAIL};
-use tss_config::{Detail, NcduSort, Setting, Value};
+use tss_config::settings::{NCDU_REVERSE, NCDU_SORT};
+use tss_config::{NcduSort, Setting, Value};
 use tss_engine::Engine;
-use tss_layout::Direction;
 use tss_scan::DirId;
 use tss_tree::{DirFlags, Tree};
 
@@ -22,32 +21,23 @@ use crate::model::View;
 use crate::model::{self, Item};
 use crate::ncdu::{self, ListOptions, ListState};
 use crate::strings::{self, Strings};
-use crate::theme::{Look, Mode, Terminal, Theme};
-use crate::treemap::{MapSettings, Treemap};
+use crate::theme::{Look, Terminal, Theme};
 use crate::{delete, errors, options};
 
 /// The tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
-    Tree,
     Ncdu,
     Duplicates,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Tree, Tab::Ncdu, Tab::Duplicates];
-    const WITHOUT_TREE: [Tab; 2] = [Tab::Ncdu, Tab::Duplicates];
-
-    /// The tabs `terminal` shows, numbered from 1 in this order: without
-    /// colour there's no Tree (section 7.4).
-    pub fn shown(terminal: Terminal) -> &'static [Tab] {
-        if terminal.tree() { &Tab::ALL } else { &Tab::WITHOUT_TREE }
-    }
+    /// Every tab, numbered from 1 in this order.
+    pub const ALL: [Tab; 2] = [Tab::Ncdu, Tab::Duplicates];
 
     pub fn label(self, words: &'static Strings) -> &'static str {
         match self {
-            Tab::Tree => words.tab.tree,
             Tab::Ncdu => words.tab.ncdu,
             Tab::Duplicates => words.tab.duplicates,
         }
@@ -71,13 +61,10 @@ pub trait Rescanner {
     /// the user being there (plan, section 4.5).
     fn focus(&self, dirs: &[DirId]);
 
-    /// Folder `path`'s own attributes and its listing, read now, for a
-    /// change seen while watching (plan, section 10.4).
-    ///
-    /// # Errors
-    ///
-    /// If it can't be read.
-    fn list(&self, path: &std::path::Path) -> std::io::Result<(tss_scan::RawEntry, tss_scan::EntryBatch)>;
+    /// Reads folder `path`'s own attributes and its listing, for a change
+    /// seen while watching (plan, section 10.4), on a thread of the
+    /// rescanner's, never the interface's, and gives them to `done` there.
+    fn list(&self, path: PathBuf, done: Listed);
 
     /// Starts a fresh scan of everything, into the same queue, for an
     /// engine of its own; later rescans take their ids from it. `estimate`
@@ -88,6 +75,33 @@ pub trait Rescanner {
     /// If the scan's threads can't start.
     fn everything(&self, estimate: Option<u64>) -> std::io::Result<Engine>;
 }
+
+/// A folder's own attributes and its listing, read for a change seen while
+/// watching.
+pub type Listing = std::io::Result<(tss_scan::RawEntry, tss_scan::EntryBatch)>;
+
+/// Who a folder's listing is given to, on the thread that read it.
+pub type Listed = Box<dyn FnOnce(Listing) + Send>;
+
+/// A folder read again, and its listing.
+type Read = (DirId, Listing);
+
+/// A folder being read again, on the rescanner's threads.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    /// When it was asked for, in the interface's seconds.
+    since: f64,
+    /// It has taken longer than [`STALL_SECS`], and has been reported.
+    stalled: bool,
+}
+
+/// A folder read again that hasn't answered in this long is reported as
+/// stuck, as a scan's is, on a hung mount: the stall timeout's default.
+const STALL_SECS: f64 = 10.0;
+
+/// A replay naming more folders than this is read as one fresh scan of
+/// everything instead (PLAN_responsive-interface.md, section 5.5).
+const REPLAY_MOST: usize = 5_000;
 
 /// Changed folders are gathered this long before they are read again
 /// together (plan, section 10.4).
@@ -131,7 +145,6 @@ pub struct Regions {
     pub tabs: Vec<(u16, u16, Tab)>,
     /// Each folder of the breadcrumb: its first and last column.
     pub crumbs: Vec<(u16, u16, DirId)>,
-    pub map: Option<Rect>,
     /// The list's rows, and the first one shown.
     pub list: Option<(Rect, usize)>,
     /// How many lines of the help the last frame's box showed.
@@ -142,12 +155,11 @@ pub struct Regions {
 }
 
 /// What the interface starts with.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     pub look: Look,
     /// What the terminal can show.
     pub terminal: Terminal,
-    pub map: MapSettings,
     pub tab: Tab,
     pub list: ListOptions,
     /// Report the mouse.
@@ -166,33 +178,10 @@ pub struct Options {
     /// machine: nothing is changed, scanned again, or opened (plan,
     /// section 10.3).
     pub view_only: bool,
-    /// The one tab shown (`--show-only`); none, every tab the terminal can.
+    /// The one tab shown (`--show-only`); none, every tab.
     pub show_only: Option<Tab>,
-    /// The most frames a second an animation draws (`--fps`).
-    pub fps: u16,
     /// How the Duplicates tab looks for copies.
     pub duplicates: crate::duplicates::Settings,
-}
-
-impl Default for Options {
-    fn default() -> Options {
-        Options {
-            look: Look::default(),
-            terminal: Terminal::default(),
-            map: MapSettings::default(),
-            tab: Tab::default(),
-            list: ListOptions::default(),
-            mouse: false,
-            config: None,
-            read_only: false,
-            filter: tss_filter::Filter::default(),
-            demo: false,
-            view_only: false,
-            show_only: None,
-            fps: 60,
-            duplicates: crate::duplicates::Settings::default(),
-        }
-    }
 }
 
 /// A mark on something in a folder being scanned again, kept by where it is
@@ -286,6 +275,10 @@ pub struct App {
     /// The OS lost track of changes anywhere: everything is to be scanned
     /// again.
     rescan_all: bool,
+    /// Folders being read again, off the interface thread, and their
+    /// listings as they come back (PLAN_responsive-interface.md, 3.3).
+    reading: HashMap<DirId, Reading>,
+    listings: (crossbeam_channel::Sender<Read>, crossbeam_channel::Receiver<Read>),
     /// The info panel's breakdown by type, for the folder and version it
     /// was worked out for.
     pub info_types: RefCell<Option<ByType>>,
@@ -300,10 +293,6 @@ pub struct App {
     pub tab: Tab,
     pub cwd: DirId,
     pub selected: Option<Item>,
-    back: Vec<DirId>,
-    forward: Vec<DirId>,
-    pub map: Treemap,
-    pub map_settings: MapSettings,
     pub list: ListState,
     pub info: bool,
     pub overlay: Option<Overlay>,
@@ -312,7 +301,6 @@ pub struct App {
     /// ahead, `d` then `y` before any frame, or a window too small to show
     /// it, confirm nothing.
     pub dialog_seen: Cell<bool>,
-    pub hover: Option<Item>,
     /// Seconds since the interface started.
     pub now: f64,
     /// The process's resident memory, and when it was read: once a second
@@ -345,7 +333,6 @@ pub struct App {
     /// Marks in folders being scanned again, until they come back.
     carried: Vec<Carried>,
     pub show_only: Option<Tab>,
-    fps: u16,
     /// The Duplicates tab, once opened.
     pub dupes: Option<crate::duplicates::Dupes>,
     pub dupes_settings: crate::duplicates::Settings,
@@ -370,6 +357,8 @@ impl App {
             waker: None,
             changed: HashMap::new(),
             subtrees: HashMap::new(),
+            reading: HashMap::new(),
+            listings: crossbeam_channel::unbounded(),
             rescan_all: false,
             info_types: RefCell::new(None),
             followed: None,
@@ -381,15 +370,10 @@ impl App {
             tab: options.tab,
             cwd: DirId::ROOT,
             selected: None,
-            back: Vec::new(),
-            forward: Vec::new(),
-            map: Treemap::new(),
-            map_settings: options.map,
             list,
             info: false,
             overlay: None,
             dialog_seen: Cell::new(false),
-            hover: None,
             now: 0.0,
             resident: None,
             message: None,
@@ -411,7 +395,6 @@ impl App {
             view_only: options.view_only,
             carried: Vec::new(),
             show_only: options.show_only,
-            fps: options.fps.max(1),
             dupes: None,
             dupes_settings: options.duplicates.clone(),
             start_finder: None,
@@ -419,18 +402,15 @@ impl App {
         if let Some(only) = app.show_only {
             app.tab = only;
         }
-        if !app.tabs().contains(&app.tab) {
-            app.tab = Tab::Ncdu;
-        }
         app
     }
 
     /// The tabs shown, numbered from 1 in this order: the one `--show-only`
-    /// names, or every one the terminal can show.
+    /// names, or every one.
     pub fn tabs(&self) -> Vec<Tab> {
         match self.show_only {
             Some(only) => vec![only],
-            None => Tab::shown(self.terminal()).to_vec(),
+            None => Tab::ALL.to_vec(),
         }
     }
 
@@ -479,6 +459,11 @@ impl App {
         self.waker = Some(waker);
     }
 
+    /// What wakes the loop, for work done elsewhere to say it is done.
+    pub(crate) fn waker(&self) -> Option<tss_scan::queue::Waker> {
+        self.waker.clone()
+    }
+
     /// The engine the scan's messages go to: the fresh scan of everything
     /// behind the tree on screen, or the tree on screen.
     pub fn scanning_engine(&mut self) -> &mut Engine {
@@ -513,7 +498,8 @@ impl App {
     /// scanned, the tree is up to date to where those changes reached; and
     /// once the OS has replayed all it kept too, it has caught up.
     fn settle(&mut self) {
-        let pending = !self.changed.is_empty() || !self.subtrees.is_empty() || self.rescan_all;
+        let pending =
+            !self.changed.is_empty() || !self.subtrees.is_empty() || self.rescan_all || !self.reading.is_empty();
         if pending || self.scanning() {
             return;
         }
@@ -581,8 +567,9 @@ impl App {
     /// folder again (plan, section 10.4). True if the tree changed.
     pub fn watch_tick(&mut self) -> bool {
         self.follow_screen();
+        let read_in = self.take_listings();
         let Some(watch) = &self.watch else {
-            return false;
+            return read_in;
         };
         let changes = watch.changed();
         for folder in changes.dirs {
@@ -622,7 +609,7 @@ impl App {
                 self.scan_finished();
                 return true;
             }
-            return false;
+            return read_in;
         }
         if std::mem::take(&mut self.rescan_all) {
             // A fresh scan of everything covers whatever else was waiting.
@@ -642,6 +629,11 @@ impl App {
             whole.sort_unstable();
             whole.dedup();
             let tree = self.engine.tree();
+            // A folder inside another read whole is read with it.
+            if let Some(t) = tree {
+                let set: std::collections::HashSet<DirId> = whole.iter().copied().collect();
+                whole.retain(|&w| !std::iter::successors(t.parent(w), |&a| t.parent(a)).any(|a| set.contains(&a)));
+            }
             // A folder below one read whole is read with it.
             let covered = |d: DirId| tree.is_some_and(|t| whole.iter().any(|&w| t.is_within(d, w)));
             let mut listed: Vec<DirId> = folders
@@ -653,7 +645,12 @@ impl App {
             listed.dedup();
             (whole, listed)
         };
-        if whole.contains(&DirId::ROOT) {
+        // A replay naming a great many folders is read as one scan: its
+        // folders' reads would add up to more.
+        if whole.contains(&DirId::ROOT) || whole.len() + listed.len() > REPLAY_MOST {
+            if whole.len() + listed.len() > REPLAY_MOST {
+                info!(folders = whole.len() + listed.len(), "too many folders changed to read one by one");
+            }
             // Next time round, with nothing else being scanned.
             self.rescan_all = true;
             self.dirty = true;
@@ -670,11 +667,38 @@ impl App {
         }
         self.after_tree_change();
         self.dirty = true;
-        // Read in without scanning anything: the tree has settled already.
-        if !self.scanning() {
-            self.scan_finished();
-        }
         true
+    }
+
+    /// Takes in the listings of folders read again since last asked, each
+    /// in proportion to its folder, and reports one taking longer than a
+    /// stuck call would. True if the tree changed.
+    fn take_listings(&mut self) -> bool {
+        let mut any = false;
+        while let Ok((dir, listing)) = self.listings.1.try_recv() {
+            if self.reading.remove(&dir).is_some_and(|r| r.stalled) {
+                self.engine.apply(tss_scan::Message::Resumed { dir });
+            }
+            self.read_in(dir, listing);
+            any = true;
+        }
+        let now = self.now;
+        for (&dir, r) in &mut self.reading {
+            if !r.stalled && now - r.since >= STALL_SECS {
+                r.stalled = true;
+                let since = std::time::Duration::from_secs_f64(r.since.max(0.0));
+                self.engine.apply(tss_scan::Message::Stalled { dir, since });
+            }
+        }
+        if any {
+            self.after_tree_change();
+            self.dirty = true;
+            // Read in without scanning anything: the tree has settled.
+            if self.reading.is_empty() && !self.scanning() {
+                self.scan_finished();
+            }
+        }
+        any
     }
 
     /// The folder at `path` if the tree has it, else the nearest folder
@@ -694,6 +718,10 @@ impl App {
         let (Some(rescanner), Some(tree)) = (&self.rescanner, self.engine.tree()) else {
             return;
         };
+        // Gone already, with a folder above it read again earlier.
+        if !tree.is_live(dir) {
+            return;
+        }
         let flags = tree.flags(dir);
         let own_path = PathBuf::from(tss_scan::names::to_os(&tree.path(dir)));
         if flags.intersects(DirFlags::OTHER_FS | DirFlags::EXCLUDED | DirFlags::FIRMLINK) {
@@ -703,11 +731,44 @@ impl App {
             self.rescan_subtree(dir);
             return;
         }
-        if flags.contains(DirFlags::SCANNING) || !flags.contains(DirFlags::LISTED) {
+        // Still being scanned, or being read already: read again once it
+        // is in, as what is being read may be from before this change.
+        if flags.contains(DirFlags::SCANNING) || !flags.contains(DirFlags::LISTED) || self.reading.contains_key(&dir) {
             self.changed.insert(own_path, self.now);
             return;
         }
-        let (own, batch) = match rescanner.list(&own_path) {
+        self.reading.insert(
+            dir,
+            Reading {
+                since: self.now,
+                stalled: false,
+            },
+        );
+        let (send, waker) = (self.listings.0.clone(), self.waker.clone());
+        rescanner.list(
+            own_path,
+            Box::new(move |listing| {
+                if send.send((dir, listing)).is_ok()
+                    && let Some(w) = waker
+                {
+                    w.wake();
+                }
+            }),
+        );
+    }
+
+    /// Puts in folder `dir`'s `listing`, read again: folders new in it are
+    /// scanned in, those gone taken out. Gone itself, its parent is read.
+    fn read_in(&mut self, dir: DirId, listing: Listing) {
+        let (Some(rescanner), Some(tree)) = (&self.rescanner, self.engine.tree()) else {
+            return;
+        };
+        // Taken out meanwhile, by a scan of a folder above it.
+        if !tree.is_live(dir) {
+            return;
+        }
+        let own_path = PathBuf::from(tss_scan::names::to_os(&tree.path(dir)));
+        let (own, batch) = match listing {
             Ok(listed) => listed,
             // Gone: its parent's listing no longer has it.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -724,12 +785,6 @@ impl App {
         };
         match self.engine.relist(dir, &own, &batch) {
             Ok(Some(relisted)) => {
-                if let (Some(d), Some(tree)) = (self.dupes.as_mut(), self.engine.tree()) {
-                    for &gone in &relisted.gone {
-                        d.forget(tree, Item::Dir(gone));
-                    }
-                    d.changed(tree, dir);
-                }
                 if let Some(tree) = self.engine.tree() {
                     let gone = &relisted.gone;
                     self.marks
@@ -792,8 +847,7 @@ impl App {
     }
 
     /// The fresh scan of everything takes the tree's place: the view, the
-    /// marks and the tabs follow each folder there by name, and what
-    /// changed size flashes. The tree is up to date to where the OS's
+    /// marks and the tabs follow each folder there by name. The tree is up to date to where the OS's
     /// changes were as the scan started; those since are read in after.
     fn adopt(&mut self) {
         let Some(fresh) = self.incoming.take() else {
@@ -818,17 +872,7 @@ impl App {
         };
         self.cwd = to.get(&self.cwd).copied().unwrap_or(DirId::ROOT);
         self.selected = self.selected.and_then(item);
-        self.hover = None;
         self.marks = std::mem::take(&mut self.marks).into_iter().filter_map(item).collect();
-        self.back = std::mem::take(&mut self.back)
-            .into_iter()
-            .filter_map(|d| to.get(&d).copied())
-            .collect();
-        self.forward = std::mem::take(&mut self.forward)
-            .into_iter()
-            .filter_map(|d| to.get(&d).copied())
-            .collect();
-        self.map.renumber(item);
         // Duplicates found in the old tree are found again in the fresh one;
         // remembered hashes make that quick.
         self.dupes = None;
@@ -941,8 +985,6 @@ impl App {
                 let top = std::iter::successors(Some(self.cwd), |&d| tree.parent(d)).last();
                 if top != Some(DirId::ROOT) {
                     self.cwd = above.unwrap_or(DirId::ROOT);
-                    self.back.clear();
-                    self.forward.clear();
                 }
                 if self
                     .selected
@@ -1019,13 +1061,8 @@ impl App {
         self.carried = waiting;
     }
 
-    /// What the screen shows in the chosen mode: Simple sends no colour.
+    /// What the screen can show.
     pub fn terminal(&self) -> Terminal {
-        self.terminal.in_mode(self.look.mode)
-    }
-
-    /// What the terminal itself can show, whatever the mode.
-    pub fn raw_terminal(&self) -> Terminal {
         self.terminal
     }
 
@@ -1040,14 +1077,6 @@ impl App {
             warn!("{e}");
             self.say(e.to_string());
         }
-    }
-
-    /// Opens the map this many levels below the folder on screen, and
-    /// saves it.
-    pub fn set_detail(&mut self, detail: Detail) {
-        self.map_settings.detail = u16::from(detail.levels());
-        self.save(&TREE_DETAIL, &detail);
-        self.dirty = true;
     }
 
     pub fn tree(&self) -> Option<&Tree> {
@@ -1110,8 +1139,8 @@ impl App {
 
     /// Each pass of the loop: what has run its time goes. A message past
     /// its few seconds clears, with a frame to show it gone; the Duplicates
-    /// tab's readers are listened to whichever tab shows, its frames coming
-    /// as `next_frame_in` says.
+    /// tab's readers and workers are listened to whichever tab shows, and
+    /// what they bring is drawn, as the tab bar shows it on every tab.
     pub fn tick(&mut self) {
         if self
             .message
@@ -1121,7 +1150,9 @@ impl App {
             self.message = None;
             self.dirty = true;
         }
-        crate::duplicates::poll(self);
+        if crate::duplicates::poll(self) {
+            self.dirty = true;
+        }
     }
 
     /// A message for the status bar, for a few seconds.
@@ -1138,18 +1169,11 @@ impl App {
             .map(|(m, _)| m.as_str())
     }
 
-    /// When the next frame is due for something that moves: an animation,
-    /// a message running out, or the scan's progress.
+    /// When the next frame is due for something that changes by itself: a
+    /// message running out, or the scan's progress.
     pub fn next_frame_in(&self) -> Option<f64> {
         let mut soonest: Option<f64> = None;
         let mut due = |s: f64| soonest = Some(soonest.map_or(s, |t| t.min(s)));
-        if self.tab == Tab::Tree && self.map.animating(self.now) {
-            due(1.0 / f64::from(self.fps));
-        }
-        // The morph's last step, settled, is drawn too.
-        if self.tab == Tab::Tree && self.map.settling(self.now) {
-            due(0.0);
-        }
         if self.scanning() {
             due(0.1);
         }
@@ -1183,21 +1207,6 @@ impl App {
         soonest
     }
 
-    /// Folders the map opens whatever the detail level: those holding the
-    /// selection, so it is always on screen (section 7.2).
-    pub fn forced_open(&self) -> HashSet<DirId> {
-        let (Some(tree), Some(sel)) = (self.tree(), self.selected) else {
-            return HashSet::new();
-        };
-        let start = match sel {
-            Item::Dir(d) => tree.parent(d),
-            Item::File { dir, .. } => Some(dir),
-        };
-        std::iter::successors(start, |&d| tree.parent(d))
-            .take_while(|&d| d != self.cwd)
-            .collect()
-    }
-
     /// Opens folder `dir` in every tab, choosing `select` in it. If it is
     /// still being scanned, it is read first.
     pub fn open(&mut self, dir: DirId, select: Option<Item>) {
@@ -1212,10 +1221,7 @@ impl App {
             return;
         }
         if dir != self.cwd {
-            self.back.push(self.cwd);
-            self.forward.clear();
             self.cwd = dir;
-            self.map.zoomed();
             self.list.scroll = 0;
             self.focus_scan();
         }
@@ -1249,22 +1255,8 @@ impl App {
         }
     }
 
-    /// Opens folder `item`, choosing its largest child; or, for a file in a
-    /// folder deeper than the one on screen, opens that folder, choosing
-    /// the file.
-    pub fn zoom_in(&mut self, item: Item) {
-        match item {
-            Item::Dir(d) => {
-                let largest = self.view().and_then(|v| v.largest(d, 1).0.first().map(|e| e.item));
-                self.open(d, largest);
-            }
-            Item::File { dir, .. } if dir != self.cwd => self.open(dir, Some(item)),
-            Item::File { .. } => {}
-        }
-    }
-
     /// Opens the folder above, choosing the one left.
-    pub fn zoom_out(&mut self) {
+    pub fn go_up(&mut self) {
         let Some(up) = self.tree().and_then(|t| t.parent(self.cwd)) else {
             self.say(self.words.message.at_top);
             return;
@@ -1273,33 +1265,8 @@ impl App {
         self.open(up, Some(Item::Dir(left)));
     }
 
-    fn history(&mut self, back: bool) {
-        let Some(tree) = self.engine.tree() else {
-            return;
-        };
-        let (from, to) = if back {
-            (&mut self.back, &mut self.forward)
-        } else {
-            (&mut self.forward, &mut self.back)
-        };
-        // A folder gone since, or folded away, is passed over.
-        while let Some(d) = from.pop() {
-            if !tree.is_live(d) || tree.flags(d).contains(DirFlags::FOLDED) {
-                continue;
-            }
-            to.push(self.cwd);
-            self.cwd = d;
-            self.selected = None;
-            self.list.scroll = 0;
-            self.map.zoomed();
-            self.focus_scan();
-            self.dirty = true;
-            return;
-        }
-    }
-
-    /// After the tree changed: the folder on screen, the chosen item, the
-    /// marks and the way back and forward keep only what is still in it.
+    /// After the tree changed: the folder on screen, the chosen item and the
+    /// marks keep only what is still in it.
     /// The view goes up to the nearest folder that is.
     pub(crate) fn after_tree_change(&mut self) {
         let Some(tree) = self.engine.tree() else {
@@ -1310,15 +1277,10 @@ impl App {
                 .find(|&d| tree.is_live(d))
                 .unwrap_or(DirId::ROOT);
             self.list.scroll = 0;
-            self.map.zoomed();
         }
         let shown = |i: Item| model::entry(tree, i).is_some();
         self.selected = self.selected.filter(|&s| shown(s));
-        self.hover = self.hover.filter(|&h| shown(h));
         self.marks.retain(|&m| shown(m));
-        let open = |d: &DirId| tree.is_live(*d) && !tree.flags(*d).contains(DirFlags::FOLDED);
-        self.back.retain(open);
-        self.forward.retain(open);
     }
 
     /// Applies one input event.
@@ -1355,7 +1317,6 @@ impl App {
             Some(Overlay::Help { scroll }) => self.help_key(scroll, keys::action(Scope::Help, &k)),
             None => {
                 let on_tab = match self.tab {
-                    Tab::Tree => keys::action(Scope::Tree, &k),
                     Tab::Ncdu => keys::action(Scope::Ncdu, &k),
                     Tab::Duplicates => keys::action(Scope::Duplicates, &k),
                 };
@@ -1440,47 +1401,9 @@ impl App {
                 }
             }
             action => match self.tab {
-                Tab::Tree => self.tree_act(action),
                 Tab::Ncdu => ncdu::act(self, action),
                 Tab::Duplicates => crate::duplicates::act(self, action),
             },
-        }
-    }
-
-    fn tree_act(&mut self, action: Action) {
-        let detail = self.map_settings.detail as u8;
-        match action {
-            Action::Back => self.history(true),
-            Action::Forward => self.history(false),
-            Action::ZoomIn => {
-                if let Some(s) = self.selected {
-                    self.zoom_in(s);
-                }
-            }
-            Action::ZoomOut => self.zoom_out(),
-            Action::Top => {
-                // Back at the top, the folder that leads to where it was is
-                // chosen.
-                let toward = self.tree().and_then(|t| {
-                    std::iter::successors(Some(self.cwd), |&d| t.parent(d)).find(|&d| t.parent(d) == Some(DirId::ROOT))
-                });
-                self.open(DirId::ROOT, toward.map(Item::Dir));
-            }
-            Action::MoreDetail => self.set_detail(Detail::new(detail + 1)),
-            Action::LessDetail => self.set_detail(Detail::new(detail.saturating_sub(1))),
-            Action::Left | Action::Right | Action::Up | Action::Down => {
-                let d = match action {
-                    Action::Left => Direction::Left,
-                    Action::Right => Direction::Right,
-                    Action::Up => Direction::Up,
-                    _ => Direction::Down,
-                };
-                self.selected = match self.selected {
-                    Some(s) => self.map.neighbour(s, d).or(Some(s)),
-                    None => self.map.first(),
-                };
-            }
-            _ => {}
         }
     }
 
@@ -1510,89 +1433,45 @@ impl App {
             return;
         }
         let (col, row) = (m.column, m.row);
-        match m.kind {
-            MouseEventKind::Moved => {
-                let hover = self.regions.map.and_then(|_| self.map.item_at(col, row));
-                if hover != self.hover {
-                    self.hover = hover;
-                    self.dirty = true;
-                }
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.dirty = true;
+            let double = self
+                .last_click
+                .is_some_and(|(t, c, r)| self.now - t < DOUBLE_CLICK_SECS && (c, r) == (col, row));
+            self.last_click = Some((self.now, col, row));
+            if row == 0
+                && let Some(&(_, _, tab)) = self.regions.tabs.iter().find(|&&(a, b, _)| (a..b).contains(&col))
+            {
+                self.tab = tab;
+                return;
             }
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.dirty = true;
-                let double = self
-                    .last_click
-                    .is_some_and(|(t, c, r)| self.now - t < DOUBLE_CLICK_SECS && (c, r) == (col, row));
-                self.last_click = Some((self.now, col, row));
-                if row == 0
-                    && let Some(&(_, _, tab)) = self.regions.tabs.iter().find(|&&(a, b, _)| (a..b).contains(&col))
-                {
-                    self.tab = tab;
-                    return;
-                }
-                if row == 1
-                    && let Some(&(_, _, dir)) = self.regions.crumbs.iter().find(|&&(a, b, _)| (a..b).contains(&col))
-                {
-                    self.open(dir, None);
-                    return;
-                }
-                if self
-                    .regions
-                    .unreadable
-                    .is_some_and(|(a, b, y)| y == row && (a..b).contains(&col))
-                {
-                    self.overlay = Some(Overlay::Errors { row: 0 });
-                    return;
-                }
-                match self.tab {
-                    Tab::Tree => {
-                        if let Some(item) = self.map.item_at(col, row) {
-                            self.selected = Some(item);
-                            if double {
-                                self.zoom_in(item);
-                            }
-                        }
-                    }
-                    Tab::Ncdu => {
-                        if let Some((r, first)) = self.regions.list
-                            && r.contains(ratatui::layout::Position::new(col, row))
-                        {
-                            ncdu::click(self, first + usize::from(row - r.y), double);
-                        }
-                    }
-                    Tab::Duplicates => {}
-                }
+            if row == 1
+                && let Some(&(_, _, dir)) = self.regions.crumbs.iter().find(|&&(a, b, _)| (a..b).contains(&col))
+            {
+                self.open(dir, None);
+                return;
             }
-            MouseEventKind::Down(MouseButton::Right) if self.tab == Tab::Tree => {
-                self.dirty = true;
-                self.zoom_out();
+            if self
+                .regions
+                .unreadable
+                .is_some_and(|(a, b, y)| y == row && (a..b).contains(&col))
+            {
+                self.overlay = Some(Overlay::Errors { row: 0 });
+                return;
             }
-            MouseEventKind::ScrollUp if self.tab == Tab::Tree => {
-                self.dirty = true;
-                if let Some(Item::Dir(d)) = self.map.item_at(col, row) {
-                    // In one level at the pointer: the child of the folder on
-                    // screen that holds it.
-                    let step = self.tree().and_then(|t| {
-                        std::iter::successors(Some(d), |&a| t.parent(a)).find(|&a| t.parent(a) == Some(self.cwd))
-                    });
-                    if let Some(s) = step {
-                        self.open(s, None);
-                    }
-                }
+            if self.tab == Tab::Ncdu
+                && let Some((r, first)) = self.regions.list
+                && r.contains(ratatui::layout::Position::new(col, row))
+            {
+                ncdu::click(self, first + usize::from(row - r.y), double);
             }
-            MouseEventKind::ScrollDown if self.tab == Tab::Tree => {
-                self.dirty = true;
-                self.zoom_out();
-            }
-            _ => {}
         }
     }
 
     /// What an action acts on: the marked items, or the chosen one when
     /// nothing is marked.
     pub fn acted_on(&self) -> Vec<Item> {
-        // The Tree tab has no marks: those made on the ncdu tab stay there.
-        if self.marks.is_empty() || self.tab == Tab::Tree {
+        if self.marks.is_empty() {
             self.selected.into_iter().collect()
         } else {
             self.marks.iter().copied().collect()
@@ -1632,13 +1511,10 @@ impl App {
         model::entry(tree, self.selected?)
     }
 
-    /// Says what a mode change did, and moves off the Tree where it went.
+    /// Puts the look `look` in force.
     pub fn set_look(&mut self, look: Look) {
         self.look = look;
         self.theme = Theme::new(look, self.terminal);
-        if look.mode == Mode::Simple && self.tab == Tab::Tree {
-            self.tab = Tab::Ncdu;
-        }
         self.dirty = true;
     }
 

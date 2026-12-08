@@ -202,9 +202,6 @@ fn start(app: &mut App, summary: Summary) {
         app.say(e.to_string());
         return;
     }
-    if let Some(&first) = summary.items.first() {
-        app.map.dissolve(first);
-    }
     let mut holders: Vec<(DirId, std::path::PathBuf, (u64, u64))> = Vec::new();
     if let Some(tree) = app.tree().filter(|_| changes.deleter.is_some()) {
         for &item in &summary.items {

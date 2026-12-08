@@ -18,7 +18,6 @@ use crate::strings::Strings;
 pub enum Scope {
     /// Every tab.
     All,
-    Tree,
     Ncdu,
     Duplicates,
     /// The delete and replace dialogs.
@@ -31,9 +30,8 @@ pub enum Scope {
 
 impl Scope {
     /// In the order the help lists them.
-    pub const ORDER: [Scope; 9] = [
+    pub const ORDER: [Scope; 8] = [
         Scope::All,
-        Scope::Tree,
         Scope::Ncdu,
         Scope::Duplicates,
         Scope::Dialog,
@@ -47,7 +45,6 @@ impl Scope {
         let k = &w.keys;
         match self {
             Scope::All => k.all,
-            Scope::Tree => k.tree,
             Scope::Ncdu => k.ncdu,
             Scope::Duplicates => k.duplicates,
             Scope::Dialog => k.dialogs,
@@ -97,13 +94,6 @@ pub enum Action {
     PageDown,
     Home,
     End,
-    ZoomIn,
-    ZoomOut,
-    Back,
-    Forward,
-    Top,
-    MoreDetail,
-    LessDetail,
     Open,
     Parent,
     Sort(NcduSort),
@@ -141,7 +131,6 @@ pub enum Key {
     Ctrl(char),
     /// `⌘`, which only terminals with the kitty keyboard protocol pass on.
     Cmd(char),
-    Alt(KeyCode),
 }
 
 impl Key {
@@ -153,7 +142,6 @@ impl Key {
             Key::Code(code) => k.code == code && held.is_empty(),
             Key::Ctrl(c) => k.code == KeyCode::Char(c) && held == KeyModifiers::CONTROL,
             Key::Cmd(c) => k.code == KeyCode::Char(c) && held == KeyModifiers::SUPER,
-            Key::Alt(code) => k.code == code && held == KeyModifiers::ALT,
         }
     }
 
@@ -181,7 +169,6 @@ impl Key {
             Key::Code(c) => code(c),
             Key::Ctrl(c) => format!("Ctrl-{c}"),
             Key::Cmd(c) => format!("⌘{c}"),
-            Key::Alt(c) => format!("Alt-{}", code(c)),
         }
     }
 
@@ -192,7 +179,7 @@ impl Key {
             Key::Char(_) => 0,
             Key::Code(KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right) => 1,
             Key::Code(_) => 2,
-            Key::Ctrl(_) | Key::Cmd(_) | Key::Alt(_) => 3,
+            Key::Ctrl(_) | Key::Cmd(_) => 3,
         }
     }
 }
@@ -236,7 +223,7 @@ impl Row {
 }
 
 use Action as A;
-use Key::{Alt, Char as C, Cmd, Code, Ctrl};
+use Key::{Char as C, Cmd, Code, Ctrl};
 use KeyCode as K;
 
 const fn row(scope: Scope, keys: &'static [(Key, Action)], what: fn(&Strings) -> &'static str) -> Row {
@@ -290,61 +277,6 @@ pub static ROWS: &[Row] = &[
     pointer(Scope::All, &[], |w| w.keys.click_tab, |w| w.keys.click_tab_does),
     pointer(Scope::All, &[], |w| w.keys.click_path, |w| w.keys.click_path_does),
     pointer(Scope::All, &[], |w| w.keys.click_unreadable, |w| w.keys.errors_open),
-    // The Tree.
-    row(
-        Scope::Tree,
-        &[
-            (Code(K::Left), A::Left),
-            (Code(K::Right), A::Right),
-            (Code(K::Up), A::Up),
-            (Code(K::Down), A::Down),
-            (C('h'), A::Left),
-            (C('j'), A::Down),
-            (C('k'), A::Up),
-            (C('l'), A::Right),
-        ],
-        |w| w.keys.tree_move,
-    ),
-    pointer(Scope::Tree, &[], |w| w.keys.click, |w| w.keys.tree_click),
-    pointer(
-        Scope::Tree,
-        &[(Code(K::Enter), A::ZoomIn)],
-        |w| w.keys.double_click,
-        |w| w.keys.zoom_in,
-    ),
-    pointer(
-        Scope::Tree,
-        &[
-            (Code(K::Backspace), A::ZoomOut),
-            (C('u'), A::ZoomOut),
-            (Code(K::Esc), A::ZoomOut),
-        ],
-        |w| w.keys.right_click,
-        |w| w.keys.zoom_out,
-    ),
-    pointer(Scope::Tree, &[], |w| w.keys.wheel, |w| w.keys.wheel_does),
-    row(
-        Scope::Tree,
-        &[
-            (C('['), A::Back),
-            (C(']'), A::Forward),
-            (Alt(K::Left), A::Back),
-            (Alt(K::Right), A::Forward),
-        ],
-        |w| w.keys.history,
-    ),
-    row(Scope::Tree, &[(C('g'), A::Top)], |w| w.keys.top),
-    row(
-        Scope::Tree,
-        &[
-            (C('+'), A::MoreDetail),
-            (C('='), A::MoreDetail),
-            (C('-'), A::LessDetail),
-        ],
-        |w| w.keys.detail,
-    ),
-    row(Scope::Tree, &[(C('y'), A::Copy)], |w| w.keys.tree_copy),
-    row(Scope::Tree, &[(C('d'), A::Delete)], |w| w.keys.tree_delete),
     // The ncdu list.
     row(Scope::Ncdu, ARROWS, |w| w.keys.navigate),
     row(
@@ -397,6 +329,7 @@ pub static ROWS: &[Row] = &[
             (Code(K::Enter), A::Expand),
             (C(' '), A::Expand),
             (Code(K::Right), A::Expand),
+            (C('l'), A::Expand),
         ],
         |w| w.keys.expand,
     ),
@@ -406,7 +339,7 @@ pub static ROWS: &[Row] = &[
     row(Scope::Duplicates, &[(C('c'), A::Replace(How::Clone))], |w| {
         w.keys.clone_copies
     }),
-    row(Scope::Duplicates, &[(C('l'), A::Replace(How::Link))], |w| {
+    row(Scope::Duplicates, &[(C('L'), A::Replace(How::Link))], |w| {
         w.keys.link_copies
     }),
     row(Scope::Duplicates, &[(C('d'), A::Delete)], |w| w.keys.delete_copies),

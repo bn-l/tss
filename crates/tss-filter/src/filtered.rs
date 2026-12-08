@@ -47,6 +47,9 @@ pub struct Filtered {
     matcher: Matcher,
     /// By folder id.
     sums: Vec<Sums>,
+    /// Folders whose sums were worked out, over this view's life: what it
+    /// has cost, for the tests that check a change costs in proportion.
+    worked_out: u64,
 }
 
 impl Filtered {
@@ -131,7 +134,16 @@ impl Filtered {
         for (i, &d) in order.iter().enumerate() {
             by_id[d.index()] = sums[i];
         }
-        Filtered { matcher, sums: by_id }
+        Filtered {
+            matcher,
+            sums: by_id,
+            worked_out: order.len() as u64,
+        }
+    }
+
+    /// Folders whose sums were worked out, over this view's life.
+    pub fn worked_out(&self) -> u64 {
+        self.worked_out
     }
 
     /// What the filter keeps at and below `dir`.

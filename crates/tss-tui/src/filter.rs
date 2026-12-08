@@ -1,8 +1,8 @@
 //! The filter (plan, section 8.4): `f` opens a drawer like the options',
 //! a card over the dimmed tab with a ❯ before the chosen row, one row a
 //! condition. `↑` `↓` choose a row and `←` `→` change it; Include and
-//! Exclude take typed patterns. Every change shows at once, on every tab:
-//! the map morphs to what the filter keeps, and the list shows only that.
+//! Exclude take typed patterns. Every change shows at once: the list shows
+//! only what the filter keeps.
 //!
 //! What the filter keeps is worked out apart from the tree (section 5.7),
 //! at once when the filter changes, and again as the scan changes the tree,
@@ -60,6 +60,8 @@ pub struct FilterState {
     at: f64,
     cost: f64,
     stamp: u64,
+    /// Folders whose sums were worked out, over every filtering so far.
+    worked_out: u64,
 }
 
 impl FilterState {
@@ -86,7 +88,14 @@ impl FilterState {
             at: 0.0,
             cost: 0.0,
             stamp: 0,
+            worked_out: 0,
         }
+    }
+
+    /// Folders whose sums were worked out, over every filtering so far:
+    /// what filtering has cost.
+    pub fn worked_out(&self) -> u64 {
+        self.worked_out
     }
 
     pub fn conditions(&self) -> &Filter {
@@ -154,6 +163,7 @@ impl FilterState {
             }
         };
         self.filtered = usable.is_active().then(|| Filtered::new(tree, matcher));
+        self.worked_out += self.filtered.as_ref().map_or(0, Filtered::worked_out);
         self.seen = Some((tree.version(DirId::ROOT), tree.dir_capacity()));
         self.at = now;
         self.cost = started.elapsed().as_secs_f64();

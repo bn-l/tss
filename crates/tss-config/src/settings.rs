@@ -15,8 +15,8 @@ use clap::{Arg, ArgAction, ArgMatches};
 
 use crate::file::ConfigFile;
 use crate::value::{
-    Colour, ColourMode, Delete, Detail, Fps, Glyphs, Hidden, MemoryLimit, Mode, NcduBars, NcduSort, Original, Paths,
-    ShowOnly, Size, StartTab, Threads, TreeColours, TreeLayout, Value,
+    Colour, ColourMode, Delete, Glyphs, Hidden, MemoryLimit, NcduBars, NcduSort, Original, Paths, ShowOnly, Size,
+    StartTab, Threads, Value,
 };
 
 /// The groups settings come in: a heading in `--help`, and an object in the
@@ -25,7 +25,6 @@ use crate::value::{
 pub enum Group {
     Scan,
     Ui,
-    Tree,
     Ncdu,
     Duplicates,
     Changes,
@@ -37,7 +36,6 @@ impl Group {
         match self {
             Group::Scan => "scan",
             Group::Ui => "ui",
-            Group::Tree => "tree",
             Group::Ncdu => "ncdu",
             Group::Duplicates => "duplicates",
             Group::Changes => "changes",
@@ -49,7 +47,6 @@ impl Group {
         match self {
             Group::Scan => "Scanning",
             Group::Ui => "UI",
-            Group::Tree => "Tree",
             Group::Ncdu => "ncdu",
             Group::Duplicates => "Duplicates",
             Group::Changes => "Changes",
@@ -164,22 +161,13 @@ pub static STALL_TIMEOUT: Setting<Duration> = Setting {
     default: Duration::from_secs(10),
 };
 
-pub static MODE: Setting<Mode> = Setting {
-    group: Group::Ui,
-    key: "mode",
-    long: "mode",
-    short: None,
-    help: "Simple: no colour, and only the ncdu and Duplicates tabs [default: flashy]",
-    default: Mode::Flashy,
-};
-
 pub static TAB: Setting<StartTab> = Setting {
     group: Group::Ui,
     key: "tab",
     long: "tab",
     short: None,
-    help: "Tab to open on [default: tree]",
-    default: StartTab::Tree,
+    help: "Tab to open on [default: ncdu]",
+    default: StartTab::Ncdu,
 };
 
 pub static SHOW_ONLY: Setting<ShowOnly> = Setting {
@@ -191,21 +179,12 @@ pub static SHOW_ONLY: Setting<ShowOnly> = Setting {
     default: ShowOnly::All,
 };
 
-pub static FPS: Setting<Fps> = Setting {
-    group: Group::Ui,
-    key: "fps",
-    long: "fps",
-    short: None,
-    help: "Animation frame cap; over ssh, at most 30 [default: 60]",
-    default: Fps::DEFAULT,
-};
-
 pub static COLOR: Setting<Colour> = Setting {
     group: Group::Ui,
     key: "color",
     long: "color",
     short: None,
-    help: "always: colour even when NO_COLOR is set [default: auto]",
+    help: "always: colour even when NO_COLOR is set; never: no colour [default: auto]",
     default: Colour::Auto,
 };
 
@@ -232,35 +211,8 @@ pub static MOUSE: Setting<bool> = Setting {
     key: "mouse",
     long: "mouse",
     short: None,
-    help: "Report the mouse: clicks, the wheel and hovering",
+    help: "Report the mouse: clicks on the tabs, the path and the list",
     default: true,
-};
-
-pub static TREE_COLORS: Setting<TreeColours> = Setting {
-    group: Group::Tree,
-    key: "colors",
-    long: "tree-colors",
-    short: None,
-    help: "[default: purple]",
-    default: TreeColours::Purple,
-};
-
-pub static TREE_LAYOUT: Setting<TreeLayout> = Setting {
-    group: Group::Tree,
-    key: "layout",
-    long: "tree-layout",
-    short: None,
-    help: "[default: squarified]",
-    default: TreeLayout::Squarified,
-};
-
-pub static TREE_DETAIL: Setting<Detail> = Setting {
-    group: Group::Tree,
-    key: "detail",
-    long: "tree-detail",
-    short: None,
-    help: "Levels the map opens below the current folder [default: 3]",
-    default: Detail::DEFAULT,
 };
 
 pub static NCDU_BARS: Setting<NcduBars> = Setting {
@@ -417,17 +369,12 @@ pub static ALL: &[&dyn Defined] = &[
     &MEMORY_LIMIT,
     #[cfg(target_os = "macos")]
     &CACHE_MAX,
-    &MODE,
     &TAB,
     &SHOW_ONLY,
     &COLOR,
     &COLOR_MODE,
     &GLYPHS,
     &MOUSE,
-    &FPS,
-    &TREE_COLORS,
-    &TREE_LAYOUT,
-    &TREE_DETAIL,
     &NCDU_BARS,
     &NCDU_SORT,
     &NCDU_REVERSE,
@@ -443,6 +390,17 @@ pub static ALL: &[&dyn Defined] = &[
     &READ_ONLY,
     &DELETE,
     &PROTECT,
+];
+
+/// Settings tss once had, by group and key: the Tree tab's, and the mode,
+/// which went with it. A config file naming one still loads; the key is
+/// ignored, and logged rather than reported as a mistake.
+pub static RETIRED: &[(&str, &str)] = &[
+    ("ui", "mode"),
+    ("ui", "fps"),
+    ("tree", "colors"),
+    ("tree", "layout"),
+    ("tree", "detail"),
 ];
 
 /// What every setting has, whatever the type of its values.
@@ -565,7 +523,17 @@ impl Settings {
             .iter()
             .map(|s| ((s.group(), s.key()), s.resolve(matches, file, &mut warnings)))
             .collect();
-        (Settings { values }, warnings)
+        let mut settings = Settings { values };
+        // The retired `mode: simple` meant no colour, which `color: never`
+        // now says, unless the file or the command line says otherwise.
+        let simple = file.is_some_and(|f| {
+            f.value(Group::Ui.key(), "mode") == Some(&serde_json::Value::from("simple"))
+                && f.value(COLOR.group.key(), COLOR.key).is_none()
+        });
+        if simple && !Settings::given(matches, &COLOR) {
+            settings.set(&COLOR, Colour::Never);
+        }
+        (settings, warnings)
     }
 
     /// True if `setting` was given on the command line.

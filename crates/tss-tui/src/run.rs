@@ -1,10 +1,11 @@
 //! The interactive loop (plan, section 6.1). Each pass handles all pending
 //! input first, so a key is never queued behind scan work; then applies the
 //! scan's messages for at most 4 ms; then draws a frame if something visible
-//! changed and a frame is due (section 6.2): at once after input, up to 60
-//! a second while something animates, 10 while the scan changes what is on
-//! screen, and none when idle. Between passes it sleeps on the scan's queue,
-//! which the thread reading the keyboard wakes, so an idle tss uses no CPU.
+//! changed and a frame is due (section 6.2): at once after input, 10 a
+//! second while the scan changes what is on screen, and none when idle.
+//! Between passes it sleeps on the scan's queue, which the thread reading
+//! the keyboard wakes, so an idle tss uses no CPU. Every job on this thread
+//! is timed ([`crate::jobs`]).
 
 use std::collections::VecDeque;
 use std::io::{self, Stdout, Write, stdout};
@@ -21,6 +22,8 @@ use crossterm::execute;
 use crossterm::terminal::{self, BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use tracing::{info, warn};
 use tss_scan::Message;
 use tss_scan::queue::{self, Disconnected};
@@ -28,8 +31,8 @@ use tss_scan::queue::{self, Disconnected};
 use base64::Engine as _;
 
 use crate::app::{App, Request};
-use crate::frame;
 use crate::strings;
+use crate::{frame, jobs};
 
 /// The longest slice of scan work between looks at the keyboard.
 const SLICE: Duration = Duration::from_millis(4);
@@ -37,16 +40,53 @@ const SLICE: Duration = Duration::from_millis(4);
 /// While the scan changes what is on screen, a frame at most this often.
 const SCAN_FRAME: f64 = 0.1;
 
-/// Runs the interface until the user quits, applying the scan's `messages`
-/// as they come.
+/// Where the loop draws its frames and carries out what the interface asks
+/// for: the terminal, or, in benchmarks and tests, a buffer in memory.
+pub trait Surface {
+    /// Draws one frame of `app`, whole.
+    ///
+    /// # Errors
+    ///
+    /// If it can't be drawn.
+    fn draw(&mut self, app: &mut App) -> io::Result<()>;
+
+    /// Carries out what `app` asked for that needs the terminal.
+    ///
+    /// # Errors
+    ///
+    /// If the terminal can't be given back after a shell.
+    fn carry_out(&mut self, app: &mut App) -> io::Result<()>;
+}
+
+/// Runs the interface in the terminal until the user quits, applying the
+/// scan's `messages` as they come.
 ///
 /// # Errors
 ///
 /// If the terminal can't be set up or drawn to.
-pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
-    let mut screen = Screen::open(app.mouse)?;
+pub fn run(app: App, messages: queue::Receiver) -> io::Result<()> {
+    let screen = Screen::open(app.mouse)?;
     let input = read_input(messages.waker())?;
     let events = input.events.clone();
+    let mut terminal = OnTerminal { screen, input };
+    let ran = run_on(app, messages, &events, &mut terminal);
+    jobs::log();
+    ran.map(drop)
+}
+
+/// The loop: runs the interface on `surface` until the user quits or
+/// `events`, the keyboard and mouse, can give no more, applying the scan's
+/// `messages` as they come. Returns the interface as it ended.
+///
+/// # Errors
+///
+/// If `surface` fails.
+pub fn run_on(
+    mut app: App,
+    messages: queue::Receiver,
+    events: &Receiver<(Instant, Event)>,
+    surface: &mut impl Surface,
+) -> io::Result<App> {
     let start = Instant::now();
     let mut pending: VecDeque<Message> = VecDeque::new();
     let mut taken = Vec::new();
@@ -68,7 +108,7 @@ pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
             match events.try_recv() {
                 Ok((read, e)) => {
                     timings.input(read);
-                    app.handle(&e);
+                    jobs::timed("input", || app.handle(&e));
                 }
                 Err(TryRecvError::Empty) => break,
                 // Nothing more can be read from the keyboard, so nothing
@@ -84,15 +124,15 @@ pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
             app.quitting();
             break;
         }
-        carry_out(&mut app, &mut screen, &input)?;
-        app.tick();
-        crate::delete::poll(&mut app);
-        crate::duplicates::replacing::poll(&mut app);
+        surface.carry_out(&mut app)?;
+        jobs::timed("tick", || app.tick());
+        jobs::timed("deleting", || crate::delete::poll(&mut app));
+        jobs::timed("replacing", || crate::duplicates::replacing::poll(&mut app));
         stale |= app.scanning_engine().take_sorted();
         let scanning = !app.scanning_engine().is_finished();
         if was_scanning && !scanning {
             let p = app.scanning_engine().progress();
-            app.scan_finished();
+            jobs::timed("scan finished", || app.scan_finished());
             if !scanned {
                 scanned = true;
                 info!(
@@ -105,14 +145,11 @@ pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
             }
         }
         was_scanning = scanning;
-        stale |= app.watch_tick();
+        stale |= jobs::timed("watch tick", || app.watch_tick());
         let slice = Instant::now();
         while slice.elapsed() < SLICE {
             if let Some(m) = pending.pop_front() {
-                let what = kind(&m);
-                let applying = Instant::now();
-                app.scanning_engine().apply(m);
-                timings.applied(what, applying);
+                jobs::timed(kind(&m), || app.scanning_engine().apply(m));
                 stale = true;
                 continue;
             }
@@ -136,33 +173,32 @@ pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
         .flatten()
         .reduce(f64::min);
         if due_in.is_some_and(|d| d <= 0.0) {
-            let drawing = Instant::now();
-            let built = screen.draw(&mut app)?;
-            timings.frame(drawing, built);
+            jobs::timed("frame", || surface.draw(&mut app))?;
+            timings.frame();
             last_frame = app.now;
             stale = false;
-            // The test of the terminal given back after a panic, in a debug
-            // build only.
-            if cfg!(debug_assertions) && std::env::var_os("TSS_TEST_PANIC").is_some() {
-                panic!("TSS_TEST_PANIC asked for a panic");
-            }
             continue;
         }
         if !pending.is_empty() {
             continue;
         }
         let wait = due_in.map_or(Duration::from_secs(3600), Duration::from_secs_f64);
+        let waiting = Instant::now();
         if scan_open {
-            match messages.take(&mut taken, wait) {
+            let took = messages.take(&mut taken, wait);
+            jobs::waited(waiting.elapsed());
+            match took {
                 Err(Disconnected) => scan_open = false,
                 Ok(()) => pending.extend(taken.drain(..)),
             }
         } else {
-            match events.recv_timeout(wait) {
+            let got = events.recv_timeout(wait);
+            jobs::waited(waiting.elapsed());
+            match got {
                 Ok((read, e)) => {
                     app.now = start.elapsed().as_secs_f64();
                     timings.input(read);
-                    app.handle(&e);
+                    jobs::timed("input", || app.handle(&e));
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -170,85 +206,99 @@ pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
         }
     }
     info!(seconds = start.elapsed().as_secs_f64(), "the interface closed");
-    timings.log();
-    Ok(())
+    Ok(app)
 }
 
-/// How quickly the interface answers (plan, section 1): from each key or
-/// click being read to the end of the frame that shows its effect, and how
-/// long each frame takes to build and send. Logged when it closes.
+/// A surface in memory, of a set size, that carries nothing out: the
+/// loop's, in benchmarks and tests.
+#[derive(Debug)]
+pub struct Headless {
+    buf: Buffer,
+    /// When each frame was drawn.
+    pub drawn: Vec<Instant>,
+}
+
+impl Headless {
+    pub fn new(area: Rect) -> Headless {
+        Headless {
+            buf: Buffer::empty(area),
+            drawn: Vec::new(),
+        }
+    }
+
+    /// The last frame drawn.
+    pub fn buffer(&self) -> &Buffer {
+        &self.buf
+    }
+}
+
+impl Surface for Headless {
+    fn draw(&mut self, app: &mut App) -> io::Result<()> {
+        let area = self.buf.area;
+        jobs::timed("frame build", || frame::render(app, &mut self.buf, area));
+        self.drawn.push(Instant::now());
+        Ok(())
+    }
+
+    fn carry_out(&mut self, app: &mut App) -> io::Result<()> {
+        app.requests.clear();
+        Ok(())
+    }
+}
+
+/// The terminal, and the thread reading its keyboard and mouse.
+struct OnTerminal {
+    screen: Screen,
+    input: Input,
+}
+
+impl Surface for OnTerminal {
+    fn draw(&mut self, app: &mut App) -> io::Result<()> {
+        self.screen.draw(app)?;
+        // The test of the terminal given back after a panic, in a debug
+        // build only.
+        if cfg!(debug_assertions) && std::env::var_os("TSS_TEST_PANIC").is_some() {
+            panic!("TSS_TEST_PANIC asked for a panic");
+        }
+        Ok(())
+    }
+
+    fn carry_out(&mut self, app: &mut App) -> io::Result<()> {
+        carry_out(app, &mut self.screen, &self.input)
+    }
+}
+
+/// How quickly the interface answers: from each key or click being read to
+/// the end of the frame that shows its effect, recorded as the job "key to
+/// frame".
 #[derive(Debug, Default)]
 struct Timings {
     /// The earliest input read and not yet answered by a frame.
     waiting: Option<Instant>,
-    answers: Vec<Duration>,
-    /// Laying out and painting a frame, then that and sending it.
-    builds: Vec<Duration>,
-    frames: Vec<Duration>,
 }
-
-/// Applying one scan message for longer than this holds the keyboard up
-/// noticeably, so it is logged.
-const SLOW_APPLY: Duration = Duration::from_millis(20);
 
 impl Timings {
     fn input(&mut self, read: Instant) {
         self.waiting = Some(self.waiting.map_or(read, |w| w.min(read)));
     }
 
-    /// A frame, begun at `began` and built in `built`, is on the terminal.
-    fn frame(&mut self, began: Instant, built: Duration) {
-        self.builds.push(built);
-        self.frames.push(began.elapsed());
+    /// A frame is on the terminal.
+    fn frame(&mut self) {
         if let Some(read) = self.waiting.take() {
-            self.answers.push(read.elapsed());
-        }
-    }
-
-    /// A scan message of kind `what`, begun at `began`, is applied.
-    fn applied(&self, what: &'static str, began: Instant) {
-        let took = began.elapsed();
-        if took > SLOW_APPLY {
-            warn!(
-                kind = what,
-                ms = took.as_secs_f64() * 1e3,
-                "a scan message held the keyboard up"
-            );
-        }
-    }
-
-    fn log(mut self) {
-        let ms = |d: Duration| (d.as_secs_f64() * 1e4).round() / 10.0;
-        for (what, times) in [
-            ("key-to-frame", &mut self.answers),
-            ("frame build", &mut self.builds),
-            ("frame", &mut self.frames),
-        ] {
-            if times.is_empty() {
-                continue;
-            }
-            times.sort_unstable();
-            let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
-            info!(
-                count = times.len(),
-                p50_ms = ms(at(0.5)),
-                p99_ms = ms(at(0.99)),
-                max_ms = ms(times[times.len() - 1]),
-                "{what} times"
-            );
+            jobs::record("key to frame", read.elapsed());
         }
     }
 }
 
-/// A message's kind, for the log.
+/// Applying a scan message, as a job, by the message's kind.
 fn kind(m: &Message) -> &'static str {
     match m {
-        Message::Root { .. } => "root",
-        Message::Chunk { .. } => "chunk",
-        Message::Close { .. } => "close",
-        Message::Stalled { .. } => "stalled",
-        Message::Resumed { .. } => "resumed",
-        Message::Total { .. } => "total",
+        Message::Root { .. } => "apply root",
+        Message::Chunk { .. } => "apply chunk",
+        Message::Close { .. } => "apply close",
+        Message::Stalled { .. } => "apply stalled",
+        Message::Resumed { .. } => "apply resumed",
+        Message::Total { .. } => "apply total",
     }
 }
 
@@ -450,21 +500,16 @@ impl Screen {
     }
 
     /// One frame, sent whole, so the terminal never shows half of it.
-    /// Returns how long laying it out and painting it took.
-    fn draw(&mut self, app: &mut App) -> io::Result<Duration> {
+    fn draw(&mut self, app: &mut App) -> io::Result<()> {
         execute!(stdout(), BeginSynchronizedUpdate)?;
-        let mut built = Duration::ZERO;
         let drawn = self.terminal.draw(|f| {
-            let started = Instant::now();
             let area = f.area();
-            frame::render(app, f.buffer_mut(), area);
-            built = started.elapsed();
+            jobs::timed("frame build", || frame::render(app, f.buffer_mut(), area));
         });
         // Ended whether or not the frame went out, so the terminal never
         // waits on a frame that won't come.
         execute!(stdout(), EndSynchronizedUpdate)?;
-        drawn?;
-        Ok(built)
+        drawn.map(drop)
     }
 }
 
@@ -503,3 +548,6 @@ fn give_back(kitty_keys: bool, mouse: bool) {
         let _ = execute!(stdout(), DisableMouseCapture);
     }
 }
+
+#[cfg(test)]
+mod tests;

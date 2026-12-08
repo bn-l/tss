@@ -253,3 +253,29 @@ Two experiments the plan asked for were not adopted:
 
 - **12-byte file records**, keeping the allocated size only where it differs from the length rounded up to the block. Only 13.6% of the large fixture's 883,175 files are so rounded (its files are mostly holes), so it would save under 0.5 MiB here. On trees of ordinary files, nearly all, it would save 4 bytes a file: 3.4 MiB on a tree this size, 6% of the peak. Every sparse, compressed or cloned file would then keep its size in a side table that must follow its record through every sort, compaction and folder read again. Left for when the bigger costs above are gone.
 - **The memory target itself.** What would reach 1.0× next, largest first: a fresh scan refreshing the saved tree in place, rather than building a second; saving without copying, the saver sharing the tree's chunks of records copy-on-write; the scan's short-lived buffers in an arena of their own, so the allocator isn't left holding them.
+
+## The interface on a busy tree (`PLAN_responsive-interface.md`)
+
+`just bench-busy` (`crates/tss-tui/benches/busy.rs`), release build, this Mac: the real loop, engine, rescans and Duplicates readers on a generated tree of 8,494,374 entries in memory, after its scan, at 250×70, the frames drawn into a buffer. Five folders change a second, a file in each grown, and a key is pressed every 50 ms on the ncdu and Duplicates tabs, for 30 s. It runs twice: with the Duplicates search at the top finished before, and with it reading all through.
+
+### Baseline, 8 Dec, before any fix
+
+| What | Target | Search finished | Search reading |
+|---|---|---|---|
+| Key to frame, p50 | | 34.8 ms | 1.2 ms |
+| Key to frame, p99 | 16 ms | 950 ms | 573 ms |
+| Key to frame, at most | | 1,808 ms | 2,760 ms |
+| Frames a second | | 11.0 | 13.1 |
+| The interface thread busy | | 84% | 45% |
+
+Where the time went, the jobs of most time in all:
+
+| Job | Search finished: p50, p99, max, total | Search reading: p50, p99, max, total |
+|---|---|---|
+| `watch tick`: reading changed folders, and the whole tree's hard links after each | 0, 475, 1,404, 12,952 ms | 0, 401, 1,006, 11,204 ms |
+| `frame: tab bar`: the whole Duplicates list built for its figure | 17.9, 35.8, 61.7, 6,398 ms | 0.4, 3.3, 6.6, 228 ms |
+| `frame: duplicates`: the list built again to draw it | 17.4, 35.8, 40.0, 2,326 ms | 0.7, 3.0, 3.9, 131 ms |
+| `input`: each key builds the list a third time | 0, 36.9, 46.1, 3,397 ms | 0, 2.0, 3.9, 86 ms |
+| `tick`: the search grouping sizes and matching folders | 0, 0, 0, 0 ms | 0, 0.03, 1,806, 1,814 ms |
+
+The search at the top took 120 s to finish before the first run. The raw figures are in `target/bench-busy-baseline.log`.

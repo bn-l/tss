@@ -126,6 +126,24 @@ impl Session {
         self.screen.lock().expect("the screen").screen().contents()
     }
 
+    /// Everything tss has sent the terminal, as text.
+    fn raw(&self) -> String {
+        String::from_utf8_lossy(&self.raw.lock().expect("the output")).into_owned()
+    }
+
+    /// True if any cell on screen has a colour of its own.
+    fn coloured(&self) -> bool {
+        let parser = self.screen.lock().expect("the screen");
+        let screen = parser.screen();
+        (0..ROWS).any(|r| {
+            (0..COLS).any(|c| {
+                screen.cell(r, c).is_some_and(|cell| {
+                    cell.fgcolor() != vt100::Color::Default || cell.bgcolor() != vt100::Color::Default
+                })
+            })
+        })
+    }
+
     /// What tss has logged.
     fn log(&self) -> String {
         fs::read_to_string(self._dir.path().join("tss.log")).unwrap_or_default()
@@ -200,11 +218,12 @@ fn a_session_browses_both_tabs_and_the_help_and_quits_leaving_the_terminal_as_it
     let mut s = Session::start(&[]);
     s.wait_for("items");
     s.wait_for("music");
+    s.wait_for("Size");
 
     // Act and assert, a step at a time.
-    s.press(b"2");
-    s.wait_for("Size");
     s.press(b"j");
+    s.press(b"2");
+    s.wait_for("No duplicates");
     s.press(b"?");
     s.wait_for("Keys");
     s.press(b"\x1b");
@@ -263,27 +282,64 @@ fn keys_are_answered_at_once_while_a_folder_too_big_to_sort_in_a_frame_closes() 
     assert!(log.contains("sorted a big folder's files aside"), "{log}");
     let slow_closes: Vec<&str> = log
         .lines()
-        .filter(|l| l.contains("held the keyboard up") && l.contains("kind=\"close\""))
-        .filter(|l| logged(l, "held the keyboard up", "ms").is_some_and(|ms| ms > 100.0))
+        .filter(|l| l.contains("held the interface thread up") && l.contains("job=\"apply close\""))
+        .filter(|l| logged(l, "held the interface thread up", "ms").is_some_and(|ms| ms > 100.0))
         .collect();
     assert!(slow_closes.is_empty(), "{slow_closes:?}");
-    let worst = logged(&log, "key-to-frame times", "max_ms").expect("key-to-frame times logged");
+    let summary = log
+        .lines()
+        .filter(|l| l.contains("time on the interface thread") && l.contains("job=\"key to frame\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let worst = logged(&summary, "key to frame", "max_ms").expect("key-to-frame times logged");
     assert!(worst < 1_000.0, "a key waited {worst} ms:\n{log}");
 }
 
 #[test]
-fn the_tree_alone_is_refused_without_colour_and_show_only_cant_go_with_tab() {
+fn tab_tree_is_refused_naming_the_tabs_there_are_and_show_only_cant_go_with_tab() {
     // Act
-    let mut simple = Session::demo(&["--show-only", "tree", "--mode", "simple"]);
-    let simple_code = simple.end();
-    let mut both = Session::demo(&["--show-only", "ncdu", "--tab", "tree"]);
+    let mut tree = Session::demo(&["--tab", "tree"]);
+    let tree_code = tree.end();
+    let mut both = Session::demo(&["--show-only", "ncdu", "--tab", "duplicates"]);
     let both_code = both.end();
 
     // Assert
-    assert_eq!(simple_code, 2, "{}", simple.text());
-    assert!(simple.text().contains("needs colour"), "{}", simple.text());
+    let said = tree.text();
+    assert_eq!(tree_code, 2, "{said}");
+    assert!(said.contains("ncdu") && said.contains("duplicates"), "{said}");
     assert_eq!(both_code, 2, "{}", both.text());
     assert!(both.text().contains("--tab"), "{}", both.text());
+}
+
+#[test]
+fn an_old_config_file_naming_the_tree_tabs_settings_loads_logging_each_and_mode_simple_still_means_no_colour() {
+    // Arrange: a config file from before the Tree tab went.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"ui": {"mode": "simple", "fps": 30}, "tree": {"layout": "spacemonger", "detail": 4, "colors": "type"}}"#,
+    )
+    .expect("a config file");
+
+    // Act
+    let mut s = Session::run(dir, &["--demo"], &[]);
+    s.wait_for("1 ncdu");
+    let coloured = s.coloured();
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert: no mistake reported, one log line for each, and no colour.
+    let (log, raw) = (s.log(), s.raw());
+    assert_eq!(code, 0, "{}", s.text());
+    assert!(!raw.contains("has no setting") && !raw.contains("no group"), "{raw}");
+    for key in ["mode", "fps", "layout", "detail", "colors"] {
+        let lines = log
+            .lines()
+            .filter(|l| l.contains(&format!("\"{key}\" in")) && l.contains("no longer has"))
+            .count();
+        assert_eq!(lines, 1, "{key}:\n{log}");
+    }
+    assert!(!coloured, "drawn in colour:\n{}", s.text());
 }
 
 #[test]
@@ -301,7 +357,7 @@ fn tab_on_the_command_line_wins_over_show_only_in_the_config_file() {
 
     // Assert: every tab, the one asked for on top.
     assert_eq!(code, 0, "{shown}");
-    assert!(shown.contains("1 Tree") && shown.contains("2 ncdu"), "{shown}");
+    assert!(shown.contains("1 ncdu") && shown.contains("2 Duplicates"), "{shown}");
 }
 
 #[test]
@@ -341,7 +397,7 @@ fn a_folder_that_never_answers_is_skipped_the_rest_is_read_and_q_still_quits_at_
 }
 
 #[test]
-fn on_the_duplicates_tab_l_and_c_replace_copies_on_disk_through_the_dialog_and_the_hashes_are_kept() {
+fn on_the_duplicates_tab_shift_l_and_c_replace_copies_on_disk_through_the_dialog_and_the_hashes_are_kept() {
     // Arrange: sub/c.bin and its copy sub/d.bin, the largest group; a.bin
     // and its copy b.bin. The older of each is the original. Written twice,
     // not copied: on APFS a copy is a clone. Linking in sub/ has it scanned
@@ -373,9 +429,9 @@ fn on_the_duplicates_tab_l_and_c_replace_copies_on_disk_through_the_dialog_and_t
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // Act: l on the first group, c.bin's; then c on what is first then,
+    // Act: L on the first group, c.bin's; then c on what is first then,
     // a.bin's.
-    s.press(b"l");
+    s.press(b"L");
     s.wait_for("Replace with hard links");
     s.press(b"y");
     s.wait_for("with hard links ·");

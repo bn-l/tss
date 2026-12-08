@@ -6,11 +6,10 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tss_config::settings::{MODE, NCDU_BARS, TREE_COLORS, TREE_LAYOUT};
-use tss_config::{Detail, Mode, NcduBars, TreeColours, TreeLayout};
-use tss_layout::Algorithm;
+use tss_config::NcduBars;
+use tss_config::settings::NCDU_BARS;
 
-use crate::app::{App, Overlay, Tab};
+use crate::app::{App, Overlay};
 use crate::color::Rgb;
 use crate::keys::Action;
 use crate::panes;
@@ -20,37 +19,22 @@ use crate::ui::{self, Ink};
 /// One thing the options set, in screen order, a section's together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
-    Mode,
-    TreeColours,
     NcduBars,
-    Layout,
-    Detail,
 }
 
 /// The drawer's width, in columns.
 const WIDTH: u16 = 48;
 
 impl Choice {
-    const ALL: [Choice; 5] = [
-        Choice::Mode,
-        Choice::TreeColours,
-        Choice::NcduBars,
-        Choice::Layout,
-        Choice::Detail,
-    ];
+    const ALL: [Choice; 1] = [Choice::NcduBars];
 
-    /// The settings that change something on this screen. A terminal
-    /// without colour can't show Flashy, so there the mode is fixed, and so
-    /// it is while the Tree is the only tab, which needs colour.
-    /// Without colour (Simple, or such a terminal) there is no tree and the
-    /// bars are Classic; without braille they are Classic too.
+    /// The settings that change something on this screen: without colour,
+    /// or without braille, the bars are Classic whatever is chosen.
     pub fn shown(app: &App) -> Vec<Choice> {
         let term = app.terminal();
         Choice::ALL
             .into_iter()
             .filter(|c| match c {
-                Choice::Mode => app.raw_terminal().palette != Palette::None && app.show_only != Some(Tab::Tree),
-                Choice::TreeColours | Choice::Layout | Choice::Detail => term.tree(),
                 Choice::NcduBars => term.palette != Palette::None && !term.ascii,
             })
             .collect()
@@ -58,80 +42,43 @@ impl Choice {
 
     fn section(self, app: &App) -> &'static str {
         match self {
-            Choice::Mode | Choice::TreeColours | Choice::NcduBars => app.words.options.style,
-            Choice::Layout | Choice::Detail => app.words.options.tree,
+            Choice::NcduBars => app.words.options.style,
         }
     }
 
     fn label(self, app: &App) -> &'static str {
-        let w = &app.words.options;
         match self {
-            Choice::Mode => w.mode,
-            Choice::TreeColours => w.tree_colours,
-            Choice::NcduBars => w.ncdu_bars,
-            Choice::Layout => w.layout,
-            Choice::Detail => w.detail,
+            Choice::NcduBars => app.words.options.ncdu_bars,
         }
     }
 
     fn about(self, app: &App) -> &'static str {
-        let w = &app.words.options;
         match self {
-            Choice::Mode => w.mode_about,
-            Choice::TreeColours => w.tree_colours_about,
-            Choice::NcduBars => w.ncdu_bars_about,
-            Choice::Layout => w.layout_about,
-            Choice::Detail => w.detail_about,
+            Choice::NcduBars => app.words.options.ncdu_bars_about,
         }
     }
 
     fn choices(self, app: &App) -> Vec<&'static str> {
-        let w = &app.words.options;
         match self {
-            Choice::Mode => w.mode_choices.to_vec(),
-            Choice::TreeColours => w.tree_colours_choices.to_vec(),
-            Choice::NcduBars => w.ncdu_bars_choices.to_vec(),
-            Choice::Layout => w.layout_choices.to_vec(),
-            Choice::Detail => vec!["1", "2", "3", "4", "5", "6", "7", "8"],
+            Choice::NcduBars => app.words.options.ncdu_bars_choices.to_vec(),
         }
     }
 
     /// Which choice is in force.
     fn current(self, app: &App) -> usize {
         match self {
-            Choice::Mode => index_of(Mode::ALL, app.look.mode),
-            Choice::TreeColours => index_of(TreeColours::ALL, app.look.tree),
             Choice::NcduBars => index_of(NcduBars::ALL, app.look.ncdu),
-            Choice::Layout => index_of(TreeLayout::ALL, layout_of(app.map_settings.algorithm)),
-            Choice::Detail => usize::from(app.map_settings.detail.clamp(1, 8)) - 1,
         }
     }
 
     /// Puts choice `i` in force, and saves it.
     fn set(self, app: &mut App, i: usize) {
-        let look = app.look;
         match self {
-            Choice::Mode => {
-                let mode = Mode::ALL[i];
-                app.set_look(Look { mode, ..look });
-                app.save(&MODE, &mode);
-            }
-            Choice::TreeColours => {
-                let tree = TreeColours::ALL[i];
-                app.set_look(Look { tree, ..look });
-                app.save(&TREE_COLORS, &tree);
-            }
             Choice::NcduBars => {
                 let bars = NcduBars::ALL[i];
-                app.set_look(Look { ncdu: bars, ..look });
+                app.set_look(Look { ncdu: bars });
                 app.save(&NCDU_BARS, &bars);
             }
-            Choice::Layout => {
-                let layout = TreeLayout::ALL[i];
-                app.map_settings.algorithm = algorithm_of(layout);
-                app.save(&TREE_LAYOUT, &layout);
-            }
-            Choice::Detail => app.set_detail(Detail::new(i as u8 + 1)),
         }
     }
 
@@ -152,20 +99,6 @@ impl Choice {
 /// Where `v` is in `all`, or the first when it isn't there.
 fn index_of<T: PartialEq>(all: &[T], v: T) -> usize {
     all.iter().position(|x| *x == v).unwrap_or(0)
-}
-
-pub fn algorithm_of(layout: TreeLayout) -> Algorithm {
-    match layout {
-        TreeLayout::Squarified => Algorithm::Squarified,
-        TreeLayout::SpaceMonger => Algorithm::SpaceMonger,
-    }
-}
-
-fn layout_of(algorithm: Algorithm) -> TreeLayout {
-    match algorithm {
-        Algorithm::Squarified => TreeLayout::Squarified,
-        Algorithm::SpaceMonger => TreeLayout::SpaceMonger,
-    }
 }
 
 /// What a key does while the options are open, the cursor on `row`.

@@ -50,7 +50,7 @@ pub fn run(cli: &Cli, settings: &Settings, config: Option<PathBuf>) -> eyre::Res
         Threads::Count(n) => n.get(),
     };
     let rescans = Arc::clone(&sim);
-    let backends = Box::new(move |path: &Path| -> io::Result<Paced<MemFs>> {
+    let backends = Arc::new(move |path: &Path| -> io::Result<Paced<MemFs>> {
         let bytes = names::to_bytes(path.as_os_str());
         let inside = bytes.strip_prefix(ROOT.as_bytes()).unwrap_or(&bytes);
         let entry = rescans

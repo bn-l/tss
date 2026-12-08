@@ -45,6 +45,18 @@ impl SimRescanner {
     fn ids(&self) -> Arc<DirIds> {
         Arc::clone(&self.ids.lock().expect("the ids"))
     }
+
+    /// Folder `path`'s own attributes and its listing.
+    pub fn listing(&self, path: &std::path::Path) -> crate::app::Listing {
+        let inside = path
+            .strip_prefix("home")
+            .map_err(|_| std::io::Error::other("not in the scan"))?;
+        let entry = self
+            .sim
+            .find(tss_scan::names::to_bytes(inside.as_os_str()))
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        tss_scan::listing(&MemFs::new(Arc::clone(&self.sim)).rooted_at(entry), path)
+    }
 }
 
 impl Rescanner for SimRescanner {
@@ -83,15 +95,10 @@ impl Rescanner for SimRescanner {
         self.focused.lock().expect("the focuses").push(dirs.to_vec());
     }
 
-    fn list(&self, path: &std::path::Path) -> std::io::Result<(tss_scan::RawEntry, tss_scan::EntryBatch)> {
-        let inside = path
-            .strip_prefix("home")
-            .map_err(|_| std::io::Error::other("not in the scan"))?;
-        let entry = self
-            .sim
-            .find(tss_scan::names::to_bytes(inside.as_os_str()))
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-        tss_scan::listing(&MemFs::new(Arc::clone(&self.sim)).rooted_at(entry), path)
+    /// Read on the spot, on the caller's thread: the listing is in the
+    /// interface's hands at its next look.
+    fn list(&self, path: PathBuf, done: crate::app::Listed) {
+        done(self.listing(&path));
     }
 }
 
@@ -134,8 +141,8 @@ impl Rescanner for DiskRescanner {
 
     fn focus(&self, _: &[DirId]) {}
 
-    fn list(&self, path: &std::path::Path) -> std::io::Result<(tss_scan::RawEntry, tss_scan::EntryBatch)> {
-        tss_scan::listing(&Portable, path)
+    fn list(&self, path: PathBuf, done: crate::app::Listed) {
+        done(tss_scan::listing(&Portable, &path));
     }
 
     fn everything(&self, _estimate: Option<u64>) -> std::io::Result<Engine> {

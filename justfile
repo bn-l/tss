@@ -162,6 +162,10 @@ sim-seed SEED:
 bench-engine:
     {{guard}} cargo bench -p tss-engine --bench apply
 
+# How quickly the interface answers on a 10M-entry tree in memory that never stops changing, after its scan (TSS_BUSY_ENTRIES, TSS_BUSY_SECONDS)
+bench-busy:
+    {{guard}} cargo bench -p tss-tui --bench busy
+
 # How long a filter takes to work out what it keeps of ten million files
 bench-filter:
     {{guard}} cargo bench -p tss-filter --bench filter

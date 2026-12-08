@@ -24,15 +24,11 @@ enum HelpLine {
 
 /// The keys the help lists, from the table of bindings: `(keys, what they
 /// do)`, a group's title as `(title, "")`, a group's note as `("", note)`
-/// and a blank `("", "")` between groups. Without a tree its keys are left
-/// out.
+/// and a blank `("", "")` between groups.
 pub fn lines(app: &App) -> Vec<(String, &'static str)> {
     let w = app.words;
     let mut out = Vec::new();
     for scope in Scope::ORDER {
-        if scope == Scope::Tree && !app.terminal().tree() {
-            continue;
-        }
         if !out.is_empty() {
             out.push((String::new(), ""));
         }

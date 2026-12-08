@@ -3281,13 +3281,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tss-layout"
-version = "0.1.0"
-dependencies = [
- "proptest",
-]
-
-[[package]]
 name = "tss-playground"
 version = "0.1.0"
 dependencies = [
@@ -3387,6 +3380,7 @@ dependencies = [
  "opener",
  "proptest",
  "ratatui",
+ "rayon",
  "serde_json",
  "tempfile",
  "toml",
@@ -3396,7 +3390,6 @@ dependencies = [
  "tss-duplicates",
  "tss-engine",
  "tss-filter",
- "tss-layout",
  "tss-scan",
  "tss-sim",
  "tss-sys",

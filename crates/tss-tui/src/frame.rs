@@ -11,9 +11,8 @@ use crate::app::{App, Overlay, Tab};
 use crate::strings;
 use crate::text;
 use crate::theme::Palette;
-use crate::treemap::{MapSettings, PaintCtx};
 use crate::ui::{self, Ink};
-use crate::{ansi, ascii, delete, errors, filter, help, info, ncdu, options, panes};
+use crate::{ansi, ascii, delete, errors, filter, help, info, jobs, ncdu, options, panes};
 
 /// Draws the whole screen, in the colours and characters the terminal
 /// shows.
@@ -32,10 +31,10 @@ pub fn render(app: &mut App, buf: &mut Buffer, area: Rect) {
 
 fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
     app.dirty = false;
-    app.refresh_filter();
-    app.take_back_marks();
-    app.keep_view();
-    crate::duplicates::poll(app);
+    jobs::timed("frame: filter", || app.refresh_filter());
+    jobs::timed("frame: carried marks", || app.take_back_marks());
+    jobs::timed("frame: keep view", || app.keep_view());
+    jobs::timed("frame: duplicates poll", || crate::duplicates::poll(app));
     let th = app.theme.clone();
     ui::fill(buf, area, th.bg);
     if area.height < 6 || area.width < 30 {
@@ -49,22 +48,26 @@ fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
         );
         return;
     }
-    app.regions.map = None;
     app.regions.list = None;
-    tab_bar(app, buf, Rect::new(area.x, area.y, area.width, 1));
-    breadcrumb(app, buf, Rect::new(area.x, area.y + 1, area.width, 1));
-    status_bar(app, buf, Rect::new(area.x, area.bottom() - 1, area.width, 1));
+    jobs::timed("frame: tab bar", || {
+        tab_bar(app, buf, Rect::new(area.x, area.y, area.width, 1))
+    });
+    jobs::timed("frame: breadcrumb", || {
+        breadcrumb(app, buf, Rect::new(area.x, area.y + 1, area.width, 1));
+    });
+    jobs::timed("frame: status bar", || {
+        status_bar(app, buf, Rect::new(area.x, area.bottom() - 1, area.width, 1));
+    });
     let mut body = Rect::new(area.x, area.y + 2, area.width, area.height.saturating_sub(3));
     if app.info && body.width > 80 {
         let w = 44.min(body.width / 3);
         let panel = Rect::new(body.right() - w, body.y, w, body.height);
         body.width -= w;
-        info::draw(app, buf, panel);
+        jobs::timed("frame: info", || info::draw(app, buf, panel));
     }
     match app.tab {
-        Tab::Tree => map(app, buf, body),
-        Tab::Ncdu => ncdu::draw(app, buf, body),
-        Tab::Duplicates => crate::duplicates::draw(app, buf, body),
+        Tab::Ncdu => jobs::timed("frame: ncdu", || ncdu::draw(app, buf, body)),
+        Tab::Duplicates => jobs::timed("frame: duplicates", || crate::duplicates::draw(app, buf, body)),
     }
     if app.overlay.is_some() {
         // Every overlay dims the tab behind it, so it stands forward.
@@ -79,42 +82,6 @@ fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
         Some(Overlay::Replace(plan)) => crate::duplicates::replacing::draw(app, buf, area, &plan),
         Some(Overlay::Filter { row }) => filter::draw(app, buf, area, row),
         None => {}
-    }
-}
-
-fn map(app: &mut App, buf: &mut Buffer, r: Rect) {
-    if r.width < 4 || r.height < 2 {
-        return;
-    }
-    app.regions.map = Some(r);
-    let forced = app.forced_open();
-    let scanning = app.scanning();
-    let Some(tree) = app.engine.tree() else {
-        return;
-    };
-    let view = app.filter.view(tree);
-    let settings = MapSettings {
-        folder_colours: !app.theme.by_kind,
-        ..app.map_settings
-    };
-    app.map.update(view, app.cwd, r, settings, &forced, app.now, scanning);
-    if app.selected.is_none_or(|s| !view.shows(s)) {
-        app.selected = app.map.first();
-    }
-    let ctx = PaintCtx {
-        theme: &app.theme,
-        words: app.words,
-        selected: app.selected,
-        hover: app.hover,
-        now: app.now,
-        lit: None,
-    };
-    app.map.render(buf, tree, &ctx);
-    if view.is_filtered() && view.dir_entry(app.cwd).items == 0 {
-        let note = app.words.map.filtered_out;
-        let x = r.x + r.width.saturating_sub(text::width(note) as u16) / 2;
-        let ink = Ink::new(app.theme.text, app.theme.bg);
-        ui::put(buf, x, r.y + r.height / 2, &format!(" {note} "), r.width, ink);
     }
 }
 
@@ -318,7 +285,6 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
         );
     }
     let hints: Vec<(&str, &str)> = match app.tab {
-        Tab::Tree => words.hints.tree,
         Tab::Ncdu => words.hints.ncdu,
         Tab::Duplicates => words.hints.duplicates,
     }

@@ -38,9 +38,8 @@ fn fixed256() -> impl Iterator<Item = (u8, Rgb)> {
 
 /// Sends every colour in `area` as the nearest of the 256-colour palette's
 /// fixed colours. Where a block character's two colours differ but land on
-/// one entry, such as a bevel's edge on its tile, the one further from that
-/// entry (the edge) takes the nearest entry on its own side, lighter or
-/// darker, so it still shows.
+/// one entry, the one further from that entry takes the nearest entry on
+/// its own side, lighter or darker, so the edge between them still shows.
 pub fn quantise_256(buf: &mut Buffer, area: Rect) {
     let palette: Vec<(u8, Lab)> = fixed256().map(|(i, c)| (i, Lab::from_rgb(c))).collect();
     let closest = |c: Lab, keep: &dyn Fn(&(u8, Lab)) -> bool| {

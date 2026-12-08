@@ -7,8 +7,7 @@ use crate::frame;
 use crate::ncdu::Row;
 use crate::strings::STRINGS;
 use crate::testing::scanned;
-use crate::theme::Look;
-use crate::theme::{Palette, TreeColours};
+use crate::theme::Palette;
 use tss_filter::FileClass;
 
 const AREA: Rect = Rect {
@@ -23,7 +22,7 @@ fn app(options: Options) -> App {
 }
 
 /// Draws a frame, as the loop does after input, so the regions and the
-/// map are what the user sees.
+/// list are what the user sees.
 fn frame(app: &mut App) -> Buffer {
     let mut buf = Buffer::empty(AREA);
     frame::render(app, &mut buf, AREA);
@@ -40,22 +39,28 @@ fn text(buf: &Buffer) -> String {
 }
 
 #[test]
-fn the_number_keys_switch_tabs_and_every_tab_keeps_the_folder_and_the_choice() {
+fn tss_opens_on_ncdu_and_the_number_keys_switch_tabs_each_keeping_the_folder_and_the_choice() {
     // Arrange
     let mut app = app(Options::default());
     frame(&mut app);
+    let opened_on = app.tab;
+    press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     let chosen = app.selected;
 
     // Act
     press(&mut app, KeyCode::Char('2'));
-    let ncdu = (app.tab, app.cwd, app.selected);
+    let second = (app.tab, app.cwd, app.selected);
+    press(&mut app, KeyCode::Char('3'));
+    let third = app.tab;
     press(&mut app, KeyCode::Char('1'));
 
-    // Assert
+    // Assert: there's no third tab, so `3` does nothing.
+    assert_eq!(opened_on, Tab::Ncdu);
     assert!(chosen.is_some());
-    assert_eq!(ncdu, (Tab::Ncdu, DirId::ROOT, chosen));
-    assert_eq!((app.tab, app.selected), (Tab::Tree, chosen));
+    assert_eq!(second, (Tab::Duplicates, DirId::ROOT, chosen));
+    assert_eq!(third, Tab::Duplicates);
+    assert_eq!((app.tab, app.selected), (Tab::Ncdu, chosen));
 }
 
 #[test]
@@ -63,15 +68,8 @@ fn enter_opens_the_chosen_folder_and_backspace_comes_back_to_it() {
     // Arrange
     let mut app = app(Options::default());
     frame(&mut app);
-    let folder = app
-        .map
-        .tiles()
-        .iter()
-        .find_map(|t| match t.node() {
-            Some(Item::Dir(d)) if t.depth == 1 => Some(d),
-            _ => None,
-        })
-        .expect("a folder on the map");
+    let tree = app.tree().expect("a tree");
+    let folder = tree.children(DirId::ROOT).next().expect("a folder at the top");
     app.selected = Some(Item::Dir(folder));
 
     // Act
@@ -97,30 +95,6 @@ fn going_up_from_the_top_says_so_and_stays() {
     assert_eq!(app.cwd, DirId::ROOT);
     assert_eq!(app.message(), Some(app.words.message.at_top));
     assert!(text(&frame(&mut app)).contains(app.words.message.at_top));
-}
-
-#[test]
-fn the_history_keys_go_back_and_forward_through_the_folders_opened() {
-    // Arrange: two folders deep.
-    let mut app = app(Options::default());
-    let tree = app.tree().expect("a tree");
-    let a = tree
-        .children(DirId::ROOT)
-        .find(|&d| tree.children(d).next().is_some())
-        .expect("a folder with folders");
-    let b = tree.children(a).next().expect("a folder inside");
-    app.open(a, None);
-    app.open(b, None);
-
-    // Act
-    press(&mut app, KeyCode::Char('['));
-    let back = app.cwd;
-    press(&mut app, KeyCode::Char('['));
-    let top = app.cwd;
-    press(&mut app, KeyCode::Char(']'));
-
-    // Assert
-    assert_eq!((back, top, app.cwd), (a, DirId::ROOT, a));
 }
 
 #[test]
@@ -214,7 +188,7 @@ fn the_help_opens_scrolls_and_closes() {
 }
 
 #[test]
-fn without_colour_there_is_no_tree_tab_and_tss_opens_on_ncdu() {
+fn without_colour_the_tabs_are_the_same_and_nothing_is_drawn_in_colour() {
     // Arrange, act
     let mut app = app(Options {
         terminal: Terminal {
@@ -223,69 +197,12 @@ fn without_colour_there_is_no_tree_tab_and_tss_opens_on_ncdu() {
         },
         ..Options::default()
     });
-    let screen = text(&frame(&mut app));
+    let buf = frame(&mut app);
+    let screen = text(&buf);
 
     // Assert
     assert_eq!(app.tab, Tab::Ncdu);
     assert!(screen.contains("1 ncdu") && screen.contains("2 Duplicates"), "{screen}");
-    assert!(!screen.contains("Tree"));
-}
-
-#[test]
-fn a_click_on_a_tile_chooses_it_and_a_double_click_opens_it() {
-    // Arrange
-    let mut app = app(Options::default());
-    frame(&mut app);
-    let (d, rect) = app
-        .map
-        .tiles()
-        .iter()
-        .find_map(|t| match t.node() {
-            Some(Item::Dir(d)) if t.depth == 1 && t.rect.w > 6 && t.rect.h > 8 => Some((d, t.rect)),
-            _ => None,
-        })
-        .expect("a folder big enough to click");
-    let map = app.regions.map.expect("the map's place");
-    let (col, row) = (map.x + rect.x as u16 + 2, map.y + rect.y as u16 / 2 + 3);
-    let click = |app: &mut App| {
-        app.handle(&Event::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: col,
-            row,
-            modifiers: KeyModifiers::NONE,
-        }));
-    };
-
-    // Act
-    click(&mut app);
-    let chosen = app.selected.map(Item::folder);
-    click(&mut app);
-
-    // Assert: the folder, or something in it, chosen; then opened.
-    let tree = app.tree().expect("a tree");
-    assert!(
-        chosen.is_some_and(|c| tree.is_within(c, d)),
-        "{chosen:?} isn't in {d:?}"
-    );
-    assert!(tree.is_within(app.cwd, d), "the double click opened {:?}", app.cwd);
-}
-
-#[test]
-fn simple_mode_moves_off_the_tree_and_draws_without_colour() {
-    // Arrange
-    let mut app = app(Options::default());
-    frame(&mut app);
-
-    // Act
-    app.set_look(Look {
-        mode: Mode::Simple,
-        tree: TreeColours::Purple,
-        ..Look::default()
-    });
-    let buf = frame(&mut app);
-
-    // Assert
-    assert_eq!(app.tab, Tab::Ncdu);
     assert!(
         buf.content()
             .iter()
@@ -310,11 +227,10 @@ fn the_options_change_the_look_at_once_save_it_and_let_the_tab_keys_through() {
     frame(&mut app);
     let purple = app.theme.clone();
 
-    // Act: open, go to the tree's colours, take the next choice, switch to
-    // ncdu and back, close.
+    // Act: open, take the bars' next choice, switch to Duplicates with the
+    // options open, close.
     press(&mut app, KeyCode::Char('o'));
     let shown = text(&frame(&mut app));
-    press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Right);
     let changed = app.theme.clone();
     press(&mut app, KeyCode::Char('2'));
@@ -323,15 +239,16 @@ fn the_options_change_the_look_at_once_save_it_and_let_the_tab_keys_through() {
 
     // Assert
     assert!(shown.contains(app.words.options.title), "no options on screen");
-    assert_eq!(app.look.tree, TreeColours::Type);
-    assert_ne!(changed.classes, purple.classes, "the tree's colours didn't change");
-    assert_eq!(tab_with_options, (Tab::Ncdu, Some(Overlay::Options { row: 1 })));
+    assert_eq!(app.look.ncdu, crate::theme::NcduBars::Type);
+    assert_ne!(changed.classes, purple.classes, "the colours didn't change");
+    assert_ne!(changed.accent, purple.accent, "the accent stayed purple");
+    assert_eq!(tab_with_options, (Tab::Duplicates, Some(Overlay::Options { row: 0 })));
     assert_eq!(app.overlay, None);
-    assert_eq!(saved(&dir)["tree"]["colors"], "type");
+    assert_eq!(saved(&dir)["ncdu"]["bars"], "type");
 }
 
 #[test]
-fn the_maps_detail_and_the_lists_sort_and_columns_are_saved_as_they_change() {
+fn the_lists_sort_and_columns_are_saved_as_they_change() {
     // Arrange
     let dir = tempfile::tempdir().expect("a temporary folder");
     let mut app = app(Options {
@@ -341,15 +258,12 @@ fn the_maps_detail_and_the_lists_sort_and_columns_are_saved_as_they_change() {
     frame(&mut app);
 
     // Act
-    press(&mut app, KeyCode::Char('+'));
-    press(&mut app, KeyCode::Char('2'));
     press(&mut app, KeyCode::Char('n'));
     press(&mut app, KeyCode::Char('c'));
     press(&mut app, KeyCode::Char('e'));
 
     // Assert
     let json = saved(&dir);
-    assert_eq!(json["tree"]["detail"], 4);
     assert_eq!(json["ncdu"]["sort"], "name");
     assert_eq!(json["ncdu"]["reverse"], false);
     assert_eq!(json["ncdu"]["show-items"], true);
@@ -552,6 +466,8 @@ fn watched_on_disk(
 fn settle_changes(app: &mut App, sent: &std::sync::Mutex<Vec<tss_scan::Message>>) {
     app.watch_tick();
     app.now += 1.0;
+    app.watch_tick();
+    // The folders read again come back at the next look.
     app.watch_tick();
     for m in sent.lock().expect("the messages").drain(..) {
         app.scanning_engine().apply(m);
@@ -852,7 +768,7 @@ fn type_text(app: &mut App, s: &str) {
 }
 
 #[test]
-fn a_pattern_typed_in_the_filter_shows_only_what_it_keeps_on_both_tabs_and_in_the_breadcrumb() {
+fn a_pattern_typed_in_the_filter_shows_only_what_it_keeps_in_the_list_and_the_breadcrumb() {
     // Arrange
     let mut app = app(Options {
         tab: Tab::Ncdu,
@@ -868,8 +784,6 @@ fn a_pattern_typed_in_the_filter_shows_only_what_it_keeps_on_both_tabs_and_in_th
     type_text(&mut app, &pattern);
     press(&mut app, KeyCode::Esc);
     let list = frame(&mut app);
-    press(&mut app, KeyCode::Char('1'));
-    frame(&mut app);
 
     // Assert: the filter holds, and every number shown is the files it
     // keeps, counted here file by file.
@@ -897,25 +811,6 @@ fn a_pattern_typed_in_the_filter_shows_only_what_it_keeps_on_both_tabs_and_in_th
     let crumb: String = (0..AREA.width).map(|x| list[(x, 1)].symbol()).collect();
     assert!(crumb.contains(&format!("filter: {pattern}")), "{crumb}");
     assert!(crumb.contains(&crate::text::size(want)), "{crumb}");
-    assert_eq!(app.tab, Tab::Tree);
-    for t in app.map.tiles() {
-        match t.node() {
-            Some(Item::File { dir, name }) => {
-                let f = tree
-                    .files(dir)
-                    .into_iter()
-                    .find(|f| crate::model::name_hash(&f.name) == name);
-                let f = f.expect("a file of the tree");
-                assert!(
-                    String::from_utf8_lossy(&f.name)
-                        .to_ascii_uppercase()
-                        .ends_with(&format!(".{ext}"))
-                );
-            }
-            Some(Item::Dir(d)) => assert!(ending_in(tree, d, &ext) > 0, "an empty folder on the map"),
-            None => {}
-        }
-    }
 }
 
 #[test]
@@ -940,7 +835,7 @@ fn the_type_steps_with_the_arrows_backspace_sets_it_back_and_the_tab_keys_switch
 
     // Assert
     assert_eq!((first, second), (Some(FileClass::Video), Some(FileClass::Image)));
-    assert_eq!(tab, Tab::Ncdu, "the drawer lets the tab keys through");
+    assert_eq!(tab, Tab::Duplicates, "the drawer lets the tab keys through");
     assert_eq!((cleared, still), (None, None));
     assert_eq!(app.overlay, None);
     assert!(app.filter.filtered().is_none(), "nothing set, nothing filtered");
@@ -963,7 +858,7 @@ fn on_a_typed_row_letters_and_digits_are_typed_and_not_taken_as_keys() {
     assert_eq!(app.filter.conditions().exclude, "q2f ");
     assert_eq!(
         (app.tab, app.overlay.clone()),
-        (Tab::Tree, Some(Overlay::Filter { row: 2 }))
+        (Tab::Ncdu, Some(Overlay::Filter { row: 2 }))
     );
 }
 
@@ -1339,44 +1234,7 @@ fn with_one_tab_shown_the_bar_holds_it_alone_and_the_number_keys_do_nothing() {
     // Assert
     assert_eq!(app.tabs(), [Tab::Ncdu]);
     assert_eq!(app.tab, Tab::Ncdu);
-    assert!(
-        bar.contains("1 ncdu") && !bar.contains("Tree") && !bar.contains("Duplicates"),
-        "{bar}"
-    );
-}
-
-#[test]
-fn with_the_tree_alone_the_options_dont_offer_mode() {
-    // Arrange
-    let shown = |show_only| {
-        options::Choice::shown(&app(Options {
-            show_only,
-            ..Options::default()
-        }))
-    };
-
-    // Act
-    let (alone, all) = (shown(Some(Tab::Tree)), shown(None));
-
-    // Assert
-    assert!(!alone.contains(&options::Choice::Mode));
-    assert!(all.contains(&options::Choice::Mode));
-}
-
-#[test]
-fn an_animation_draws_at_most_the_frames_a_second_asked_for() {
-    // Arrange
-    let mut app = app(Options {
-        fps: 24,
-        ..Options::default()
-    });
-    frame(&mut app);
-
-    // Act: a change that morphs the map.
-    press(&mut app, KeyCode::Char('+'));
-
-    // Assert
-    assert_eq!(app.next_frame_in(), Some(1.0 / 24.0));
+    assert!(bar.contains("1 ncdu") && !bar.contains("Duplicates"), "{bar}");
 }
 
 #[test]
@@ -1489,83 +1347,36 @@ fn the_status_bar_shows_the_memory_in_use_and_says_when_a_scan_went_over_its_lim
 }
 
 #[test]
-fn tree_tab_has_no_marks_esc_zooms_out_x_clears_filter_and_tab_bar_drops_summary() {
-    // Arrange
+fn esc_clears_the_marks_and_x_clears_the_filter_except_where_x_is_typed() {
+    // Arrange: two items marked, and a filter on.
     let mut app = app(Options::default());
-    let first_screen = text(&frame(&mut app));
-
-    // §1.3: "disk usage" / "squarified" summary is gone from the tab bar.
-    let bar: String = {
-        let buf = frame(&mut app);
-        (0..AREA.width).map(|x| buf[(x, 0)].symbol().to_owned()).collect()
-    };
-    assert!(
-        !bar.contains("disk usage") && !bar.contains("squarified"),
-        "tab bar must not show disk usage / squarified: {bar}"
-    );
-    let _ = first_screen;
-
-    // §1.1: Space does nothing on Tree tab.
-    assert!(app.selected.is_some());
-    press(&mut app, KeyCode::Char(' '));
-    assert!(app.marks.is_empty(), "Space must not mark anything on the Tree tab");
-
-    // §1.1: Esc zooms out on Tree tab, and at top folder does nothing (stays at root).
-    let folder = app
-        .map
-        .tiles()
-        .iter()
-        .find_map(|t| match t.node() {
-            Some(Item::Dir(d)) if t.depth == 1 => Some(d),
-            _ => None,
-        })
-        .expect("folder on map");
-    app.selected = Some(Item::Dir(folder));
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(app.cwd, folder);
-    press(&mut app, KeyCode::Esc);
-    assert_eq!(app.cwd, DirId::ROOT, "Esc on Tree tab must go up a level");
-    // With an overlay open, Esc closes ONLY the overlay (stays inside folder).
-    app.open(folder, None);
     frame(&mut app);
-    press(&mut app, KeyCode::Char('?'));
-    assert!(app.overlay.is_some());
-    press(&mut app, KeyCode::Esc);
-    assert_eq!(app.overlay, None);
-    assert_eq!(app.cwd, folder, "Esc with overlay open must only close overlay");
-    press(&mut app, KeyCode::Esc); // back to ROOT
-    assert_eq!(app.cwd, DirId::ROOT);
-
-    // §1.1: Marks made on ncdu tab do NOT affect d/y on Tree tab; ncdu Esc still clears marks.
-    press(&mut app, KeyCode::Char('2')); // ncdu
     press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Char(' '));
     assert_eq!(app.marks.len(), 2);
-    press(&mut app, KeyCode::Char('1')); // Tree
-    assert_eq!(
-        app.acted_on().len(),
-        1,
-        "Tree tab must act only on selected item, not ncdu marks"
-    );
-    press(&mut app, KeyCode::Char('2')); // ncdu
-    press(&mut app, KeyCode::Esc);
-    assert!(app.marks.is_empty(), "Esc on ncdu tab must still clear marks");
-
-    // §1.2: x clears all filter conditions, except on Include/Exclude where x is typed.
     app.set_filter(tss_filter::Filter {
         include: "*.rs".into(),
         larger_than: 1 << 20,
         ..tss_filter::Filter::default()
     });
     assert!(app.filter.conditions().is_active());
-    press(&mut app, KeyCode::Char('x'));
-    assert!(!app.filter.conditions().is_active(), "x must clear the filter");
-    press(&mut app, KeyCode::Char('f'));
-    press(&mut app, KeyCode::Down); // Include row
-    press(&mut app, KeyCode::Char('x'));
-    assert_eq!(app.filter.conditions().include, "x", "x on Include row must be typed");
+
+    // Act
     press(&mut app, KeyCode::Esc);
+    let marks = app.marks.len();
+    press(&mut app, KeyCode::Char('x'));
+    let filtered = app.filter.conditions().is_active();
+    press(&mut app, KeyCode::Char('f'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Char('x'));
+    let typed = app.filter.conditions().include.clone();
+    press(&mut app, KeyCode::Esc);
+
+    // Assert
+    assert_eq!(marks, 0, "Esc clears the marks");
+    assert!(!filtered, "x clears the filter");
+    assert_eq!(typed, "x", "x is typed on the Include row");
 }
 
 #[test]
@@ -1635,4 +1446,106 @@ fn batched_delete_confirm_before_draw_and_ncdu_rapid_delete_and_help_end_down_ar
     );
     let rendered = text(&buf);
     assert!(!rendered.contains('\x1b') && !rendered.contains('\x07'), "{rendered:?}");
+}
+
+#[test]
+fn with_a_filter_on_one_changed_folder_refilters_only_it_and_the_folders_above_it() {
+    // Arrange: a filter on, and a folder three levels down that changed.
+    let (engine, sim, ids) = crate::testing::scan(11, 4_000);
+    let rescanner = crate::testing::SimRescanner {
+        sim,
+        ids: std::sync::Mutex::new(ids),
+        sent: std::sync::Arc::default(),
+        focused: std::sync::Arc::default(),
+    };
+    let mut app = App::new(engine, Options::default());
+    app.set_filter(tss_filter::Filter {
+        larger_than: 1,
+        ..tss_filter::Filter::default()
+    });
+    let tree = app.tree().expect("a tree");
+    let changed = tree
+        .top_down(DirId::ROOT)
+        .into_iter()
+        .find(|&d| std::iter::successors(Some(d), |&a| tree.parent(a)).count() == 4 && tree.file_count(d) > 0)
+        .expect("a folder three levels down with files");
+    let path = std::path::PathBuf::from(tss_scan::names::to_os(&tree.path(changed)));
+    let (own, batch) = rescanner.listing(&path).expect("its listing");
+    let before = app.filter.worked_out();
+
+    // Act
+    app.engine
+        .relist(changed, &own, &batch)
+        .expect("a tree")
+        .expect("read again");
+    app.refresh_filter();
+
+    // Assert
+    let worked = app.filter.worked_out() - before;
+    assert!(worked <= 4, "{worked} folders filtered again for one that changed");
+}
+
+/// The simulator's rescanner, but a folder read again never answers, as on
+/// a hung mount.
+struct Hung(crate::testing::SimRescanner);
+
+impl Rescanner for Hung {
+    fn fresh(&self) -> DirId {
+        self.0.fresh()
+    }
+
+    fn start(&self, path: PathBuf, root: DirId) -> std::io::Result<()> {
+        self.0.start(path, root)
+    }
+
+    fn focus(&self, dirs: &[DirId]) {
+        self.0.focus(dirs);
+    }
+
+    fn list(&self, _path: PathBuf, done: Listed) {
+        // Held for good, as a thread stuck in a call would hold it.
+        std::mem::forget(done);
+    }
+
+    fn everything(&self, estimate: Option<u64>) -> std::io::Result<tss_engine::Engine> {
+        self.0.everything(estimate)
+    }
+}
+
+#[test]
+fn a_changed_folder_that_never_answers_holds_nothing_up_and_is_reported_stuck() {
+    // Arrange: a folder changed, whose reading never returns.
+    let (engine, sim, ids) = crate::testing::scan(11, 4_000);
+    let rescanner = Hung(crate::testing::SimRescanner {
+        sim,
+        ids: std::sync::Mutex::new(ids),
+        sent: std::sync::Arc::default(),
+        focused: std::sync::Arc::default(),
+    });
+    let (watch, feed) = tss_watch::Watch::manual(std::path::Path::new("home"), tss_watch::Reach::Whole);
+    let mut app = App::new(engine, Options::default())
+        .with_rescanner(Box::new(rescanner))
+        .with_watch(watch);
+    let tree = app.tree().expect("a tree");
+    let folder = tree.children(DirId::ROOT).next().expect("a folder");
+    let path = PathBuf::from(tss_scan::names::to_os(&tree.path(folder)));
+    feed.send(tss_watch::Changes {
+        dirs: [path.clone()].into(),
+        ..tss_watch::Changes::default()
+    });
+
+    // Act: the change gathered, then read; then the stall timeout passes.
+    app.watch_tick();
+    app.now += 1.0;
+    let asked = std::time::Instant::now();
+    app.watch_tick();
+    let took = asked.elapsed();
+    app.now += 11.0;
+    app.watch_tick();
+
+    // Assert: asking took no time, and the folder is reported stuck.
+    assert!(took < std::time::Duration::from_millis(50), "the interface waited {took:?}");
+    assert!(!app.scanning(), "nothing is scanned meanwhile");
+    let stuck: Vec<Vec<u8>> = app.engine.stalls().into_iter().map(|(p, _)| p).collect();
+    assert_eq!(stuck, [tss_scan::names::to_bytes(path.as_os_str()).into_owned()]);
 }

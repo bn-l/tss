@@ -1,6 +1,6 @@
 [package]
 name = "tss"
-description = "A fast disk-usage analyser with an animated treemap, an ncdu view and duplicates"
+description = "A fast disk-usage analyser with an ncdu view and a duplicate finder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

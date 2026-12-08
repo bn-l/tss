@@ -23,14 +23,15 @@ use eyre::WrapErr;
 use tracing::{error, info, warn};
 use tss_config::settings::{
     BACKGROUND, COLOR, COLOR_MODE, DELETE, DUPLICATES_MIN_SIZE, DUPLICATES_ORIGINAL, DUPLICATES_PARANOID,
-    DUPLICATES_REFERENCE, DUPLICATES_SAME_LAYOUT, EXCLUSIVE_SIZE, FOLLOW_SYMLINKS, FPS, GLYPHS, MEMORY_LIMIT, MODE,
-    MOUSE, NCDU_BARS, NCDU_FOLDERS_FIRST, NCDU_HIDDEN, NCDU_REVERSE, NCDU_SHOW_ITEMS, NCDU_SHOW_MODIFIED, NCDU_SORT,
+    DUPLICATES_REFERENCE, DUPLICATES_SAME_LAYOUT, EXCLUSIVE_SIZE, FOLLOW_SYMLINKS, GLYPHS, MEMORY_LIMIT, MOUSE,
+    NCDU_BARS, NCDU_FOLDERS_FIRST, NCDU_HIDDEN, NCDU_REVERSE, NCDU_SHOW_ITEMS, NCDU_SHOW_MODIFIED, NCDU_SORT,
     ONE_FILE_SYSTEM, PROTECT, READ_ONLY, SCAN_EXCLUDE_FIRMLINKS, SCAN_EXCLUDE_KERNFS, SHOW_ONLY, STALL_TIMEOUT, TAB,
-    THREADS, TREE_COLORS, TREE_DETAIL, TREE_LAYOUT,
+    THREADS,
 };
-use tss_config::{ConfigFile, Delete, Fps, Hidden, Locations, Settings, ShowOnly, StartTab, Threads};
+use tss_config::{ConfigFile, Delete, Hidden, Locations, Settings, ShowOnly, StartTab, Threads};
 use tss_engine::{Engine, Finished, Keep, ScanError};
-use tss_scan::{Backend, DirId, DirIds, Message, Native, Scan, ScanOptions, Total, error_text, names, queue};
+use tss_scan::{Backend, DirId, Message, Native, Scan, ScanOptions, Total, error_text, names, queue};
+use tss_tui::rescan::{Backends, ScanRescanner, ScanSetup};
 
 use cli::{Cli, Format};
 use output::Printer;
@@ -88,6 +89,10 @@ fn run(cli: &Cli, matches: &ArgMatches) -> eyre::Result<ExitCode> {
     for w in &warnings {
         warn!("{w}");
         eprintln!("tss: {w}");
+    }
+    // Settings tss once had: logged, never reported as a mistake.
+    for note in file.as_ref().map(ConfigFile::retired_keys).unwrap_or_default() {
+        info!("{note}");
     }
 
     if cli.recover {
@@ -338,35 +343,15 @@ fn interface_options(
     info!(?terminal, "the terminal");
     let show_only = match settings.get(&SHOW_ONLY) {
         ShowOnly::All => None,
-        ShowOnly::Tree => Some(tss_tui::Tab::Tree),
         ShowOnly::Ncdu => Some(tss_tui::Tab::Ncdu),
         ShowOnly::Duplicates => Some(tss_tui::Tab::Duplicates),
     };
-    // The Tree needs colour (plan, section 11.1).
-    if show_only == Some(tss_tui::Tab::Tree) && !terminal.in_mode(settings.get(&MODE)).tree() {
-        eyre::bail!("the Tree needs colour, so it can't be the only tab with --mode simple or in this terminal");
-    }
-    // Over ssh a frame can be hundreds of kilobytes (section 6.2).
-    let ssh = std::env::var_os("SSH_CONNECTION").is_some();
-    let fps = settings
-        .get(&FPS)
-        .get()
-        .min(if ssh { Fps::SSH.get() } else { u16::MAX });
     Ok(tss_tui::Options {
         look: tss_tui::theme::Look {
-            mode: settings.get(&MODE),
-            tree: settings.get(&TREE_COLORS),
             ncdu: settings.get(&NCDU_BARS),
         },
         terminal,
-        map: tss_tui::treemap::MapSettings {
-            algorithm: tss_tui::options::algorithm_of(settings.get(&TREE_LAYOUT)),
-            detail: u16::from(settings.get(&TREE_DETAIL).levels()),
-            aspect: tss_tui::terminal::aspect(),
-            ..tss_tui::treemap::MapSettings::default()
-        },
         tab: match settings.get(&TAB) {
-            StartTab::Tree => tss_tui::Tab::Tree,
             StartTab::Ncdu => tss_tui::Tab::Ncdu,
             StartTab::Duplicates => tss_tui::Tab::Duplicates,
         },
@@ -385,7 +370,6 @@ fn interface_options(
         demo,
         view_only: false,
         show_only,
-        fps,
         duplicates: tss_tui::duplicates::Settings {
             min_size: settings.get(&DUPLICATES_MIN_SIZE).0,
             references: home_relative(&settings.get(&DUPLICATES_REFERENCE).0),
@@ -681,9 +665,6 @@ fn find_total(path: &Path, send: queue::Sender, known: Option<u64>, options: Sca
     }
 }
 
-/// The backend a rescan of a path reads with.
-type Backends<B> = Box<dyn Fn(&Path) -> io::Result<B>>;
-
 /// A scan of one folder, under way.
 struct Started<B: Backend> {
     scan: Arc<Scan<B>>,
@@ -694,87 +675,7 @@ struct Started<B: Backend> {
     threads: usize,
     start: Instant,
     /// Scans folders again for the interface, into the same queue.
-    rescanner: Rescanner<B>,
-}
-
-/// Starts scans of folders again for the interface (plan, section 8.7):
-/// with the first scan's settings, its ids, and into its queue.
-struct Rescanner<B: Backend> {
-    /// The ids of the scan rescans belong to: a fresh scan of everything's
-    /// once one has started.
-    ids: std::sync::Mutex<Arc<DirIds>>,
-    send: queue::Sender,
-    options: ScanOptions,
-    threads: usize,
-    stall: Duration,
-    backends: Backends<B>,
-    /// The first scan and every rescan still running, for the user's focus.
-    scans: std::sync::Mutex<Vec<Arc<Scan<B>>>>,
-    /// The scanned folder, and its name as tss keeps it.
-    path: std::path::PathBuf,
-    root: Vec<u8>,
-    limit: Option<u64>,
-}
-
-impl<B: Backend> Rescanner<B> {
-    fn ids(&self) -> Arc<DirIds> {
-        Arc::clone(&self.ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
-    }
-
-    /// Keeps `scan` for the user's focus, with whichever others still run.
-    fn keep(&self, scan: Arc<Scan<B>>) {
-        let mut scans = self.scans.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        scans.retain(|s| !s.is_done());
-        scans.push(scan);
-    }
-}
-
-impl<B> tss_tui::Rescanner for Rescanner<B>
-where
-    B: Backend + 'static,
-    B::Dir: 'static,
-    B::Listing: 'static,
-{
-    fn fresh(&self) -> DirId {
-        self.ids().next()
-    }
-
-    fn start(&self, path: std::path::PathBuf, root: DirId) -> io::Result<()> {
-        let backend = (self.backends)(&path)?;
-        let scan = Arc::new(Scan::under(backend, path, self.options.clone(), self.ids(), root));
-        tss_scan::start(Arc::clone(&scan), self.threads, self.stall, self.send.clone())?;
-        self.keep(scan);
-        Ok(())
-    }
-
-    fn focus(&self, dirs: &[DirId]) {
-        let mut scans = self.scans.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        scans.retain(|s| !s.is_done());
-        for s in scans.iter() {
-            s.focus(dirs);
-        }
-    }
-
-    fn list(&self, path: &Path) -> io::Result<(tss_scan::RawEntry, tss_scan::EntryBatch)> {
-        tss_scan::listing(&(self.backends)(path)?, path)
-    }
-
-    fn everything(&self, estimate: Option<u64>) -> io::Result<Engine> {
-        let backend = (self.backends)(&self.path)?;
-        let scan = Arc::new(Scan::new(backend, self.path.clone(), self.options.clone()));
-        tss_scan::start(Arc::clone(&scan), self.threads, self.stall, self.send.clone())?;
-        *self.ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = scan.ids();
-        if let Some(bytes) = estimate {
-            // Its messages go to the fresh engine, this first among them.
-            let _ = self.send.send(Message::Total {
-                total: Total::Estimate { bytes, error: 0 },
-            });
-        }
-        let mut engine = Engine::new(&self.root, Keep::Tree).with_limit(self.limit);
-        engine.give_batches_back(scan.batches());
-        self.keep(scan);
-        Ok(engine)
-    }
+    rescanner: ScanRescanner<B>,
 }
 
 /// Starts scanning `path` on the disk, whose name as tss keeps it is
@@ -807,7 +708,7 @@ fn native(settings: &Settings) -> Native {
 )]
 fn native_backends(settings: &Settings) -> Backends<Native> {
     let exclusive = settings.get(&EXCLUSIVE_SIZE);
-    Box::new(move |_| Ok(Native::default().exclusive_size(exclusive)))
+    Arc::new(move |_: &Path| Ok(Native::default().exclusive_size(exclusive)))
 }
 
 /// The threads a scan of `path` reads with.
@@ -836,22 +737,25 @@ fn rescans_of_loaded(
     path: &Path,
     root: &[u8],
     settings: &Settings,
-) -> (Rescanner<Native>, queue::Receiver) {
+) -> (ScanRescanner<Native>, queue::Receiver) {
     let (send, receive) = queue::bounded(QUEUE);
     let next = DirId(u32::try_from(tree.dir_capacity()).unwrap_or(u32::MAX));
-    let rescanner = Rescanner {
-        ids: std::sync::Mutex::new(Arc::new(DirIds::starting_at(next))),
-        send,
+    let setup = scan_setup(settings, native_backends(settings), threads(path, settings), path, root);
+    (ScanRescanner::loaded(next, send, setup), receive)
+}
+
+/// What every scan of `path`, whose name as tss keeps it is `root`, reads
+/// with, as the settings say: rescans with what `backends` gives.
+fn scan_setup<B>(settings: &Settings, backends: Backends<B>, threads: usize, path: &Path, root: &[u8]) -> ScanSetup<B> {
+    ScanSetup {
         options: scan_options(settings),
-        threads: threads(path, settings),
+        threads,
         stall: settings.get(&STALL_TIMEOUT),
-        backends: native_backends(settings),
-        scans: std::sync::Mutex::default(),
+        backends,
         path: path.to_owned(),
         root: root.to_owned(),
         limit: settings.get(&MEMORY_LIMIT).0,
-    };
-    (rescanner, receive)
+    }
 }
 
 /// Starts scanning `path` with `backend` on `threads` threads, whose name
@@ -870,21 +774,10 @@ where
     B::Dir: 'static,
     B::Listing: 'static,
 {
-    let options = scan_options(settings);
-    let scan = Arc::new(Scan::new(backend, path.to_owned(), options.clone()));
+    let scan = Arc::new(Scan::new(backend, path.to_owned(), scan_options(settings)));
     let (send, receive) = queue::bounded(QUEUE);
-    let rescanner = Rescanner {
-        ids: std::sync::Mutex::new(scan.ids()),
-        send: send.clone(),
-        options,
-        threads,
-        stall: settings.get(&STALL_TIMEOUT),
-        backends,
-        scans: std::sync::Mutex::new(vec![Arc::clone(&scan)]),
-        path: path.to_owned(),
-        root: root.to_owned(),
-        limit: settings.get(&MEMORY_LIMIT).0,
-    };
+    let setup = scan_setup(settings, backends, threads, path, root);
+    let rescanner = ScanRescanner::after(&scan, send.clone(), setup);
     let start = Instant::now();
     if let Err(e) = tss_scan::start(Arc::clone(&scan), threads, settings.get(&STALL_TIMEOUT), send.clone()) {
         error!("can't start the scan's threads: {e}");

@@ -303,7 +303,7 @@ pub fn act(app: &mut App, action: Action) {
             }
             _ => {}
         },
-        Action::Parent => app.zoom_out(),
+        Action::Parent => app.go_up(),
         Action::Sort(by) => app.sort_by(by),
         Action::FoldersFirst => {
             app.list.dirs_first = !app.list.dirs_first;

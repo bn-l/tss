@@ -1,6 +1,6 @@
 //! What the terminal can show (plan, section 6.4), found once at start-up:
-//! its colours from `COLORTERM`, `TERM` and `NO_COLOR`, whether it has more
-//! than ASCII, and its cells' shape, for the treemap's sums.
+//! its colours from `COLORTERM`, `TERM` and `NO_COLOR`, and whether it has
+//! more than ASCII.
 
 use tss_config::{Colour, ColourMode, Glyphs};
 
@@ -18,11 +18,12 @@ pub fn choose(vars: impl Fn(&str) -> Option<String>, colour: Colour, mode: Colou
             vars(name)
         }
     });
-    let palette = match mode {
-        ColourMode::Auto => found.palette,
-        ColourMode::Sixteen => Palette::Ansi16,
-        ColourMode::Fixed256 => Palette::Fixed256,
-        ColourMode::Truecolor => Palette::Rgb,
+    let palette = match (colour, mode) {
+        (Colour::Never, _) => Palette::None,
+        (_, ColourMode::Auto) => found.palette,
+        (_, ColourMode::Sixteen) => Palette::Ansi16,
+        (_, ColourMode::Fixed256) => Palette::Fixed256,
+        (_, ColourMode::Truecolor) => Palette::Rgb,
     };
     let ascii = match glyphs {
         Glyphs::Auto => found.ascii,
@@ -53,18 +54,6 @@ pub fn detect(vars: impl Fn(&str) -> Option<String>) -> Terminal {
         palette,
         ascii: term == "linux",
     }
-}
-
-/// A subcell's height over its width, in pixels, from the terminal's own
-/// sizes if it gives them; else from the usual cell of about 2.1 to 1.
-pub fn aspect() -> f64 {
-    crossterm::terminal::window_size()
-        .ok()
-        .filter(|w| w.width > 0 && w.height > 0 && w.columns > 0 && w.rows > 0)
-        .map_or(2.1, |w| {
-            (f64::from(w.height) / f64::from(w.rows)) / (f64::from(w.width) / f64::from(w.columns))
-        })
-        / 2.0
 }
 
 #[cfg(test)]
@@ -110,11 +99,13 @@ mod tests {
         let plain = choose(env, Colour::Auto, ColourMode::Auto, Glyphs::Auto);
         let always = choose(env, Colour::Always, ColourMode::Auto, Glyphs::Auto);
         let forced = choose(env, Colour::Always, ColourMode::Sixteen, Glyphs::Ascii);
+        let never = choose(|_| None, Colour::Never, ColourMode::Truecolor, Glyphs::Auto);
 
-        // Assert
+        // Assert: `never` wins over a colour count given too.
         assert_eq!(plain.palette, Palette::None);
         assert_eq!(always.palette, Palette::Fixed256);
         assert_eq!((forced.palette, forced.ascii), (Palette::Ansi16, true));
+        assert_eq!(never.palette, Palette::None);
     }
 
     #[test]

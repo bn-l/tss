@@ -142,49 +142,6 @@ fn seconds(secs: u64) -> Result<Duration, String> {
     }
 }
 
-/// How many levels the map opens below the folder on screen: 1 to 8.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Detail(u8);
-
-impl Detail {
-    pub const MOST: u8 = 8;
-    /// Three levels, the map's default (plan, section 7.2).
-    pub const DEFAULT: Detail = Detail(3);
-
-    /// `levels`, held between 1 and [`Detail::MOST`].
-    pub fn new(levels: u8) -> Detail {
-        Detail(levels.clamp(1, Detail::MOST))
-    }
-
-    pub fn levels(self) -> u8 {
-        self.0
-    }
-}
-
-impl Value for Detail {
-    const PLACEHOLDER: Option<&'static str> = Some("1-8");
-
-    fn parse(text: &str) -> Result<Detail, String> {
-        text.parse::<u8>()
-            .ok()
-            .filter(|n| (1..=Detail::MOST).contains(n))
-            .map(Detail)
-            .ok_or_else(|| format!("{text:?} isn't a number from 1 to {}", Detail::MOST))
-    }
-
-    fn from_json(json: &Json) -> Result<Detail, String> {
-        json.as_u64()
-            .and_then(|n| u8::try_from(n).ok())
-            .filter(|n| (1..=Detail::MOST).contains(n))
-            .map(Detail)
-            .ok_or_else(|| format!("{json} isn't a number from 1 to {}", Detail::MOST))
-    }
-
-    fn to_json(&self) -> Json {
-        Json::from(self.0)
-    }
-}
-
 /// Defines a setting whose value is one of a few words: the type, its words
 /// on the command line and in the config file, and its default.
 macro_rules! choices {
@@ -240,68 +197,23 @@ macro_rules! choices {
 }
 
 choices! {
-    /// Flashy, the look with its fallbacks, or Simple: no colour and no
-    /// Tree, in any terminal (plan, section 7.4).
-    Mode("flashy|simple") { Simple = "simple", Flashy = "flashy" } default Flashy
-}
-
-choices! {
     /// The tab tss opens on.
-    StartTab("tree|ncdu|duplicates") { Tree = "tree", Ncdu = "ncdu", Duplicates = "duplicates" } default Tree
+    StartTab("ncdu|duplicates") { Ncdu = "ncdu", Duplicates = "duplicates" } default Ncdu
 }
 
 choices! {
     /// The one tab shown, or all of them (plan, section 11.1).
-    ShowOnly("tree|ncdu|duplicates") {
+    ShowOnly("all|ncdu|duplicates") {
         All = "all",
-        Tree = "tree",
         Ncdu = "ncdu",
         Duplicates = "duplicates"
     } default All
 }
 
-/// The most frames a second an animation draws: 1 to 240.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fps(u16);
-
-impl Fps {
-    pub const MOST: u16 = 240;
-    pub const DEFAULT: Fps = Fps(60);
-    /// Over ssh, where a frame can be hundreds of kilobytes (section 6.2).
-    pub const SSH: Fps = Fps(30);
-
-    pub fn get(self) -> u16 {
-        self.0
-    }
-}
-
-impl Value for Fps {
-    const PLACEHOLDER: Option<&'static str> = Some("N");
-
-    fn parse(text: &str) -> Result<Fps, String> {
-        text.parse::<u16>()
-            .ok()
-            .filter(|n| (1..=Fps::MOST).contains(n))
-            .map(Fps)
-            .ok_or_else(|| format!("{text:?} isn't a number from 1 to {}", Fps::MOST))
-    }
-
-    fn from_json(json: &Json) -> Result<Fps, String> {
-        json.as_u64()
-            .and_then(|n| u16::try_from(n).ok())
-            .filter(|n| (1..=Fps::MOST).contains(n))
-            .map(Fps)
-            .ok_or_else(|| format!("{json} isn't a number from 1 to {}", Fps::MOST))
-    }
-
-    fn to_json(&self) -> Json {
-        Json::from(self.0)
-    }
-}
-
 choices! {
-    /// `always`: colour even when `NO_COLOR` is set or the output is piped.
-    Colour("auto|always") { Auto = "auto", Always = "always" } default Auto
+    /// `always`: colour even when `NO_COLOR` is set or the output is piped;
+    /// `never`: none, whatever the terminal shows.
+    Colour("auto|always|never") { Auto = "auto", Always = "always", Never = "never" } default Auto
 }
 
 choices! {
@@ -317,17 +229,6 @@ choices! {
 choices! {
     /// The characters the interface may draw with (plan, section 6.4).
     Glyphs("auto|unicode|ascii") { Auto = "auto", Unicode = "unicode", Ascii = "ascii" } default Auto
-}
-
-choices! {
-    /// The tree's colours: SpaceSniffer's purple, or each file type its own
-    /// hue (plan, section 7.4).
-    TreeColours("purple|type") { Purple = "purple", Type = "type" } default Purple
-}
-
-choices! {
-    /// How the map is laid out (plan, section 7.2).
-    TreeLayout("squarified|spacemonger") { Squarified = "squarified", SpaceMonger = "spacemonger" } default Squarified
 }
 
 choices! {
@@ -521,19 +422,6 @@ mod tests {
         assert_eq!(read, Ok(NcduBars::Classic));
         assert_eq!(from_file.map(|b| b.to_json()), Ok(Json::from("type")));
         assert_eq!(wrong, Err("\"blue\" isn't one of classic, purple, type".to_owned()));
-    }
-
-    #[test]
-    fn detail_takes_one_to_eight_levels() {
-        // Act
-        let read: Vec<bool> = ["0", "1", "8", "9", "x"]
-            .iter()
-            .map(|t| Detail::parse(t).is_ok())
-            .collect();
-
-        // Assert
-        assert_eq!(read, [false, true, true, false, false]);
-        assert_eq!(Detail::new(20).levels(), 8);
     }
 
     #[test]

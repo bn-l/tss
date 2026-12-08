@@ -6,8 +6,8 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 
 | Key | What it does |
 |---|---|
-| `1` `2` `3` | Switch to the Tree, ncdu or Duplicates tab. Without the Tree (Simple mode, or a terminal without colour), `1` is ncdu and `2` is Duplicates. With `--show-only`, they do nothing. |
-| `o` | Open the options. In a terminal without colour there's nothing to set, so it does nothing. |
+| `1` `2` `3` | Switch to the ncdu or Duplicates tab. With `--show-only`, they do nothing. |
+| `o` | Open the options. Without colour or braille there's nothing to set, so it does nothing. |
 | `f` | Open the filter. |
 | `x` | Clear the filter. |
 | `!` | Open the errors and warnings. |
@@ -20,21 +20,6 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | Click a tab | Switch to it. |
 | Click a folder in the path | Go to that folder. |
 | Click the unreadable count | Open the errors and warnings. |
-
-## Tree
-
-| Key | What it does |
-|---|---|
-| `←` `→` `↑` `↓`, `h` `j` `k` `l` | Select the next tile in that direction. |
-| Click | Select the tile. |
-| `Enter`, double-click | Zoom into the selected folder. |
-| `Backspace`, `u`, `Esc`, right-click | Zoom out to the folder above. |
-| Mouse wheel | Zoom in or out one level at the pointer. |
-| `[` `]`, `Alt-←` `Alt-→` | Go back or forward through the folders you visited. |
-| `g` | Go to the top folder. |
-| `+` `=` `-` | Show more or fewer levels of folders. |
-| `y` | Copy the path of the selected item. |
-| `d` | Move the selected item to the Trash. |
 
 ## ncdu
 
@@ -65,12 +50,12 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | Key | What it does |
 |---|---|
 | `↑` `↓`, `j` `k` | Navigate. |
-| `Enter` `Space`, `→` | Show or hide a group's copies. |
+| `Enter` `Space`, `→`, `l` | Show or hide a group's copies. |
 | `p` | Pause or resume reading files. |
 | `R` | Mark the folder holding the chosen copy as a reference folder: it holds originals, so nothing in it is ever proposed for removal. |
 | `O` | Change how each group's original is chosen: the oldest, the one fewest folders deep, or the one with the shortest name. A file in a reference folder always comes first. |
 | `c` | Replace the chosen copy, or every copy of the chosen group, with a clone of its original: a separate file that shares the original's data on disk, so changing one leaves the other alone. Where the file system has no clones, it says so and does nothing. |
-| `l` | Replace the chosen copy, or every copy of the chosen group, with a hard link to its original: both paths become one file, so changing either changes both. |
+| `L` | Replace the chosen copy, or every copy of the chosen group, with a hard link to its original: both paths become one file, so changing either changes both. |
 | `d` | Move the chosen copy, or every copy of the chosen group, to the Trash. |
 
 A group's copies are all its files or folders except its original, which is marked ★.

@@ -34,10 +34,11 @@ fn a_key_is_found_with_its_modifiers_and_only_with_them() {
         action(Scope::All, &key(KeyCode::Char('r'), KeyModifiers::SUPER)),
         action(Scope::All, &key(KeyCode::Char('d'), KeyModifiers::CONTROL)),
         action(Scope::Ncdu, &key(KeyCode::Char('C'), KeyModifiers::SHIFT)),
-        action(Scope::Tree, &key(KeyCode::Left, KeyModifiers::ALT)),
+        action(Scope::Ncdu, &key(KeyCode::Char('s'), KeyModifiers::ALT)),
     ];
 
-    // Assert: Ctrl-d is no delete, and Shift is part of the letter.
+    // Assert: Ctrl-d is no delete, Alt-s no sort, and Shift is part of the
+    // letter.
     assert_eq!(
         got,
         [
@@ -46,7 +47,7 @@ fn a_key_is_found_with_its_modifiers_and_only_with_them() {
             Some(Action::Reveal),
             None,
             Some(Action::Sort(tss_config::NcduSort::Items)),
-            Some(Action::Back),
+            None,
         ]
     );
 }

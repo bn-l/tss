@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as Json};
 
-use crate::settings::{ALL, Setting};
+use crate::settings::{ALL, RETIRED, Setting};
 use crate::value::Value;
 
 #[derive(Debug, thiserror::Error)]
@@ -69,14 +69,16 @@ impl ConfigFile {
     }
 
     /// A message for every group and key that isn't a setting's, naming the
-    /// nearest one that is, so a typo never silently does nothing.
+    /// nearest one that is, so a typo never silently does nothing. A setting
+    /// tss no longer has isn't one: [`ConfigFile::retired_keys`] says those.
     pub fn unknown_keys(&self) -> Vec<String> {
         let at = self.path.display();
         let mut groups: Vec<&str> = ALL.iter().map(|s| s.group().key()).collect();
         groups.dedup();
         let mut out = Vec::new();
         for (group, keys) in &self.groups {
-            if !groups.contains(&group.as_str()) {
+            let retired_group = RETIRED.iter().any(|(g, _)| g == group);
+            if !groups.contains(&group.as_str()) && !retired_group {
                 out.push(format!("{at}: there's no group \"{group}\"{}", nearest(group, &groups)));
                 continue;
             }
@@ -89,7 +91,9 @@ impl ConfigFile {
                 .filter(|s| s.group().key() == group)
                 .map(|s| s.key())
                 .collect();
-            for key in keys.keys().filter(|k| !known.contains(&k.as_str())) {
+            let unknown =
+                |k: &&String| !known.contains(&k.as_str()) && !RETIRED.contains(&(group.as_str(), k.as_str()));
+            for key in keys.keys().filter(unknown) {
                 out.push(format!(
                     "{at}: \"{group}\" has no setting \"{key}\"{}",
                     nearest(key, &known)
@@ -97,6 +101,18 @@ impl ConfigFile {
             }
         }
         out
+    }
+
+    /// A note for every setting the file names that tss no longer has.
+    pub fn retired_keys(&self) -> Vec<String> {
+        let at = self.path.display();
+        RETIRED
+            .iter()
+            .filter(|&&(group, key)| self.value(group, key).is_some())
+            .map(|(group, key)| {
+                format!("{at}: \"{key}\" in \"{group}\" is a setting tss no longer has, so it's ignored")
+            })
+            .collect()
     }
 }
 
@@ -150,8 +166,8 @@ pub fn save<T: Value>(path: &Path, setting: &Setting<T>, value: &T) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{NCDU_BARS, TREE_DETAIL};
-    use crate::value::{Detail, NcduBars};
+    use crate::settings::{NCDU_BARS, READ_ONLY};
+    use crate::value::NcduBars;
 
     #[test]
     fn saving_a_setting_keeps_every_other_key_in_its_order_and_creates_the_file_when_missing() {
@@ -169,7 +185,7 @@ mod tests {
 
         // Act
         save(&path, &NCDU_BARS, &NcduBars::Type).expect("saved");
-        save(&path, &TREE_DETAIL, &Detail::new(5)).expect("saved");
+        save(&path, &READ_ONLY, &true).expect("saved");
         save(&fresh, &NCDU_BARS, &NcduBars::Classic).expect("created");
 
         // Assert
@@ -180,7 +196,7 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(groups, ["zeta", "ncdu", "scan", "tree"]);
+        assert_eq!(groups, ["zeta", "ncdu", "scan", "changes"]);
         let ncdu: Vec<(&str, &Json)> = json["ncdu"]
             .as_object()
             .expect("ncdu")
@@ -188,7 +204,7 @@ mod tests {
             .map(|(k, v)| (k.as_str(), v))
             .collect();
         assert_eq!(ncdu, [("sort", &Json::from("name")), ("bars", &Json::from("type"))]);
-        assert_eq!(json["tree"]["detail"], Json::from(5));
+        assert_eq!(json["changes"]["read-only"], Json::from(true));
         let created: Json = serde_json::from_slice(&fs::read(&fresh).expect("created")).expect("JSON");
         assert_eq!(created["ncdu"]["bars"], Json::from("classic"));
     }

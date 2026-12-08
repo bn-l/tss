@@ -66,7 +66,7 @@ fn the_tab_finds_copied_files_and_folders_on_disk_lists_folders_first_and_frees_
     // Act: frames, as the loop draws them, until the readers are done.
     let start = Instant::now();
     let mut buf = Buffer::empty(AREA);
-    while app.dupes.as_ref().is_none_or(Dupes::busy) && start.elapsed() < Duration::from_secs(20) {
+    while app.dupes.as_ref().is_none_or(|d| !d.settled()) && start.elapsed() < Duration::from_secs(20) {
         crate::frame::render(&mut app, &mut buf, AREA);
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -79,7 +79,7 @@ fn the_tab_finds_copied_files_and_folders_on_disk_lists_folders_first_and_frees_
     // Assert
     let tree = app.tree().expect("a tree");
     let d = app.dupes.as_ref().expect("the tab");
-    let groups = listed(d, tree);
+    let groups = d.list.clone();
     let kinds: Vec<(bool, Vec<String>)> = groups
         .iter()
         .map(|l| {
@@ -116,6 +116,47 @@ fn the_tab_finds_copied_files_and_folders_on_disk_lists_folders_first_and_frees_
 }
 
 #[test]
+fn with_a_finished_search_ten_frames_on_either_tab_build_the_list_once_at_most() {
+    // Arrange: a.bin and its copy b.bin, the search finished.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    std::fs::write(root.join("a.bin"), bytes(1, 2 << 20)).expect("a file");
+    std::fs::write(root.join("b.bin"), bytes(1, 2 << 20)).expect("a file");
+    let mut app = App::new(
+        scan(&root),
+        Options {
+            tab: Tab::Duplicates,
+            ..Options::default()
+        },
+    )
+    .with_finder(Box::new(|| Finder::start(Arc::new(Disk), 2, Reading::default())));
+    let mut buf = Buffer::empty(AREA);
+    let start = Instant::now();
+    while app.dupes.as_ref().is_none_or(|d| !d.settled()) && start.elapsed() < Duration::from_secs(20) {
+        crate::frame::render(&mut app, &mut buf, AREA);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    crate::frame::render(&mut app, &mut buf, AREA);
+    assert!(text(&buf).contains("file ×2"), "the search found the copy");
+    let before = app.dupes.as_ref().expect("the tab").builds;
+
+    // Act: five frames on the Duplicates tab, five on the ncdu tab, whose
+    // tab bar shows what it found.
+    for tab in [Tab::Duplicates, Tab::Ncdu] {
+        app.tab = tab;
+        for _ in 0..5 {
+            app.dirty = true;
+            crate::frame::render(&mut app, &mut buf, AREA);
+        }
+    }
+
+    // Assert
+    let built = app.dupes.as_ref().expect("the tab").builds - before;
+    assert!(built <= 1, "the list was built {built} times for ten frames");
+}
+
+#[test]
 fn r_makes_the_chosen_copys_folder_hold_originals_and_o_changes_what_comes_first_both_saved() {
     // Arrange: a.bin, older, and its copy keep/b.bin.
     let dir = tempfile::tempdir().expect("a temporary folder");
@@ -138,29 +179,27 @@ fn r_makes_the_chosen_copys_folder_hold_originals_and_o_changes_what_comes_first
     .with_finder(Box::new(|| Finder::start(Arc::new(Disk), 1, Reading::default())));
     let mut buf = Buffer::empty(AREA);
     let start = Instant::now();
-    while app.dupes.as_ref().is_none_or(Dupes::busy) && start.elapsed() < Duration::from_secs(20) {
+    while app.dupes.as_ref().is_none_or(|d| !d.settled()) && start.elapsed() < Duration::from_secs(20) {
         crate::frame::render(&mut app, &mut buf, AREA);
         std::thread::sleep(Duration::from_millis(10));
     }
     let original = |app: &App| {
-        let listed = listed(app.dupes.as_ref().expect("the tab"), app.tree().expect("a tree"));
+        let listed = &app.dupes.as_ref().expect("the tab").list;
         String::from_utf8_lossy(&listed[0].copies[listed[0].original].name).into_owned()
     };
     let press = |app: &mut App, code| {
         app.handle(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
-        crate::frame::render(app, &mut Buffer::empty(AREA), AREA);
+        rest(app);
     };
     let before = original(&app);
 
     // Act: open the group, choose keep/b.bin, press R; then O.
     press(&mut app, KeyCode::Enter);
-    let rows_open = rows(
-        app.dupes.as_ref().expect("the tab"),
-        &listed(app.dupes.as_ref().expect("the tab"), app.tree().expect("a tree")),
-    );
-    let b_row = rows_open
+    let d = app.dupes.as_ref().expect("the tab");
+    let b_row = d
+        .rows
         .iter()
-        .position(|r| matches!(r, Row::Copy(0, c) if listed(app.dupes.as_ref().expect("the tab"), app.tree().expect("a tree"))[0].copies[*c].name == b"b.bin"))
+        .position(|r| matches!(r, Row::Copy(0, c) if d.list[0].copies[*c].name == b"b.bin"))
         .expect("b.bin's row");
     app.dupes.as_mut().expect("the tab").cursor = b_row;
     press(&mut app, KeyCode::Char('R'));
@@ -199,7 +238,7 @@ fn settled(root: &Path, trash: &Path) -> App {
         permanent: false,
     });
     let start = Instant::now();
-    while app.dupes.as_ref().is_none_or(Dupes::busy) && start.elapsed() < Duration::from_secs(20) {
+    while app.dupes.as_ref().is_none_or(|d| !d.settled()) && start.elapsed() < Duration::from_secs(20) {
         crate::frame::render(&mut app, &mut Buffer::empty(AREA), AREA);
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -208,9 +247,21 @@ fn settled(root: &Path, trash: &Path) -> App {
 
 fn press(app: &mut App, code: KeyCode) -> String {
     app.handle(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    rest(app)
+}
+
+/// Frames, as the loop draws them, until the tab's list is built as it
+/// now stands; the last one.
+fn rest(app: &mut App) -> String {
     let mut buf = Buffer::empty(AREA);
-    crate::frame::render(app, &mut buf, AREA);
-    text(&buf)
+    let start = Instant::now();
+    loop {
+        crate::frame::render(app, &mut buf, AREA);
+        if app.dupes.as_ref().is_none_or(Dupes::settled) || start.elapsed() > Duration::from_secs(20) {
+            return text(&buf);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Waits for the replacing thread, as the loop does.
@@ -219,25 +270,27 @@ fn replaced(app: &mut App) -> String {
     while replacing::poll(app) && start.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let mut buf = Buffer::empty(AREA);
-    crate::frame::render(app, &mut buf, AREA);
-    text(&buf)
+    rest(app)
 }
 
 /// Puts the cursor on the line `pick` chooses.
 fn choose(app: &mut App, pick: impl Fn(&Row, &[Listed]) -> bool) {
-    let (d, tree) = (app.dupes.as_ref().expect("the tab"), app.tree().expect("a tree"));
-    let listed = listed(d, tree);
-    let at = rows(d, &listed)
-        .iter()
-        .position(|r| pick(r, &listed))
-        .expect("the line");
+    let d = app.dupes.as_ref().expect("the tab");
+    let at = d.rows.iter().position(|r| pick(r, &d.list)).expect("the line");
     app.dupes.as_mut().expect("the tab").cursor = at;
 }
 
+/// How many copies' rows show: those of the groups opened.
+fn copies_shown(app: &App) -> usize {
+    let d = app.dupes.as_ref().expect("the tab");
+    d.rows.iter().filter(|r| matches!(r, Row::Copy(..))).count()
+}
+
 fn names_of(app: &App) -> Vec<Vec<String>> {
-    let (d, tree) = (app.dupes.as_ref().expect("the tab"), app.tree().expect("a tree"));
-    listed(d, tree)
+    app.dupes
+        .as_ref()
+        .expect("the tab")
+        .list
         .iter()
         .map(|l| {
             let mut names: Vec<String> = l
@@ -268,7 +321,7 @@ fn older(root: &Path, paths: &[&str]) {
 }
 
 #[test]
-fn l_and_c_on_a_group_replace_its_copies_after_the_dialog_and_the_tab_shows_what_they_became() {
+fn shift_l_and_c_on_a_group_replace_its_copies_after_the_dialog_and_the_tab_shows_what_they_became() {
     // Arrange: a.bin and its copy b.bin; c.bin and its copy d.bin. The
     // older of each is the original.
     let dir = tempfile::tempdir().expect("a temporary folder");
@@ -286,9 +339,13 @@ fn l_and_c_on_a_group_replace_its_copies_after_the_dialog_and_the_tab_shows_what
     let mut app = settled(&root, &dir.path().join("trash"));
     let group_of = |name: &'static str| move |r: &Row, listed: &[Listed]| matches!(r, Row::Group(g) if listed[*g].copies.iter().any(|c| c.name == name.as_bytes()));
 
-    // Act: l on a.bin's group, then c on c.bin's.
+    // Act: l on a.bin's group, which only opens it, as → does; then L on
+    // it, and c on c.bin's.
     choose(&mut app, group_of("a.bin"));
-    let link_dialog = press(&mut app, KeyCode::Char('l'));
+    press(&mut app, KeyCode::Char('l'));
+    let opened = (app.overlay.is_none(), copies_shown(&app));
+    choose(&mut app, group_of("a.bin"));
+    let link_dialog = press(&mut app, KeyCode::Char('L'));
     press(&mut app, KeyCode::Char('y'));
     let after_link = replaced(&mut app);
     choose(&mut app, group_of("c.bin"));
@@ -296,8 +353,10 @@ fn l_and_c_on_a_group_replace_its_copies_after_the_dialog_and_the_tab_shows_what
     press(&mut app, KeyCode::Char('y'));
     let after_clone = replaced(&mut app);
 
-    // Assert: b.bin is a.bin now, and off the list; d.bin a clone of c.bin
-    // where the disk clones, listed as freeing nothing.
+    // Assert: l opened the group, two copies shown, and asked nothing; b.bin
+    // is a.bin now, and off the list; d.bin a clone of c.bin where the disk
+    // clones, listed as freeing nothing.
+    assert_eq!(opened, (true, 2));
     assert!(
         link_dialog.contains("Replace with hard links") && link_dialog.contains("Replace 1 file"),
         "{link_dialog}"
@@ -369,4 +428,48 @@ fn folders_are_replaced_file_by_file_only_when_laid_out_alike_and_deleting_one_n
         "{delete_dialog}"
     );
     assert!(root.join("z/renamed.dat").exists(), "n keeps it");
+}
+
+#[test]
+fn going_into_a_folder_below_the_one_searched_shows_its_own_copies_without_searching_again() {
+    // Arrange: x/a.bin and x/b.bin, copies inside x; c.bin and y/d.bin,
+    // copies across folders. The search at the top finds both.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    for d in ["x", "y"] {
+        std::fs::create_dir_all(root.join(d)).expect("a folder");
+    }
+    for (f, seed) in [("x/a.bin", 1), ("x/b.bin", 1), ("c.bin", 2), ("y/d.bin", 2)] {
+        std::fs::write(root.join(f), bytes(seed, 2 << 20)).expect("a file");
+    }
+    let mut app = App::new(
+        scan(&root),
+        Options {
+            tab: Tab::Duplicates,
+            ..Options::default()
+        },
+    )
+    .with_finder(Box::new(|| Finder::start(Arc::new(Disk), 2, Reading::default())));
+    rest(&mut app);
+    let searched = names_of(&app);
+    let tree = app.tree().expect("a tree");
+    let child = |name: &[u8]| tree.children(DirId::ROOT).find(|&c| tree.name(c) == name).expect("a folder");
+    let (x, y) = (child(b"x"), child(b"y"));
+
+    // Act: into x, then into y.
+    app.open(x, None);
+    let in_x = rest(&mut app);
+    let x_names = names_of(&app);
+    app.open(y, None);
+    rest(&mut app);
+    let y_names = names_of(&app);
+
+    // Assert: the same search throughout, each folder showing the groups
+    // with two copies inside it.
+    assert_eq!(searched.len(), 2, "{searched:?}");
+    assert_eq!(x_names, [vec!["a.bin".to_owned(), "b.bin".to_owned()]]);
+    assert!(y_names.is_empty(), "{y_names:?}");
+    let d = app.dupes.as_ref().expect("the tab");
+    assert_eq!(d.top, DirId::ROOT, "not searched again");
+    assert!(in_x.contains("file ×2"), "{in_x}");
 }

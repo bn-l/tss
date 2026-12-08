@@ -182,10 +182,11 @@ fn finish(app: &mut App, r: &Replacing) {
         })
         .collect();
     let freed: u64 = done.iter().map(|(copy, _)| copy.allocated).sum();
-    if let Some(d) = app.dupes.as_mut() {
+    if let (Some(d), Some(tree)) = (app.dupes.as_mut(), app.engine.tree()) {
         match r.plan.how {
             How::Link => {
                 d.unlist(
+                    tree,
                     done.iter().map(|(copy, _)| copy.path.as_path()),
                     whole.iter().map(|f| f.dir),
                 );
