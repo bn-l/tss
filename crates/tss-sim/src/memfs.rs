@@ -4,15 +4,16 @@
 //! and in demo mode.
 //!
 //! [`Faults`] make parts of it fail the ways real disks do,
-//! [`MemFs::mount`] puts a folder on a file system of its own, and
+//! [`MemFs::mount`] puts a folder on a file system of its own,
 //! [`MemFs::names_first`] makes it list names before their sizes, as Linux
-//! does, so the workers' stat tasks run.
+//! does, so the workers' stat tasks run, and [`Growth`] makes files grow
+//! while it is read, as logs and caches do.
 
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tss_scan::{Backend, Child, EntryBatch, EntryFlags, EntryKind, RawEntry};
 
@@ -68,6 +69,33 @@ impl Faults {
     }
 }
 
+/// Bytes files have grown by since the tree was generated, shared with
+/// whoever grows them: every [`MemFs`] given it reports the new sizes.
+#[derive(Debug, Default)]
+pub struct Growth(Mutex<HashMap<EntryId, u64>>);
+
+impl Growth {
+    /// File `id` grows by `bytes`.
+    pub fn grow(&self, id: EntryId, bytes: u64) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(id)
+            .or_default() += bytes;
+    }
+
+    /// What file `id` has grown by.
+    fn of(&self, id: EntryId) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
 /// A generated tree as a file system.
 #[derive(Clone, Debug)]
 pub struct MemFs {
@@ -80,6 +108,7 @@ pub struct MemFs {
     /// The folder every path opens: the tree's root, or one below it for a
     /// rescan.
     root: EntryId,
+    growth: Option<Arc<Growth>>,
 }
 
 /// An open folder of a [`MemFs`]. Holds a one-shot listing cursor (matching
@@ -112,7 +141,14 @@ impl MemFs {
             devices: HashMap::new(),
             names_first: false,
             root: EntryId::ROOT,
+            growth: None,
         }
+    }
+
+    /// Reports files' sizes as `growth` has grown them.
+    pub fn growing(mut self, growth: Arc<Growth>) -> MemFs {
+        self.growth = Some(growth);
+        self
     }
 
     /// Opens folder `dir` for every path, as a rescan of it would.
@@ -185,6 +221,7 @@ impl MemFs {
                     _ => id,
                 };
                 let file = self.tree.file(inode).expect("a file");
+                let grown = self.growth.as_ref().map_or(0, |g| g.of(inode));
                 let mut flags = base.flags;
                 match file.storage {
                     crate::Storage::Compressed => flags.insert(EntryFlags::COMPRESSED),
@@ -197,8 +234,8 @@ impl MemFs {
                 RawEntry {
                     kind: EntryKind::File,
                     flags,
-                    allocated: file.allocated(),
-                    apparent: file.size,
+                    allocated: file.allocated() + crate::tree::blocks(grown),
+                    apparent: file.size + grown,
                     links: file.links,
                     inode: inode.index() as u64,
                     device: self.devices.get(&inode).copied().unwrap_or(DEVICE),
