@@ -223,30 +223,46 @@ pub struct SizeGroups {
 /// Records are read first; a name and path only for a file that may be a
 /// copy.
 pub fn size_groups(tree: &Tree, top: DirId, min_size: u64) -> SizeGroups {
-    let mut by_size: std::collections::HashMap<u64, Vec<Candidate>> = std::collections::HashMap::new();
+    // Sizes first, from the records alone: most files' sizes are their own,
+    // and their names, decoded and joined to a path, would be thrown away.
+    let mut sized: Vec<(u64, DirId, u32)> = Vec::new();
+    let mut count: HashMap<u64, u32> = HashMap::new();
     let mut folded = 0;
     let mut stack = vec![top];
     while let Some(dir) = stack.pop() {
         stack.extend(tree.children(dir));
         folded += usize::from(tree.flags(dir).contains(tss_tree::DirFlags::FOLDED));
-        let mut folder = None;
         for (place, f) in (0..).zip(tree.stats_at(dir, 0..tree.file_count(dir) as u32)) {
             if f.kind != FileKind::File || f.apparent < min_size || f.flags.contains(FileFlags::DATALESS) {
                 continue;
             }
-            let name = tree.file(dir, place).name.to_vec();
-            let folder: &Vec<u8> = folder.get_or_insert_with(|| tree.path(dir));
-            let path = PathBuf::from(names::to_os(&names::join([folder.as_slice(), &name])));
-            by_size.entry(f.apparent).or_default().push(Candidate {
-                dir,
-                name,
-                path,
-                size: f.apparent,
-                allocated: f.allocated,
-                mtime: f.mtime,
-                data: None,
-            });
+            sized.push((f.apparent, dir, place));
+            *count.entry(f.apparent).or_default() += 1;
         }
+    }
+    // Then names, only of files whose size another shares, folder by
+    // folder in the order the tree keeps their names.
+    sized.retain(|(size, _, _)| count[size] >= 2);
+    sized.sort_unstable_by_key(|&(_, dir, place)| (dir, place));
+    let mut by_size: HashMap<u64, Vec<Candidate>> = HashMap::new();
+    let mut folder: Option<(DirId, Vec<u8>)> = None;
+    for (size, dir, place) in sized {
+        let f = tree.file(dir, place);
+        if folder.as_ref().is_none_or(|(d, _)| *d != dir) {
+            folder = Some((dir, tree.path(dir)));
+        }
+        let path = &folder.as_ref().expect("set just above").1;
+        let name = f.name.to_vec();
+        let path = PathBuf::from(names::to_os(&names::join([path.as_slice(), &name])));
+        by_size.entry(size).or_default().push(Candidate {
+            dir,
+            name,
+            path,
+            size,
+            allocated: f.allocated,
+            mtime: f.mtime,
+            data: None,
+        });
     }
     let mut out = SizeGroups {
         folded,

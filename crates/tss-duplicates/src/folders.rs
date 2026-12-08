@@ -70,10 +70,10 @@ pub type Key = (DirId, Vec<u8>);
 /// their count and length of files with another such folder: those that
 /// could be copies. A folder holding a file without a copy, or an incomplete,
 /// folded, excluded, other-fs, firmlink, or dataless entry, can't be.
-pub fn running(tree: &Tree, top: DirId, groups: &[Group], min_size: u64) -> Running {
+pub fn running<G: std::borrow::Borrow<Group>>(tree: &Tree, top: DirId, groups: &[G], min_size: u64) -> Running {
     let copied: HashSet<Key> = groups
         .iter()
-        .flat_map(|g| g.members.iter().map(|m| (m.dir, m.name.clone())))
+        .flat_map(|g| g.borrow().members.iter().map(|m| (m.dir, m.name.clone())))
         .collect();
     // Children after their parents; read backwards, each folder after its
     // children.
@@ -93,12 +93,15 @@ pub fn running(tree: &Tree, top: DirId, groups: &[Group], min_size: u64) -> Runn
         .into_iter()
         .any(|f| flags.contains(f));
         let (mut files, mut bytes) = (0u64, 0u64);
-        for f in tree.files_at(d, 0..tree.file_count(d) as u32) {
+        // Sizes from the records; a name is decoded only for a file big
+        // enough to need a copy, and not at all once the folder can't be one.
+        for (place, f) in (0u32..).zip(tree.stats_at(d, 0..tree.file_count(d) as u32)) {
             files += 1;
             bytes = bytes.saturating_add(f.apparent);
-            possible &= f.kind == FileKind::File
+            possible = possible
+                && f.kind == FileKind::File
                 && !f.flags.contains(FileFlags::DATALESS)
-                && (f.apparent < min_size || copied.contains(&(d, f.name.to_vec())));
+                && (f.apparent < min_size || copied.contains(&(d, tree.file(d, place).name.to_vec())));
         }
         for c in tree.children(d) {
             let (cf, cb, cp) = sig[&c];
