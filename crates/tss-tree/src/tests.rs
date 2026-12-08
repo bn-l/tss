@@ -898,3 +898,101 @@ fn remove_files_deduplicates_places_and_detached_dirs_leave_storage_order_and_di
     assert_eq!(tree.dir_of_file(sub_arena_idx), None);
     assert!(!tree.in_storage_order().any(|d| d == DirId(1)));
 }
+
+#[test]
+fn a_clone_stays_as_it_was_while_the_tree_it_came_from_changes() {
+    // Arrange: a scanned tree, and a clone of it.
+    let sim = tss_sim::generate(&tss_sim::Shape::new(3, 6_000));
+    let (mut tree, _) = scan(&sim, 3);
+    let clone = tree.share();
+    let before = by_path(&clone);
+    let folder = tree
+        .top_down(DirId::ROOT)
+        .into_iter()
+        .find(|&d| d != DirId::ROOT && tree.file_count(d) > 0 && tree.children(d).next().is_none())
+        .expect("a folder of files");
+    let names: Vec<Vec<u8>> = tree.files(folder).iter().map(|f| f.name.to_vec()).collect();
+
+    // Act: the tree loses the folder, and folds another.
+    tree.detach(folder);
+    tree.finish();
+    let other = tree
+        .top_down(DirId::ROOT)
+        .into_iter()
+        .find(|&d| d != DirId::ROOT && tree.children(d).next().is_some())
+        .expect("a folder of folders");
+    assert!(tree.fold(other));
+    tree.compact();
+
+    // Assert: the clone still has every folder, file and name it had.
+    assert_eq!(by_path(&clone), before);
+    let kept: Vec<Vec<u8>> = clone.files(folder).iter().map(|f| f.name.to_vec()).collect();
+    assert_eq!(kept, names);
+    assert!(clone.is_live(folder) && !tree.is_live(folder));
+}
+
+#[test]
+fn a_tree_can_go_to_another_thread_and_be_read_there() {
+    // Arrange
+    const fn send_and_sync<T: Send + Sync>() {}
+    send_and_sync::<Tree>();
+    let sim = tss_sim::generate(&tss_sim::Shape::new(4, 3_000));
+    let (mut tree, _) = scan(&sim, 4);
+    let here = by_path(&tree);
+
+    // Act
+    let there = std::thread::spawn({
+        let clone = tree.share();
+        move || by_path(&clone)
+    })
+    .join()
+    .expect("read on another thread");
+
+    // Assert
+    assert_eq!(there, here);
+}
+
+#[test]
+fn what_each_folder_shares_stays_as_a_fresh_count_gives_through_folders_read_again_taken_out_and_folded() {
+    // Arrange: a tree with files named in several folders.
+    let sim = tss_sim::generate(&Shape::new(9, 12_000));
+    let (mut tree, ids) = scan(&sim, 9);
+    let entry_of: HashMap<DirId, EntryId> = ids.iter().map(|(&e, &d)| (d, e)).collect();
+    let mut holding: Vec<DirId> = tree.hard_links().iter().flat_map(|l| l.dirs.clone()).collect();
+    holding.sort_unstable();
+    holding.dedup();
+    holding.retain(|&d| d != DirId::ROOT);
+    assert!(holding.len() >= 4, "the generated tree has files with several names");
+    let check = |tree: &mut Tree, what: &str| {
+        let mut fresh = tree.share();
+        fresh.finish();
+        for d in tree.top_down(DirId::ROOT) {
+            assert_eq!(tree.shared(d), fresh.shared(d), "{d:?} after {what}");
+        }
+    };
+
+    // Act and assert, a change at a time: each folder holding a name read
+    // again as it is, then some taken out, and one folded.
+    for &d in &holding {
+        if !tree.is_live(d) {
+            continue;
+        }
+        let fs = MemFs::new(Arc::new(sim.clone())).rooted_at(entry_of[&d]);
+        let (own, batch) = tss_scan::listing(&fs, std::path::Path::new("x")).expect("listed");
+        tree.relist(d, &own, &batch).expect("read again");
+        check(&mut tree, "reading a folder again");
+    }
+    for &d in holding.iter().step_by(3) {
+        if tree.is_live(d) && tree.parent(d).is_some() {
+            tree.detach(d);
+            check(&mut tree, "taking a folder out");
+        }
+    }
+    let folded = holding
+        .iter()
+        .filter_map(|&d| tree.parent(d))
+        .find(|&p| p != DirId::ROOT && tree.is_live(p))
+        .expect("a folder above a name");
+    assert!(tree.fold(folded));
+    check(&mut tree, "folding");
+}

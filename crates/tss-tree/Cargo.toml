@@ -7,6 +7,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Maps a clone shares until one of them writes.
+imbl.workspace = true
 # Snapshots' blocks of names checked on every core.
 rayon.workspace = true
 thiserror.workspace = true
@@ -14,6 +16,10 @@ tss-scan.workspace = true
 tss-sys.workspace = true
 # File names, a block at a time (plan, section 5.4).
 zstd.workspace = true
+
+[features]
+# Counts the records whole-tree passes visit, for other crates' tests.
+counting = []
 
 [dev-dependencies]
 proptest.workspace = true

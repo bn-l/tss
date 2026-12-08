@@ -8,6 +8,7 @@
 //! its own when it closes, so applying its close never holds the
 //! interface up; [`Engine::take_sorted`] puts them in once they are.
 
+mod feed;
 mod frontier;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,6 +23,8 @@ use tss_tree::{Sorted, Sorting, Totals, Tree};
 /// Sorting this many takes a few milliseconds; ten million, seconds.
 pub const SORT_ASIDE: usize = 131_072;
 
+use feed::Feed;
+pub use feed::{Change, Cursor, KEPT};
 use frontier::Frontier;
 
 /// What a scan keeps.
@@ -152,6 +155,11 @@ pub struct Engine {
     needs_compact: bool,
     /// Folders on the way to what is on screen, which are never folded.
     in_view: Vec<DirId>,
+    /// Every change made to the tree (PLAN_responsive-interface.md, 2.2).
+    feed: Feed,
+    /// Folders whose scans, of them and all below, are running: the first
+    /// scan's root, and each rescan's.
+    scans: Vec<DirId>,
 }
 
 /// Memory is weighed against the limit after this many entries, or after
@@ -215,6 +223,33 @@ impl Engine {
             over: false,
             needs_compact: false,
             in_view: Vec::new(),
+            feed: Feed::default(),
+            scans: Vec::new(),
+        }
+    }
+
+    /// Where the feed of the tree's changes is now.
+    pub fn feed_now(&self) -> Cursor {
+        self.feed.now()
+    }
+
+    /// The tree's changes since `cursor`, in order; none if they are no
+    /// longer all kept, or `cursor` is another engine's: then whatever was
+    /// worked out from the tree is worked out again.
+    pub fn changes_since(&self, cursor: Cursor) -> Option<impl ExactSizeIterator<Item = Change> + '_> {
+        self.feed.since(cursor)
+    }
+
+    /// Notes the scans that have finished, now that a folder closed.
+    fn note_scanned(&mut self) {
+        let Built::Tree(tree) = &self.built else {
+            return;
+        };
+        let running = |d: &DirId| tree.is_live(*d) && tree.flags(*d).contains(tss_tree::DirFlags::SCANNING);
+        let (running, done): (Vec<DirId>, Vec<DirId>) = self.scans.iter().partition(|d| running(d));
+        self.scans = running;
+        for d in done {
+            self.feed.record(Change::Scanned(d));
         }
     }
 
@@ -323,11 +358,11 @@ impl Engine {
             if tree.fold(d) {
                 freed = freed.saturating_add(held.saturating_mul(per_item));
                 folded += 1;
+                self.feed.record(Change::Folded(d));
             }
         }
         let compacted = tree.compact();
         self.needs_compact = !compacted;
-        tree.finish();
         let after = tree.memory() as u64;
         info!(
             folded,
@@ -460,6 +495,7 @@ impl Engine {
         if let Built::Tree(tree) = &mut self.built {
             tree.end_close(sorted);
         }
+        self.note_scanned();
     }
 
     /// Hands a big folder's files to the sorting thread, starting it the
@@ -568,6 +604,7 @@ impl Engine {
         let name = tree.name(dir).to_vec();
         tree.detach(dir);
         tree.reserve_pending(parent);
+        self.feed.record(Change::Removed { dir, parent });
         self.unreadable.retain(|u| !within(&u.path, &path));
         self.grafts.insert(fresh, (parent, name));
         self.open += 1;
@@ -594,16 +631,17 @@ impl Engine {
         let Built::Tree(tree) = &mut self.built else {
             return Err(RescanError::NoTree);
         };
-        let Some(relisted) = tree.relist(dir, own, batch) else {
+        // A very wide folder's files are sorted aside, as when its listing
+        // ended, so reading it again never holds the interface up.
+        let Some((relisted, sorting)) = tree.relist_aside(dir, own, batch, SORT_ASIDE) else {
             return Ok(None);
         };
+        if let Some(sorting) = sorting {
+            self.sort_aside(sorting);
+        }
+        self.feed.record(Change::Listed(dir));
         for &gone in &relisted.gone {
             self.forget(gone)?;
-        }
-        if self.is_finished()
-            && let Built::Tree(tree) = &mut self.built
-        {
-            tree.finish();
         }
         self.since_weighed = self.since_weighed.saturating_add(batch.len() as u64);
         self.after_mutation_compact();
@@ -646,6 +684,7 @@ impl Engine {
                 tree.release_pending(parent);
             }
             self.settle();
+            self.note_scanned();
         }
     }
 
@@ -664,15 +703,15 @@ impl Engine {
         if !tree.is_live(dir) {
             return Err(RescanError::NoTree);
         }
-        if tree.parent(dir).is_none() {
+        let Some(parent) = tree.parent(dir) else {
             return Err(RescanError::Root);
-        }
+        };
         if tree.flags(dir).contains(tss_tree::DirFlags::SCANNING) {
             return Err(RescanError::Scanning);
         }
         let path = tree.path(dir);
         tree.detach(dir);
-        tree.finish();
+        self.feed.record(Change::Removed { dir, parent });
         self.unreadable.retain(|u| !within(&u.path, &path));
         self.after_mutation_compact();
         Ok(())
@@ -687,6 +726,7 @@ impl Engine {
             _ => false,
         };
         if removed {
+            self.feed.record(Change::Files(dir));
             self.after_mutation_compact();
         }
         removed
@@ -697,6 +737,7 @@ impl Engine {
     pub fn resize(&mut self, dir: DirId, then: (u64, u64), now: (u64, u64), modified: i64) {
         if let Built::Tree(tree) = &mut self.built {
             tree.resize(dir, then, now, modified);
+            self.feed.record(Change::Files(dir));
         }
     }
 
@@ -704,6 +745,8 @@ impl Engine {
         if let Some((parent, name)) = self.grafts.remove(&dir) {
             if let Built::Tree(tree) = &mut self.built {
                 tree.attach_reserved(parent, dir, &name, entry);
+                self.scans.push(dir);
+                self.feed.record(Change::Scanning(dir));
             }
             return;
         }
@@ -724,6 +767,10 @@ impl Engine {
                 counted: HashSet::new(),
             },
         };
+        if matches!(self.built, Built::Tree(_)) {
+            self.scans.push(DirId::ROOT);
+            self.feed.record(Change::Scanning(DirId::ROOT));
+        }
     }
 
     fn close(&mut self, dir: DirId, status: DirStatus) {
@@ -773,19 +820,18 @@ impl Engine {
             Built::Nothing => {}
         }
         self.settle();
+        self.note_scanned();
     }
 
-    /// Once every scan has finished, works out again how much of each
-    /// folder is shared with names outside it (plan, section 5.5), and
-    /// frees the batches waiting for workers that have nothing left to read.
+    /// Once every scan has finished, compacts what was put off, and frees
+    /// the batches waiting for workers that have nothing left to read. What
+    /// each folder shares with names outside it the tree keeps up to date
+    /// itself, as names come and go (PLAN_responsive-interface.md, 3.2).
     fn settle(&mut self) {
         if !self.is_finished() {
             return;
         }
         self.finish_deferred_compact();
-        if let Built::Tree(tree) = &mut self.built {
-            tree.finish();
-        }
         if let Some(batches) = &self.batches {
             batches.drain();
         }
@@ -811,6 +857,15 @@ impl Engine {
     /// folder's files sorted and put in.
     pub fn is_finished(&self) -> bool {
         self.open == 0 && self.sorting == 0
+    }
+
+    /// A clone of the tree for a worker to read whole while this one goes
+    /// on changing ([`Tree::share`]).
+    pub fn share_tree(&mut self) -> Option<Tree> {
+        match &mut self.built {
+            Built::Tree(tree) => Some(tree.share()),
+            _ => None,
+        }
     }
 
     /// The tree so far, when the engine keeps one and the root has opened.
@@ -899,10 +954,7 @@ impl Engine {
             return Err(ScanError::Stopped);
         }
         let kept = match self.built {
-            Built::Tree(mut tree) => {
-                tree.finish();
-                Kept::Tree(tree)
-            }
+            Built::Tree(tree) => Kept::Tree(tree),
             Built::Totals { totals, .. } => Kept::Totals(totals),
             Built::Nothing => return Err(ScanError::Stopped),
         };

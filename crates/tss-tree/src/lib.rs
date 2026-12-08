@@ -11,13 +11,15 @@
 //! [`Tree::apply_chunk`] and [`Tree::close_dir`].
 
 mod chunked;
+pub mod count;
 mod fold;
 mod names;
+mod part;
 mod records;
 pub mod snapshot;
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 pub use names::Name;
@@ -75,6 +77,9 @@ impl File<'_> {
     }
 }
 
+/// Files' values their records had no room for, by place.
+type BigMap = imbl::HashMap<u32, Big>;
+
 /// Values a file record had no room for.
 #[derive(Clone, Copy, Debug)]
 struct Big {
@@ -92,13 +97,13 @@ const TOP: usize = 8_192;
 type Order = (Reverse<(u64, u64, i64)>, u32);
 
 /// A directory's files while it is still being listed, in arrival order.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Staging {
     names: Names,
     /// 4,096 records, 64 KiB, to a chunk: a directory being listed reserves
     /// little, and moving a wide one into the arena frees it as it goes.
     recs: Chunked<FileRec, 4_096>,
-    big: HashMap<u32, Big>,
+    big: BigMap,
     /// Bytes on disk of its files so far.
     allocated: u64,
     /// Once it has more than [`TOP`] files, the largest [`TOP`], the
@@ -154,7 +159,7 @@ impl Staging {
     }
 
     fn memory(&self) -> usize {
-        self.names.memory() + self.recs.memory() + self.big.capacity() * 40
+        self.names.memory() + self.recs.memory() + self.big.len() * 40
     }
 }
 
@@ -181,7 +186,7 @@ pub struct Sorted {
     recs: Chunked<FileRec, ARENA_CHUNK>,
     names: Names,
     /// By place among the folder's files.
-    big: HashMap<u32, Big>,
+    big: BigMap,
 }
 
 impl Sorting {
@@ -202,7 +207,7 @@ impl Sorting {
             // Packed here, on the sorting thread, so the engine's only
             // moves the blocks in.
             names: Names::packed(),
-            big: HashMap::new(),
+            big: BigMap::new(),
         };
         for (place, &i) in (0u32..).zip(&order) {
             let rec = s.recs[i as usize];
@@ -226,7 +231,7 @@ const ARENA_CHUNK: usize = 65_536;
 /// Nearly every such file has two names, so the directories and filename
 /// hashes of the first two are kept here, with no allocation of their own; any
 /// more are in [`Tree::more_names`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Link {
     allocated: u64,
     /// Its length, to count it again where a name remains after the folder
@@ -271,7 +276,10 @@ type LinkEntry = (DirId, u64);
 
 const _: () = assert!(size_of::<(LinkKey, Link)>() == 64);
 
-/// A scanned tree.
+/// A scanned tree. [`Tree::share`] gives a clone that shares its records,
+/// names and maps until one of the two writes to them, so a clone of a tree
+/// of millions of entries, for a worker to read whole, costs little
+/// (PLAN_responsive-interface.md, section 2.1).
 #[derive(Debug)]
 pub struct Tree {
     /// Indexed by directory id: 16,384 records, about 1 MiB, to a chunk.
@@ -283,28 +291,35 @@ pub struct Tree {
     files: Chunked<FileRec, ARENA_CHUNK>,
     file_names: Names,
     dir_names: Names,
-    big: HashMap<u32, Big>,
+    big: BigMap,
     /// Shared only while a closed folder's files are sorted elsewhere
     /// ([`Tree::begin_close`]); the tree reads them meanwhile.
     staging: HashMap<DirId, Arc<Staging>>,
     /// Folders whose files are being sorted elsewhere, with how their
-    /// listing ended.
-    closing: HashMap<DirId, DirStatus>,
+    /// listing ended; none for a folder read again, listed already.
+    closing: HashMap<DirId, Option<DirStatus>>,
     /// For each directory whose subtree isn't finished: its own listing, if
     /// still open, plus its unfinished subdirectories.
     pending: HashMap<DirId, u32>,
-    links: HashMap<LinkKey, Link>,
+    links: imbl::HashMap<LinkKey, Link>,
     /// The (directory, name_hash) pairs of a hard-linked file's third and later names.
-    more_names: HashMap<LinkKey, Vec<(DirId, u64)>>,
+    more_names: imbl::HashMap<LinkKey, Vec<(DirId, u64)>>,
     devices: Vec<u64>,
     /// Reverse lookup for `devices`, populated once `devices.len() > 16`.
     device_map: HashMap<u64, u16>,
-    errors: BTreeMap<DirId, (i32, Operation)>,
+    errors: imbl::OrdMap<DirId, (i32, Operation)>,
     /// (first file, directory) for every directory with files, in close
     /// order, which is also the order of their files in the arena. 131,072
     /// pairs, 1 MiB, to a chunk.
     close_order: Chunked<(u32, DirId), 131_072>,
-    shared: HashMap<DirId, u64>,
+    /// For each folder, how much of it is shared with names outside it:
+    /// kept up to date as each file's names change (PLAN_responsive-
+    /// interface.md, section 3.2), so no change works it out again for the
+    /// whole tree.
+    shared: imbl::HashMap<DirId, u64>,
+    /// For each folder, the files with several names that have a name in
+    /// it: what a change to the folder must weigh again.
+    named_in: imbl::HashMap<DirId, Vec<LinkKey>>,
     vanished: u64,
 }
 
@@ -317,21 +332,48 @@ impl Tree {
             files: Chunked::default(),
             file_names: Names::packed(),
             dir_names: Names::default(),
-            big: HashMap::new(),
+            big: BigMap::new(),
             staging: HashMap::new(),
             closing: HashMap::new(),
             pending: HashMap::new(),
-            links: HashMap::new(),
-            more_names: HashMap::new(),
+            links: imbl::HashMap::new(),
+            more_names: imbl::HashMap::new(),
             devices: Vec::new(),
             device_map: HashMap::new(),
-            errors: BTreeMap::new(),
+            errors: imbl::OrdMap::new(),
             close_order: Chunked::default(),
-            shared: HashMap::new(),
+            shared: imbl::HashMap::new(),
+            named_in: imbl::HashMap::new(),
             vanished: 0,
         };
         tree.make_dir(DirId::ROOT, NONE, name, root);
         tree
+    }
+
+    /// The same tree, for a worker to read whole while this one goes on
+    /// changing: it shares this tree's chunks of records, blocks of names
+    /// and maps, each copied only when one of the two writes to it.
+    pub fn share(&mut self) -> Tree {
+        Tree {
+            dirs: self.dirs.share(),
+            live: self.live.clone(),
+            files: self.files.share(),
+            file_names: self.file_names.share(),
+            dir_names: self.dir_names.share(),
+            big: self.big.clone(),
+            staging: self.staging.clone(),
+            closing: self.closing.clone(),
+            pending: self.pending.clone(),
+            links: self.links.clone(),
+            more_names: self.more_names.clone(),
+            devices: self.devices.clone(),
+            device_map: self.device_map.clone(),
+            errors: self.errors.clone(),
+            close_order: self.close_order.share(),
+            shared: self.shared.clone(),
+            named_in: self.named_in.clone(),
+            vanished: self.vanished,
+        }
     }
 
     pub(crate) fn set_live(&mut self, dir: DirId, alive: bool) {
@@ -456,7 +498,8 @@ impl Tree {
     fn another_name(&mut self, dir: DirId, name: &[u8], e: &RawEntry) -> bool {
         let key = (self.device(e.device), e.inode);
         let hash = tss_sys::fs::fnv1a64(name);
-        let Some(link) = self.links.get(&key) else {
+        self.index_name(dir, key);
+        if !self.links.contains_key(&key) {
             let link = Link {
                 allocated: e.allocated,
                 apparent: e.apparent,
@@ -465,8 +508,11 @@ impl Tree {
                 dirs: [dir.0, NONE],
             };
             self.links.insert(key, link);
+            self.weigh_link(key, true);
             return false;
-        };
+        }
+        self.weigh_link(key, false);
+        let link = &self.links[&key];
         let (allocated, apparent) = (link.allocated, link.apparent);
         // The lowest directory at or above `dir` that already holds one of
         // the file's names: its size is counted there and above.
@@ -487,7 +533,65 @@ impl Tree {
         } else {
             self.more_names.entry(key).or_default().push((dir, hash));
         }
+        self.weigh_link(key, true);
         true
+    }
+
+    /// Adds file `key`'s size to, or takes it from (`add` false), every
+    /// folder holding some of its names but not all: what deleting such a
+    /// folder wouldn't free (plan, section 5.5). Taken off before its names
+    /// change and put back after, it keeps [`Tree::shared`] up to date with
+    /// work in proportion to the file's names.
+    pub(crate) fn weigh_link(&mut self, key: LinkKey, add: bool) {
+        let Some(link) = self.links.get(&key) else {
+            return;
+        };
+        let (nlink, allocated) = (link.nlink, link.allocated);
+        let mut held: HashMap<DirId, u32> = HashMap::new();
+        for d in self.names_of(&key, link) {
+            let mut at = Some(d);
+            while let Some(a) = at {
+                count::visit(1);
+                *held.entry(a).or_default() += 1;
+                at = self.dirs[a.index()].parent();
+            }
+        }
+        for (dir, count) in held {
+            if count >= nlink {
+                continue;
+            }
+            if add {
+                let entry = self.shared.entry(dir).or_default();
+                *entry = entry.saturating_add(allocated);
+            } else if let Some(entry) = self.shared.get_mut(&dir) {
+                *entry = entry.saturating_sub(allocated);
+                if *entry == 0 {
+                    self.shared.remove(&dir);
+                }
+            }
+        }
+    }
+
+    /// Notes that file `key` has a name in `dir`.
+    pub(crate) fn index_name(&mut self, dir: DirId, key: LinkKey) {
+        let keys = self.named_in.entry(dir).or_default();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+
+    /// The files with several names that have a name in one of `dirs`.
+    pub(crate) fn named_in_any(&self, dirs: &[DirId]) -> Vec<LinkKey> {
+        let mut keys: Vec<LinkKey> = dirs
+            .iter()
+            .filter_map(|d| self.named_in.get(d))
+            .flatten()
+            .copied()
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        count::visit(keys.len());
+        keys
     }
 
     /// The `(dir, name_hash)` entries seen so far of the file `link`, keyed
@@ -523,8 +627,8 @@ impl Tree {
             flags.insert(FileFlags::ERROR);
         }
         let rec = FileRec::new(FileKind::from_entry(e.kind), flags, e.allocated, e.apparent, e.mtime);
-        let staging =
-            Arc::get_mut(self.staging.entry(dir).or_default()).expect("a folder being listed is the tree's alone");
+        // Copied first if a clone of the tree shares it.
+        let staging = Arc::make_mut(self.staging.entry(dir).or_default());
         if rec.flags().contains(FileFlags::OVERFLOW) {
             let big = Big {
                 allocated: e.allocated,
@@ -588,7 +692,7 @@ impl Tree {
             }
             self.dirs[at.index()].next_sibling = next;
         }
-        self.forget_names(dir, parent);
+        self.forget_names(dir, parent, &descendants);
         let errors: Vec<DirId> = self
             .errors
             .keys()
@@ -597,15 +701,6 @@ impl Tree {
             .collect();
         for e in errors {
             self.errors.remove(&e);
-        }
-        let shared: Vec<DirId> = self
-            .shared
-            .keys()
-            .copied()
-            .filter(|&d| self.is_within(d, dir))
-            .collect();
-        for d in shared {
-            self.shared.remove(&d);
         }
         for d in descendants {
             self.set_live(d, false);
@@ -633,14 +728,15 @@ impl Tree {
     /// file still named outside it is counted again from the lowest folder
     /// above `parent` that holds such a name: taking `dir`'s totals off took
     /// it from there too.
-    fn forget_names(&mut self, dir: DirId, parent: DirId) {
-        let keys: Vec<LinkKey> = self.links.keys().copied().collect();
-        for key in keys {
+    fn forget_names(&mut self, dir: DirId, parent: DirId, descendants: &[DirId]) {
+        for key in self.named_in_any(descendants) {
+            self.weigh_link(key, false);
             let link = &self.links[&key];
             let (inside, outside): (Vec<LinkEntry>, Vec<LinkEntry>) = self
                 .link_entries(&key, link)
                 .partition(|&(d, _)| self.is_within(d, dir));
             if inside.is_empty() {
+                self.weigh_link(key, true);
                 continue;
             }
             if outside.is_empty() {
@@ -666,6 +762,10 @@ impl Tree {
             } else {
                 self.more_names.remove(&key);
             }
+            self.weigh_link(key, true);
+        }
+        for d in descendants {
+            self.named_in.remove(d);
         }
     }
 
@@ -673,12 +773,13 @@ impl Tree {
     /// its subdirectories or outside `dir`), subtracting each link's size from
     /// `dir` and its ancestors up to the lowest ancestor still holding a name.
     fn forget_direct_links(&mut self, dir: DirId) {
-        let keys: Vec<LinkKey> = self.links.keys().copied().collect();
-        for key in keys {
+        for key in self.named_in_any(&[dir]) {
+            self.weigh_link(key, false);
             let link = &self.links[&key];
             let (here, kept): (Vec<LinkEntry>, Vec<LinkEntry>) =
                 self.link_entries(&key, link).partition(|&(d, _)| d == dir);
             if here.is_empty() {
+                self.weigh_link(key, true);
                 continue;
             }
             let (allocated, apparent) = (link.allocated, link.apparent);
@@ -704,8 +805,10 @@ impl Tree {
                 } else {
                     self.more_names.remove(&key);
                 }
+                self.weigh_link(key, true);
             }
         }
+        self.named_in.remove(&dir);
     }
 
     /// Marks `parent` and its ancestors as having one more unfinished piece so
@@ -816,6 +919,20 @@ impl Tree {
     /// None, changing nothing, if the folder isn't live, is still being
     /// scanned, is folded/excluded/unreadable/other-fs/firmlink, or isn't listed.
     pub fn relist(&mut self, dir: DirId, own: &RawEntry, batch: &EntryBatch) -> Option<Relisted> {
+        self.relist_aside(dir, own, batch, usize::MAX).map(|(relisted, _)| relisted)
+    }
+
+    /// As [`Tree::relist`], but with `at_least` files or more, the folder's
+    /// files are handed back to be sorted on another thread, as a big
+    /// folder's are when its listing ends ([`Tree::begin_close`]), and put
+    /// in with [`Tree::end_close`]; meanwhile they read as being listed.
+    pub fn relist_aside(
+        &mut self,
+        dir: DirId,
+        own: &RawEntry,
+        batch: &EntryBatch,
+        at_least: usize,
+    ) -> Option<(Relisted, Option<Sorting>)> {
         if !self.is_live(dir) {
             return None;
         }
@@ -884,8 +1001,16 @@ impl Tree {
             self.stage(dir, name, e);
         }
         out.gone.extend(kept.into_values());
-        if let Some(staging) = self.staging.remove(&dir) {
-            let staging = Arc::try_unwrap(staging).unwrap_or_else(|_| panic!("{dir:?}'s files are shared"));
+        let mut sorting = None;
+        if let Some(staging) = self.staging.get(&dir).filter(|s| s.recs.len() >= at_least.max(1)) {
+            sorting = Some(Sorting {
+                dir,
+                staging: Arc::clone(staging),
+            });
+            self.closing.insert(dir, None);
+        } else if let Some(staging) = self.staging.remove(&dir) {
+            // A clone may share them: it keeps its own.
+            let staging = Arc::unwrap_or_clone(staging);
             let start = u32::try_from(self.files.len()).expect("fewer than 2^32 files");
             let len = self.add_files(staging);
             self.placed(dir, start, len);
@@ -893,7 +1018,7 @@ impl Tree {
         self.add_up(dir, add);
         // Its own sizes move as entries come and go.
         self.resize(dir, then, (own.allocated, own.apparent), own.mtime);
-        Some(out)
+        Some((out, sorting))
     }
 
     /// `dir`'s own sizes went from `then` to `now`, as a folder's do when
@@ -938,7 +1063,8 @@ impl Tree {
             "{dir:?} closed twice"
         );
         if let Some(staging) = self.staging.remove(&dir) {
-            let staging = Arc::try_unwrap(staging).unwrap_or_else(|_| panic!("{dir:?}'s files are shared"));
+            // A clone may share them: it keeps its own.
+            let staging = Arc::unwrap_or_clone(staging);
             let start = u32::try_from(self.files.len()).expect("fewer than 2^32 files");
             let len = self.add_files(staging);
             self.placed(dir, start, len);
@@ -963,7 +1089,7 @@ impl Tree {
         };
         let staging = Arc::clone(staging);
         assert!(
-            !self.dirs[dir.index()].flags.contains(DirFlags::LISTED) && self.closing.insert(dir, status).is_none(),
+            !self.dirs[dir.index()].flags.contains(DirFlags::LISTED) && self.closing.insert(dir, Some(status)).is_none(),
             "{dir:?} closed twice"
         );
         Some(Sorting { dir, staging })
@@ -997,7 +1123,10 @@ impl Tree {
         self.big
             .extend(sorted.big.into_iter().map(|(place, b)| (start + place, b)));
         self.placed(dir, start, len);
-        self.listed(dir, status);
+        // A folder read again was listed already.
+        if let Some(status) = status {
+            self.listed(dir, status);
+        }
     }
 
     /// `dir`'s files are the `len` from `start` in the arena.
@@ -1083,15 +1212,30 @@ impl Tree {
         }
     }
 
-    /// After the scan: how much of each directory is shared with names
-    /// outside it, for files with several names (plan, section 5.5).
+    /// How much of each directory is shared with names outside it, for
+    /// files with several names (plan, section 5.5), and where each such
+    /// file's names are, worked out afresh from the files: for a tree read
+    /// back from a file. A tree kept as it changes keeps both up to date
+    /// itself; working them out again gives the same.
     pub fn finish(&mut self) {
+        self.named_in.clear();
+        let keys: Vec<(LinkKey, Vec<DirId>)> = self
+            .links
+            .iter()
+            .map(|(key, link)| (*key, self.names_of(key, link).collect()))
+            .collect();
+        for (key, dirs) in keys {
+            for d in dirs {
+                self.index_name(d, key);
+            }
+        }
         self.shared.clear();
         for (key, link) in &self.links {
             let mut held: HashMap<DirId, u32> = HashMap::new();
             for d in self.names_of(key, link) {
                 let mut at = Some(d);
                 while let Some(a) = at {
+                    count::visit(1);
                     *held.entry(a).or_default() += 1;
                     at = self.dirs[a.index()].parent();
                 }
@@ -1531,7 +1675,7 @@ impl Tree {
             ("close order", self.close_order.memory()),
             (
                 "hard links and side tables",
-                self.links.capacity() * size_of::<(LinkKey, Link)>()
+                self.links.len() * size_of::<(LinkKey, Link)>()
                     + self
                         .more_names
                         .values()
@@ -1539,14 +1683,14 @@ impl Tree {
                         .sum::<usize>()
                     + self.live.capacity() * 8
                     + self.device_map.capacity() * 16
-                    + (self.big.capacity() + self.pending.capacity() + self.shared.capacity()) * 48,
+                    + (self.big.len() + self.pending.capacity() + self.shared.len()) * 48,
             ),
         ]
     }
 }
 
 /// A record's sizes: in it, or in `big`, at `i`, when it had no room.
-fn sizes(rec: &FileRec, big: &HashMap<u32, Big>, i: u32) -> (u64, u64, i64) {
+fn sizes(rec: &FileRec, big: &BigMap, i: u32) -> (u64, u64, i64) {
     match rec.flags().contains(FileFlags::OVERFLOW).then(|| big.get(&i)).flatten() {
         Some(b) => (b.allocated, b.apparent, b.mtime),
         None => (rec.allocated(), rec.apparent(), rec.mtime()),

@@ -568,3 +568,199 @@ fn prolonged_relist_churn_under_memory_limit_compacts_dead_records_and_stays_bou
     );
     assert!(!engine.over_limit());
 }
+
+#[test]
+fn reading_one_changed_folder_again_visits_records_in_proportion_to_it_not_to_the_trees_hard_links() {
+    // Arrange: 10,000 files with a name in each of two folders, a hundred to
+    // a folder, and a folder of ten plain files, which changes.
+    let dir = |inode| tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        flags: tss_scan::EntryFlags::STATTED,
+        inode,
+        device: 1,
+        ..tss_scan::RawEntry::default()
+    };
+    let file = |inode, links, allocated| tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::File,
+        flags: tss_scan::EntryFlags::STATTED,
+        inode,
+        links,
+        device: 1,
+        allocated,
+        apparent: allocated,
+        ..tss_scan::RawEntry::default()
+    };
+    let ids = tss_scan::DirIds::default();
+    let mut tree = tss_tree::Tree::new(b"root", &dir(1));
+    let mut top = tss_scan::EntryBatch::default();
+    let mut folders = Vec::new();
+    for i in 0..200u64 {
+        top.push(format!("linked{i}").as_bytes(), dir(1_000 + i));
+        folders.push(ids.next());
+    }
+    top.push(b"plain", dir(5));
+    let plain = ids.next();
+    folders.push(plain);
+    tree.apply_chunk(DirId::ROOT, &top, &folders);
+    for (i, &d) in folders[..200].iter().enumerate() {
+        // Folders i and i + 100 name the same hundred files.
+        let first = 100_000 + (i as u64 % 100) * 100;
+        let mut batch = tss_scan::EntryBatch::default();
+        for f in 0..100 {
+            batch.push(format!("f{f}").as_bytes(), file(first + f, 2, 4096));
+        }
+        tree.apply_chunk(d, &batch, &[]);
+        tree.close_dir(d, tss_tree::DirStatus::Listed);
+    }
+    let listing = |grown: u64| {
+        let mut batch = tss_scan::EntryBatch::default();
+        for f in 0..10u64 {
+            batch.push(
+                format!("p{f}").as_bytes(),
+                file(10 + f, 1, 4096 + if f == 0 { grown } else { 0 }),
+            );
+        }
+        batch
+    };
+    tree.apply_chunk(plain, &listing(0), &[]);
+    tree.close_dir(plain, tss_tree::DirStatus::Listed);
+    tree.close_dir(DirId::ROOT, tss_tree::DirStatus::Listed);
+    tree.finish();
+    assert_eq!(tree.hard_links().len(), 10_000);
+    let mut engine = Engine::loaded(b"root", tree);
+
+    // Act: one of the plain files grows, and its folder is read again.
+    tss_tree::count::reset();
+    engine
+        .relist(plain, &dir(5), &listing(1 << 20))
+        .expect("a tree")
+        .expect("read again");
+    let visits = tss_tree::count::visits();
+
+    // Assert: the folder holds ten records and no hard links.
+    let tree = engine.tree().expect("a tree");
+    assert_eq!(tree.totals(plain).allocated, 10 * 4096 + (1 << 20));
+    assert!(visits <= 100, "{visits} records visited to read ten again");
+}
+
+#[test]
+fn the_feed_records_a_rescan_and_a_relist_as_they_happen() {
+    // Arrange: a scanned tree, and a folder in it with folders of its own.
+    let sim = Arc::new(tss_sim::generate(&Shape::new(5, 3_000)));
+    let mut engine = scan(MemFs::new(Arc::clone(&sim)), Keep::Tree, 5);
+    let start = engine.feed_now();
+    let (dir, parent) = {
+        let tree = engine.tree().expect("a tree");
+        let dir = tree
+            .top_down(DirId::ROOT)
+            .into_iter()
+            .find(|&d| d != DirId::ROOT && tree.children(d).next().is_some())
+            .expect("a folder of folders");
+        (dir, tree.parent(dir).expect("below the top"))
+    };
+    let ids = Arc::new(tss_scan::DirIds::starting_at(DirId(
+        engine.tree().expect("a tree").dir_capacity() as u32,
+    )));
+
+    // Act: the folder scanned again, then its parent listed again.
+    let fresh = ids.next();
+    let path = engine.rescan(dir, fresh).expect("taken out");
+    let entry = sim
+        .find(
+            tss_scan::names::to_os(&path)
+                .to_string_lossy()
+                .trim_start_matches("top"),
+        )
+        .expect("in the tree");
+    let rescan = Scan::under(
+        MemFs::new(Arc::clone(&sim)).rooted_at(entry),
+        PathBuf::from(tss_scan::names::to_os(&path)),
+        ScanOptions::default(),
+        Arc::clone(&ids),
+        fresh,
+    );
+    run_scan(&rescan, 1, 5, |m| engine.apply(m));
+    let parent_at = sim
+        .find(
+            tss_scan::names::to_os(&engine.tree().expect("a tree").path(parent))
+                .to_string_lossy()
+                .trim_start_matches("top"),
+        )
+        .expect("in the tree");
+    let (own, batch) = tss_scan::listing(
+        &MemFs::new(Arc::clone(&sim)).rooted_at(parent_at),
+        std::path::Path::new("x"),
+    )
+    .expect("listed");
+    engine
+        .relist(parent, &own, &batch)
+        .expect("a tree")
+        .expect("listed again");
+
+    // Assert
+    let changes: Vec<Change> = engine.changes_since(start).expect("kept").collect();
+    assert_eq!(
+        changes,
+        [
+            Change::Removed { dir, parent },
+            Change::Scanning(fresh),
+            Change::Scanned(fresh),
+            Change::Listed(parent),
+        ]
+    );
+}
+
+#[test]
+fn a_very_wide_folder_read_again_has_its_files_sorted_aside_and_put_in_largest_first() {
+    // Arrange: a folder of more files than are sorted in place.
+    let dir = |inode| tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        flags: tss_scan::EntryFlags::STATTED,
+        inode,
+        device: 1,
+        ..tss_scan::RawEntry::default()
+    };
+    let listing = |bump: u64| {
+        let mut batch = tss_scan::EntryBatch::default();
+        for f in 0..(SORT_ASIDE as u64 + 10) {
+            let size = 512 * ((f * 7_919) % 1_000 + 1) + if f == 3 { bump } else { 0 };
+            batch.push(
+                format!("f{f}").as_bytes(),
+                tss_scan::RawEntry {
+                    kind: tss_scan::EntryKind::File,
+                    flags: tss_scan::EntryFlags::STATTED,
+                    inode: 10 + f,
+                    links: 1,
+                    device: 1,
+                    allocated: size,
+                    apparent: size,
+                    ..tss_scan::RawEntry::default()
+                },
+            );
+        }
+        batch
+    };
+    let ids = tss_scan::DirIds::default();
+    let mut tree = tss_tree::Tree::new(b"root", &dir(1));
+    let wide = ids.next();
+    let mut top = tss_scan::EntryBatch::default();
+    top.push(b"wide", dir(2));
+    tree.apply_chunk(DirId::ROOT, &top, &[wide]);
+    tree.apply_chunk(wide, &listing(0), &[]);
+    tree.close_dir(wide, tss_tree::DirStatus::Listed);
+    tree.close_dir(DirId::ROOT, tss_tree::DirStatus::Listed);
+    let mut engine = Engine::loaded(b"root", tree);
+
+    // Act: one file grows past every other, and the folder is read again.
+    engine.relist(wide, &dir(2), &listing(1 << 30)).expect("a tree").expect("read again");
+    let aside = !engine.is_finished();
+    engine.wait_sorted();
+
+    // Assert: sorted aside, then in, the grown file first.
+    assert!(aside, "the folder's files were sorted aside");
+    let tree = engine.tree().expect("a tree");
+    let files = tree.files(wide);
+    assert_eq!(files.len(), SORT_ASIDE + 10);
+    assert_eq!(&*files[0].name, b"f3");
+    assert!(files.windows(2).all(|w| w[0].allocated >= w[1].allocated), "largest first");
+}

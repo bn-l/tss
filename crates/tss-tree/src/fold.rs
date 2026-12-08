@@ -12,7 +12,7 @@
 //! moves each folder's files down over them and frees the rest; folders
 //! keep their ids, and their files keep their order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use tss_scan::DirId;
 
@@ -37,27 +37,42 @@ impl Tree {
             below.push(d);
         }
         let inside: HashSet<DirId> = below.iter().copied().chain([dir]).collect();
-        // Names inside name the folded folder now; their file records are gone,
-        // so clear their name hashes to 0.
-        for link in self.links.values_mut() {
-            for (slot, hash) in link.dirs.iter_mut().zip(&mut link.name_hashes) {
-                if *slot != NONE && inside.contains(&DirId(*slot)) {
-                    *slot = dir.0;
-                    *hash = 0;
+        // Names inside name the folded folder now; their file records are
+        // gone, so their name hashes are cleared to 0. Only the files named
+        // inside are touched, each weighed again around the change.
+        let everywhere: Vec<DirId> = inside.iter().copied().collect();
+        let keys = self.named_in_any(&everywhere);
+        for &key in &keys {
+            self.weigh_link(key, false);
+            if let Some(link) = self.links.get_mut(&key) {
+                for (slot, hash) in link.dirs.iter_mut().zip(&mut link.name_hashes) {
+                    if *slot != NONE && inside.contains(&DirId(*slot)) {
+                        *slot = dir.0;
+                        *hash = 0;
+                    }
                 }
             }
+            if let Some(names) = self.more_names.get_mut(&key) {
+                for (d, hash) in names.iter_mut() {
+                    if inside.contains(d) {
+                        *d = dir;
+                        *hash = 0;
+                    }
+                }
+            }
+            self.weigh_link(key, true);
         }
-        for names in self.more_names.values_mut() {
-            for (d, hash) in names.iter_mut() {
-                if inside.contains(d) {
-                    *d = dir;
-                    *hash = 0;
-                }
-            }
+        for d in &below {
+            self.named_in.remove(d);
+        }
+        for key in keys {
+            self.index_name(dir, key);
         }
         let gone: HashSet<DirId> = below.iter().copied().collect();
-        self.errors.retain(|d, _| !gone.contains(d));
-        self.shared.retain(|d, _| !gone.contains(d));
+        let errors: Vec<DirId> = self.errors.keys().filter(|d| gone.contains(d)).copied().collect();
+        for d in errors {
+            self.errors.remove(&d);
+        }
         for d in below {
             self.set_live(d, false);
             let r = &mut self.dirs[d.index()];
@@ -107,7 +122,7 @@ impl Tree {
 
         let mut files = Chunked::default();
         let mut names = Names::packed();
-        let mut big = HashMap::new();
+        let mut big = crate::BigMap::new();
         let mut order = Chunked::default();
         for i in 0..old_order.len() {
             let (start, d) = old_order[i];

@@ -388,6 +388,19 @@ fn check(tree: &Tree, shadow: &Shadow) {
     }
 }
 
+/// What each folder shares with names outside it, as the tree keeps it up
+/// to date change by change, is what working it out afresh gives.
+fn check_sharing(engine: &mut Engine) {
+    let Some(mut fresh) = engine.share_tree() else {
+        return;
+    };
+    fresh.finish();
+    let tree = engine.tree().expect("a tree");
+    for d in tree.top_down(DirId::ROOT) {
+        assert_eq!(tree.shared(d), fresh.shared(d), "{d:?}'s share with names outside it");
+    }
+}
+
 /// Prints the seed if the simulation panics, so it can be replayed.
 struct Replay(u64);
 
@@ -449,6 +462,7 @@ fn simulate(seed: u64) {
             if let Some(tree) = engine.tree() {
                 check(tree, &shadow);
             }
+            check_sharing(&mut engine);
         }
     }
     // The last look, after the scan, as the runtime's watchdog takes.
@@ -467,6 +481,7 @@ fn simulate(seed: u64) {
     assert!(engine.is_finished());
     assert!(engine.stalls().is_empty(), "every stall was reported as over");
     check_stalls(&setup, &shadow, &reports);
+    check_sharing(&mut engine);
     let finished = engine.finish().expect("the root opens");
     match &finished.kept {
         Kept::Tree(tree) => {

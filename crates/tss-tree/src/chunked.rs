@@ -9,14 +9,24 @@
 //! binary takes blocks of 64 KiB and more straight from the OS (`tss-sys`'s
 //! `Pages`), which backs a page only once it is written, so the unused end
 //! of the last chunk costs address space, not memory.
+//!
+//! **Chunks can be shared with a clone** (PLAN_responsive-interface.md,
+//! section 2.1, through [`Part`]): [`Chunked::share`] costs a pointer a
+//! chunk, and a chunk is copied only when one of the arrays sharing it
+//! writes to it. So a clone of a tree of millions of records, for a worker
+//! to read whole, costs a few hundred pointer copies; while it lives the
+//! tree it came from pays for each chunk it changes, once; and an array
+//! nothing shares is written as fast as a plain one.
 
 use std::ops::{Index, IndexMut};
 
+use crate::part::Part;
+
 /// An array of `T` in chunks of `N` (a power of two, so finding a chunk is
-/// a shift).
-#[derive(Debug)]
+/// a shift). Cloned, it is copied whole; [`Chunked::share`] shares it.
+#[derive(Debug, Clone)]
 pub(crate) struct Chunked<T, const N: usize> {
-    chunks: Vec<Vec<T>>,
+    chunks: Vec<Part<Vec<T>>>,
     len: usize,
 }
 
@@ -34,6 +44,25 @@ impl<T: Copy, const N: usize> Chunked<T, N> {
         self.len
     }
 
+    /// The value at `i`, if there is one.
+    pub fn get(&self, i: usize) -> Option<T> {
+        (i < self.len).then(|| self[i])
+    }
+
+    /// Chunk `i`, to write to: copied first if a clone shares it.
+    #[inline]
+    fn chunk_mut(&mut self, i: usize) -> &mut Vec<T> {
+        self.chunks[i].get_mut()
+    }
+
+    /// The same values for a clone, sharing every chunk with this array.
+    pub fn share(&mut self) -> Chunked<T, N> {
+        Chunked {
+            chunks: self.chunks.iter_mut().map(Part::share).collect(),
+            len: self.len,
+        }
+    }
+
     pub fn push(&mut self, value: T) {
         self.extend_from_slice(&[value]);
     }
@@ -43,9 +72,10 @@ impl<T: Copy, const N: usize> Chunked<T, N> {
         while !values.is_empty() {
             if self.len.is_multiple_of(N) {
                 let first = self.chunks.is_empty();
-                self.chunks.push(if first { Vec::new() } else { Vec::with_capacity(N) });
+                self.chunks
+                    .push(Part::Own(if first { Vec::new() } else { Vec::with_capacity(N) }));
             }
-            let last = self.chunks.last_mut().expect("a chunk with room");
+            let last = self.chunk_mut(self.chunks.len() - 1);
             let (now, rest) = values.split_at(values.len().min(N - last.len()));
             // Only the first chunk is ever short of room. It grows by
             // doubling, as a Vec does, but never past `N`.
@@ -63,8 +93,8 @@ impl<T: Copy, const N: usize> Chunked<T, N> {
     /// chunks as soon as it is copied, so the two never both hold all of
     /// them.
     pub fn append<const M: usize>(&mut self, other: Chunked<T, M>) {
-        for chunk in other.chunks {
-            self.extend_from_slice(&chunk);
+        for chunk in &other.chunks {
+            self.extend_from_slice(chunk.get());
         }
     }
 
@@ -134,30 +164,33 @@ impl<T: Copy, const N: usize> Chunked<T, N> {
     pub fn drop_chunks_before(&mut self, index: usize) {
         let up_to = (index / N).min(self.chunks.len());
         for chunk in &mut self.chunks[..up_to] {
-            if !chunk.is_empty() || chunk.capacity() > 0 {
-                *chunk = Vec::new();
+            if !chunk.get().is_empty() || chunk.get().capacity() > 0 {
+                *chunk = Part::default();
             }
         }
     }
 
-    /// Bytes reserved, the unused end of the last chunk included.
+    /// Bytes reserved, the unused end of the last chunk included; a chunk a
+    /// clone shares counts in full for each.
     pub fn memory(&self) -> usize {
-        self.chunks.iter().map(Vec::capacity).sum::<usize>() * size_of::<T>()
-            + self.chunks.capacity() * size_of::<Vec<T>>()
+        self.chunks.iter().map(|c| c.get().capacity()).sum::<usize>() * size_of::<T>()
+            + self.chunks.capacity() * size_of::<Part<Vec<T>>>()
     }
 }
 
-impl<T, const N: usize> Index<usize> for Chunked<T, N> {
+impl<T: Copy, const N: usize> Index<usize> for Chunked<T, N> {
     type Output = T;
 
+    #[inline]
     fn index(&self, i: usize) -> &T {
-        &self.chunks[i / N][i % N]
+        &self.chunks[i / N].get()[i % N]
     }
 }
 
-impl<T, const N: usize> IndexMut<usize> for Chunked<T, N> {
+impl<T: Copy, const N: usize> IndexMut<usize> for Chunked<T, N> {
+    #[inline]
     fn index_mut(&mut self, i: usize) -> &mut T {
-        &mut self.chunks[i / N][i % N]
+        &mut self.chunk_mut(i / N)[i % N]
     }
 }
 
@@ -184,7 +217,7 @@ mod tests {
         // Assert
         assert_eq!(values(&a), [0, 3, 6, 9, 12, 99, 18, 21, 24, 27, 7, 7, 7]);
         // Four chunks of four, the last holding one value.
-        assert_eq!(a.memory(), 4 * 4 * 4 + a.chunks.capacity() * size_of::<Vec<u32>>());
+        assert_eq!(a.memory(), 4 * 4 * 4 + a.chunks.capacity() * size_of::<Part<Vec<u32>>>());
     }
 
     #[test]
@@ -201,8 +234,8 @@ mod tests {
         grown.extend_from_slice(&[3; 700]);
 
         // Assert
-        assert_eq!(small.chunks[0].capacity(), 4);
-        assert_eq!(grown.chunks[0].capacity(), 1024);
+        assert_eq!(small.chunks[0].get().capacity(), 4);
+        assert_eq!(grown.chunks[0].get().capacity(), 1024);
         assert_eq!(grown.len(), 1401);
     }
 
@@ -220,7 +253,7 @@ mod tests {
 
         // Assert
         assert_eq!(values(&a), [1, 2, 3, 10, 11, 12, 13, 14]);
-        assert_eq!(a.chunks.iter().map(Vec::len).collect::<Vec<_>>(), [4, 4]);
+        assert_eq!(a.chunks.iter().map(|c| c.get().len()).collect::<Vec<_>>(), [4, 4]);
     }
 
     #[test]
@@ -256,6 +289,27 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_keeps_its_values_while_the_original_changes_and_only_the_chunk_written_is_copied() {
+        // Arrange: three chunks of four.
+        let mut a: Chunked<u32, 4> = Chunked::default();
+        a.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+        // Act: a clone, then the original writes to its middle chunk and
+        // grows a fourth.
+        let clone = a.share();
+        a[5] = 50;
+        a.push(13);
+
+        // Assert
+        assert_eq!(values(&clone), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(values(&a), [1, 2, 3, 4, 5, 50, 7, 8, 9, 10, 11, 12, 13]);
+        let shared: Vec<bool> = (0..3)
+            .map(|i| std::ptr::eq(a.chunks[i].get().as_ptr(), clone.chunks[i].get().as_ptr()))
+            .collect();
+        assert_eq!(shared, [true, false, true], "only the chunk written to is copied");
+    }
+
+    #[test]
     fn whole_chunks_move_across_and_the_array_grows_on_after_them() {
         // Arrange: two full chunks, and an array of a chunk and a half.
         let mut a: Chunked<u32, 4> = Chunked::default();
@@ -269,6 +323,6 @@ mod tests {
 
         // Assert
         assert_eq!(values(&a), [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 20, 21, 22]);
-        assert_eq!(a.chunks.iter().map(Vec::len).collect::<Vec<_>>(), [4, 4, 4, 4, 1]);
+        assert_eq!(a.chunks.iter().map(|c| c.get().len()).collect::<Vec<_>>(), [4, 4, 4, 4, 1]);
     }
 }

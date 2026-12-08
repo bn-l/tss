@@ -15,6 +15,8 @@ tss-tree.workspace = true
 
 [dev-dependencies]
 divan = "0.1.21"
+# Counts the records whole-tree passes visit.
+tss-tree = { workspace = true, features = ["counting"] }
 tempfile = "3"
 tss-sim.workspace = true
 tss-sys.workspace = true
