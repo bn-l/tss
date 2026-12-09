@@ -280,6 +280,17 @@ fn work(
         };
         let now = tss_os::time::unix_now();
         let mut asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
+        // Git is asked once a match's folder is finished, about every match
+        // not asked about before at once.
+        let unasked: Vec<&Path> = found
+            .iter()
+            .filter(|f| f.rule.guard.not_vcs_tracked && !f.scanning && !asked.contains_key(&f.path))
+            .map(|f| f.path.as_path())
+            .collect();
+        let tracked = tss_smart::tracked_by_git(&unasked, &|| cancel.is_cancelled())?;
+        for p in unasked {
+            asked.insert(p.to_owned(), tracked.contains(p));
+        }
         // Answers for paths no longer matched go.
         let mut kept = HashMap::new();
         let mut items = Vec::with_capacity(found.len());
@@ -287,14 +298,11 @@ fn work(
             if cancel.is_cancelled() {
                 return None;
             }
-            // Git is asked once the match's folder is finished.
             let checks = Checks::of(&f, &running, |p| {
                 if f.scanning {
                     return false;
                 }
-                let tracked = *asked
-                    .entry(p.to_owned())
-                    .or_insert_with(|| tss_smart::tracked_by_git(p));
+                let tracked = asked.get(p).copied().unwrap_or(false);
                 kept.insert(p.to_owned(), tracked);
                 tracked
             });
@@ -718,13 +726,19 @@ fn delete(app: &mut App) {
     };
     app.smart.rechecking = pass.start("smart: checking again", move |_, cancel| {
         let running = tss_os::processes::running();
+        let asking: Vec<&Path> = again
+            .iter()
+            .filter(|(_, f)| f.rule.guard.not_vcs_tracked)
+            .map(|(_, f)| f.path.as_path())
+            .collect();
+        let tracked = tss_smart::tracked_by_git(&asking, &|| cancel.is_cancelled())?;
         let mut keep = others;
         let mut notes = Vec::new();
         for (item, found) in again {
             if cancel.is_cancelled() {
                 return None;
             }
-            let checks = Checks::of(&found, &running, tss_smart::tracked_by_git);
+            let checks = Checks::of(&found, &running, |p| tracked.contains(p));
             let refused = deleter.as_ref().and_then(|d| d.protect().refuses(&found.path));
             let why = match (checks.tracked, checks.running, refused) {
                 (true, _, _) => w.smart.tracked.to_owned(),

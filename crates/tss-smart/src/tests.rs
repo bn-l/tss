@@ -548,12 +548,69 @@ fn git_tracks_a_folder_holding_an_added_file_and_not_one_it_ignores_or_outside_a
     git(&["add", "kept/a.txt"]);
 
     // Act
-    let answers = [
-        tracked_by_git(&root.join("repo/kept")),
-        tracked_by_git(&root.join("repo/built")),
-        tracked_by_git(&root.join("loose")),
-    ];
+    let paths = [root.join("repo/kept"), root.join("repo/built"), root.join("loose")];
+    let asking: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let tracked = tracked_by_git(&asking, &|| false).expect("not stopped");
 
     // Assert
-    assert_eq!(answers, [true, false, false]);
+    assert_eq!(tracked, HashSet::from([root.join("repo/kept")]));
+}
+
+#[test]
+fn git_is_asked_about_many_paths_in_several_repositories_at_once_and_each_answer_is_its_own() {
+    // Arrange: in `outer`, 300 folders, every third holding a tracked
+    // file; a tracked file; folders named as git would read a pattern and
+    // its magic, the second tracked; and a repository inside it,
+    // `outer/inner`, tracking its own `kept` folder, which `outer` doesn't.
+    let (_keep, root) = folder();
+    let git = |repo: &str, args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root.join(repo))
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("git runs")
+            .success();
+        assert!(ok, "git {args:?} in {repo}");
+    };
+    let mut want = HashSet::new();
+    let mut paths = Vec::new();
+    for i in 0..300 {
+        put(&root, &format!("outer/d{i}/f.txt"), b"x");
+        paths.push(root.join(format!("outer/d{i}")));
+        if i % 3 == 0 {
+            want.insert(root.join(format!("outer/d{i}")));
+        }
+    }
+    put(&root, "outer/tracked.log", b"x");
+    put(&root, "outer/[ab]*/f.txt", b"x");
+    put(&root, "outer/a/f.txt", b"x");
+    put(&root, "outer/:(odd)/f.txt", b"x");
+    put(&root, "outer/inner/kept/f.txt", b"x");
+    git("outer", &["init", "-q"]);
+    for i in (0..300).step_by(3) {
+        git("outer", &["add", &format!("d{i}/f.txt")]);
+    }
+    git("outer", &["add", "tracked.log", "a/f.txt"]);
+    git("outer", &["--literal-pathspecs", "add", ":(odd)/f.txt"]);
+    git("outer/inner", &["init", "-q"]);
+    git("outer/inner", &["add", "kept/f.txt"]);
+    for p in ["outer/tracked.log", "outer/[ab]*", "outer/:(odd)", "outer/inner/kept"] {
+        paths.push(root.join(p));
+    }
+    want.insert(root.join("outer/tracked.log"));
+    want.insert(root.join("outer/:(odd)"));
+    want.insert(root.join("outer/inner/kept"));
+
+    // Act
+    let asking: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let tracked = tracked_by_git(&asking, &|| false).expect("not stopped");
+    let stopped = tracked_by_git(&asking, &|| true);
+
+    // Assert: `[ab]*` isn't taken for a pattern matching the tracked `a`,
+    // nor `:(odd)` for magic git refuses, failing the call for every path.
+    assert_eq!(tracked, want);
+    assert_eq!(stopped, None);
 }

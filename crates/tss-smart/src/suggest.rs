@@ -2,8 +2,11 @@
 //! the slow checks that can stop one (8.6): whether git tracks it, and
 //! whether a program its rule names runs.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+use tss_scan::names;
 
 use crate::{Found, Safety};
 
@@ -83,22 +86,100 @@ pub fn suggest(found: &Found, checks: &Checks, now: i64) -> Why {
     Why::Suggested
 }
 
-/// Whether git tracks anything at or below `path`: asked only inside a
-/// repository, found by looking for `.git` above it.
-pub fn tracked_by_git(path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    if !parent.ancestors().any(|a| a.join(".git").exists()) {
-        return false;
+/// Repositories asked at once.
+const GIT_AT_ONCE: usize = 8;
+
+/// Paths one `git` call is asked about at most, so the command line stays
+/// far within the longest any system takes.
+const GIT_PATHS: usize = 256;
+
+/// Which of `paths` git tracks anything at or below, asked only inside a
+/// repository, found by looking for `.git` above each. A `git` takes some
+/// milliseconds to start, so each repository is asked once about all its
+/// paths, and several at a time: one call a path made the Smart tab wait
+/// 22 s on a disk of many projects. None if `stop` says to stop part way.
+pub fn tracked_by_git(paths: &[&Path], stop: &(dyn Fn() -> bool + Sync)) -> Option<HashSet<PathBuf>> {
+    let mut known = HashMap::new();
+    let mut by_repo: HashMap<PathBuf, Vec<&Path>> = HashMap::new();
+    for &path in paths {
+        if let Some(repo) = path.parent().and_then(|p| repository(p, &mut known)) {
+            by_repo.entry(repo).or_default().push(path);
+        }
     }
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(parent)
-        .args(["ls-files", "--error-unmatch", "--"])
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let at_once = GIT_AT_ONCE.min(by_repo.len());
+    let waiting = Mutex::new(by_repo.into_iter().collect::<Vec<_>>());
+    let tracked = Mutex::new(HashSet::new());
+    std::thread::scope(|s| {
+        for _ in 0..at_once {
+            s.spawn(|| {
+                while !stop() {
+                    let Some((repo, paths)) = waiting.lock().unwrap_or_else(PoisonError::into_inner).pop() else {
+                        return;
+                    };
+                    let found = ask_git(&repo, &paths);
+                    tracked
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend(found.into_iter().map(Path::to_path_buf));
+                }
+            });
+        }
+    });
+    (!stop()).then(|| tracked.into_inner().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// The repository folder `dir` is in: the nearest at or above it holding
+/// `.git`. What each folder looked at is in is noted in `known`, so paths
+/// in one repository look up each folder once.
+fn repository(dir: &Path, known: &mut HashMap<PathBuf, Option<PathBuf>>) -> Option<PathBuf> {
+    let mut looked = Vec::new();
+    let mut found = None;
+    for at in dir.ancestors() {
+        if let Some(k) = known.get(at) {
+            found = k.clone();
+            break;
+        }
+        looked.push(at);
+        if at.join(".git").exists() {
+            found = Some(at.to_path_buf());
+            break;
+        }
+    }
+    for at in looked {
+        known.insert(at.to_path_buf(), found.clone());
+    }
+    found
+}
+
+/// Which of `paths`, in the repository at `repo`, git tracks anything at
+/// or below: what it lists of them, each listed file marking the paths at
+/// and above it. A `git` that fails tracks none.
+fn ask_git<'a>(repo: &Path, paths: &[&'a Path]) -> Vec<&'a Path> {
+    let mut tracked = Vec::new();
+    for some in paths.chunks(GIT_PATHS) {
+        let inside: HashMap<&Path, &'a Path> = some
+            .iter()
+            .filter_map(|&p| p.strip_prefix(repo).ok().map(|r| (r, p)))
+            .collect();
+        // Literal, so a name with `*` or `[` in it is only itself.
+        let listed = std::process::Command::new("git")
+            .arg("--literal-pathspecs")
+            .arg("-C")
+            .arg(repo)
+            .args(["ls-files", "-z", "--"])
+            .args(inside.keys())
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let Some(listed) = listed.ok().filter(|o| o.status.success()) else {
+            continue;
+        };
+        let mut hit = HashSet::new();
+        for file in listed.stdout.split(|&b| b == 0).filter(|f| !f.is_empty()) {
+            let file = PathBuf::from(names::to_os(file));
+            hit.extend(file.ancestors().filter_map(|a| inside.get(a).copied()));
+        }
+        tracked.extend(hit);
+    }
+    tracked
 }
