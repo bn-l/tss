@@ -616,7 +616,7 @@ impl App {
     /// coming for a moment and nothing is being scanned, reads each changed
     /// folder again (plan, section 10.4). True if the tree changed.
     pub fn watch_tick(&mut self) -> bool {
-        self.follow_screen();
+        crate::jobs::timed("watch: follow", || self.follow_screen());
         let read_in = self.take_listings();
         // With no watch (`--no-watch`), what tss itself asked to be read
         // again still is (PLAN_responsive-interface.md, 5.2).
@@ -659,7 +659,7 @@ impl App {
                 self.settle();
             }
             if was && self.catch_up.is_none() {
-                self.scan_finished();
+                crate::jobs::timed("watch: caught up", || self.scan_finished());
                 return true;
             }
             return read_in;
@@ -714,13 +714,17 @@ impl App {
         }
         self.telemetry.live.scanned_again += whole.len() as u64;
         self.telemetry.live.read_again += listed.len() as u64;
-        for dir in whole {
-            self.start_rescan(dir);
-        }
-        for dir in listed {
-            self.read_again(dir);
-        }
-        self.after_tree_change();
+        crate::jobs::timed("watch: scan again", || {
+            for dir in whole {
+                self.start_rescan(dir);
+            }
+        });
+        crate::jobs::timed("watch: read again", || {
+            for dir in listed {
+                self.read_again(dir);
+            }
+        });
+        crate::jobs::timed("watch: after change", || self.after_tree_change());
         true
     }
 

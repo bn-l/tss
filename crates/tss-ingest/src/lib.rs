@@ -859,6 +859,7 @@ impl Engine {
         }
         let path = tree.path(dir);
         let name = tree.name(dir).to_vec();
+        let (entries, began) = (tree.totals(dir).items, Instant::now());
         tree.detach(dir);
         tree.reserve_pending(parent);
         self.feed.record(Change::Removed { dir, parent });
@@ -866,7 +867,14 @@ impl Engine {
         self.grafts.insert(fresh, (parent, name));
         self.open += 1;
         self.unfinished = true;
-        info!(?dir, ?fresh, "scanning a folder again");
+        // Taking a folder out costs in proportion to what it held.
+        info!(
+            ?dir,
+            ?fresh,
+            entries,
+            taken_out_ms = began.elapsed().as_secs_f64() * 1e3,
+            "scanning a folder again"
+        );
         debug!(?dir, path = %names::escape(&path), "scanning a folder again");
         Ok(path)
     }
