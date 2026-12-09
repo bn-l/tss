@@ -904,7 +904,9 @@ impl Engine {
         }
         self.since_weighed = self.since_weighed.saturating_add(batch.len() as u64);
         self.after_mutation_compact();
-        info!(
+        // One a folder macOS says changed: the minute's count is logged
+        // instead (tss-tui's telemetry).
+        debug!(
             ?dir,
             gone = relisted.gone.len(),
             new = relisted.new.len(),

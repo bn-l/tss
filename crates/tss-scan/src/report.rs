@@ -4,7 +4,8 @@
 //! how many folders wait, and the process's CPU and disk; and a line when it
 //! ends. So a slow scan says why: threads all in calls that each take long
 //! are waiting on the disk or a slow file system; few threads in calls with
-//! folders waiting are held back by handles; few in calls with none waiting
+//! folders waiting are held back by handles, or, if they wait for room in
+//! the queue, by whoever takes the entries; few in calls with none waiting
 //! are at the tree's narrow end. Nothing logged names a folder.
 
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use tracing::info;
 use tss_os::usage::Usage;
 
+use crate::queue::Load;
 use crate::worker::Standing;
 use crate::{DirId, Slot};
 
@@ -34,13 +36,16 @@ struct Done {
     call_ns: [u64; 3],
     /// Entries read with `stat` instead of in bulk (macOS).
     stats_instead: u64,
+    /// The queue to whoever takes the entries.
+    queue: Load,
 }
 
 impl Done {
-    fn now(standing: Standing, slots: &[Arc<Slot>]) -> Done {
+    fn now(standing: Standing, slots: &[Arc<Slot>], queue: Load) -> Done {
         let mut done = Done {
             standing,
             stats_instead: stats_instead(),
+            queue,
             ..Done::default()
         };
         for s in slots {
@@ -66,29 +71,35 @@ fn stats_instead() -> u64 {
 
 /// A scan's log: when it began, and the last line's figures.
 pub(crate) struct Report {
-    began: (Instant, Option<Usage>),
+    began: (Instant, Option<Usage>, Load),
     last: (Instant, Done, Option<Usage>),
     threads: usize,
 }
 
 impl Report {
-    pub fn new(threads: usize) -> Report {
+    /// A scan's log, its threads sending to a queue whose load is `queue`:
+    /// one that may have carried other scans' entries before.
+    pub fn new(threads: usize, queue: Load) -> Report {
         let (now, usage) = (Instant::now(), tss_os::usage::now());
+        let last = Done {
+            queue,
+            ..Done::default()
+        };
         Report {
-            began: (now, usage),
-            last: (now, Done::default(), usage),
+            began: (now, usage, queue),
+            last: (now, last, usage),
             threads,
         }
     }
 
-    /// Logs where the scan stands, if a line is due: `standing` and the
-    /// workers' `slots` say.
-    pub fn tick(&mut self, standing: Standing, slots: &[Arc<Slot>]) {
+    /// Logs where the scan stands, if a line is due: `standing`, the
+    /// workers' `slots` and the `queue` they send to say.
+    pub fn tick(&mut self, standing: Standing, slots: &[Arc<Slot>], queue: Load) {
         let now = Instant::now();
         if now.duration_since(self.last.0) < EVERY {
             return;
         }
-        let (done, usage) = (Done::now(standing, slots), tss_os::usage::now());
+        let (done, usage) = (Done::now(standing, slots, queue), tss_os::usage::now());
         let (then, was, used) = std::mem::replace(&mut self.last, (now, done, usage));
         let secs = now.duration_since(then).as_secs_f64();
         let per_s = |a: u64, b: u64| a.saturating_sub(b) as f64 / secs;
@@ -121,6 +132,9 @@ impl Report {
             stats_instead = done.stats_instead,
             handles = s.handles,
             waiting_for_handles = s.at_cap,
+            queued = done.queue.entries,
+            waiting_for_room = done.queue.waited.saturating_sub(was.queue.waited).as_secs_f64() / secs,
+            waiting_for_room_now = done.queue.senders_waiting,
             cpu_pct = usage.zip(used).map(|(u, w)| u.cpu.saturating_sub(w.cpu).as_secs_f64() / secs * 100.0),
             disk_mb_s = usage
                 .zip(used)
@@ -132,12 +146,12 @@ impl Report {
 
     /// The scan ended: logs what it did in all, unless it was a quick read
     /// of part of the tree.
-    pub fn end(&self, standing: Standing, slots: &[Arc<Slot>], peak_handles: usize) {
+    pub fn end(&self, standing: Standing, slots: &[Arc<Slot>], queue: Load, peak_handles: usize) {
         let took = self.began.0.elapsed();
         if standing.root != DirId::ROOT && took < QUIET {
             return;
         }
-        let done = Done::now(standing, slots);
+        let done = Done::now(standing, slots, queue);
         let usage = tss_os::usage::now();
         let secs = took.as_secs_f64();
         let each_us = |k: usize| (done.calls[k] > 0).then(|| done.call_ns[k] as f64 / 1e3 / done.calls[k] as f64);
@@ -157,6 +171,7 @@ impl Report {
             stat_us = each_us(2),
             stats_instead = done.stats_instead,
             peak_handles,
+            waited_for_room_s = done.queue.waited.saturating_sub(self.began.2.waited).as_secs_f64(),
             cpu_s = used.map(|(u, w)| u.cpu.saturating_sub(w.cpu).as_secs_f64()),
             disk_read_mb = used.and_then(|(u, w)| Some(u.disk_read?.saturating_sub(w.disk_read?) / 1_000_000)),
             footprint_mib = usage.map(|u| u.footprint >> 20),
@@ -190,7 +205,7 @@ mod tests {
             _ => {}
         }) != Step::Done
         {}
-        let done = Done::now(scan.standing(), &scan.slots());
+        let done = Done::now(scan.standing(), &scan.slots(), Load::default());
 
         // Assert: the counts are the messages'; each of the six folders,
         // the root among them, was opened and listed, in calls that took

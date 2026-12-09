@@ -135,14 +135,14 @@ fn watch<B>(
 {
     let mut replaced = 0;
     let give_up_after = stall_timeout.saturating_mul(GIVE_UP);
-    let mut report = Report::new(threads);
+    let mut report = Report::new(threads, send.load());
     loop {
         // Read before checking: once the scan is done, every call has
         // returned, and this final check emits any remaining `Resumed`.
         let done = scan.is_done();
         let slots = scan.slots();
         let now = start.elapsed();
-        report.tick(scan.standing(), &slots);
+        report.tick(scan.standing(), &slots, send.load());
         for m in dog.check(&slots, now) {
             if send.send(m).is_err() {
                 return;
@@ -174,7 +174,7 @@ fn watch<B>(
         // Only exit after a check pass that began with `done == true` so any
         // stall that finished during the previous iteration gets its `Resumed`.
         if done {
-            report.end(scan.standing(), &slots, scan.peak_handles());
+            report.end(scan.standing(), &slots, send.load(), scan.peak_handles());
             return;
         }
         thread::sleep(TICK);

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use tss_scan::{DirId, names, queue};
 use tss_watch::{Changes, Reach, Watch, WatchFeed};
 
@@ -28,6 +28,18 @@ impl Hands {
     fn press(&self, code: KeyCode) {
         let key = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
         self.keys.send((Instant::now(), key)).expect("the loop listens");
+        self.waker.wake();
+    }
+
+    /// Moves the mouse over the screen, as a terminal reports every move.
+    fn moved(&self, column: u16, row: u16) {
+        let moved = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        self.keys.send((Instant::now(), moved)).expect("the loop listens");
         self.waker.wake();
     }
 
@@ -90,6 +102,32 @@ fn with_nothing_changing_no_frame_is_drawn() {
     // Assert
     assert!(!drawn.is_empty(), "the first frame");
     assert_eq!(between(&drawn, 0.6, 2.6), 0, "{drawn:?}");
+}
+
+#[test]
+fn a_mouse_moving_over_the_screen_draws_nothing_and_isnt_timed_as_input_waiting_for_a_frame() {
+    // Arrange: the record of this thread's jobs, empty.
+    let _ = jobs::take();
+
+    // Act: the mouse moves; a second later, a key.
+    let script = |hands: &Hands| {
+        std::thread::sleep(Duration::from_millis(600));
+        hands.moved(10, 10);
+        std::thread::sleep(Duration::from_millis(1_000));
+        hands.press(KeyCode::Down);
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let (_, drawn) = run_beside(|_| {}, script);
+    let record = jobs::take();
+
+    // Assert: no frame for the move, and the key's came at once: the
+    // second before it isn't counted as input waiting.
+    assert_eq!(between(&drawn, 0.7, 1.55), 0, "{drawn:?}");
+    let waited = record
+        .iter()
+        .find(|s| s.name == "key to frame")
+        .expect("the key's frame");
+    assert!(waited.max < Duration::from_millis(100), "{waited:?}");
 }
 
 #[test]

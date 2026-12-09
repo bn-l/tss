@@ -15,15 +15,35 @@ use std::time::{Duration, Instant};
 use crate::{Candidate, Identity, Opened, Source};
 
 /// The readers' counts, shared with the finder that reports them.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Calls {
     opens: AtomicU64,
     open_ns: AtomicU64,
     reads: AtomicU64,
     read_ns: AtomicU64,
-    /// Time readers spent on jobs, each reader's added up.
-    pub busy_ns: AtomicU64,
+    /// Time readers spent on jobs they finished, each reader's added up.
+    busy_ns: AtomicU64,
+    /// When each reader's job in hand began, in nanoseconds after `epoch`
+    /// and one more; 0 while it has none. A job of minutes is counted as it
+    /// goes, not all at once as it ends, which would say more readers were
+    /// busy in those few seconds than there are.
+    started: Box<[AtomicU64]>,
+    epoch: Instant,
     pub jobs: AtomicU64,
+}
+
+/// A reader busy on a job until this is dropped ([`Calls::busy`]).
+pub(crate) struct Busy<'a> {
+    calls: &'a Calls,
+    reader: usize,
+    began: Instant,
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        add_since(&self.calls.busy_ns, self.began);
+        self.calls.started[self.reader].store(0, Ordering::Relaxed);
+    }
 }
 
 /// Adds the time since `began` to `total`, in nanoseconds.
@@ -83,8 +103,46 @@ pub struct Stats {
 }
 
 impl Calls {
+    /// The counts of `readers` readers, none yet.
+    pub(crate) fn new(readers: usize) -> Calls {
+        Calls {
+            opens: AtomicU64::new(0),
+            open_ns: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+            read_ns: AtomicU64::new(0),
+            busy_ns: AtomicU64::new(0),
+            started: (0..readers).map(|_| AtomicU64::new(0)).collect(),
+            epoch: Instant::now(),
+            jobs: AtomicU64::new(0),
+        }
+    }
+
+    /// Reader `reader` is busy on a job from now until what this gives is
+    /// dropped.
+    pub(crate) fn busy(&self, reader: usize) -> Busy<'_> {
+        let began = Instant::now();
+        let at = u64::try_from(began.duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX - 1);
+        self.started[reader].store(at + 1, Ordering::Relaxed);
+        Busy {
+            calls: self,
+            reader,
+            began,
+        }
+    }
+
     pub(crate) fn stats(&self, readers: usize, read: u64, queued: usize) -> Stats {
         let time = |ns: &AtomicU64| Duration::from_nanos(ns.load(Ordering::Relaxed));
+        // Finished jobs first: one finishing meanwhile is missed this once,
+        // never counted twice.
+        let finished = time(&self.busy_ns);
+        let now = u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let in_hand: u64 = self
+            .started
+            .iter()
+            .map(|s| s.load(Ordering::Relaxed))
+            .filter(|&s| s != 0)
+            .map(|s| now.saturating_sub(s - 1))
+            .sum();
         Stats {
             readers,
             read,
@@ -92,7 +150,7 @@ impl Calls {
             open_time: time(&self.open_ns),
             reads: self.reads.load(Ordering::Relaxed),
             read_time: time(&self.read_ns),
-            busy: time(&self.busy_ns),
+            busy: finished + Duration::from_nanos(in_hand),
             jobs: self.jobs.load(Ordering::Relaxed),
             queued,
         }
@@ -154,6 +212,31 @@ impl fmt::Display for Mix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_in_hand_counts_as_busy_as_it_goes_and_once_when_it_ends() {
+        // Arrange
+        let calls = Calls::new(2);
+        let busy = |c: &Calls| c.stats(2, 0, 0).busy;
+
+        // Act: a job in hand for a while; then it ends.
+        let job = calls.busy(1);
+        std::thread::sleep(Duration::from_millis(30));
+        let during = busy(&calls);
+        drop(job);
+        let after = busy(&calls);
+        std::thread::sleep(Duration::from_millis(30));
+        let later = busy(&calls);
+
+        // Assert: counted while in hand, then the same once it ended, and
+        // no more while no reader is busy.
+        assert!(during >= Duration::from_millis(30), "{during:?}");
+        assert!(
+            after >= during && after < during + Duration::from_millis(20),
+            "{after:?}"
+        );
+        assert_eq!(later, after);
+    }
 
     #[test]
     fn the_mix_puts_each_file_in_its_size_class_and_says_only_those_with_files() {

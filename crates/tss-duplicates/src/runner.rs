@@ -19,13 +19,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use tracing::warn;
 
 use crate::lockstep::whole_until;
-use crate::stats::{Calls, Stats, Timed, add_since};
+use crate::stats::{Calls, Stats, Timed};
 use crate::{Candidate, HashCache, Lockstep, Source, lockstep};
 
 /// Work for a reader.
@@ -118,12 +118,12 @@ impl Finder {
         let (jobs, take) = crossbeam_channel::unbounded::<Job>();
         let (give, found) = crossbeam_channel::unbounded();
         let control = Arc::new(Control::default());
-        let calls = Arc::new(Calls::default());
+        let readers = if reading.spinning { 1 } else { readers.max(1) };
+        let calls = Arc::new(Calls::new(readers));
         let source = Arc::new(Timed {
             source,
             calls: Arc::clone(&calls),
         });
-        let readers = if reading.spinning { 1 } else { readers.max(1) };
         let pool = Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .thread_name(|i| format!("tss-hash-pool-{i}"))
@@ -163,8 +163,8 @@ impl Finder {
                                 let bound = (group.len() as u64).saturating_sub(1).saturating_mul(first.size);
                                 // Busy from when the pool takes it up.
                                 let result = pool.install(|| {
-                                    let began = Instant::now();
-                                    let result = lockstep(
+                                    let _busy = calls.busy(i);
+                                    lockstep(
                                         &*source,
                                         group,
                                         &mut buf,
@@ -172,14 +172,12 @@ impl Finder {
                                         &|| control.go(),
                                         cache.as_deref(),
                                         paranoid,
-                                    );
-                                    add_since(&calls.busy_ns, began);
-                                    result
+                                    )
                                 });
                                 Found::Group { bound, result }
                             }
                             Job::Whole(files) => {
-                                let began = Instant::now();
+                                let busy = calls.busy(i);
                                 let mut hashed = Vec::new();
                                 let mut failed = Vec::new();
                                 let use_cache = (!paranoid).then_some(cache.as_deref()).flatten();
@@ -202,7 +200,7 @@ impl Finder {
                                         }
                                     }
                                 }
-                                add_since(&calls.busy_ns, began);
+                                drop(busy);
                                 Found::Hashed { hashed, failed }
                             }
                         }));

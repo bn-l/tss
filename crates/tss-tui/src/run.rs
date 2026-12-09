@@ -53,6 +53,71 @@ const ELSEWHERE_FRAME: f64 = 0.5;
 /// so a long session, or one killed, has them too.
 const SUMMARY_EVERY: f64 = 300.0;
 
+/// While a scan runs, or the thread is busy, a line this often, in
+/// seconds, of what the interface thread did ([`Window`]).
+const WINDOW: f64 = 5.0;
+
+/// The interface thread's last few seconds, for the log: how busy it was
+/// and with what, how fast it took in the scan's entries, and how many
+/// waited for it. A scan whose threads wait for room in the queue while
+/// this thread is busy is held back here, not by the disk.
+struct Window {
+    began: f64,
+    applied: u64,
+}
+
+impl Window {
+    /// Logs the last few seconds, if a line is due; `pending` holds the
+    /// messages taken but not yet applied, and `queue` is how full the queue
+    /// is behind them.
+    fn tick(&mut self, app: &mut App, pending: &VecDeque<Message>, queue: queue::Load) {
+        let secs = app.now - self.began;
+        if secs < WINDOW {
+            return;
+        }
+        let jobs = jobs::take_window();
+        let applied = app.scanning_engine().progress().entries;
+        let was = std::mem::replace(&mut self.applied, applied);
+        self.began = app.now;
+        let waited: f64 = jobs
+            .iter()
+            .filter(|j| j.0 == jobs::WAITING)
+            .map(|j| j.1.as_secs_f64())
+            .sum();
+        let busy = (1.0 - waited / secs).clamp(0.0, 1.0);
+        if !app.scanning() && busy < 0.2 {
+            return;
+        }
+        let runs = |name: &str| jobs.iter().find(|j| j.0 == name).map_or(0, |j| j.2);
+        let longest = jobs
+            .iter()
+            .filter(|j| j.0 != jobs::WAITING)
+            .take(5)
+            .map(|(name, took, n)| format!("{name} {:.0}ms/{n}", took.as_secs_f64() * 1e3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let here: usize = pending
+            .iter()
+            .map(|m| match m {
+                Message::Chunk { batch, .. } => batch.len(),
+                _ => 1,
+            })
+            .sum();
+        info!(
+            seconds = secs,
+            busy_pct = busy * 100.0,
+            jobs = longest,
+            applied_s = applied.saturating_sub(was) as f64 / secs,
+            waiting_here = here,
+            queued = queue.entries,
+            scan_waiting_for_room = queue.senders_waiting,
+            frames = runs("frame"),
+            keys = runs("input"),
+            "interface: the last few seconds"
+        );
+    }
+}
+
 /// Logs the times of every job since last logged, and counts afresh.
 fn summarise() {
     jobs::log();
@@ -121,6 +186,10 @@ pub fn run_on(
     let mut shown = Shown::Nothing;
     let mut timings = Timings::default();
     let mut summarised = 0.0;
+    let mut window = Window {
+        began: 0.0,
+        applied: app.scanning_engine().progress().entries,
+    };
     app.set_waker(messages.waker());
     if let Some(watch) = &app.watch {
         let waker = messages.waker();
@@ -132,6 +201,7 @@ pub fn run_on(
             summarised = app.now;
             summarise();
         }
+        window.tick(&mut app, &pending, messages.load());
         loop {
             match events.try_recv() {
                 Ok((read, e)) => {
@@ -166,11 +236,14 @@ pub fn run_on(
             jobs::timed("scan finished", || app.scan_finished());
             // Only a scan of everything, not a snapshot opened (5.6).
             if finish == Finish::Everything {
+                let (hard_linked, most_names) = app.tree().map_or((0, 0), tss_tree::Tree::hard_linked);
                 info!(
                     seconds = start.elapsed().as_secs_f64(),
                     entries = p.entries,
                     unreadable = p.unreadable,
                     tree_bytes = app.tree().map_or(0, tss_tree::Tree::memory),
+                    hard_linked,
+                    most_names,
                     "the scan finished"
                 );
             }

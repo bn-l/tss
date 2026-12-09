@@ -101,6 +101,44 @@ fn a_full_queue_holds_its_senders_until_the_receiver_takes() {
 }
 
 #[test]
+fn the_load_says_what_waits_and_how_long_senders_waited_for_room() {
+    // Arrange: a chunk of three entries fills a queue of room for three;
+    // a fourth entry waits for room.
+    let (send, receive) = bounded(3);
+    send.send(chunk(3)).expect("room");
+    let sender = send.clone();
+    let waiting = thread::spawn(move || {
+        let started = Instant::now();
+        sender.send(close(4)).expect("the receiver is there");
+        started.elapsed()
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while send.load().senders_waiting == 0 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+
+    // Act
+    let while_full = receive.load();
+    thread::sleep(SOON);
+    let mut taken = Vec::new();
+    receive.take(&mut taken, SOON).expect("the chunk");
+    let waited = waiting.join().expect("the sender finished");
+    let after = send.load();
+
+    // Assert: three entries and one sender waiting while full; after, the
+    // close waiting, and the time waited counted once, as long as it was.
+    assert_eq!(
+        (while_full.entries, while_full.senders_waiting, while_full.waited),
+        (3, 1, Duration::ZERO)
+    );
+    assert_eq!((after.entries, after.senders_waiting), (1, 0));
+    assert!(
+        after.waited >= SOON && after.waited <= waited,
+        "{after:?}, waited {waited:?}"
+    );
+}
+
+#[test]
 fn a_take_on_an_empty_queue_waits_then_comes_back_empty() {
     // Arrange
     let (_send, receive) = bounded(4);

@@ -1,6 +1,8 @@
 //! Every job on the interface thread is timed (PLAN_responsive-interface.md,
 //! rule 6). One over its budget is logged by name, at most once a second for
 //! each name, and when the interface closes the log gets a summary of each.
+//! Each job's time is also summed over a few seconds at a time
+//! ([`take_window`]), so the log can say what the thread did when.
 //!
 //! The interface thread is the only one that records, so the record is the
 //! thread's own. Each job keeps a histogram, not every time, so a tss left
@@ -66,6 +68,24 @@ pub fn take() -> Vec<Summary> {
     all
 }
 
+/// Each job's time and runs since the last window was taken, the longest
+/// first, and a new window begun.
+pub fn take_window() -> Vec<(&'static str, Duration, u64)> {
+    JOBS.with_borrow_mut(|jobs| {
+        let mut window: Vec<_> = jobs
+            .iter_mut()
+            .filter(|j| j.window_count > 0)
+            .map(|j| {
+                let taken = (j.name, j.window, j.window_count);
+                (j.window, j.window_count) = (Duration::ZERO, 0);
+                taken
+            })
+            .collect();
+        window.sort_by_key(|&(_, took, _)| std::cmp::Reverse(took));
+        window
+    })
+}
+
 /// Logs each job's summary, and empties the record.
 pub fn log() {
     let ms = |d: Duration| (d.as_secs_f64() * 1e4).round() / 10.0;
@@ -94,6 +114,9 @@ struct Job {
     times: Histogram,
     max: Duration,
     total: Duration,
+    /// Its time and runs since the last window was taken.
+    window: Duration,
+    window_count: u64,
     /// When it was last logged as slow, and how many slow runs since went
     /// unlogged.
     slow_logged: Option<Instant>,
@@ -107,6 +130,8 @@ impl Job {
             times: Histogram::default(),
             max: Duration::ZERO,
             total: Duration::ZERO,
+            window: Duration::ZERO,
+            window_count: 0,
             slow_logged: None,
             slow_since: 0,
         }
@@ -116,6 +141,8 @@ impl Job {
         self.times.add(took);
         self.max = self.max.max(took);
         self.total += took;
+        self.window += took;
+        self.window_count += 1;
         if took <= BUDGET || self.name == WAITING {
             return;
         }
@@ -246,5 +273,29 @@ mod tests {
         assert_eq!(job.total, Duration::from_millis(5050));
         assert_eq!(all[1].name, "other");
         assert!(take().is_empty(), "the record is emptied");
+    }
+
+    #[test]
+    fn a_window_holds_each_jobs_time_since_the_last_one_the_longest_first() {
+        // Arrange
+        let _ = take();
+        record("a", Duration::from_millis(3));
+        let _ = take_window();
+        record("a", Duration::from_millis(2));
+        record("a", Duration::from_millis(2));
+        record("b", Duration::from_millis(5));
+
+        // Act
+        let window = take_window();
+
+        // Assert: only what came after the last window, and the whole
+        // record's summary untouched by taking it.
+        assert_eq!(
+            window,
+            [("b", Duration::from_millis(5), 1), ("a", Duration::from_millis(4), 2)]
+        );
+        assert!(take_window().is_empty());
+        let all = take();
+        assert_eq!(all.iter().find(|s| s.name == "a").map(|s| s.count), Some(3));
     }
 }

@@ -746,9 +746,10 @@ fn a_file_written_into_the_watched_folder_shows_on_screen_within_a_second() {
     fs::create_dir_all(tree.join("music")).expect("a folder");
     fs::write(tree.join("music/a.flac"), vec![1u8; 300_000]).expect("a file");
     let path = tree.to_string_lossy().into_owned();
+    // At debug, the log names each folder read again.
     let mut s = Session::run(
         tempfile::tempdir().expect("state"),
-        &[NO_CACHE, &[path.as_str()]].concat(),
+        &[NO_CACHE, &["--log-level", "debug", path.as_str()]].concat(),
         &[],
     );
     s.wait_for("2 items");

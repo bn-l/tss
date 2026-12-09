@@ -17,8 +17,9 @@
 //! (section 6.1). It waits here, and the thread reading the keyboard calls
 //! a [`Waker`], which ends the wait as a message would.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Message;
 
@@ -39,6 +40,7 @@ pub fn bounded(capacity: usize) -> (Sender, Receiver) {
         filled: Condvar::new(),
         drained: Condvar::new(),
         capacity,
+        waited_ns: AtomicU64::new(0),
     });
     (Sender(Arc::clone(&shared)), Receiver(shared))
 }
@@ -50,12 +52,36 @@ struct Shared {
     /// Signalled when the receiver takes the messages, or goes.
     drained: Condvar,
     capacity: usize,
+    /// Time senders have waited for room, all of theirs added up.
+    waited_ns: AtomicU64,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("nothing panics holding the queue")
     }
+
+    fn load(&self) -> Load {
+        let state = self.lock();
+        Load {
+            entries: state.entries,
+            senders_waiting: state.waiting_for_room,
+            waited: Duration::from_nanos(self.waited_ns.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// How full the queue is, and how long senders have waited for room in it,
+/// for the log: a scan whose threads wait here is held back by whoever
+/// takes the messages, not by the disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Load {
+    /// Entries waiting to be taken.
+    pub entries: usize,
+    /// Senders waiting for room now.
+    pub senders_waiting: usize,
+    /// Time senders have waited for room so far, all of theirs added up.
+    pub waited: Duration,
 }
 
 struct State {
@@ -94,10 +120,16 @@ impl Sender {
             _ => 1,
         };
         let mut state = self.0.lock();
-        while state.receiver && !state.messages.is_empty() && state.entries >= self.0.capacity {
-            state.waiting_for_room += 1;
-            state = self.0.drained.wait(state).expect("nothing panics holding the queue");
-            state.waiting_for_room -= 1;
+        let full = |s: &State| s.receiver && !s.messages.is_empty() && s.entries >= self.0.capacity;
+        if full(&state) {
+            let began = Instant::now();
+            while full(&state) {
+                state.waiting_for_room += 1;
+                state = self.0.drained.wait(state).expect("nothing panics holding the queue");
+                state.waiting_for_room -= 1;
+            }
+            let waited = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.0.waited_ns.fetch_add(waited, Ordering::Relaxed);
         }
         if !state.receiver {
             return Err(Gone(message));
@@ -110,6 +142,11 @@ impl Sender {
             self.0.filled.notify_one();
         }
         Ok(())
+    }
+
+    /// How full the queue is, for the log.
+    pub fn load(&self) -> Load {
+        self.0.load()
     }
 }
 
@@ -203,6 +240,11 @@ impl Receiver {
     /// is waiting, or the next one, early.
     pub fn waker(&self) -> Waker {
         Waker(Arc::clone(&self.0))
+    }
+
+    /// How full the queue is, for the log.
+    pub fn load(&self) -> Load {
+        self.0.load()
     }
 }
 
