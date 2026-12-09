@@ -79,15 +79,28 @@ fn main() {
             "the Duplicates search reading throughout"
         };
         println!("\n## {what}\n");
-        let (wall, frames, all) = one_run(&sim, searched, Duration::from_secs(seconds));
+        let (wall, frames, all, cpu) = one_run(&sim, searched, Duration::from_secs(seconds));
         report(wall, frames, &all);
+        if let Some((cpu, system)) = cpu {
+            println!(
+                "\nthe process's CPU: {:.1} s in {:.1} s, {:.1} s of it in the kernel",
+                cpu.as_secs_f64(),
+                wall.as_secs_f64(),
+                system.as_secs_f64()
+            );
+        }
     }
 }
 
 /// One run: a scan of `sim` to its end, the search finished first if
 /// `searched`, then the interface for `length` under the load. Returns how
-/// long the interface ran, its frames, and its jobs.
-fn one_run(sim: &Arc<Sim>, searched: bool, length: Duration) -> (Duration, u64, Vec<Summary>) {
+/// long the interface ran, its frames, its jobs, and the CPU time the
+/// process took meanwhile, and of it the kernel's.
+fn one_run(
+    sim: &Arc<Sim>,
+    searched: bool,
+    length: Duration,
+) -> (Duration, u64, Vec<Summary>, Option<(Duration, Duration)>) {
     let growth = Arc::new(Growth::default());
     let fs = MemFs::new(Arc::clone(sim)).growing(Arc::clone(&growth));
     let started = Instant::now();
@@ -186,11 +199,15 @@ fn one_run(sim: &Arc<Sim>, searched: bool, length: Duration) -> (Duration, u64, 
     let _ = jobs::take();
     let mut surface = Headless::new(AREA);
     let running = Instant::now();
+    let before = tss_os::usage::now();
     run_on(app, receive, &events, &mut surface).expect("the interface ran");
     let wall = running.elapsed();
+    let cpu = tss_os::usage::now()
+        .zip(before)
+        .map(|(u, w)| (u.cpu.saturating_sub(w.cpu), u.system.saturating_sub(w.system)));
     typist.join().expect("the keys");
     changer.join().expect("the changes");
-    (wall, surface.drawn.len() as u64, jobs::take())
+    (wall, surface.drawn.len() as u64, jobs::take(), cpu)
 }
 
 /// A scan of `sim` through `fs`, applied to its end, with what scans its
