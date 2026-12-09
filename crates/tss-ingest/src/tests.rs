@@ -777,7 +777,7 @@ fn a_very_wide_folder_read_again_has_its_files_sorted_aside_and_put_in_largest_f
     };
     let listing = |bump: u64| {
         let mut batch = tss_scan::EntryBatch::default();
-        for f in 0..(SORT_ASIDE as u64 + 10) {
+        for f in 0..(RELIST_ASIDE as u64 + 10) {
             let size = 512 * ((f * 7_919) % 1_000 + 1) + if f == 3 { bump } else { 0 };
             batch.push(
                 format!("f{f}").as_bytes(),
@@ -818,7 +818,7 @@ fn a_very_wide_folder_read_again_has_its_files_sorted_aside_and_put_in_largest_f
     assert!(aside, "the folder's files were sorted aside");
     let tree = engine.tree().expect("a tree");
     let files = tree.files(wide);
-    assert_eq!(files.len(), SORT_ASIDE + 10);
+    assert_eq!(files.len(), RELIST_ASIDE + 10);
     assert_eq!(&*files[0].name, b"f3");
     assert!(
         files.windows(2).all(|w| w[0].allocated >= w[1].allocated),

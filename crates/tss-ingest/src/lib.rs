@@ -23,6 +23,12 @@ use tss_tree::{Sorted, Sorting, Totals, Tree};
 /// Sorting this many takes a few milliseconds; ten million, seconds.
 pub const SORT_ASIDE: usize = 131_072;
 
+/// Folders read again with at least this many files have them sorted
+/// aside. Fewer than [`SORT_ASIDE`]: a folder read again is put in and
+/// sorted at once, where one being scanned was put in a chunk at a time,
+/// and in place 131,072 files took 11 to 26 ms; aside, 5 ms here.
+pub const RELIST_ASIDE: usize = 32_768;
+
 use feed::Feed;
 pub use feed::{Change, Cursor, KEPT};
 use frontier::Frontier;
@@ -900,7 +906,7 @@ impl Engine {
         };
         // A very wide folder's files are sorted aside, as when its listing
         // ended, so reading it again never holds the interface up.
-        let Some((relisted, sorting)) = tree.relist_aside(dir, own, batch, SORT_ASIDE) else {
+        let Some((relisted, sorting)) = tree.relist_aside(dir, own, batch, RELIST_ASIDE) else {
             return Ok(None);
         };
         if let Some(sorting) = sorting {
