@@ -22,6 +22,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
+pub use fold::Compacted;
 pub use names::Name;
 pub use records::{DirFlags, FileFlags, FileKind};
 pub use tss_scan::{DirId, DirStatus, Operation};
@@ -100,6 +101,10 @@ type Order = (Reverse<(u64, u64, i64)>, u32);
 #[derive(Debug, Default, Clone)]
 struct Staging {
     names: Names,
+    /// Where each name is in `names`, so moving the files into the arena
+    /// finds each at once, in any order (PLAN_responsive-interface.md,
+    /// 3.10).
+    places: Vec<(u32, u16)>,
     /// 4,096 records, 64 KiB, to a chunk: a directory being listed reserves
     /// little, and moving a wide one into the arena frees it as it goes.
     recs: Chunked<FileRec, 4_096>,
@@ -151,7 +156,15 @@ impl Staging {
     }
 
     fn name(&self, i: usize) -> &[u8] {
-        self.names.plain(i as u32)
+        self.names.plain_at(self.places[i])
+    }
+
+    /// The order its files go in once the folder closes: largest first,
+    /// each key worked out once, not at every comparison.
+    fn sorted(&self) -> Vec<u32> {
+        let mut keys: Vec<Order> = (0..self.recs.len()).map(|i| self.order(i)).collect();
+        keys.sort_unstable();
+        keys.into_iter().map(|(_, i)| i).collect()
     }
 
     fn sizes(&self, i: usize) -> (u64, u64, i64) {
@@ -159,7 +172,10 @@ impl Staging {
     }
 
     fn memory(&self) -> usize {
-        self.names.memory() + self.recs.memory() + self.big.len() * 40
+        self.names.memory()
+            + self.recs.memory()
+            + self.big.len() * 40
+            + self.places.capacity() * std::mem::size_of::<(u32, u16)>()
     }
 }
 
@@ -198,9 +214,7 @@ impl Sorting {
     /// chunks the arena takes whole.
     pub fn sort(self) -> Sorted {
         let s = &*self.staging;
-        let count = u32::try_from(s.recs.len()).expect("fewer than 2^32 files in one directory");
-        let mut order: Vec<u32> = (0..count).collect();
-        order.sort_unstable_by_key(|&i| s.order(i as usize));
+        let order = s.sorted();
         let mut sorted = Sorted {
             dir: self.dir,
             recs: Chunked::default(),
@@ -225,6 +239,9 @@ impl Sorting {
 
 /// Records in one chunk of the file arena.
 const ARENA_CHUNK: usize = 65_536;
+
+/// A folder's own size too big to keep in [`Tree::own_of`]'s table.
+const OWN_UNKNOWN: u32 = u32::MAX;
 
 /// A file with several names: where its names have been seen so far.
 ///
@@ -321,6 +338,14 @@ pub struct Tree {
     /// it: what a change to the folder must weigh again.
     named_in: imbl::HashMap<DirId, Vec<LinkKey>>,
     vanished: u64,
+    /// Each folder's own sizes, allocated and apparent, as its own entry was
+    /// last read, by folder id: what reading it again takes off, found at
+    /// once. One too big to keep here is [`OWN_UNKNOWN`] and worked out.
+    own: Chunked<(u32, u32), 16_384>,
+    /// File records the folders in the tree hold: the rest of the arena is
+    /// what compacting would free. Kept as ranges come and go, so no change
+    /// counts it again for the whole tree.
+    live_files: u64,
 }
 
 impl Tree {
@@ -345,6 +370,8 @@ impl Tree {
             shared: imbl::HashMap::new(),
             named_in: imbl::HashMap::new(),
             vanished: 0,
+            own: Chunked::default(),
+            live_files: 0,
         };
         tree.make_dir(DirId::ROOT, NONE, name, root);
         tree
@@ -373,7 +400,19 @@ impl Tree {
             shared: self.shared.clone(),
             named_in: self.named_in.clone(),
             vanished: self.vanished,
+            own: self.own.share(),
+            live_files: self.live_files,
         }
+    }
+
+    /// Compresses its files' full blocks of names on a thread of its own
+    /// from now on (PLAN_responsive-interface.md, 3.10).
+    ///
+    /// # Errors
+    ///
+    /// If the thread can't start: then they are compressed here, as before.
+    pub fn pack_names_aside(&mut self) -> std::io::Result<()> {
+        self.file_names.pack_aside()
     }
 
     pub(crate) fn set_live(&mut self, dir: DirId, alive: bool) {
@@ -418,6 +457,14 @@ impl Tree {
         };
         self.set_live(id, true);
         self.pending.insert(id, 1);
+        self.keep_own(id, (e.allocated, e.apparent));
+    }
+
+    /// Keeps `dir`'s own sizes.
+    fn keep_own(&mut self, dir: DirId, (allocated, apparent): (u64, u64)) {
+        let small = |v: u64| u32::try_from(v).unwrap_or(OWN_UNKNOWN);
+        self.own.grow_to(dir.index() + 1, (0, 0));
+        self.own[dir.index()] = (small(allocated), small(apparent));
     }
 
     /// The interned index of a device, or `None` if 65,536 distinct devices
@@ -497,7 +544,7 @@ impl Tree {
     /// hold none of its other names.
     fn another_name(&mut self, dir: DirId, name: &[u8], e: &RawEntry) -> bool {
         let key = (self.device(e.device), e.inode);
-        let hash = tss_sys::fs::fnv1a64(name);
+        let hash = tss_os::fs::fnv1a64(name);
         self.index_name(dir, key);
         if !self.links.contains_key(&key) {
             let link = Link {
@@ -547,16 +594,20 @@ impl Tree {
             return;
         };
         let (nlink, allocated) = (link.nlink, link.allocated);
-        let mut held: HashMap<DirId, u32> = HashMap::new();
+        // Every folder holding a name, once for each name it holds: most
+        // files have two names, so sorting a few ids beats hashing them.
+        let mut above: Vec<DirId> = Vec::new();
         for d in self.names_of(&key, link) {
             let mut at = Some(d);
             while let Some(a) = at {
                 count::visit(1);
-                *held.entry(a).or_default() += 1;
+                above.push(a);
                 at = self.dirs[a.index()].parent();
             }
         }
-        for (dir, count) in held {
+        above.sort_unstable();
+        for run in above.chunk_by(|a, b| a == b) {
+            let (dir, count) = (run[0], run.len() as u32);
             if count >= nlink {
                 continue;
             }
@@ -572,12 +623,11 @@ impl Tree {
         }
     }
 
-    /// Notes that file `key` has a name in `dir`.
+    /// Notes that file `key` has a name in `dir`. A file with two names in
+    /// one folder is noted twice: [`Tree::named_in_any`] reads each once,
+    /// where looking first made a folder of many such files quadratic.
     pub(crate) fn index_name(&mut self, dir: DirId, key: LinkKey) {
-        let keys = self.named_in.entry(dir).or_default();
-        if !keys.contains(&key) {
-            keys.push(key);
-        }
+        self.named_in.entry(dir).or_default().push(key);
     }
 
     /// The files with several names that have a name in one of `dirs`.
@@ -637,7 +687,8 @@ impl Tree {
             };
             staging.big.insert(staging.recs.len() as u32, big);
         }
-        staging.names.push(name);
+        let (_, place) = staging.names.push_placed(name);
+        staging.places.push(place);
         staging.recs.push(rec);
         staging.noted();
     }
@@ -703,6 +754,7 @@ impl Tree {
             self.errors.remove(&e);
         }
         for d in descendants {
+            self.live_files -= u64::from(self.dirs[d.index()].files_len);
             self.set_live(d, false);
         }
         let rec = &mut self.dirs[dir.index()];
@@ -898,6 +950,7 @@ impl Tree {
             kept += 1;
         }
         let rec = &mut self.dirs[dir.index()];
+        self.live_files = self.live_files - u64::from(rec.files_len) + u64::from(kept);
         rec.files_start = start;
         rec.files_len = kept;
         if kept > 0 {
@@ -919,7 +972,8 @@ impl Tree {
     /// None, changing nothing, if the folder isn't live, is still being
     /// scanned, is folded/excluded/unreadable/other-fs/firmlink, or isn't listed.
     pub fn relist(&mut self, dir: DirId, own: &RawEntry, batch: &EntryBatch) -> Option<Relisted> {
-        self.relist_aside(dir, own, batch, usize::MAX).map(|(relisted, _)| relisted)
+        self.relist_aside(dir, own, batch, usize::MAX)
+            .map(|(relisted, _)| relisted)
     }
 
     /// As [`Tree::relist`], but with `at_least` files or more, the folder's
@@ -971,6 +1025,7 @@ impl Tree {
         let mut kept: HashMap<Vec<u8>, DirId> = self.children(dir).map(|c| (self.name(c).to_vec(), c)).collect();
         self.take_up(dir, gone_files);
         self.forget_direct_links(dir);
+        self.live_files -= u64::from(self.dirs[dir.index()].files_len);
         self.dirs[dir.index()].files_len = 0;
 
         let mut out = Relisted::default();
@@ -1026,6 +1081,7 @@ impl Tree {
     /// 1970: the difference goes to it and every folder above, and so does
     /// the time, newer than anything left in it.
     pub fn resize(&mut self, dir: DirId, then: (u64, u64), now: (u64, u64), modified: i64) {
+        self.keep_own(dir, now);
         let modified = clamp_time(modified);
         let mut at = Some(dir);
         while let Some(a) = at {
@@ -1089,7 +1145,8 @@ impl Tree {
         };
         let staging = Arc::clone(staging);
         assert!(
-            !self.dirs[dir.index()].flags.contains(DirFlags::LISTED) && self.closing.insert(dir, Some(status)).is_none(),
+            !self.dirs[dir.index()].flags.contains(DirFlags::LISTED)
+                && self.closing.insert(dir, Some(status)).is_none(),
             "{dir:?} closed twice"
         );
         Some(Sorting { dir, staging })
@@ -1132,6 +1189,7 @@ impl Tree {
     /// `dir`'s files are the `len` from `start` in the arena.
     fn placed(&mut self, dir: DirId, start: u32, len: u32) {
         let rec = &mut self.dirs[dir.index()];
+        self.live_files = self.live_files - u64::from(rec.files_len) + u64::from(len);
         rec.files_start = start;
         rec.files_len = len;
         self.close_order.push((start, dir));
@@ -1164,8 +1222,7 @@ impl Tree {
     /// records move.
     fn add_files(&mut self, staging: Staging) -> u32 {
         let count = u32::try_from(staging.recs.len()).expect("fewer than 2^32 files in one directory");
-        let mut order: Vec<u32> = (0..count).collect();
-        order.sort_unstable_by_key(|&i| staging.order(i as usize));
+        let mut order = staging.sorted();
         let start = self.files.len();
         for (place, &i) in order.iter().enumerate() {
             if let Some(big) = staging.big.get(&i) {
@@ -1175,12 +1232,13 @@ impl Tree {
         }
         let Staging {
             names,
+            places,
             mut recs,
             big,
             top,
             ..
         } = staging;
-        drop((names, big, top));
+        drop((names, places, big, top));
         recs.permute(&mut order);
         self.files.append(recs);
         count
@@ -1346,16 +1404,26 @@ impl Tree {
     }
 
     /// Folder `dir`'s own sizes, as [`Tree::own_sizes`] gives every
-    /// folder's, for one: its hard links' share found by walking up from
-    /// their names.
+    /// folder's, for one: as kept, or worked out where they were too big
+    /// to keep.
     pub fn own_of(&self, dir: DirId) -> (u64, u64) {
+        match self.own.get(dir.index()) {
+            Some((a, b)) if a < OWN_UNKNOWN && b < OWN_UNKNOWN => (u64::from(a), u64::from(b)),
+            _ => self.own_counted(dir),
+        }
+    }
+
+    /// Folder `dir`'s own sizes worked out from the tree: its hard links'
+    /// share found by walking up from the names of every one in the tree.
+    pub fn own_counted(&self, dir: DirId) -> (u64, u64) {
         let r = &self.dirs[dir.index()];
         let (mut allocated, mut apparent) = (i128::from(r.allocated), i128::from(r.apparent));
         for c in self.children(dir) {
             allocated -= i128::from(self.dirs[c.index()].allocated);
             apparent -= i128::from(self.dirs[c.index()].apparent);
         }
-        for f in self.stats_at(dir, 0..r.files_len) {
+        // Its files, in the arena or still being listed.
+        for f in self.stats_at(dir, 0..self.file_count(dir) as u32) {
             if !f.flags.contains(FileFlags::HARD_LINKED) {
                 allocated -= i128::from(f.allocated);
                 apparent -= i128::from(f.apparent);
@@ -1664,7 +1732,7 @@ impl Tree {
     /// [`Tree::memory`], part by part: what holds it.
     pub fn memory_parts(&self) -> [(&'static str, usize); 7] {
         [
-            ("folder records", self.dirs.memory()),
+            ("folder records", self.dirs.memory() + self.own.memory()),
             ("file records", self.files.memory()),
             ("file names", self.file_names.memory()),
             ("folder names", self.dir_names.memory()),

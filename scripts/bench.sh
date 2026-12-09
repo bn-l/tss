@@ -2,7 +2,8 @@
 # Times disk tools scanning one fixture tree with hyperfine (plan, section 12.8):
 # wall-clock, user and system time, and peak memory. Warm by default: two
 # runs first fill the cache. Each tool runs as dfdu's published benchmarks run
-# it: scan, print the total, keep nothing else.
+# it: scan, print the total, keep nothing else; tss runs a second time as
+# tss-tree, keeping the whole tree as its interface does.
 #
 #   scripts/bench.sh FIXTURE_PATH [--cold] [--runs N] [--label NAME] [--only TOOL,...]
 #
@@ -49,6 +50,8 @@ add() {
     commands+=("$(printf '%q ' "$program" "$@" "$tree")")
 }
 add tss "$tss" -s
+# The tree kept whole, as the interface keeps it, only the top printed.
+add tss-tree "$tss" -n -d 0
 add dfdu dfdu scan --bytes --no-history
 add dua dua aggregate
 # Homebrew installs gdu as gdu-go, beside coreutils' gdu.

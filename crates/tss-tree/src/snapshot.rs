@@ -1,5 +1,5 @@
 //! A finished tree as bytes, and back (plan, section 10.1): what a snapshot
-//! holds. `tss-store` wraps the sections in a file of its own, compressed
+//! holds. `tss-snapshot` wraps the sections in a file of its own, compressed
 //! and checksummed; this module knows only the tree.
 //!
 //! Only the folders reachable from the root are written, renumbered
@@ -407,7 +407,13 @@ impl Tree {
             shared: imbl::HashMap::new(),
             named_in: imbl::HashMap::new(),
             vanished,
+            own: Chunked::default(),
+            live_files: 0,
         };
+        tree.live_files = tree.files.len() as u64 - tree.dead_files_counted() as u64;
+        for (i, (allocated, apparent)) in tree.own_sizes().into_iter().enumerate() {
+            tree.keep_own(DirId(i as u32), (allocated, apparent));
+        }
         tree.check_totals()?;
         tree.finish();
         Ok(tree)

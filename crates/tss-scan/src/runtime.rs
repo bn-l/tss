@@ -29,8 +29,7 @@ const IDLE: Duration = Duration::from_micros(200);
 
 /// The scan threads to use on `root` when the user doesn't say (plan,
 /// section 4.5): one on a spinning disk, where more would make the head
-/// seek between them; otherwise every core, up to 8 on macOS, where more
-/// made scans slower, and up to 16 elsewhere, as ncdu does.
+/// seek between them; otherwise as [`threads_for`] says.
 pub fn default_threads(root: &Path) -> usize {
     #[cfg(target_os = "linux")]
     if crate::linux::spins(root) {
@@ -39,7 +38,22 @@ pub fn default_threads(root: &Path) -> usize {
     #[cfg(not(target_os = "linux"))]
     let _ = root;
     let cores = thread::available_parallelism().map_or(1, |n| n.get());
-    cores.min(if cfg!(target_os = "macos") { 8 } else { 16 })
+    threads_for(cores, tss_os::cpu::performance_cores(), cfg!(target_os = "macos"))
+}
+
+/// The scan threads for a machine of `cores`, `performance` of them
+/// performance cores where it says so. On macOS, the performance cores
+/// and two more, up to 8 (PLAN_responsive-interface.md, 7.1): the scan
+/// waits on the kernel, which past that only spins, and 8 threads were up
+/// to 47% slower than 4 on a Mac of 4 performance cores, using twice the
+/// processor. Where the count is missing, as on an Intel Mac, every core
+/// up to 8; elsewhere every core up to 16, as ncdu does.
+pub fn threads_for(cores: usize, performance: Option<usize>, macos: bool) -> usize {
+    match (macos, performance) {
+        (true, Some(p)) => (p + 2).min(cores).min(8),
+        (true, None) => cores.min(8),
+        (false, _) => cores.min(16),
+    }
 }
 
 /// Starts `threads` workers on `scan`, and a watchdog that reports calls
@@ -80,7 +94,7 @@ where
 
 fn work<B: Backend>(scan: &Scan<B>, mut worker: Worker<B>, send: &Sender) {
     if scan.options().background {
-        tss_sys::priority::background_this_thread();
+        tss_os::priority::background_this_thread();
     }
     let mut idle = 0u32;
     loop {
@@ -159,5 +173,22 @@ fn watch<B>(
             return;
         }
         thread::sleep(TICK);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::threads_for;
+
+    #[test]
+    fn a_mac_scans_with_its_performance_cores_and_two_more_up_to_eight_elsewhere_every_core_up_to_sixteen() {
+        // Act and assert: this Mac (4 + 6 cores), a bigger one, one that
+        // doesn't say, a small one, and Linux.
+        assert_eq!(threads_for(10, Some(4), true), 6);
+        assert_eq!(threads_for(16, Some(12), true), 8);
+        assert_eq!(threads_for(12, None, true), 8);
+        assert_eq!(threads_for(2, Some(2), true), 2);
+        assert_eq!(threads_for(32, None, false), 16);
+        assert_eq!(threads_for(4, None, false), 4);
     }
 }

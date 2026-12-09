@@ -23,7 +23,7 @@ enum Task {
         #[arg(long, default_value_t = 1)]
         seed: u64,
     },
-    /// Write a benchmark tree into fixtures/NAME: tss-sim's generator, with
+    /// Write a benchmark tree into fixtures/NAME: tss-fakefs's generator, with
     /// every file a hole, so millions of files take almost no disk. Replaces
     /// a tree of that name. macOS and Linux only.
     Gen {
@@ -40,7 +40,7 @@ enum Task {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Print a tree on disk the way tss-sim lists a generated tree: one line
+    /// Print a tree on disk the way tss-fakefs lists a generated tree: one line
     /// per entry, by path. macOS and Linux only.
     List { path: PathBuf },
     /// Fail if a crate under crates/ depends on the playground.
@@ -121,10 +121,10 @@ fn main() -> Result<ExitCode> {
                 Some(w) => format!("gen-{entries}-wide-{w}-seed-{seed}"),
                 None => format!("gen-{entries}-seed-{seed}"),
             });
-            let shape = tss_sim::Shape {
+            let shape = tss_fakefs::Shape {
                 wide,
-                names: tss_sim::NameRules::native(),
-                ..tss_sim::Shape::new(seed, entries)
+                names: tss_fakefs::NameRules::native(),
+                ..tss_fakefs::Shape::new(seed, entries)
             };
             let (path, written) = xtask::fixture::make(&name, &shape, Data::Holes)?;
             report(&path, &written, started);
@@ -137,7 +137,7 @@ fn main() -> Result<ExitCode> {
         }
         #[cfg(unix)]
         Task::List { path } => {
-            print!("{}", tss_sim::listing::render(&xtask::disk::list(&path)?));
+            print!("{}", tss_fakefs::listing::render(&xtask::disk::list(&path)?));
         }
         #[cfg(not(unix))]
         Task::Fixture { .. } | Task::Gen { .. } | Task::List { .. } | Task::Names { .. } => {

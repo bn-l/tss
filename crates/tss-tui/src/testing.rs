@@ -5,13 +5,70 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use tss_engine::{Engine, Keep};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+
+use tss_fakefs::memfs::MemFs;
+use tss_fakefs::{Shape, Tree, run_scan};
+use tss_ingest::{Engine, Keep};
 use tss_scan::portable::Portable;
 use tss_scan::{DirId, DirIds, Message, Scan, ScanOptions};
-use tss_sim::memfs::MemFs;
-use tss_sim::{Shape, Tree, run_scan};
 
-use crate::app::Rescanner;
+use crate::app::{App, Rescanner};
+
+/// The screen the tests draw on.
+pub const AREA: Rect = Rect {
+    x: 0,
+    y: 0,
+    width: 140,
+    height: 40,
+};
+
+/// One pass of the loop: its tick, then a frame, as the loop draws one
+/// after input, so the regions and the lists are what the user sees.
+pub fn frame(app: &mut App) -> Buffer {
+    app.tick();
+    app.changes_shown();
+    let mut buf = Buffer::empty(AREA);
+    crate::frame::render(app, &mut buf, AREA);
+    buf
+}
+
+/// Passes of the loop, the interface's clock going on, until `done` says
+/// what a worker works out is in.
+pub fn until(app: &mut App, done: impl Fn(&App) -> bool) {
+    let start = std::time::Instant::now();
+    loop {
+        frame(app);
+        if done(app) {
+            return;
+        }
+        assert!(start.elapsed().as_secs() < 30, "the worker finished");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        app.now += 0.05;
+    }
+}
+
+/// Passes of the loop until the delete dialog open has been drawn whole
+/// and its items checked on disk: only then does a key confirm it.
+pub fn until_asking(app: &mut App) {
+    until(app, |a| {
+        a.dialog_seen.get()
+            && matches!(&a.overlay, Some(crate::app::Overlay::Delete { summary, .. }) if summary.captured.is_some())
+    });
+}
+
+/// A key pressed, then a pass of the loop.
+pub fn press(app: &mut App, code: KeyCode) {
+    app.handle(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    frame(app);
+}
+
+/// What a frame shows, as text.
+pub fn text(buf: &Buffer) -> String {
+    buf.content().iter().map(|c| c.symbol()).collect()
+}
 
 /// An engine holding the whole scan of the tree generated from `seed`,
 /// about `entries` entries.
@@ -21,7 +78,7 @@ pub fn scanned(seed: u64, entries: u64) -> Engine {
 
 /// The same, with the generated tree and the scan's ids, for rescans.
 pub fn scan(seed: u64, entries: u64) -> (Engine, Arc<Tree>, Arc<DirIds>) {
-    let sim = Arc::new(tss_sim::generate(&Shape::new(seed, entries)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(seed, entries)));
     let scan = Scan::new(MemFs::new(Arc::clone(&sim)), PathBuf::from("/"), ScanOptions::default());
     let mut engine = Engine::new(b"home", Keep::Tree);
     run_scan(&scan, 2, seed, |m| engine.apply(m));

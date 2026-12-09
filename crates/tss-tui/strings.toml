@@ -9,6 +9,7 @@
 
 [tab]
 ncdu = "ncdu"
+smart = "Smart"
 duplicates = "Duplicates"
 
 [breadcrumb]
@@ -34,6 +35,13 @@ ncdu = [
     "`←` up",
     "`s n C M` sort",
     "`F` largest",
+    "`?` help",
+]
+smart = [
+    "`Space` tick",
+    "`s` suggested",
+    "`↵` show",
+    "`d` delete",
     "`?` help",
 ]
 duplicates = [
@@ -78,9 +86,9 @@ filter = "Filter"
 errors = "Errors and warnings"
 help = "Help"
 dialogs_note = "When deleting permanently (`--delete permanent`, or where there's no Trash), type `delete` and press `Enter`."
-options_note = "`Enter` and `Space` do nothing."
+options_note = "Every change is saved as it's made. `Space` does nothing."
 filter_note = "On Include and Exclude, letters, numbers and `Space` are typed, and `Backspace` deletes a letter. `Enter` does nothing."
-tabs = "Switch to the ncdu or Duplicates tab. With `--show-only`, they do nothing."
+tabs = "Switch to the ncdu, Smart or Duplicates tab. With `--show-only`, they do nothing."
 options_open = "Open the options. Without colour or braille there's nothing to set, so it does nothing."
 filter_open = "Open the filter."
 clear_filter = "Clear the filter."
@@ -130,6 +138,15 @@ tabs_typing = "Switch tab, with the filter still open, except on Include and Exc
 close_typing = "Close; on Include and Exclude, `q` and `f` are typed."
 choose_problem = "Choose a problem."
 retry = "Try the chosen one again."
+smart = "Smart"
+smart_note = "Ticks are the ncdu tab's marks, so they show there too. Protected items, and those only their own tool can clean, can't be ticked."
+open_group = "Open the chosen group."
+close_group = "Close the chosen group, or go up to it from one of its items."
+show_or_open = "On a group, open or close it; on an item, show it on the ncdu tab."
+tick = "Tick or untick the chosen item, or every item of the chosen group."
+tick_suggested = "Tick every suggested item."
+untick = "Untick everything."
+delete_ticked = "Move the ticked items, or the chosen one when nothing is ticked, to the Trash, once each is checked again: still not tracked by git, and its program not running."
 duplicates = "Duplicates"
 duplicates_note = "A group's copies are all its files or folders except its original, which is marked ★."
 expand = "Show or hide a group's copies."
@@ -160,7 +177,13 @@ items = "Items"
 newest = "Newest change"
 modified = "Modified"
 file_type = "Type"
+frees = "Deleting frees"
+frees_nothing = "nothing: linked elsewhere"
+shared = "Shared"
+shared_value = "{size} linked outside"
 by_type = "By type"
+by_extension = "By extension"
+partial = "From the first {count} files only."
 unreadable = "could not be read: permission denied"
 error_below = "something below could not be read"
 hardlink = "hard-linked: counted once"
@@ -197,8 +220,14 @@ refused_count = "{count} refused"
 
 [options]
 title = "Options"
-keys = "↑↓ choose  ←→ change  esc close"
+keys = "↑↓ choose  ←→ change  ↵ close"
 style = "Style"
+theme = "Theme"
+theme_choices = [
+    "Dark",
+    "Light",
+]
+theme_about = "Dark is tss's own dark background. Light takes your terminal's own background and text, which should be light, with colours that read on them."
 ncdu_bars = "ncdu bars"
 ncdu_bars_choices = [
     "Classic",
@@ -293,6 +322,65 @@ only_here = "{folder} holds names its original lacks: {names}"
 more = " and {count} more"
 folded = "{count} folded folder{s} left out: open one to read it again"
 failed = "! {count} file{s} unreadable"
+
+[smart]
+head = "{size} suggested · {total} found in {count} item{s}"
+matching = "matching as the scan goes"
+keys = "Space tick · s tick suggested · ↵ show in ncdu · d delete"
+none = "Nothing found to clean up."
+waiting = "Looking for what can go…"
+off = "The cleanup rules look at the disk itself: not in demo mode."
+safe = "Safe"
+safe_what = "caches their program recreates"
+regenerable = "Regenerable"
+regenerable_what = "rebuilt when needed, at a cost"
+review = "Review first"
+review_what = "may hold your work"
+manual = "Manual"
+manual_what = "only the owning tool can clean these"
+protected = "Protected"
+protected_what = "shown, never offered"
+items = "{count} item{s}"
+modified = "modified {age}"
+suggested = "suggested"
+scanning = "still being scanned"
+tracked = "git tracks it"
+running = "{program} is running"
+small = "smaller than {size}"
+recent = "changed in the last {days} days"
+not_safe = "not suggested: {level}"
+lost = "Deleting it loses: {lost}"
+native = "Its own tool cleans it: {command}"
+protected_because = "protected: {why}"
+manual_only = "only its own tool can clean it: {command}"
+report_only = "shown, never acted on"
+ticked = "ticked {count} suggested item{s} ({size})"
+nothing_suggested = "nothing is suggested"
+gone = "it is no longer there"
+checking = "checking the ticked items again…"
+left_out = "{path} is left out: {why}"
+all_left_out = "nothing to delete: each ticked item failed its checks"
+
+[smart_category]
+app_browser = "Browser caches"
+content_broken_links = "Broken links"
+content_empty = "Empty folders"
+content_extracted = "Archives already extracted"
+content_installers = "Installers in Downloads"
+content_large_old = "Large old files"
+content_media = "Large videos"
+dev_android = "Android"
+dev_build = "Build output"
+dev_containers = "Containers and virtual machines"
+dev_deps = "Dependencies"
+dev_ide = "Editor caches"
+dev_pkgcache = "Package caches"
+dev_toolchains = "Toolchains"
+dev_xcode = "Xcode"
+sys_cache = "Caches"
+sys_crash = "Crash reports"
+sys_logs = "Logs"
+sys_trash = "Trash"
 
 [replace]
 title_clone = "Replace with clones"

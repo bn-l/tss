@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eyre::{Result, eyre};
-use tss_engine::{Engine, Keep, Kept};
+use tss_ingest::{Engine, Keep, Kept};
 use tss_scan::portable::Portable;
 use tss_scan::{Backend, Native, Scan, ScanOptions, names, queue};
 use tss_tree::{DirFlags, DirId, FileFlags, Tree};

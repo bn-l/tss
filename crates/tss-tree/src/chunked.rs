@@ -6,7 +6,7 @@
 //! A chunked array's first chunk grows like a `Vec` until it holds `N`, so
 //! a small array stays small: a folder of three files doesn't reserve a
 //! megabyte. Every later chunk is reserved whole and never moved. The `tss`
-//! binary takes blocks of 64 KiB and more straight from the OS (`tss-sys`'s
+//! binary takes blocks of 64 KiB and more straight from the OS (`tss-os`'s
 //! `Pages`), which backs a page only once it is written, so the unused end
 //! of the last chunk costs address space, not memory.
 //!
@@ -217,7 +217,10 @@ mod tests {
         // Assert
         assert_eq!(values(&a), [0, 3, 6, 9, 12, 99, 18, 21, 24, 27, 7, 7, 7]);
         // Four chunks of four, the last holding one value.
-        assert_eq!(a.memory(), 4 * 4 * 4 + a.chunks.capacity() * size_of::<Part<Vec<u32>>>());
+        assert_eq!(
+            a.memory(),
+            4 * 4 * 4 + a.chunks.capacity() * size_of::<Part<Vec<u32>>>()
+        );
     }
 
     #[test]
@@ -323,6 +326,9 @@ mod tests {
 
         // Assert
         assert_eq!(values(&a), [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 20, 21, 22]);
-        assert_eq!(a.chunks.iter().map(|c| c.get().len()).collect::<Vec<_>>(), [4, 4, 4, 4, 1]);
+        assert_eq!(
+            a.chunks.iter().map(|c| c.get().len()).collect::<Vec<_>>(),
+            [4, 4, 4, 4, 1]
+        );
     }
 }

@@ -42,6 +42,9 @@ const LEVEL: i32 = 3;
 #[derive(Debug, Clone)]
 enum Block {
     Plain(Vec<u8>),
+    /// Full, and plain until the thread packing it hands its compressed
+    /// copy back ([`Names::pack_aside`]): read as a plain block meanwhile.
+    Sealed(Arc<[u8]>),
     Packed(Box<[u8]>),
 }
 
@@ -73,6 +76,43 @@ pub(crate) struct Names {
     cache: Option<Mutex<Cache>>,
     /// A packed store's own number, for [`LAST`].
     id: u64,
+    /// The thread compressing its full blocks, where they are packed aside.
+    packer: Option<Packer>,
+}
+
+/// A block handed to the packing thread: its store's number, its index,
+/// and its bytes, plain going and packed coming back.
+type ToPack = (u64, usize, Arc<[u8]>);
+type PackedBlock = (u64, usize, Box<[u8]>);
+
+/// The thread compressing a store's full blocks of names (PLAN_responsive-
+/// interface.md, 3.10): compressing them where they filled took a fifth of
+/// the time the engine spent putting a scan in.
+#[derive(Debug)]
+struct Packer {
+    give: std::sync::mpsc::Sender<ToPack>,
+    /// Behind a lock only so the tree can be shared between threads: only
+    /// the store's owner takes from it.
+    packed: Mutex<std::sync::mpsc::Receiver<PackedBlock>>,
+}
+
+impl Packer {
+    fn start() -> std::io::Result<Packer> {
+        let (give, take) = std::sync::mpsc::channel::<ToPack>();
+        let (done, packed) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("tss-pack".into()).spawn(move || {
+            for (id, i, bytes) in take {
+                let p = zstd::bulk::compress(&bytes, LEVEL).expect("zstd compresses a block of names");
+                if done.send((id, i, p.into_boxed_slice())).is_err() {
+                    return;
+                }
+            }
+        })?;
+        Ok(Packer {
+            give,
+            packed: Mutex::new(packed),
+        })
+    }
 }
 
 /// A packed store's decompressed blocks, the most recently read last.
@@ -232,6 +272,7 @@ impl Clone for Names {
             count: self.count,
             cache: self.cache.as_ref().map(|_| Mutex::default()),
             id: self.id,
+            packer: None,
         }
     }
 }
@@ -247,6 +288,44 @@ impl Names {
             count: self.count,
             cache: self.cache.as_ref().map(|_| Mutex::default()),
             id: self.id,
+            packer: None,
+        }
+    }
+
+    /// A packed store compresses its full blocks on a thread of its own
+    /// from now on, each read plain until it comes back.
+    ///
+    /// # Errors
+    ///
+    /// If the thread can't start: then they are packed here, as before.
+    pub fn pack_aside(&mut self) -> std::io::Result<()> {
+        if self.cache.is_some() && self.packer.is_none() {
+            self.packer = Some(Packer::start()?);
+        }
+        Ok(())
+    }
+
+    /// Hands `other`'s packing thread to this store, which takes its place.
+    pub fn take_packer(&mut self, other: &mut Names) {
+        self.packer = other.packer.take();
+    }
+
+    /// Puts in the blocks the packing thread has compressed.
+    fn take_packed(&mut self) {
+        let Some(packer) = &self.packer else {
+            return;
+        };
+        let done: Vec<_> = packer
+            .packed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_iter()
+            .collect();
+        for (id, i, packed) in done {
+            // One for a store this one took the place of is no longer wanted.
+            if id == self.id && matches!(self.blocks.get(i).map(Part::get), Some(Block::Sealed(_))) {
+                self.blocks[i] = Part::Own(Block::Packed(packed));
+            }
         }
     }
 
@@ -261,13 +340,20 @@ impl Names {
 
     /// Stores `name`, returning its index.
     pub fn push(&mut self, name: &[u8]) -> u32 {
+        self.push_placed(name).0
+    }
+
+    /// Stores `name`, returning its index and where it is: its block, and
+    /// its offset there, for [`Names::plain_at`] to find it at once.
+    pub fn push_placed(&mut self, name: &[u8]) -> (u32, (u32, u16)) {
         assert!(name.len() <= MAX_NAME_LEN, "a name longer than a block");
         let head = if name.len() < usize::from(LONG) { 1 } else { 3 };
         let full = match self.blocks.last().map(Part::get) {
             Some(Block::Plain(b)) => b.len() + head + name.len() > BLOCK,
-            Some(Block::Packed(_)) | None => true,
+            Some(Block::Sealed(_) | Block::Packed(_)) | None => true,
         };
         if full {
+            self.take_packed();
             self.pack_last();
             let first = self.blocks.is_empty();
             self.blocks.push(Part::Own(Block::Plain(if first {
@@ -287,9 +373,9 @@ impl Names {
             let grown = (bytes.capacity() * 2).max(bytes.len() + head + name.len()).min(BLOCK);
             bytes.reserve_exact(grown - bytes.len());
         }
+        let block = u32::try_from(block).expect("fewer than 2^32 blocks of names");
+        let at = u16::try_from(bytes.len()).expect("a block holds 64 KiB");
         if self.count.is_multiple_of(64) {
-            let block = u32::try_from(block).expect("fewer than 2^32 blocks of names");
-            let at = u16::try_from(bytes.len()).expect("a block holds 64 KiB");
             self.marks.push((block, at));
         }
         match u8::try_from(name.len()) {
@@ -302,20 +388,47 @@ impl Names {
         }
         bytes.extend_from_slice(name);
         self.count += 1;
-        self.count - 1
+        (self.count - 1, (block, at))
     }
 
-    /// In a packed store, compresses the last block: no more names go in.
+    /// The name at `place` in a plain store, as [`Names::push_placed`]
+    /// gave it: read at once, where [`Names::plain`] reads from the last
+    /// mark.
+    ///
+    /// # Panics
+    ///
+    /// If the store is packed.
+    pub fn plain_at(&self, (block, at): (u32, u16)) -> &[u8] {
+        let Block::Plain(bytes) = self.blocks[block as usize].get() else {
+            panic!("a plain store of names");
+        };
+        let (len, head) = length(bytes, usize::from(at));
+        let from = usize::from(at) + head;
+        &bytes[from..from + len]
+    }
+
+    /// In a packed store, compresses the last block, here or on the
+    /// packing thread: no more names go in.
     fn pack_last(&mut self) {
         if self.cache.is_none() {
             return;
         }
-        if let Some(last) = self.blocks.last_mut()
-            && let Block::Plain(bytes) = last.get()
-        {
-            let packed = zstd::bulk::compress(bytes, LEVEL).expect("zstd compresses a block of names");
-            *last = Part::Own(Block::Packed(packed.into_boxed_slice()));
+        let i = self.blocks.len().saturating_sub(1);
+        let Some(last) = self.blocks.last_mut() else {
+            return;
+        };
+        let Block::Plain(bytes) = last.get() else {
+            return;
+        };
+        if let Some(packer) = &self.packer {
+            let sealed: Arc<[u8]> = Arc::from(bytes.as_slice());
+            if packer.give.send((self.id, i, Arc::clone(&sealed))).is_ok() {
+                *last = Part::Own(Block::Sealed(sealed));
+                return;
+            }
         }
+        let packed = zstd::bulk::compress(bytes, LEVEL).expect("zstd compresses a block of names");
+        *last = Part::Own(Block::Packed(packed.into_boxed_slice()));
     }
 
     /// How many names the store holds.
@@ -358,6 +471,7 @@ impl Names {
     fn read(&self, i: usize) -> Read<'_> {
         let packed = match self.blocks[i].get() {
             Block::Plain(bytes) => return Read::Plain(bytes),
+            Block::Sealed(bytes) => return Read::Plain(bytes),
             Block::Packed(packed) => packed,
         };
         let last = LAST.with_borrow(|last| match last {
@@ -449,6 +563,7 @@ impl Names {
         for block in &mut self.blocks[..up_to] {
             let empty = match block.get() {
                 Block::Plain(v) => v.is_empty() && v.capacity() == 0,
+                Block::Sealed(b) => b.is_empty(),
                 Block::Packed(b) => b.is_empty(),
             };
             if !empty {
@@ -474,6 +589,7 @@ impl Names {
             .iter()
             .map(|b| match b.get() {
                 Block::Plain(bytes) => bytes.capacity(),
+                Block::Sealed(bytes) => bytes.len(),
                 Block::Packed(packed) => packed.len(),
             })
             .sum::<usize>();
@@ -487,29 +603,31 @@ impl Names {
     /// The store as a snapshot holds it (`snapshot.rs`): its count of
     /// names and of blocks, then each block packed, after its length and
     /// its count of names. Packed blocks go as they are, so saving
-    /// decompresses nothing; the last, still plain, is packed for it.
+    /// decompresses nothing; the last, still plain, and any not yet back
+    /// from the packing thread, are packed for it.
     pub fn snapshot(&self) -> Vec<u8> {
-        let last = match self.blocks.last().map(Part::get) {
-            Some(Block::Plain(bytes)) => {
-                Some(zstd::bulk::compress(bytes, LEVEL).expect("zstd compresses a block of names"))
+        let plain: Vec<Option<Vec<u8>>> = self
+            .blocks
+            .iter()
+            .map(|b| match b.get() {
+                Block::Plain(bytes) => Some(bytes.as_slice()),
+                Block::Sealed(bytes) => Some(&bytes[..]),
+                Block::Packed(_) => None,
+            })
+            .map(|b| b.map(|b| zstd::bulk::compress(b, LEVEL).expect("zstd compresses a block of names")))
+            .collect();
+        let packed = |i: usize| -> &[u8] {
+            match (self.blocks[i].get(), &plain[i]) {
+                (Block::Packed(p), _) => p,
+                (_, p) => p.as_deref().unwrap_or_default(),
             }
-            _ => None,
         };
-        let packed = |b: &'_ Part<Block>| -> usize {
-            match b.get() {
-                Block::Packed(p) => p.len(),
-                Block::Plain(_) => last.as_ref().map_or(0, Vec::len),
-            }
-        };
-        let mut out = Vec::with_capacity(8 + self.blocks.iter().map(|b| 8 + packed(b)).sum::<usize>());
+        let mut out = Vec::with_capacity(8 + (0..self.blocks.len()).map(|i| 8 + packed(i).len()).sum::<usize>());
         out.extend_from_slice(&self.count.to_le_bytes());
         out.extend_from_slice(&(self.blocks.len() as u32).to_le_bytes());
-        for (i, b) in self.blocks.iter().enumerate() {
+        for i in 0..self.blocks.len() {
             let next = self.starts.get(i + 1).unwrap_or(self.count);
-            let bytes: &[u8] = match b.get() {
-                Block::Packed(p) => p,
-                Block::Plain(_) => last.as_deref().unwrap_or_default(),
-            };
+            let bytes = packed(i);
             out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             out.extend_from_slice(&(next - self.starts[i]).to_le_bytes());
             out.extend_from_slice(bytes);
@@ -674,9 +792,55 @@ fn length(bytes: &[u8], at: usize) -> (usize, usize) {
 mod tests {
     use super::*;
 
-    /// A plain store and a packed one, to hold the same names.
-    fn stores() -> [Names; 2] {
-        [Names::default(), Names::packed()]
+    /// A plain store, a packed one, and one packed on a thread of its own,
+    /// to hold the same names.
+    fn stores() -> [Names; 3] {
+        let mut aside = Names::packed();
+        aside.pack_aside().expect("the packing thread starts");
+        [Names::default(), Names::packed(), aside]
+    }
+
+    #[test]
+    fn blocks_packed_aside_read_plain_until_they_come_back_packed_and_save_either_way() {
+        // Arrange: a store packing aside, and names for several blocks.
+        let mut store = Names::packed();
+        store.pack_aside().expect("the packing thread starts");
+        let names: Vec<Vec<u8>> = (0..40_000u32)
+            .map(|i| format!("file-{i:06}.dat").into_bytes())
+            .collect();
+        let half = names.len() / 2;
+
+        // Act: half the names, saved at once while blocks may be sealed;
+        // then, the packing thread given time, the rest.
+        for n in &names[..half] {
+            store.push(n);
+        }
+        let early = Names::from_snapshot(&store.snapshot(), |_, _| Ok(())).expect("read back");
+        for n in &names[half..] {
+            store.push(n);
+        }
+        let read_meanwhile: Vec<Vec<u8>> = (0..names.len() as u32).map(|i| store.get(i).to_vec()).collect();
+        let start = std::time::Instant::now();
+        let full = store.blocks.len() - 1;
+        while store.blocks[..full]
+            .iter()
+            .any(|b| !matches!(b.get(), Block::Packed(_)))
+        {
+            assert!(start.elapsed().as_secs() < 10, "every full block came back packed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            store.take_packed();
+        }
+
+        // Assert: every name, read while blocks were away, once they came
+        // back, and saved early.
+        assert!(full > 4, "the names span several blocks");
+        assert_eq!(read_meanwhile, names);
+        for (i, n) in names.iter().enumerate() {
+            assert_eq!(store.get(i as u32), n.as_slice(), "name {i}");
+        }
+        for (i, n) in names[..half].iter().enumerate() {
+            assert_eq!(early.get(i as u32), n.as_slice(), "saved name {i}");
+        }
     }
 
     #[test]
@@ -718,6 +882,7 @@ mod tests {
             assert!(
                 store.blocks.iter().all(|b| match b.get() {
                     Block::Plain(bytes) => bytes.capacity() <= BLOCK,
+                    Block::Sealed(bytes) => bytes.len() <= BLOCK,
                     Block::Packed(_) => true,
                 }),
                 "no block grows past its size"
@@ -799,7 +964,7 @@ mod tests {
     fn a_packed_store_holds_its_names_in_well_under_the_bytes_of_a_plain_one() {
         // Arrange
         let names = file_names(100_000);
-        let [mut plain, mut packed] = stores();
+        let [mut plain, mut packed, _] = stores();
 
         // Act
         for n in &names {

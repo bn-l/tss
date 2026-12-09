@@ -15,7 +15,7 @@ pub mod playground;
 
 use std::path::{Path, PathBuf};
 
-use tss_sim::{NameRules, Shape};
+use tss_fakefs::{NameRules, Shape};
 
 /// The repo's root folder.
 pub fn repo_root() -> PathBuf {

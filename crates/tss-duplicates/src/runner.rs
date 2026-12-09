@@ -72,6 +72,10 @@ pub struct Reading {
     pub cache: Option<Arc<HashCache>>,
     /// Compare bytes as well as hashes (`--duplicates-paranoid`).
     pub paranoid: bool,
+    /// How much of the machine the readers and hashing may take: utility
+    /// for the interface's search, normal for `--duplicates`, background
+    /// with `--background` (PLAN_responsive-interface.md, 6.2).
+    pub priority: tss_os::priority::Priority,
     /// The files are on a spinning disk: one reader, in on-disk order
     /// ([`crate::order`]).
     pub spinning: bool,
@@ -105,7 +109,7 @@ impl Finder {
         let pool = Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .thread_name(|i| format!("tss-hash-pool-{i}"))
-                .start_handler(|_| tss_sys::priority::background_this_thread())
+                .start_handler(move |_| tss_os::priority::set_this_thread(reading.priority))
                 .build()
                 .map_err(io::Error::other)?,
         );
@@ -114,8 +118,9 @@ impl Finder {
             let (source, take, give, control) = (Arc::clone(&source), take.clone(), give.clone(), Arc::clone(&control));
             let Reading { cache, paranoid, .. } = reading.clone();
             let pool = Arc::clone(&pool);
+            let priority = reading.priority;
             std::thread::Builder::new().name(format!("tss-hash-{i}")).spawn(move || {
-                tss_sys::priority::background_this_thread();
+                tss_os::priority::set_this_thread(priority);
                 let mut buf = Vec::new();
                 for job in take {
                     if !control.go() {

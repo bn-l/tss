@@ -152,7 +152,7 @@ pub fn save<T: Value>(path: &Path, setting: &Setting<T>, value: &T) -> Result<()
     let written = serde_json::to_string_pretty(&Json::Object(groups))
         .map_err(io::Error::other)
         .and_then(|text| {
-            tss_sys::fs::write_atomic(path, |out| {
+            tss_os::fs::write_atomic(path, |out| {
                 out.write_all(text.as_bytes())?;
                 out.write_all(b"\n")
             })

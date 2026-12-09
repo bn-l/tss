@@ -30,7 +30,10 @@ fn looks() -> Vec<(Look, p::LookChoice)> {
     .into_iter()
     .map(|(ncdu, pn, pt)| {
         (
-            Look { ncdu },
+            Look {
+                ncdu,
+                scheme: t::ColourScheme::Dark,
+            },
             p::LookChoice {
                 mode: p::Mode::Flashy,
                 tree: pt,
@@ -51,7 +54,16 @@ fn terminals() -> Vec<(t::Terminal, p::Terminal)> {
     palettes
         .into_iter()
         .flat_map(|(tp, pp)| {
-            [false, true].map(|ascii| (t::Terminal { palette: tp, ascii }, p::Terminal { palette: pp, ascii }))
+            [false, true].map(|ascii| {
+                (
+                    t::Terminal {
+                        palette: tp,
+                        ascii,
+                        colours: None,
+                    },
+                    p::Terminal { palette: pp, ascii },
+                )
+            })
         })
         .collect()
 }

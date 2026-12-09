@@ -10,7 +10,11 @@ use std::process::{Command, Output};
 /// script in `scripts/` is held to it, so a new one is checked unless it is
 /// added here on purpose. The RAM guard runs whatever it is given, and what
 /// it is given is held to the rule on its own.
-const NO_DISK_TOOL: &[&str] = &["html_to_text.py", "ram-guard.sh", "session-text.py"];
+const NO_DISK_TOOL: &[&str] = &[
+    "dfdu_rules_to_rust.py",
+    "html_to_text.py",
+    "ram-guard.sh",
+];
 
 fn scripts() -> Vec<PathBuf> {
     let dir = xtask::repo_root().join("scripts");
@@ -184,12 +188,15 @@ fn the_ram_guard_kills_the_command_and_everything_it_started_when_memory_runs_sh
     assert!(took.as_secs() < 15, "took {took:?}");
     assert!(err.contains("TRIGGER: available RAM"), "{err}");
     let pid = std::fs::read_to_string(&pid_file).expect("the child's id");
+    // The shell's own kill: a system may have no kill program, and a
+    // missing one must not pass for a child gone.
     let alive = || {
-        std::process::Command::new("kill")
-            .args(["-0", pid.trim()])
+        std::process::Command::new("sh")
+            .args(["-c", &format!("kill -0 {}", pid.trim())])
             .stderr(std::process::Stdio::null())
             .status()
-            .is_ok_and(|s| s.success())
+            .expect("sh runs")
+            .success()
     };
     // Killed, it may take a moment to be reaped.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

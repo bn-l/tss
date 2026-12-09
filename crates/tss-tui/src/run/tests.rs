@@ -171,7 +171,7 @@ fn the_duplicates_search_runs_to_its_end_in_the_loop_and_the_tab_shows_what_it_f
     };
     let beside = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
-        press(KeyCode::Char('2'));
+        press(KeyCode::Char('3'));
         std::thread::sleep(Duration::from_millis(3_000));
         press(KeyCode::Char('q'));
     });

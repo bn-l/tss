@@ -72,7 +72,14 @@ const HOME_TREES: &[(&str, &str)] = &[
     (".kube", "it holds credentials"),
     (".password-store", "it holds credentials"),
     (".netrc", "it holds credentials"),
+    (".docker", "it holds credentials"),
+    (".npmrc", "it holds credentials"),
+    (".pypirc", "it holds credentials"),
+    (".cargo/credentials.toml", "it holds credentials"),
     (".config", "it holds tools' configuration"),
+    (".cargo/bin", "it holds installed programs"),
+    (".local/bin", "it holds installed programs"),
+    ("Dropbox", "it is synced to a cloud service"),
 ];
 
 #[cfg(windows)]
@@ -86,7 +93,12 @@ const HOME_TREES: &[(&str, &str)] = &[
     (".kube", "it holds credentials"),
     (".password-store", "it holds credentials"),
     (".netrc", "it holds credentials"),
+    (".docker", "it holds credentials"),
+    (".npmrc", "it holds credentials"),
+    (".pypirc", "it holds credentials"),
+    (".cargo/credentials.toml", "it holds credentials"),
     (".config", "it holds tools' configuration"),
+    (".cargo/bin", "it holds installed programs"),
 ];
 
 impl Protect {

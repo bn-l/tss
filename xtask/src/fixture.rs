@@ -2,7 +2,7 @@
 //!
 //! During development tss and every other disk tool read only `fixtures/`
 //! (plan, section 2.2). `cargo xtask fixture` and `cargo xtask gen` fill it
-//! from `tss-sim` and mark it with [`MARKER`], which the scripts check before
+//! from `tss-fakefs` and mark it with [`MARKER`], which the scripts check before
 //! running anything.
 
 use std::collections::BTreeSet;
@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use eyre::{Result, WrapErr, bail, ensure};
-use tss_sim::listing::{self, Line};
-use tss_sim::{EntryId, Kind, Shape, Storage, Tree};
+use tss_fakefs::listing::{self, Line};
+use tss_fakefs::{EntryId, Kind, Shape, Storage, Tree};
 
 use crate::disk;
 
@@ -60,7 +60,7 @@ pub fn make(name: &str, shape: &Shape, data: Data) -> Result<(PathBuf, Written)>
          development, tss and other disk tools read only folders inside this one.\n",
     )
     .wrap_err("writing the fixture marker")?;
-    let tree = tss_sim::generate(shape);
+    let tree = tss_fakefs::generate(shape);
     // Write beside the old tree, and swap it in only once it checks out.
     let target = fixtures.join(name);
     let partial = target.with_file_name(format!(
@@ -151,7 +151,7 @@ fn write_entry(
 
 /// Writes a file as `data` says and leaves the rest a hole. A clone already
 /// holds its bytes, so only its time is set.
-fn write_file(path: &Path, f: &tss_sim::File, cloned: bool, data: Data, mtime: i64) -> io::Result<()> {
+fn write_file(path: &Path, f: &tss_fakefs::File, cloned: bool, data: Data, mtime: i64) -> io::Result<()> {
     if !cloned {
         let mut file = File::create_new(path)?;
         if data == Data::Bytes {

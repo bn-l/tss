@@ -44,6 +44,11 @@ def main() -> int:
                 break
             if not chunk:
                 break
+            # The keyboard protocol query, answered as a terminal without
+            # it would, with its device attributes alone, so the program
+            # doesn't wait for an answer that never comes.
+            if b"\x1b[?u" in chunk:
+                os.write(fd, b"\x1b[?62;c")
             out += chunk
         seen = out
         if log is not None:

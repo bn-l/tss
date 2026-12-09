@@ -33,9 +33,7 @@ pub struct Journal {
 impl Journal {
     pub fn at(path: PathBuf) -> Journal {
         // Ids from the clock, so this run's never meet an earlier run's.
-        let start = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
+        let start = tss_os::time::unix_nanos(std::time::SystemTime::now()) as u64;
         Journal {
             path,
             next: AtomicU64::new(start),
@@ -44,7 +42,7 @@ impl Journal {
 
     fn append(&self, record: &Json) -> io::Result<()> {
         let existed = fs::symlink_metadata(&self.path).is_ok();
-        let mut f = tss_sys::fs::open_append_nofollow(&self.path)?;
+        let mut f = tss_os::fs::open_append_nofollow(&self.path)?;
         let mut buf = Vec::with_capacity(256);
         serde_json::to_writer(&mut buf, record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         buf.push(b'\n');
@@ -78,7 +76,7 @@ impl Journal {
 
     /// The intents written and never finished.
     pub fn interrupted(&self) -> io::Result<Vec<Json>> {
-        let file = match tss_sys::fs::open_read_nofollow(&self.path) {
+        let file = match tss_os::fs::open_read_nofollow(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),

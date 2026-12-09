@@ -7,9 +7,10 @@ FROM rust:1.99.1-slim
 
 RUN rustup component add clippy rustfmt
 
-# GNU time for peak memory, mkfs for the loop-mounted benchmark images.
+# GNU time for peak memory, mkfs for the loop-mounted benchmark images, git
+# for the Smart tab's check of what git tracks.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl e2fsprogs xfsprogs time \
+    && apt-get install -y --no-install-recommends ca-certificates curl e2fsprogs xfsprogs time git \
     && rm -rf /var/lib/apt/lists/*
 
 RUN cargo install --locked hyperfine@2.0.0 dua-cli@2.45.1 du-dust@1.2.4 diskus@0.9.0 dfdu@0.6.0 \

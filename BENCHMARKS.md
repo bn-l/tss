@@ -2,7 +2,7 @@
 
 How long disk tools take to scan the same trees, and how much memory they use (plan, section 12.8). Until phase 9 everything here is measured locally, on the Mac below and in a Linux container on it. Phase 9 adds runs in GitHub Actions.
 
-Every tree comes from `tss-sim`'s generator, so the same commands make the same trees:
+Every tree comes from `tss-fakefs`'s generator, so the same commands make the same trees:
 
 | Tree | Made with | Entries |
 |---|---|---|
@@ -143,7 +143,7 @@ ncdu keeps the whole tree in memory to browse it, as tss does, so its peak while
 
 From phase 5 `scripts/peak-mem.sh` measures tss's interface itself, quit once its log says the scan finished. **Neither phase 5 figure meets the 1.0× target.** The heap is not the cause: counted exactly (`just heap large`), it peaks at 47.9 MiB, as in phase 3, with the tree 41.2 MiB at the end. Resident memory outside the heap has grown from about 4 to 7 MiB since phase 3, and the interface adds about 11 MiB more. Neither is placed yet; finding them is phase 8's work, which must reach 0.6×. Folders of 131,072 files or more are now sorted on a thread of their own as they close (so a key is never held up while a vast folder closes), holding them twice for a moment; below that they are sorted in place, as in phase 3.
 
-Phase 3's gate is at most 1.0× ncdu. What tss holds at its peak, on the Mac: the tree itself, 41.7 MiB, 46 bytes an entry; the names of the fixture's one very wide folder (83,333 files) twice for a moment, as the folder closes and its files are copied in sorted order; up to 25 batches of entries on their way to the engine (the queue holds 16, and each worker fills one); and 2.9 MiB of program and threads, measured on an empty folder. Two changes got it under ncdu's figure. The `tss` binary takes blocks of 64 KiB and more straight from the OS (`tss-sys`'s `Pages`): macOS's allocator held on to freed blocks the tree couldn't reuse, 1.5 MiB at the peak. And the hard-link table keeps a file's first two folders inline, 0.8 MiB less on this fixture. mimalloc, tried instead, peaked at 53.3 MiB. The rest is phase 8's work (0.6×).
+Phase 3's gate is at most 1.0× ncdu. What tss holds at its peak, on the Mac: the tree itself, 41.7 MiB, 46 bytes an entry; the names of the fixture's one very wide folder (83,333 files) twice for a moment, as the folder closes and its files are copied in sorted order; up to 25 batches of entries on their way to the engine (the queue holds 16, and each worker fills one); and 2.9 MiB of program and threads, measured on an empty folder. Two changes got it under ncdu's figure. The `tss` binary takes blocks of 64 KiB and more straight from the OS (`tss-os`'s `Pages`): macOS's allocator held on to freed blocks the tree couldn't reuse, 1.5 MiB at the peak. And the hard-link table keeps a file's first two folders inline, 0.8 MiB less on this fixture. mimalloc, tried instead, peaked at 53.3 MiB. The rest is phase 8's work (0.6×).
 
 ## The interface (phase 5)
 
@@ -193,7 +193,7 @@ What got tss from 15.0 s to 10.0 s on the large fixture, each measured: the Dock
 
 | What | Target | Measured |
 |---|---|---|
-| A cached 10M-entry scan reopened (`cargo run --release -p tss-store --example reopen`): the 10m tree's shape, 8,494,296 entries, in memory | under 1 s | 0.36 s: 0.06 s to decompress 142 MB of zstd frames, 0.30 s to check every part of the tree and rebuild it. Reading the file from the page cache adds a few hundredths; the example keeps it in memory, as a 10M-entry snapshot is over 100 MB on disk |
+| A cached 10M-entry scan reopened (`cargo run --release -p tss-snapshot --example reopen`): the 10m tree's shape, 8,494,296 entries, in memory | under 1 s | 0.36 s: 0.06 s to decompress 142 MB of zstd frames, 0.30 s to check every part of the tree and rebuild it. Reading the file from the page cache adds a few hundredths; the example keeps it in memory, as a 10M-entry snapshot is over 100 MB on disk |
 | Writing that snapshot | | 0.35 s: 0.24 s to take the tree's sections, on the interface's thread; the rest, compressing, on others |
 | A file written into the folder on screen shown, on the Mac (`tui` test `a_file_written_into_the_watched_folder…`) | under 1 s | 0.53 to 0.89 s, of which 0.5 s is the plan's gathering of changes before they are read |
 
@@ -226,7 +226,7 @@ A later look on macOS now opens the saved scan and reads only the folders FSEven
 
 The later look fell 15.2 MiB, as no fresh tree is built behind the saved one. The first two rose 1.2 and 3.5 MiB since phase 8, from the audit fixes (`PLAN_audit-remediation.md`); which of them hasn't been measured.
 
-Reopening the large fixture after five files were added in five folders (`target/probe/reopen-time.sh`, three runs each): the snapshot loads in 0.03 s, and catching up, five folders read, ends 0.03 s after the interface opens. A full scan (`--refresh`) takes 2.3 to 3.0 s to its end. Both wall times in the harness include a 2 s wait for the terminal to answer the keyboard-protocol query, which a real terminal answers at once.
+Reopening the large fixture after five files were added in five folders (`just bench-reopen large`, three runs each): the snapshot loads in 0.03 s, and catching up, five folders read, ends 0.03 s after the interface opens. A full scan (`--refresh`) takes 2.3 to 3.0 s to its end. These 7 Dec figures came from a script kept in `target/`, lost with it; its harness also waited 2 s for an answer to the keyboard-protocol query, which a real terminal gives at once. Again on 8 Dec, with the script now `scripts/reopen-time.sh` and the query answered, timed from tss's first log line: the snapshot loaded at 0.043–0.045 s and catching up ended at 0.047–0.049 s; the fresh scan took 2.7 s.
 
 What tss holds, measured (`just heap large` for the tree; `vmmap` and `ps` sampled every 10 ms for the rest):
 
@@ -242,8 +242,8 @@ What tss holds, measured (`just heap large` for the tree; `vmmap` and `ps` sampl
 What phase 8 changed, each measured:
 
 - **File names are packed** (plan, section 5.4): each full 64 KiB block compressed with zstd at level 3, 35% of its size on the large fixture. Read through a cache of 64 decompressed blocks, and a note of each thread's last block, so a walk folder after folder takes no lock. Applying messages costs 53 ns more an entry: 5.2M entries a second (`just bench-engine`), against 7.3M without. A whole scan is no slower (2.25 s against 2.35 s on the large fixture, ten runs each). Key to frame during a 10M-file scan: 7.1 ms median, 14.2 ms p99, 18.8 ms at most, over 128 keys.
-- **Snapshots hold names as the tree packs them**, and the file arena as it is, so saving copies and loading checks, and neither compresses a name. The 10M-entry snapshot (`cargo run --release -p tss-store --example reopen`): written in 0.42 s, 0.13 s of it on the interface's thread (was 0.24 s); reopened in 0.24 s (was 0.36 s).
-- **A snapshot is written a frame at a time**, each as it is compressed, and read back straight into its place: saving held 3.2 times the sections' bytes, now the sections and one frame; loading held the file, every frame, and the sections twice (`tss-store`'s `memory` test).
+- **Snapshots hold names as the tree packs them**, and the file arena as it is, so saving copies and loading checks, and neither compresses a name. The 10M-entry snapshot (`cargo run --release -p tss-snapshot --example reopen`): written in 0.42 s, 0.13 s of it on the interface's thread (was 0.24 s); reopened in 0.24 s (was 0.36 s).
+- **A snapshot is written a frame at a time**, each as it is compressed, and read back straight into its place: saving held 3.2 times the sections' bytes, now the sections and one frame; loading held the file, every frame, and the sections twice (`tss-snapshot`'s `memory` test).
 - **Spare batches are freed when the scan ends**: the scan's pool kept up to 64 of them, 4 MiB.
 - **Walks that need no names read none** (`Tree::stats_at`): totals, checking a snapshot, and filters by size and age. Filter recompute, 10M files (`just bench-filter`): 19 ms by type, size and age; 16 ms excluding a folder pattern; 139 ms by three name patterns; 141 ms by path patterns.
 
@@ -279,3 +279,91 @@ Where the time went, the jobs of most time in all:
 | `tick`: the search grouping sizes and matching folders | 0, 0, 0, 0 ms | 0, 0.03, 1,806, 1,814 ms |
 
 The search at the top took 120 s to finish before the first run. The raw figures are in `target/bench-busy-baseline.log`.
+
+### After the plan, 8 Dec, the Smart tab's rules on
+
+The same benchmark, now pressing keys on the ncdu, Smart and Duplicates tabs, with the cleanup rules matching the whole generated tree again on a worker as it changes (`Places` home: the tree's root).
+
+| What | Target | Search finished | Search reading |
+|---|---|---|---|
+| Key to frame, p50 | | 0.4 ms | 0.4 ms |
+| Key to frame, p99 | 16 ms | 4.0 ms | 1.2 ms |
+| Key to frame, at most | | 63.3 ms | 5.6 ms |
+| Frames a second | | 21.6 | 31.0 |
+| The interface thread busy | | 2% | 2% |
+
+- **The worst key, 63 ms,** waited on `tick: duplicates` (46.5 ms at most): taking a list built on a worker into the tab, which still walks every group of the list once (O(groups)). It happened once in 564 keys.
+- **The Smart tab on the interface thread:** `tick: smart` at most 5.6 ms (p99 0.02 ms), `frame: smart` at most 0.7 ms.
+- **The matcher on its worker:** 511 matches in 1.0–1.2 s a run on the 8.5M entries, so, paced at a tenth of the time, it runs again at most every 10–12 s while the tree changes.
+- **The search at the top** took 65 s before the first run, against 120 s.
+- **Peak memory** of the whole benchmark: 1.95 GiB (`scripts/lib/peak_rss.py`), which holds the generated tree it scans from as well as tss's. There is no figure from before to compare it with.
+
+### The Smart tab's cost to a scan (8 Dec)
+
+The matcher runs on a worker in the interface, so a scan without the interface (`tss -s`, `just bench`) is untouched. In the interface, the large fixture scanned to its end, the Smart tab's matching on (the default) and off (`--show-only ncdu`), alternating, seven pairs, from the log's `the scan finished`: 2.74 s (2.39–3.04 s) on and 2.72 s (2.51–2.82 s) off, a median 0.7% apart, within the noise; the target was within 5%.
+
+### Scan threads on macOS (8 Dec, section 7.1)
+
+Performance cores plus two, at most eight: six on this Mac, against eight before.
+
+| Fixture | 8 threads | 6 threads |
+|---|---|---|
+| large | 2.29–2.31 s | 2.45–2.61 s, 7–13% slower, with 25% less CPU |
+| small | 87 ms | 78 ms, with 23% less CPU |
+
+**The large fixture misses the plan's bar of about 6%.** Six was kept, as the plan decided. `/opt/homebrew` and the 350k-entry tree weren't measured: disk tools run only inside `fixtures/`.
+
+### The duplicate finder (8 Dec, section 6)
+
+| What | Target | Before | Now |
+|---|---|---|---|
+| `tss --duplicates` on the large fixture, a fresh hash cache each run (5 runs) | ≤ 10.8 s | 26.5 s | 10.39 s (10.31–11.44 s) |
+| The Duplicates tab's search on the large fixture, at utility, from its log line (5 runs) | ≤ 15.6 s | about 26.5 s | 9.51 s (9.22–9.74 s) |
+| Two 3 GiB files (`fixtures/bigpair`), 9 runs | ≥ 6 GB/s | about 3.3 GB/s | 5.70 GB/s (median 1.13 s) |
+| A second run of 200 same-size files | reads no more than the first | 1,510 MB against 180 MB | a test (`tss-duplicates`) |
+| A family of clones | read once | read each | a test (macOS) |
+
+**Two 3 GiB files miss 6 GB/s by 5%.** On the large fixture each run reads 57.7 GB, since its files are mostly holes, read as zeros. The tab's search is timed from its folder's scan ending to its own end (`the duplicates search finished`, a log line added for this); `--duplicates` includes its scan, about 2.7 s.
+
+### Peak memory, large fixture (8 Dec)
+
+`scripts/peak-mem.sh fixtures/large --label large-responsive`, three runs each, median; the Smart tab's rules on.
+
+| What | Peak resident memory | vs ncdu | 7 Dec |
+|---|---|---|---|
+| ncdu 2.9.2 | 45.2 MiB | | 49.1 MiB |
+| tss, keeping no scan (`--no-cache`) | 62.3 MiB | 1.38× | 62.3 MiB |
+| tss, a first look, saving its scan (`--refresh`) | 74.5 MiB | 1.65× | 83.5 MiB |
+| tss, a later look, caught up (the default) | 68.8 MiB | 1.52× | 71.5 MiB |
+
+Saving fell 9.0 MiB: the saver works from a clone sharing the tree's chunks rather than a copy (section 3.4). ncdu measured 3.9 MiB less than on 7 Dec, so the ratios read worse though tss's own figures held or fell.
+
+### Linux (8 Dec, in the container)
+
+`just bench-linux large --only tss,tss-tree --runs 5`: `tss-tree` is `tss -n -d 0`, the tree kept whole as the interface keeps it, a row `scripts/bench.sh` gained for this.
+
+| Tool | Wall time, median (range) | CPU, user + system | Peak memory |
+|---|---|---|---|
+| tss (`-s`) | 146 ms (137–149 ms) | 330 ms + 854 ms | 17 MiB |
+| tss-tree | 194 ms (189–195 ms) | 491 ms + 878 ms | 55 MiB |
+
+Keeping the tree took 285–386 ms before section 3.10, so it is about 40% faster, where the target was about a quarter.
+
+`just bench-linux 10m-wide --only tss,tss-tree --runs 5`: `tss -s` 33.79 s (20.87–35.74 s), against 25.96 s and 26.70 s in phases 4 and 8; `tss-tree` 39.17 s (36.49–65.64 s) and 784 MiB, its first measure. Then tss from before this plan (`5ae568f`) and tss now, `-s`, alternating, five rounds in one container (`/tmp/tss-ab/ab-linux.sh`):
+
+| tss | Wall time, median (range) | User, median | System, median |
+|---|---|---|---|
+| before | 28.45 s (25.00–35.34 s) | 1.96 s | 60.33 s |
+| now | 33.36 s (26.05–36.73 s) | 2.17 s | 63.45 s (one run 121.8 s) |
+
+**Not settled.** The medians are 17% apart, but the ranges all but coincide and the kernel's time dominates and swings, one run of tss now taking twice the system time of any other. The code on this path didn't change: the Linux backend, the workers and the engine's totals-only path are as they were but for the crates' new names. The disk is an ext4 image in a file on the Mac's disk, under Docker's VM; a bare-metal Linux run would settle it (section 7.2).
+
+`just bench-dupes-linux large`, five rounds: fclones 8.03 s (7.47–10.57 s), 14.2 s + 9.2 s CPU, 58 MiB; tss 16.78 s (16.09–16.95 s), 53.5 s + 31.8 s CPU, 132 MiB; bytes read as before, 60.9 GB and 62.3 GB. Against phase 6's 10.02 s that looks 67% slower, but the container drifts from day to day: tss from before this plan and tss now, alternating in one container, four rounds each (`/tmp/tss-ab/ab-dupes.sh`):
+
+| tss | Wall time (range) | Peak memory |
+|---|---|---|
+| before this plan (`5ae568f`) | 13.37–14.83 s | 321–327 MiB |
+| now | 15.07–17.42 s | 135–138 MiB |
+| now, largest block 16 MiB as before 6.3, against 4 MiB, in a later session | 11.04–12.02 s, against 11.92–12.78 s | 303–333 MiB, against 137 MiB |
+
+**About 12% slower than before this plan on Linux, in a VM,** with 58% less memory; the smaller largest block (6.3) is about 5 points of it, kept for less than half the memory, and on the Mac and the two 3 GiB files it reads as fast as 16 MiB did. The same tree takes 11 to 17 s from one session to the next, so a bare-metal Linux run should check both figures (section 7.2).

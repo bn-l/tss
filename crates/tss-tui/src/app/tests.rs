@@ -6,36 +6,12 @@ use super::*;
 use crate::frame;
 use crate::ncdu::Row;
 use crate::strings::STRINGS;
-use crate::testing::scanned;
+use crate::testing::{AREA, frame, press, scanned, text, until, until_asking};
 use crate::theme::Palette;
 use tss_filter::FileClass;
 
-const AREA: Rect = Rect {
-    x: 0,
-    y: 0,
-    width: 140,
-    height: 40,
-};
-
 fn app(options: Options) -> App {
     App::new(scanned(11, 4_000), options)
-}
-
-/// Draws a frame, as the loop does after input, so the regions and the
-/// list are what the user sees.
-fn frame(app: &mut App) -> Buffer {
-    let mut buf = Buffer::empty(AREA);
-    frame::render(app, &mut buf, AREA);
-    buf
-}
-
-fn press(app: &mut App, code: KeyCode) {
-    app.handle(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
-    frame(app);
-}
-
-fn text(buf: &Buffer) -> String {
-    buf.content().iter().map(|c| c.symbol()).collect()
 }
 
 #[test]
@@ -52,14 +28,18 @@ fn tss_opens_on_ncdu_and_the_number_keys_switch_tabs_each_keeping_the_folder_and
     press(&mut app, KeyCode::Char('2'));
     let second = (app.tab, app.cwd, app.selected);
     press(&mut app, KeyCode::Char('3'));
-    let third = app.tab;
+    let third = (app.tab, app.cwd, app.selected);
+    press(&mut app, KeyCode::Char('4'));
+    let fourth = app.tab;
     press(&mut app, KeyCode::Char('1'));
 
-    // Assert: there's no third tab, so `3` does nothing.
+    // Assert: ncdu, Smart, then Duplicates; there's no fourth tab, so `4`
+    // does nothing.
     assert_eq!(opened_on, Tab::Ncdu);
     assert!(chosen.is_some());
-    assert_eq!(second, (Tab::Duplicates, DirId::ROOT, chosen));
-    assert_eq!(third, Tab::Duplicates);
+    assert_eq!(second, (Tab::Smart, DirId::ROOT, chosen));
+    assert_eq!(third, (Tab::Duplicates, DirId::ROOT, chosen));
+    assert_eq!(fourth, Tab::Duplicates);
     assert_eq!((app.tab, app.selected), (Tab::Ncdu, chosen));
 }
 
@@ -145,6 +125,9 @@ fn the_largest_files_list_holds_files_from_every_level_largest_first() {
 
     // Act
     press(&mut app, KeyCode::Char('F'));
+    until(&mut app, |a| {
+        a.view().is_some_and(|v| !a.list.rows(v, DirId::ROOT, 1e9).is_empty())
+    });
 
     // Assert
     let view = app.view().expect("a tree");
@@ -193,7 +176,7 @@ fn without_colour_the_tabs_are_the_same_and_nothing_is_drawn_in_colour() {
     let mut app = app(Options {
         terminal: Terminal {
             palette: Palette::None,
-            ascii: false,
+            ..Terminal::default()
         },
         ..Options::default()
     });
@@ -202,7 +185,10 @@ fn without_colour_the_tabs_are_the_same_and_nothing_is_drawn_in_colour() {
 
     // Assert
     assert_eq!(app.tab, Tab::Ncdu);
-    assert!(screen.contains("1 ncdu") && screen.contains("2 Duplicates"), "{screen}");
+    assert!(
+        screen.contains("1 ncdu") && screen.contains("2 Smart") && screen.contains("3 Duplicates"),
+        "{screen}"
+    );
     assert!(
         buf.content()
             .iter()
@@ -210,8 +196,10 @@ fn without_colour_the_tabs_are_the_same_and_nothing_is_drawn_in_colour() {
     );
 }
 
-/// The config file a test's interface saves its changes to.
-fn saved(dir: &tempfile::TempDir) -> serde_json::Value {
+/// The config file a test's interface `app` saves its changes to, once
+/// they are written.
+fn saved(app: &App, dir: &tempfile::TempDir) -> serde_json::Value {
+    app.flush_settings();
     let bytes = std::fs::read(dir.path().join("config.json")).expect("a saved config file");
     serde_json::from_slice(&bytes).expect("JSON")
 }
@@ -231,9 +219,10 @@ fn the_options_change_the_look_at_once_save_it_and_let_the_tab_keys_through() {
     // options open, close.
     press(&mut app, KeyCode::Char('o'));
     let shown = text(&frame(&mut app));
+    press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Right);
     let changed = app.theme.clone();
-    press(&mut app, KeyCode::Char('2'));
+    press(&mut app, KeyCode::Char('3'));
     let tab_with_options = (app.tab, app.overlay.clone());
     press(&mut app, KeyCode::Esc);
 
@@ -242,9 +231,36 @@ fn the_options_change_the_look_at_once_save_it_and_let_the_tab_keys_through() {
     assert_eq!(app.look.ncdu, crate::theme::NcduBars::Type);
     assert_ne!(changed.classes, purple.classes, "the colours didn't change");
     assert_ne!(changed.accent, purple.accent, "the accent stayed purple");
-    assert_eq!(tab_with_options, (Tab::Duplicates, Some(Overlay::Options { row: 0 })));
+    assert_eq!(tab_with_options, (Tab::Duplicates, Some(Overlay::Options { row: 1 })));
     assert_eq!(app.overlay, None);
-    assert_eq!(saved(&dir)["ncdu"]["bars"], "type");
+    assert_eq!(saved(&app, &dir)["ncdu"]["bars"], "type");
+}
+
+#[test]
+fn enter_closes_the_options_with_the_change_saved_and_opens_nothing_behind_them() {
+    // Arrange: the list's first row is a folder, which Enter would open.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let mut app = app(Options {
+        config: Some(dir.path().join("config.json")),
+        ..Options::default()
+    });
+    frame(&mut app);
+    let (cwd, selected) = (app.cwd, app.selected);
+
+    // Act
+    press(&mut app, KeyCode::Char('o'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+
+    // Assert
+    assert_eq!(app.overlay, None, "Enter left the options open");
+    assert_eq!(
+        (app.cwd, app.selected),
+        (cwd, selected),
+        "Enter reached the list behind"
+    );
+    assert_eq!(saved(&app, &dir)["ncdu"]["bars"], "type");
 }
 
 #[test]
@@ -263,7 +279,7 @@ fn the_lists_sort_and_columns_are_saved_as_they_change() {
     press(&mut app, KeyCode::Char('e'));
 
     // Assert
-    let json = saved(&dir);
+    let json = saved(&app, &dir);
     assert_eq!(json["ncdu"]["sort"], "name");
     assert_eq!(json["ncdu"]["reverse"], false);
     assert_eq!(json["ncdu"]["show-items"], true);
@@ -276,7 +292,7 @@ fn without_colour_there_is_nothing_to_set_so_o_does_nothing() {
     let mut app = app(Options {
         terminal: Terminal {
             palette: Palette::None,
-            ascii: false,
+            ..Terminal::default()
         },
         ..Options::default()
     });
@@ -287,6 +303,76 @@ fn without_colour_there_is_nothing_to_set_so_o_does_nothing() {
 
     // Assert
     assert_eq!(app.overlay, None);
+}
+
+#[test]
+fn choosing_light_asks_the_terminal_its_colours_once_and_draws_on_its_background() {
+    // Arrange
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let mut app = app(Options {
+        config: Some(dir.path().join("config.json")),
+        ..Options::default()
+    });
+    frame(&mut app);
+    let asked = |app: &App| app.requests.iter().filter(|r| matches!(r, Request::Colours)).count();
+    let own = crate::theme::Colours {
+        text: crate::color::Rgb(0x30, 0x30, 0x30),
+        background: crate::color::Rgb(0xfa, 0xf4, 0xe6),
+    };
+
+    // Act: Light, answered; then Dark and Light again.
+    press(&mut app, KeyCode::Char('o'));
+    press(&mut app, KeyCode::Right);
+    let asked_first = asked(&app);
+    app.colours_answered(Some(own));
+    press(&mut app, KeyCode::Enter);
+    let buf = frame(&mut app);
+    press(&mut app, KeyCode::Char('o'));
+    press(&mut app, KeyCode::Left);
+    let dark = app.theme.bg;
+    press(&mut app, KeyCode::Right);
+
+    // Assert
+    assert_eq!((asked_first, asked(&app)), (1, 1), "asked other than once");
+    let painted = buf
+        .content()
+        .iter()
+        .filter(|c| c.bg == ratatui::style::Color::Rgb(0xfa, 0xf4, 0xe6))
+        .count();
+    assert!(
+        painted > buf.content().len() / 2,
+        "the terminal's background isn't the screen's"
+    );
+    assert_eq!(app.theme.bg, own.background);
+    assert_ne!(dark, own.background, "Dark took the terminal's background");
+    assert_eq!(saved(&app, &dir)["ui"]["theme"], "light");
+}
+
+#[test]
+fn with_16_colours_or_none_the_theme_isnt_offered_and_nothing_is_asked() {
+    for palette in [Palette::Ansi16, Palette::None] {
+        // Arrange
+        let terminal = Terminal {
+            palette,
+            ..Terminal::default()
+        };
+        let light = Look {
+            scheme: crate::theme::ColourScheme::Light,
+            ..Look::default()
+        };
+
+        // Act
+        let app = app(Options {
+            look: light,
+            terminal,
+            ..Options::default()
+        });
+
+        // Assert
+        assert!(app.requests.is_empty(), "{palette:?}: asked for colours it can't use");
+        assert!(!crate::options::Choice::shown(&app).contains(&crate::options::Choice::Theme));
+        assert_eq!(app.theme, Theme::new(Look::default(), terminal), "{palette:?}");
+    }
 }
 
 #[test]
@@ -399,6 +485,93 @@ fn r_scans_the_chosen_folder_again_and_it_comes_back_whole() {
 }
 
 #[test]
+fn a_file_taken_out_of_a_folder_scanned_below_leaves_no_row_naming_it_however_soon_it_is_drawn() {
+    // Arrange: a folder's rows drawn while a folder in it is scanned again,
+    // its scan just started.
+    let (engine, sim, ids) = crate::testing::scan(7, 3_000);
+    let rescanner = crate::testing::SimRescanner {
+        sim,
+        ids: std::sync::Mutex::new(ids),
+        sent: std::sync::Arc::default(),
+        focused: std::sync::Arc::default(),
+    };
+    let sent = std::sync::Arc::clone(&rescanner.sent);
+    let mut app = App::new(engine, Options::default()).with_rescanner(Box::new(rescanner));
+    let tree = app.tree().expect("a tree");
+    let here = tree
+        .top_down(DirId::ROOT)
+        .into_iter()
+        .find(|&d| tree.file_count(d) > 1 && tree.children(d).next().is_some())
+        .expect("a folder with files and folders");
+    let folder = tree.children(here).next().expect("a folder in it");
+    let files = tree.file_count(here) as u32;
+    app.open(here, None);
+    app.selected = Some(Item::Dir(folder));
+    press(&mut app, KeyCode::Char('r'));
+    let root = sent.lock().expect("the messages").remove(0);
+    app.engine.apply(root);
+    assert!(app.tree().expect("a tree").flags(here).contains(DirFlags::SCANNING));
+    frame(&mut app);
+
+    // Act: its last file taken out, and drawn at once.
+    assert!(app.engine.forget_files(here, &[files - 1]));
+    frame(&mut app);
+
+    // Assert
+    let view = app.view().expect("a tree");
+    let rows = app.list.rows(view, here, app.now);
+    assert!(
+        rows.iter().all(|r| match *r {
+            Row::File { dir, place } => place < view.tree.file_count(dir) as u32,
+            Row::Dir(_) => true,
+        }),
+        "{rows:?}"
+    );
+}
+
+/// Whether every row of the list on screen names a file the tree still
+/// has where the row says.
+fn rows_hold(app: &App) -> bool {
+    let view = app.view().expect("a tree");
+    app.list.rows(view, app.cwd, app.now).iter().all(|r| match *r {
+        Row::File { dir, place } => view.tree.is_live(dir) && place < view.tree.file_count(dir) as u32,
+        Row::Dir(d) => view.tree.is_live(d),
+    })
+}
+
+#[test]
+fn the_largest_files_list_drops_at_once_the_rows_a_fold_below_took_then_works_them_out_again() {
+    // Arrange: the largest files below the top shown, and a memory limit
+    // the tree is over.
+    let engine = crate::testing::scanned(3, 6_000).with_limit(Some(1));
+    let mut app = App::new(engine, Options::default());
+    press(&mut app, KeyCode::Char('F'));
+    let shown = |a: &App| a.list.rows(a.view().expect("a tree"), a.cwd, a.now).to_vec();
+    until(&mut app, |a| !a.list.working());
+    let before = shown(&app);
+
+    // Act: a file taken out, so the engine weighs the tree and folds what
+    // isn't on screen; drawn at once, then once worked out again.
+    let taken = before.iter().any(|r| match *r {
+        Row::File { dir, place } => app.engine.forget_files(dir, &[place]),
+        Row::Dir(_) => false,
+    });
+    frame(&mut app);
+    let at_once = rows_hold(&app);
+    until(&mut app, |a| !a.list.working());
+    let again = rows_hold(&app);
+
+    // Assert
+    let tree = app.tree().expect("a tree");
+    let folded = tree
+        .top_down(DirId::ROOT)
+        .into_iter()
+        .any(|d| tree.flags(d).contains(DirFlags::FOLDED));
+    assert!(taken && folded, "a file taken out, and folders folded");
+    assert!(at_once && again, "every row names a file still there");
+}
+
+#[test]
 fn r_on_the_top_folder_scans_everything_again_behind_the_tree_then_takes_its_place_where_you_were() {
     // Arrange: inside a folder at the top.
     let (engine, sim, ids) = crate::testing::scan(13, 2_000);
@@ -418,16 +591,20 @@ fn r_on_the_top_folder_scans_everything_again_behind_the_tree_then_takes_its_pla
     let (path, totals) = (tree.path(folder), tree.totals(DirId::ROOT));
     app.open(folder, None);
 
-    // Act: r on the top folder; its scan ends, as the loop would find.
+    // Act: r on the top folder; its scan ends, as the loop would find, and
+    // its folders are matched to the tree's.
     app.rescan(DirId::ROOT);
     let behind = app.incoming.is_some();
     app.scan_finished();
+    let matching = app.incoming.is_some() && app.scanning();
+    until(&mut app, |a| a.incoming.is_none());
 
-    // Assert: the fresh tree took the old one's place, the view still in
-    // the same folder.
+    // Assert: the fresh tree took the old one's place once matched, the
+    // view still in the same folder.
     let tree = app.tree().expect("a tree");
     assert!(behind, "scanned behind the tree on screen");
-    assert!(app.incoming.is_none());
+    assert!(matching, "still scanning while its folders are matched");
+    assert!(!app.scanning());
     assert_eq!(tree.path(app.cwd), path);
     assert_eq!(tree.totals(DirId::ROOT), totals);
 }
@@ -473,6 +650,9 @@ fn settle_changes(app: &mut App, sent: &std::sync::Mutex<Vec<tss_scan::Message>>
         app.scanning_engine().apply(m);
     }
     app.scan_finished();
+    // A fresh scan of everything takes the tree's place once its folders
+    // are matched, on a worker.
+    until(app, |a| a.incoming.is_none());
 }
 
 #[test]
@@ -494,6 +674,253 @@ fn when_the_os_loses_track_of_changes_a_file_grown_deep_down_is_found_by_scannin
     let after = app.tree().expect("a tree").totals(DirId::ROOT).apparent;
     assert_eq!(after, before + 99_000);
     assert!(!app.scanning());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_info_panel_says_what_deleting_frees_and_breaks_a_folder_down_by_type_and_extension() {
+    // Arrange: in media/, two videos, two text files (one named in
+    // capitals), a file with no extension; sub/linked.bin hard-linked as
+    // twin.bin outside sub.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    for d in ["media", "sub"] {
+        std::fs::create_dir_all(root.join(d)).expect("a folder");
+    }
+    for (name, len) in [
+        ("media/a.mkv", 300_000),
+        ("media/b.mkv", 200_000),
+        ("media/c.txt", 20_000),
+        ("media/D.TXT", 10_000),
+        ("media/README", 5_000),
+        ("sub/linked.bin", 100_000),
+    ] {
+        std::fs::write(root.join(name), vec![1u8; len]).expect("a file");
+    }
+    std::fs::hard_link(root.join("sub/linked.bin"), root.join("twin.bin")).expect("a hard link");
+    let (engine, _) = crate::testing::on_disk(&root);
+    let mut app = App::new(engine, Options::default());
+    app.info = true;
+    let tree = app.tree().expect("a tree");
+    let child = |name: &[u8]| {
+        tree.children(DirId::ROOT)
+            .find(|&c| tree.name(c) == name)
+            .expect("a folder")
+    };
+    let (media, sub) = (child(b"media"), child(b"sub"));
+    let (sub_total, sub_shared) = (tree.totals(sub).allocated, tree.shared(sub));
+    // The panel's lines: the right of the screen, 44 columns wide.
+    let panel = |app: &mut App, item: Item| {
+        app.selected = Some(item);
+        until(app, |a| {
+            crate::info::by_type_of(a.selected, a.cwd, a.info).is_none_or(|d| a.info_breakdown.get((d, 0)).is_some())
+        });
+        let buf = frame(app);
+        (0..AREA.height)
+            .map(|y| {
+                (AREA.width - 44..AREA.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<String>>()
+            .join("\n")
+    };
+
+    // Act
+    let of_sub = panel(&mut app, Item::Dir(sub));
+    let of_twin = panel(&mut app, Item::file(DirId::ROOT, b"twin.bin"));
+    let of_media = panel(&mut app, Item::Dir(media));
+
+    // Assert
+    let w = &app.words.info;
+    assert!(sub_shared > 0, "the scan saw no hard link, so this tests nothing");
+    let frees = format!("{:<15}{}", w.frees, crate::text::size(sub_total - sub_shared));
+    assert!(of_sub.contains(&frees), "{frees:?} not in:\n{of_sub}");
+    assert!(
+        of_sub.contains(w.shared) && of_sub.contains(&crate::text::size(sub_shared)),
+        "{of_sub}"
+    );
+    assert!(of_twin.contains(w.frees_nothing), "{of_twin}");
+    // The last word of the panel's line for `what`: its count of files.
+    let rows = |panel: &str, what: &str| {
+        let line = panel
+            .lines()
+            .find(|l| l.trim_start_matches(['│', ' ']).starts_with(what))
+            .unwrap_or_else(|| panic!("{what:?} not in the panel:\n{panel}"));
+        line.trim_end_matches(['│', ' '])
+            .split_whitespace()
+            .last()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(rows(&of_media, ".mkv"), "2", "two .mkv files");
+    assert_eq!(rows(&of_media, ".txt"), "2", "c.txt and D.TXT, one extension");
+    assert_eq!(rows(&of_media, "video"), "2");
+    assert!(!of_media.contains(".TXT") && !of_media.contains("README"), "{of_media}");
+}
+
+#[test]
+fn the_info_panels_breakdown_says_when_it_counted_only_part_of_a_big_folder() {
+    // Arrange: a generated tree far bigger than the count read here.
+    let (engine, _, _) = crate::testing::scan(11, 4_000);
+    let tree = engine.tree().expect("a tree");
+    let files = tree.totals(DirId::ROOT).items;
+
+    // Act
+    let some = crate::info::breakdown(tree, DirId::ROOT, 100, &crate::background::Cancel::default()).expect("done");
+    let all =
+        crate::info::breakdown(tree, DirId::ROOT, usize::MAX, &crate::background::Cancel::default()).expect("done");
+
+    // Assert
+    assert_eq!((some.files, some.partial), (100, true));
+    assert!(
+        !all.partial && all.files > 100 && all.files < files,
+        "{} of {files}",
+        all.files
+    );
+    let typed: u64 = all.types.iter().map(|t| t.2).sum();
+    assert_eq!(typed, all.files, "every file counted under one type");
+}
+
+#[test]
+fn the_info_panels_bytes_by_type_follow_a_file_grown_and_found_by_scanning_everything_again() {
+    // Arrange: the info panel open on a folder, its bytes by type in.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, feed, file, sent) = watched_on_disk(dir.path());
+    let tree = app.tree().expect("a tree");
+    let folder = tree.children(DirId::ROOT).next().expect("a folder at the top");
+    app.selected = Some(Item::Dir(folder));
+    app.info = true;
+    let total = |a: &App| -> Option<u64> {
+        let of = crate::info::by_type_of(a.selected, a.cwd, a.info)?;
+        Some(a.info_breakdown.get((of, 0))?.types.iter().map(|e| e.1).sum())
+    };
+    until(&mut app, |a| total(a).is_some());
+    let before = total(&app);
+
+    // Act: the file grows, and the OS says only that it lost track.
+    std::fs::write(&file, vec![1u8; 100_000]).expect("grown");
+    feed.send(tss_watch::Changes {
+        rescan_all: true,
+        ..tss_watch::Changes::default()
+    });
+    settle_changes(&mut app, &sent);
+    until(&mut app, |a| total(a).is_some() && !a.info_breakdown.working());
+
+    // Assert: on disk, a few blocks, then at least the bytes grown to.
+    let (before, after) = (before.expect("worked out"), total(&app).expect("worked out"));
+    assert!(before < 100_000 && after >= 100_000, "{before} then {after}");
+}
+
+#[test]
+fn while_one_folder_is_scanned_again_deleting_and_r_wait_only_for_what_is_in_it() {
+    // Arrange: a folder at the top scanned again, its scan just begun, and
+    // another folder beside it, finished.
+    let (engine, sim, ids) = crate::testing::scan(11, 4_000);
+    let rescanner = crate::testing::SimRescanner {
+        sim,
+        ids: std::sync::Mutex::new(ids),
+        sent: std::sync::Arc::default(),
+        focused: std::sync::Arc::default(),
+    };
+    let sent = std::sync::Arc::clone(&rescanner.sent);
+    let mut app = App::new(engine, Options::default())
+        .with_rescanner(Box::new(rescanner))
+        .with_changes(crate::delete::Changes {
+            deleter: None,
+            replacer: None,
+            permanent: false,
+        });
+    frame(&mut app);
+    let tree = app.tree().expect("a tree");
+    let tops: Vec<DirId> = tree
+        .children(DirId::ROOT)
+        .filter(|&d| tree.children(d).next().is_some())
+        .collect();
+    let (scanned, beside) = (tops[0], tops[1]);
+    app.rescan(scanned);
+    let root = sent.lock().expect("the messages").remove(0);
+    app.engine.apply(root);
+    let tree = app.tree().expect("a tree");
+    let again = tree
+        .children(DirId::ROOT)
+        .find(|&d| tree.flags(d).contains(DirFlags::SCANNING))
+        .expect("the folder scanned again, back in");
+
+    // Act
+    crate::delete::ask_for(&mut app, vec![Item::Dir(beside)], Vec::new());
+    let beside_asked = app.overlay.take().is_some();
+    crate::delete::ask_for(&mut app, vec![Item::Dir(again)], Vec::new());
+    let inside_asked = app.overlay.take().is_some();
+    app.rescan(again);
+    let rescanned_again = app.tree().expect("a tree").is_live(again);
+
+    // Assert: what is beside it can go; what is in it waits, and says so.
+    assert!(app.scanning(), "a scan runs");
+    assert!(beside_asked, "deleting beside the scan asks");
+    assert!(!inside_asked, "deleting what is being scanned waits");
+    assert!(rescanned_again, "r on what is being scanned waits");
+}
+
+#[test]
+fn with_no_watch_a_scan_of_everything_asked_for_runs_and_then_nothing_is_due() {
+    // Arrange: no watch (`--no-watch`), and a file deleted in the top
+    // folder that has another name, so what counts it takes a scan of
+    // everything.
+    let (engine, sim, ids) = crate::testing::scan(11, 4_000);
+    let rescanner = crate::testing::SimRescanner {
+        sim,
+        ids: std::sync::Mutex::new(ids),
+        sent: std::sync::Arc::default(),
+        focused: std::sync::Arc::default(),
+    };
+    let mut app = App::new(engine, Options::default()).with_rescanner(Box::new(rescanner));
+    frame(&mut app);
+
+    // Act
+    app.rescan_subtree(DirId::ROOT);
+    let due = app.wake_in();
+    app.watch_tick();
+    app.scan_finished();
+    until(&mut app, |a| a.incoming.is_none());
+
+    // Assert: it ran, and with it done nothing is left to wake for.
+    assert_eq!(due, Some(0.0));
+    assert!(!app.scanning(), "the scan of everything took the tree's place");
+    assert_eq!(app.wake_in(), None, "nothing to wake for: the loop sleeps");
+}
+
+#[test]
+fn the_tree_is_saved_once_its_scan_finishes_not_after_each_change_then_as_tss_quits_each_time_from_a_clone() {
+    // Arrange: each tree told of kept.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (app, feed, _, sent) = watched_on_disk(dir.path());
+    let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let tells = std::rc::Rc::clone(&told);
+    let mut app = app.on_finished(Box::new(move |tree, settled| tells.borrow_mut().push((tree, settled))));
+    let before = app.tree().expect("a tree").totals(DirId::ROOT).apparent;
+    let root = dir.path().join("home");
+
+    // Act: the scan finishes, two changes are read in, and tss quits.
+    app.scan_finished();
+    for size in [5_000, 9_000] {
+        std::fs::write(root.join("top.bin"), vec![2u8; size]).expect("grown");
+        feed.send(tss_watch::Changes {
+            dirs: [root.clone()].into(),
+            ..tss_watch::Changes::default()
+        });
+        settle_changes(&mut app, &sent);
+    }
+    app.quitting();
+
+    // Assert: told as the scan finished, its clone untouched by the changes
+    // since, and as tss quit, with both.
+    let told = told.borrow();
+    let quitting: Vec<bool> = told.iter().map(|(_, s)| s.quitting).collect();
+    assert_eq!(quitting, [false, true]);
+    let total = |t: &Tree| t.totals(DirId::ROOT).apparent;
+    assert_eq!(total(&told[0].0), before);
+    assert_eq!(total(&told[1].0), before + 8_000);
 }
 
 #[test]
@@ -620,14 +1047,14 @@ fn a_folder_whose_subfolders_the_os_lost_track_of_is_read_again_whole() {
 }
 
 /// An engine holding a scan of the real folder `root`.
-fn real_scan(root: &std::path::Path) -> tss_engine::Engine {
+fn real_scan(root: &std::path::Path) -> tss_ingest::Engine {
     let scan = tss_scan::Scan::new(
         tss_scan::portable::Portable,
         root.to_owned(),
         tss_scan::ScanOptions::default(),
     );
-    let mut engine = tss_engine::Engine::new(&tss_scan::names::to_bytes(root.as_os_str()), tss_engine::Keep::Tree);
-    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    let mut engine = tss_ingest::Engine::new(&tss_scan::names::to_bytes(root.as_os_str()), tss_ingest::Keep::Tree);
+    tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
     assert!(engine.is_finished());
     engine
 }
@@ -674,6 +1101,7 @@ fn d_and_y_move_the_marked_file_and_folder_to_the_trash_and_the_tree_is_left_as_
 
     // Act
     press(&mut app, KeyCode::Char('d'));
+    until_asking(&mut app);
     let dialog = text(&frame(&mut app));
     press(&mut app, KeyCode::Char('y'));
     let start = std::time::Instant::now();
@@ -825,7 +1253,7 @@ fn the_type_steps_with_the_arrows_backspace_sets_it_back_and_the_tab_keys_switch
     let first = app.filter.conditions().class;
     press(&mut app, KeyCode::Right);
     let second = app.filter.conditions().class;
-    press(&mut app, KeyCode::Char('2'));
+    press(&mut app, KeyCode::Char('3'));
     let tab = app.tab;
     press(&mut app, KeyCode::Backspace);
     let cleared = app.filter.conditions().class;
@@ -972,13 +1400,12 @@ fn with_a_filter_on_deleting_a_folder_warns_that_it_holds_files_the_filter_hides
 }
 
 #[test]
-fn two_seconds_after_the_last_change_no_frame_is_due() {
-    // Arrange: a finished scan, a change that animates, and a message.
+fn once_a_message_has_gone_nothing_is_due_and_nothing_is_to_draw() {
+    // Arrange: a finished scan, and a message.
     let mut app = app(Options::default());
     frame(&mut app);
-    press(&mut app, KeyCode::Char('+'));
     app.say("something");
-    let animating = app.next_frame_in().is_some();
+    let waiting = app.wake_in().is_some();
 
     // Act: the virtual clock moves on, each pass ticking and drawing a
     // frame as the loop would.
@@ -990,9 +1417,10 @@ fn two_seconds_after_the_last_change_no_frame_is_due() {
     frame(&mut app);
 
     // Assert
-    assert!(animating, "the change animates at first");
+    assert!(waiting, "the message's end is due");
     assert!(!app.dirty, "nothing changed since the last frame");
-    assert_eq!(app.next_frame_in(), None, "an idle interface draws nothing");
+    assert_eq!(app.wake_in(), None, "an idle interface has nothing to do");
+    assert_eq!(app.changes_shown(), crate::app::Shown::Nothing);
 }
 
 #[test]
@@ -1034,17 +1462,17 @@ fn a_folder_the_scan_gave_up_on_is_listed_as_timed_out_and_the_count_opens_the_e
     // Arrange: a real threaded scan of a generated tree with a folder whose
     // opening never returns.
     use std::sync::Arc;
-    let sim = Arc::new(tss_sim::generate(&tss_sim::Shape::new(3, 3_000)));
+    let sim = Arc::new(tss_fakefs::generate(&tss_fakefs::Shape::new(3, 3_000)));
     let stuck = sim
         .ids()
         .find(|&id| {
-            sim.entry(id).parent == Some(tss_sim::EntryId::ROOT)
-                && matches!(&sim.entry(id).kind, tss_sim::Kind::Dir(d) if !d.unreadable)
+            sim.entry(id).parent == Some(tss_fakefs::EntryId::ROOT)
+                && matches!(&sim.entry(id).kind, tss_fakefs::Kind::Dir(d) if !d.unreadable)
         })
         .expect("a folder at the top");
-    let mut faults = tss_sim::memfs::Faults::default();
-    faults.set(stuck, tss_sim::memfs::Fault::HangOnOpen);
-    let fs = tss_sim::memfs::MemFs::with_faults(Arc::clone(&sim), faults);
+    let mut faults = tss_fakefs::memfs::Faults::default();
+    faults.set(stuck, tss_fakefs::memfs::Fault::HangOnOpen);
+    let fs = tss_fakefs::memfs::MemFs::with_faults(Arc::clone(&sim), faults);
     let scan = Arc::new(tss_scan::Scan::new(
         fs,
         std::path::PathBuf::from("/"),
@@ -1054,7 +1482,7 @@ fn a_folder_the_scan_gave_up_on_is_listed_as_timed_out_and_the_count_opens_the_e
     tss_scan::start(scan, 2, std::time::Duration::from_millis(200), send).expect("threads");
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut engine = tss_engine::Engine::new(b"home", tss_engine::Keep::Tree);
+        let mut engine = tss_ingest::Engine::new(b"home", tss_ingest::Keep::Tree);
         engine.run(&receive, std::time::Duration::from_secs(1), |_| {});
         let _ = done.send(engine);
     });
@@ -1091,15 +1519,15 @@ fn a_folder_the_scan_gave_up_on_is_listed_as_timed_out_and_the_count_opens_the_e
 fn opening_a_folder_still_being_scanned_puts_it_and_whats_unread_below_it_first() {
     // Arrange: a scan a third of the way through.
     use std::sync::{Arc, Mutex};
-    let sim = Arc::new(tss_sim::generate(&tss_sim::Shape::new(4, 6_000)));
+    let sim = Arc::new(tss_fakefs::generate(&tss_fakefs::Shape::new(4, 6_000)));
     let scan = tss_scan::Scan::new(
-        tss_sim::memfs::MemFs::new(Arc::clone(&sim)),
+        tss_fakefs::memfs::MemFs::new(Arc::clone(&sim)),
         std::path::PathBuf::from("/"),
         tss_scan::ScanOptions::default(),
     );
     let mut messages = Vec::new();
-    tss_sim::run_scan(&scan, 2, 4, |m| messages.push(m));
-    let mut engine = tss_engine::Engine::new(b"home", tss_engine::Keep::Tree);
+    tss_fakefs::run_scan(&scan, 2, 4, |m| messages.push(m));
+    let mut engine = tss_ingest::Engine::new(b"home", tss_ingest::Keep::Tree);
     let third = messages.len() / 3;
     for m in messages.into_iter().take(third) {
         engine.apply(m);
@@ -1140,15 +1568,15 @@ fn a_mark_on_a_file_stays_on_it_through_its_folder_closing_a_filter_change_and_a
     // Arrange: a scan stopped while some folder below the top holds files
     // and is still being listed.
     use std::sync::{Arc, Mutex};
-    let sim = Arc::new(tss_sim::generate(&tss_sim::Shape::new(6, 6_000)));
+    let sim = Arc::new(tss_fakefs::generate(&tss_fakefs::Shape::new(6, 6_000)));
     let scan = tss_scan::Scan::new(
-        tss_sim::memfs::MemFs::new(Arc::clone(&sim)),
+        tss_fakefs::memfs::MemFs::new(Arc::clone(&sim)),
         std::path::PathBuf::from("/"),
         tss_scan::ScanOptions::default(),
     );
     let mut messages = Vec::new();
-    tss_sim::run_scan(&scan, 2, 6, |m| messages.push(m));
-    let mut engine = tss_engine::Engine::new(b"home", tss_engine::Keep::Tree);
+    tss_fakefs::run_scan(&scan, 2, 6, |m| messages.push(m));
+    let mut engine = tss_ingest::Engine::new(b"home", tss_ingest::Keep::Tree);
     let mut rest = messages.into_iter();
     let listing = loop {
         let m = rest.next().expect("a folder being listed");
@@ -1240,15 +1668,15 @@ fn with_one_tab_shown_the_bar_holds_it_alone_and_the_number_keys_do_nothing() {
 #[test]
 fn when_the_scan_ends_the_list_is_sorted_at_once_whenever_it_was_last() {
     // Arrange: the list sorted part way through a scan.
-    let sim = std::sync::Arc::new(tss_sim::generate(&tss_sim::Shape::new(8, 6_000)));
+    let sim = std::sync::Arc::new(tss_fakefs::generate(&tss_fakefs::Shape::new(8, 6_000)));
     let scan = tss_scan::Scan::new(
-        tss_sim::memfs::MemFs::new(sim),
+        tss_fakefs::memfs::MemFs::new(sim),
         std::path::PathBuf::from("/"),
         tss_scan::ScanOptions::default(),
     );
     let mut messages = Vec::new();
-    tss_sim::run_scan(&scan, 2, 8, |m| messages.push(m));
-    let mut engine = tss_engine::Engine::new(b"home", tss_engine::Keep::Tree);
+    tss_fakefs::run_scan(&scan, 2, 8, |m| messages.push(m));
+    let mut engine = tss_ingest::Engine::new(b"home", tss_ingest::Keep::Tree);
     let mut rest = messages.into_iter();
     for m in rest.by_ref().take(40) {
         engine.apply(m);
@@ -1285,7 +1713,7 @@ fn when_the_scan_ends_the_list_is_sorted_at_once_whenever_it_was_last() {
 fn filtered_a_folded_folder_is_still_listed_its_size_unknown() {
     // Arrange: the biggest folder at the top folded, as the memory limit
     // folds one, and a filter on that keeps something elsewhere.
-    let tss_engine::Kept::Tree(mut tree) = scanned(7, 3_000).finish().expect("finished").kept else {
+    let tss_ingest::Kept::Tree(mut tree) = scanned(7, 3_000).finish().expect("finished").kept else {
         unreachable!("kept the tree")
     };
     let big = tree
@@ -1296,7 +1724,7 @@ fn filtered_a_folded_folder_is_still_listed_its_size_unknown() {
     let name = String::from_utf8_lossy(tree.name(big)).into_owned();
     let ext = common_extension(&tree);
     let mut app = App::new(
-        tss_engine::Engine::loaded(b"home", *tree),
+        tss_ingest::Engine::loaded(b"home", *tree),
         Options {
             tab: Tab::Ncdu,
             ..Options::default()
@@ -1323,15 +1751,15 @@ fn filtered_a_folded_folder_is_still_listed_its_size_unknown() {
 fn the_status_bar_shows_the_memory_in_use_and_says_when_a_scan_went_over_its_limit() {
     // Arrange: one scan with no limit, one within far less than its tree
     // takes, so even folding everything it can leaves it over.
-    let sim = std::sync::Arc::new(tss_sim::generate(&tss_sim::Shape::new(3, 3_000)));
+    let sim = std::sync::Arc::new(tss_fakefs::generate(&tss_fakefs::Shape::new(3, 3_000)));
     let scanned_within = |limit: Option<u64>| {
         let scan = tss_scan::Scan::new(
-            tss_sim::memfs::MemFs::new(std::sync::Arc::clone(&sim)),
+            tss_fakefs::memfs::MemFs::new(std::sync::Arc::clone(&sim)),
             std::path::PathBuf::from("/"),
             tss_scan::ScanOptions::default(),
         );
-        let mut engine = tss_engine::Engine::new(b"home", tss_engine::Keep::Tree).with_limit(limit);
-        tss_sim::run_scan(&scan, 2, 3, |m| engine.apply(m));
+        let mut engine = tss_ingest::Engine::new(b"home", tss_ingest::Keep::Tree).with_limit(limit);
+        tss_fakefs::run_scan(&scan, 2, 3, |m| engine.apply(m));
         App::new(engine, Options::default())
     };
     let (mut free, mut tight) = (scanned_within(None), scanned_within(Some(1_000)));
@@ -1485,6 +1913,90 @@ fn with_a_filter_on_one_changed_folder_refilters_only_it_and_the_folders_above_i
     assert!(worked <= 4, "{worked} folders filtered again for one that changed");
 }
 
+/// Every folder's sums through `app`'s filter, and through the same filter
+/// worked out afresh.
+fn filtered_and_fresh(app: &App) -> (Vec<tss_filter::Sums>, Vec<tss_filter::Sums>) {
+    let tree = app.tree().expect("a tree");
+    let matcher = app.filter.conditions().compile(0).expect("valid");
+    let fresh = tss_filter::Filtered::new(tree, matcher);
+    let kept = app.filter.filtered().expect("filtered");
+    tree.top_down(DirId::ROOT)
+        .into_iter()
+        .map(|d| (kept.sums(d), fresh.sums(d)))
+        .unzip()
+}
+
+#[test]
+fn with_a_filter_on_folders_added_removed_grown_and_everything_scanned_again_keep_it_as_a_fresh_filter_has_it() {
+    // Arrange: a filter on, the watch on the tree on disk.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, feed, file, sent) = watched_on_disk(dir.path());
+    let root = dir.path().join("home");
+    app.set_filter(tss_filter::Filter {
+        include: "*.bin".into(),
+        ..tss_filter::Filter::default()
+    });
+    let mut each = Vec::new();
+    let mut tell = |app: &mut App, dirs: Vec<PathBuf>, rescan_all: bool| {
+        feed.send(tss_watch::Changes {
+            dirs: dirs.into_iter().collect(),
+            rescan_all,
+            ..tss_watch::Changes::default()
+        });
+        settle_changes(app, &sent);
+        app.tick();
+        each.push(filtered_and_fresh(app));
+    };
+
+    // Act: a folder with files comes, a file grows, a folder goes, then
+    // the OS loses track and everything is scanned again.
+    std::fs::create_dir_all(root.join("new/inner")).expect("folders");
+    std::fs::write(root.join("new/inner/n.bin"), vec![3u8; 7_000]).expect("a file");
+    std::fs::write(root.join("new/n.txt"), vec![3u8; 7_000]).expect("a file");
+    tell(&mut app, vec![root.clone()], false);
+    std::fs::write(&file, vec![1u8; 50_000]).expect("grown");
+    tell(&mut app, vec![file.parent().expect("its folder").to_path_buf()], false);
+    std::fs::remove_dir_all(root.join("a")).expect("gone");
+    tell(&mut app, vec![root.clone()], false);
+    std::fs::write(root.join("new/later.bin"), vec![4u8; 3_000]).expect("a file");
+    tell(&mut app, Vec::new(), true);
+
+    // Assert
+    for (step, (kept, fresh)) in each.iter().enumerate() {
+        assert_eq!(kept, fresh, "after step {step}");
+    }
+    let top = app.filter.passing().expect("a filter on");
+    assert_eq!((top.files, top.apparent), (3, 1_000 + 7_000 + 3_000));
+}
+
+#[test]
+fn on_a_big_tree_a_filter_is_worked_out_on_a_worker_the_last_result_showing_meanwhile() {
+    // Arrange: more entries than are filtered at once.
+    let mut app = App::new(crate::testing::scanned(5, 40_000), Options::default());
+    let all = |larger_than| tss_filter::Filter {
+        larger_than,
+        ..tss_filter::Filter::default()
+    };
+    let wait = |app: &mut App| until(app, |a| a.filter.passing().is_some() && !a.filter.running());
+
+    // Act
+    app.set_filter(all(1));
+    let at_first = app.filter.passing();
+    wait(&mut app);
+    let first = app.filter.passing().expect("worked out");
+    app.set_filter(all(1 << 20));
+    let meanwhile = app.filter.passing();
+    wait(&mut app);
+    let second = app.filter.passing().expect("worked out");
+
+    // Assert
+    assert_eq!(at_first, None, "nothing to show before the first result");
+    assert_eq!(meanwhile, Some(first), "the last result shows meanwhile");
+    assert!(second.files < first.files, "{second:?} against {first:?}");
+    let (kept, fresh) = filtered_and_fresh(&app);
+    assert_eq!(kept, fresh);
+}
+
 /// The simulator's rescanner, but a folder read again never answers, as on
 /// a hung mount.
 struct Hung(crate::testing::SimRescanner);
@@ -1507,7 +2019,7 @@ impl Rescanner for Hung {
         std::mem::forget(done);
     }
 
-    fn everything(&self, estimate: Option<u64>) -> std::io::Result<tss_engine::Engine> {
+    fn everything(&self, estimate: Option<u64>) -> std::io::Result<tss_ingest::Engine> {
         self.0.everything(estimate)
     }
 }
@@ -1544,8 +2056,147 @@ fn a_changed_folder_that_never_answers_holds_nothing_up_and_is_reported_stuck() 
     app.watch_tick();
 
     // Assert: asking took no time, and the folder is reported stuck.
-    assert!(took < std::time::Duration::from_millis(50), "the interface waited {took:?}");
+    assert!(
+        took < std::time::Duration::from_millis(50),
+        "the interface waited {took:?}"
+    );
     assert!(!app.scanning(), "nothing is scanned meanwhile");
     let stuck: Vec<Vec<u8>> = app.engine.stalls().into_iter().map(|(p, _)| p).collect();
     assert_eq!(stuck, [tss_scan::names::to_bytes(path.as_os_str()).into_owned()]);
+}
+
+#[test]
+fn end_then_down_in_the_help_before_a_frame_stays_at_the_bottom() {
+    // Arrange
+    let mut app = app(Options::default());
+    frame(&mut app);
+    press(&mut app, KeyCode::Char('?'));
+    press(&mut app, KeyCode::End);
+    let bottom = text(&frame(&mut app));
+
+    // Act: `End` again, then `Down` and `Page Down`, all in one pass.
+    for code in [KeyCode::End, KeyCode::Down, KeyCode::PageDown] {
+        app.handle(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+    let after = text(&frame(&mut app));
+
+    // Assert
+    assert_eq!(after, bottom);
+}
+
+/// A real folder `home` with `files` in it, each 20,000 bytes, an hour old,
+/// scanned, and the interface over it deleting into a stand-in Trash.
+fn deleting_on_disk(dir: &tempfile::TempDir, files: &[&str]) -> (App, std::path::PathBuf) {
+    let root = dir.path().join("home");
+    for f in files {
+        let path = root.join(f);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("folders");
+        std::fs::write(&path, vec![1u8; 20_000]).expect("a file");
+    }
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
+    for f in files {
+        std::fs::File::open(root.join(f))
+            .and_then(|h| h.set_modified(hour_ago))
+            .expect("an hour back");
+    }
+    let deleter = tss_delete::Deleter::new(
+        tss_delete::Mode::Folder(dir.path().join("trash")),
+        tss_delete::Protect::new(None, &root, &[]),
+        tss_delete::Journal::at(dir.path().join("journal.jsonl")),
+    );
+    let mut app = App::new(real_scan(&root), Options::default()).with_changes(crate::delete::Changes {
+        deleter: Some(std::sync::Arc::new(deleter)),
+        replacer: None,
+        permanent: false,
+    });
+    frame(&mut app);
+    (app, root)
+}
+
+#[test]
+fn a_marked_folder_and_a_file_marked_inside_it_are_counted_once_and_deleted_once() {
+    // Arrange
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, root) = deleting_on_disk(&dir, &["box/a.bin", "box/b.bin"]);
+    let folder = app.tree().and_then(|t| t.children(DirId::ROOT).next()).expect("box");
+    app.marks.insert(Item::Dir(folder));
+    app.marks.insert(Item::file(folder, b"a.bin"));
+    let size = app.tree().expect("a tree").totals(folder).allocated;
+
+    // Act
+    press(&mut app, KeyCode::Char('d'));
+    until_asking(&mut app);
+    let Some(Overlay::Delete { summary, .. }) = app.overlay.clone() else {
+        panic!("the dialog");
+    };
+    press(&mut app, KeyCode::Char('y'));
+    let start = std::time::Instant::now();
+    while crate::delete::poll(&mut app) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Assert: one item, the folder, and nothing refused.
+    assert_eq!((summary.items.clone(), summary.size), (vec![Item::Dir(folder)], size));
+    assert!(!root.join("box").exists());
+    assert!(
+        app.message()
+            .is_some_and(|m| m.starts_with("moved 1 item") && !m.contains("refused")),
+        "{:?}",
+        app.message()
+    );
+}
+
+#[test]
+fn a_file_rewritten_after_the_dialog_opened_is_refused_though_its_size_and_time_are_the_same() {
+    // Arrange: the dialog open on a file.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, root) = deleting_on_disk(&dir, &["a.bin"]);
+    let path = root.join("a.bin");
+    let seen = std::fs::metadata(&path).and_then(|m| m.modified()).expect("its time");
+    app.marks.insert(Item::file(DirId::ROOT, b"a.bin"));
+    press(&mut app, KeyCode::Char('d'));
+    until_asking(&mut app);
+
+    // Act: rewritten with as many bytes, its time put back, then confirmed.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&path, vec![9u8; 20_000]).expect("rewritten");
+    std::fs::File::open(&path)
+        .and_then(|f| f.set_modified(seen))
+        .expect("its time back");
+    press(&mut app, KeyCode::Char('y'));
+    let start = std::time::Instant::now();
+    while crate::delete::poll(&mut app) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Assert: refused, and said so.
+    assert!(path.exists(), "the rewritten file was deleted");
+    assert_eq!(std::fs::read(&path).expect("there")[0], 9);
+    assert!(
+        app.message()
+            .is_some_and(|m| m.contains("a.bin") && m.contains("changed")),
+        "{:?}",
+        app.message()
+    );
+}
+
+#[test]
+fn the_delete_dialog_on_a_short_terminal_draws_nothing_below_its_box() {
+    // Arrange: a dialog with many notes, on a short screen.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, _root) = deleting_on_disk(&dir, &["a.bin"]);
+    let notes: Vec<String> = (0..12).map(|i| format!("note number {i}")).collect();
+    crate::delete::ask_for(&mut app, vec![Item::file(DirId::ROOT, b"a.bin")], notes);
+    let area = Rect::new(0, 0, 100, 14);
+
+    // Act
+    let mut buf = Buffer::empty(area);
+    frame::render(&mut app, &mut buf, area);
+
+    // Assert: the status bar, the last row, is the status bar's.
+    let last: String = (0..area.width)
+        .map(|x| buf[(x, area.bottom() - 1)].symbol().to_owned())
+        .collect();
+    assert!(!last.contains("note number"), "{last}");
+    assert!(!app.dialog_seen.get(), "not drawn whole, so not seen");
 }

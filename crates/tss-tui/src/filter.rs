@@ -4,21 +4,26 @@
 //! Exclude take typed patterns. Every change shows at once: the list shows
 //! only what the filter keeps.
 //!
-//! What the filter keeps is worked out apart from the tree (section 5.7),
-//! at once when the filter changes, and again as the scan changes the tree,
-//! though then with at most a tenth of the time.
+//! What the filter keeps is worked out apart from the tree (section 5.7):
+//! on a worker when the filter changes, while the last result shows, and
+//! kept up to date with the engine's feed of changes in proportion to each
+//! (PLAN_responsive-interface.md, 3.5). A small tree is worked out at once.
+//! While a scan runs, whose folders change unrecorded, it is worked out
+//! again with at most a tenth of the time.
 
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tracing::debug;
-use tss_filter::{BadPattern, Field, FileClass, Filter, Filtered, Sums};
+use tss_filter::{BadPattern, Changed, Field, FileClass, Filter, Filtered, Matcher, Sums};
+use tss_ingest::{Change, Cursor};
 use tss_scan::DirId;
 use tss_tree::Tree;
 
 use crate::app::{App, Overlay};
+use crate::background::{Pace, Pass, Polled, Running};
 use crate::keys::{self, Action, Scope};
 use crate::model::View;
 use crate::strings::{self, Strings};
@@ -38,10 +43,19 @@ const WIDTH: u16 = 52;
 /// Where the values start, past the labels.
 const LABELS: u16 = 14;
 
-/// While the scan runs, filtering again takes at most this share of the
-/// time, and comes at most this often.
-const SHARE: f64 = 0.1;
-const EVERY_SECS: f64 = 0.5;
+/// Filtering this many entries or fewer is done at once on the interface
+/// thread, well within its budget; more goes to a worker.
+const AT_ONCE: u64 = 20_000;
+
+/// What [`FilterState::refresh`] did to what the filter keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Refreshed {
+    Nothing,
+    /// Followed the tree's changes, which draw their own frame.
+    Followed,
+    /// Worked out whole: a filter set, or a tree changed beyond following.
+    Whole,
+}
 
 /// The filter as the interface holds it.
 #[derive(Debug)]
@@ -50,17 +64,23 @@ pub struct FilterState {
     /// The steps the drawer offers, with the command line's own values.
     sizes: Vec<u64>,
     ages: Vec<u32>,
-    filtered: Option<Filtered>,
+    /// What the filter keeps, as last worked out, and where in the engine's
+    /// feed it is up to date to.
+    filtered: Option<(Filtered, Cursor)>,
+    /// The filter being worked out on a worker.
+    running: Option<Running<Filtered>>,
     /// Patterns that don't compile: left out until they do.
     bad: Vec<BadPattern>,
-    /// The tree as it was filtered: its root's version and its folder ids.
+    /// The tree as it was last worked out whole: its root's version and its
+    /// folder ids.
     seen: Option<(u32, usize)>,
-    /// When it was last filtered, in the interface's seconds, and how long
-    /// that took.
-    at: f64,
-    cost: f64,
+    /// How often it is worked out whole while a scan runs.
+    pace: Pace,
     stamp: u64,
-    /// Folders whose sums were worked out, over every filtering so far.
+    /// Changes whenever the matcher in force does: a result worked out
+    /// taking the last one's place, or the filter cleared.
+    in_force: u64,
+    /// Folders whose sums were worked out, by views no longer held.
     worked_out: u64,
 }
 
@@ -83,11 +103,12 @@ impl FilterState {
             sizes,
             ages,
             filtered: None,
+            running: None,
             bad: Vec::new(),
             seen: None,
-            at: 0.0,
-            cost: 0.0,
+            pace: Pace::default(),
             stamp: 0,
+            in_force: 0,
             worked_out: 0,
         }
     }
@@ -95,7 +116,7 @@ impl FilterState {
     /// Folders whose sums were worked out, over every filtering so far:
     /// what filtering has cost.
     pub fn worked_out(&self) -> u64 {
-        self.worked_out
+        self.worked_out + self.filtered().map_or(0, Filtered::worked_out)
     }
 
     pub fn conditions(&self) -> &Filter {
@@ -103,51 +124,120 @@ impl FilterState {
     }
 
     pub fn filtered(&self) -> Option<&Filtered> {
-        self.filtered.as_ref()
+        self.filtered.as_ref().map(|(f, _)| f)
     }
 
     /// `tree` as the tabs show it, through this filter.
     pub fn view<'t>(&'t self, tree: &'t Tree) -> View<'t> {
-        View::new(tree, self.filtered.as_ref(), self.stamp)
+        View::new(tree, self.filtered(), self.stamp)
     }
 
     /// What passes, in all: `None` when nothing is set.
     pub fn passing(&self) -> Option<Sums> {
-        self.filtered.as_ref().map(|f| f.sums(DirId::ROOT))
+        self.filtered().map(|f| f.sums(DirId::ROOT))
     }
 
-    /// Filters `tree` again if it changed since it was last: at once,
-    /// unless it is `scanning`, when the scan's changes are taken in with at
-    /// most a tenth of the time. True when what the filter keeps changed.
-    pub fn refresh(&mut self, tree: &Tree, now: f64, scanning: bool) -> bool {
-        let seen = (tree.version(DirId::ROOT), tree.dir_capacity());
-        if !self.conditions.is_active() || self.seen == Some(seen) {
-            return false;
-        }
-        if scanning && self.seen.is_some() && now - self.at < (self.cost / SHARE).max(EVERY_SECS) {
-            return false;
-        }
-        self.apply(tree, now);
-        true
-    }
-
-    /// Puts `conditions` in force, filtering `tree` with them at once.
-    pub fn set(&mut self, conditions: Filter, tree: Option<&Tree>, now: f64) {
+    /// Puts `conditions` in force: worked out at once for a small tree,
+    /// else on a worker, the last result showing meanwhile.
+    pub fn set(&mut self, conditions: Filter, pass: &mut Pass<'_>) {
         self.conditions = conditions;
-        self.seen = None;
-        self.bad.clear();
+        self.running = None;
         self.stamp += 1;
-        match tree {
-            Some(tree) if self.conditions.is_active() => self.apply(tree, now),
-            _ => self.filtered = None,
+        match self.compile() {
+            Some(matcher) => {
+                self.work_out(matcher, pass);
+            }
+            None => self.keep(None),
         }
     }
 
-    fn apply(&mut self, tree: &Tree, now: f64) {
-        let started = Instant::now();
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
+    /// Changes whenever what the filter keeps may have.
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    /// The matcher whose result shows, if a filter is in force, and a
+    /// number that changes whenever it does, for what keeps its own copy:
+    /// the Duplicates tab's list (plan, section 8.4).
+    pub fn in_force(&self) -> (u64, Option<&Matcher>) {
+        (self.in_force, self.filtered().map(Filtered::matcher))
+    }
+
+    /// A worker is working the filter out.
+    pub fn running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// The tree was replaced by a fresh scan's: what was worked out for the
+    /// old one names other folders.
+    pub fn tree_replaced(&mut self) {
+        self.running = None;
+        self.keep(None);
+        self.seen = None;
+    }
+
+    /// Brings what the filter keeps up to date with `engine`'s tree: takes
+    /// in a worker's result, follows the changes since in proportion to
+    /// them, and works it out again whole where it can't, or, while a scan
+    /// runs, as often as the filter allows.
+    pub fn refresh(&mut self, pass: &mut Pass<'_>) -> Refreshed {
+        if !self.conditions.is_active() {
+            return Refreshed::Nothing;
+        }
+        let mut changed = Refreshed::Nothing;
+        if let Some(job) = &self.running {
+            match job.poll() {
+                Polled::Done(f) => {
+                    let cursor = job.cursor;
+                    self.running = None;
+                    self.keep(Some((f, cursor)));
+                    self.pace.ended(pass.now);
+                    changed = Refreshed::Whole;
+                }
+                Polled::GaveUp => self.running = None,
+                Polled::Running => {}
+            }
+        }
+        let mut again = self.filtered.is_none();
+        let engine = &*pass.engine;
+        if let (Some((f, cursor)), Some(tree)) = (&mut self.filtered, engine.tree()) {
+            match engine.changes_since(*cursor) {
+                None => again = true,
+                Some(changes) if changes.len() == 0 => {}
+                Some(changes) => {
+                    if f.follow(tree, &folders_changed(changes), AT_ONCE) {
+                        *cursor = engine.feed_now();
+                        changed = changed.max(Refreshed::Followed);
+                    } else {
+                        again = true;
+                    }
+                }
+            }
+        }
+        // A scan's folders change unrecorded until it ends.
+        if pass.scanning
+            && self.seen != engine.tree().map(|t| (t.version(DirId::ROOT), t.dir_capacity()))
+            && self.pace.due(pass.now)
+        {
+            again = true;
+        }
+        if again
+            && self.running.is_none()
+            && let Some(matcher) = self.compile()
+            && self.work_out(matcher, pass)
+        {
+            changed = Refreshed::Whole;
+        }
+        if changed != Refreshed::Nothing {
+            self.stamp += 1;
+        }
+        changed
+    }
+
+    /// The conditions compiled, those that don't left out until they do;
+    /// none if nothing is left in force.
+    fn compile(&mut self) -> Option<Matcher> {
+        let wall = tss_os::time::unix_now();
         // A pattern half typed doesn't compile: the rest of the filter
         // holds without it.
         let mut usable = self.conditions.clone();
@@ -162,13 +252,40 @@ impl FilterState {
                 }
             }
         };
-        self.filtered = usable.is_active().then(|| Filtered::new(tree, matcher));
-        self.worked_out += self.filtered.as_ref().map_or(0, Filtered::worked_out);
+        usable.is_active().then_some(matcher)
+    }
+
+    /// Works out what `matcher` keeps of `engine`'s tree: at once if it is
+    /// small, else on a worker. True if it was done at once.
+    fn work_out(&mut self, matcher: Matcher, pass: &mut Pass<'_>) -> bool {
+        let engine = &*pass.engine;
+        let Some(tree) = engine.tree() else {
+            return false;
+        };
         self.seen = Some((tree.version(DirId::ROOT), tree.dir_capacity()));
-        self.at = now;
-        self.cost = started.elapsed().as_secs_f64();
-        self.stamp += 1;
-        debug!(seconds = self.cost, folders = tree.dir_capacity(), "filtered");
+        self.pace.started(pass.now);
+        let started = Instant::now();
+        if let Some(f) = Filtered::at_once(tree, matcher.clone(), AT_ONCE) {
+            self.running = None;
+            self.keep(Some((f, engine.feed_now())));
+            self.pace.took(started.elapsed().as_secs_f64());
+            return true;
+        }
+        debug!(entries = tree.totals(DirId::ROOT).items, "filtering on a worker");
+        self.running = pass.start(move |tree, cancel| Filtered::unless(tree, matcher, || cancel.is_cancelled()));
+        false
+    }
+
+    /// Keeps `filtered` as what the filter keeps, counting what the view it
+    /// replaces worked out.
+    fn keep(&mut self, filtered: Option<(Filtered, Cursor)>) {
+        if self.filtered.is_none() && filtered.is_none() {
+            return;
+        }
+        self.in_force += 1;
+        if let Some((old, _)) = std::mem::replace(&mut self.filtered, filtered) {
+            self.worked_out += old.worked_out();
+        }
     }
 
     /// The conditions in a few words, for the breadcrumb: `None` when
@@ -203,6 +320,19 @@ impl FilterState {
         }
         Some(parts.join(" · "))
     }
+}
+
+/// The folders `changes` touched, as a filter's view follows them.
+fn folders_changed(changes: impl Iterator<Item = Change>) -> Changed {
+    let mut out = Changed::default();
+    for change in changes {
+        match change {
+            Change::Listed(d) | Change::Files(d) | Change::Folded(d) => out.folders.push(d),
+            Change::Removed { parent, .. } => out.folders.push(parent),
+            Change::Scanning(d) | Change::Scanned(d) => out.below.push(d),
+        }
+    }
+    out
 }
 
 /// A size's name: the drawer's for its steps, worked out for any other.

@@ -1,0 +1,1003 @@
+//! Tab 2, Smart (plan, section 8.2): what can go, as
+//! the cleanup rules (`tss-smart`) find it: caches, build output,
+//! dependencies, old installers. Matches are grouped by how safe they are
+//! to delete, then by category, the largest first, and the tab's label
+//! shows what deleting the suggested ones would free.
+//!
+//! Nothing here walks the tree on the interface thread. The rules are
+//! matched on a worker against a clone of the tree, and again as the tree
+//! changes, paced, as the figures below a folder are ([`Below`]); a change
+//! that takes a match away takes it out at once. The slow checks run there
+//! too: whether git tracks a match (asked once for each path, the answer
+//! kept while it matches), whether a program its rule names runs, and
+//! whether deleting it is refused. They run again, on a worker, before `d`
+//! opens the delete dialog.
+//!
+//! Ticks are the ncdu tab's marks. Nothing is ticked as the tab opens, and
+//! `s` ticks every suggested item.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use tss_delete::Deleter;
+use tss_ingest::Change;
+use tss_scan::{DirId, names};
+use tss_smart::{At, Checks, Found, Rules, Safety, Why};
+use tss_tree::Tree;
+
+use crate::app::{App, Tab};
+use crate::background::{Cancel, Pass, Polled, Running};
+use crate::below::{Below, For};
+use crate::keys::Action;
+use crate::model::{self, Item};
+use crate::strings::{self, Strings};
+use crate::text;
+use crate::ui::{self, Ink};
+
+/// How safe a match is to delete, as the tab groups them, the safest
+/// first; last, those it won't offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    Safe,
+    Regenerable,
+    Review,
+    Manual,
+    Protected,
+}
+
+/// Why a match is shown but never offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protected {
+    /// Deleting it is refused, for this reason.
+    Refused(&'static str),
+    /// Git tracks it.
+    Tracked,
+}
+
+/// One match, as the tab has it.
+#[derive(Clone, Debug)]
+pub struct Match {
+    pub found: Found,
+    pub why: Why,
+    pub protected: Option<Protected>,
+    /// The sums it is counted in: those where it isn't inside another match
+    /// counted there.
+    counted: Counted,
+}
+
+/// The sums a match is counted in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Counted {
+    level: bool,
+    category: bool,
+    suggested: bool,
+    total: bool,
+}
+
+/// A sum of matches, each counted once whatever is inside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Summed {
+    Group(Group),
+    Suggested,
+    Total,
+}
+
+impl Match {
+    pub fn level(&self) -> Level {
+        if self.protected.is_some() {
+            return Level::Protected;
+        }
+        match self.found.safety {
+            Safety::Safe => Level::Safe,
+            Safety::Regenerable => Level::Regenerable,
+            Safety::Review => Level::Review,
+            Safety::Manual => Level::Manual,
+        }
+    }
+
+    pub fn item(&self) -> Item {
+        match &self.found.at {
+            At::Dir(d) => Item::Dir(*d),
+            At::File { dir, name } => Item::file(*dir, name),
+        }
+    }
+
+    /// Whether it may be ticked: deleting it isn't refused, and the tab
+    /// deletes what its rule matches.
+    pub fn tickable(&self) -> bool {
+        self.protected.is_none() && self.found.rule.deletes()
+    }
+
+    fn suggested(&self) -> bool {
+        self.why == Why::Suggested && self.tickable()
+    }
+
+    /// The groups it is counted in: its level, and its category there.
+    fn groups(&self) -> [Group; 2] {
+        let level = self.level();
+        [Group::Level(level), Group::Category(level, self.found.rule.category)]
+    }
+}
+
+/// A group of the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Group {
+    Level(Level),
+    Category(Level, &'static str),
+}
+
+impl Group {
+    /// Open unless toggled: levels are, categories aren't.
+    fn open_at_first(self) -> bool {
+        matches!(self, Group::Level(_))
+    }
+
+    fn holds(self, m: &Match) -> bool {
+        m.groups().contains(&self)
+    }
+}
+
+/// How many matches a group holds, and what deleting them frees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Sum {
+    count: usize,
+    frees: u64,
+}
+
+/// Every match, as last worked out and mended since.
+#[derive(Debug, Default)]
+pub struct Matches {
+    /// In the list's order: by level, by category the largest first, by
+    /// size the largest first.
+    items: Vec<Match>,
+    sums: HashMap<Group, Sum>,
+    /// What deleting every suggested match frees.
+    suggested: u64,
+    /// What every match comes to, a match inside another counted once.
+    total: u64,
+    /// Mends so far: the list's rows are built again after one.
+    mends: u64,
+}
+
+impl Matches {
+    /// `items` counted and put in order.
+    fn new(mut items: Vec<Match>) -> Matches {
+        let mut sums: HashMap<Group, Sum> = HashMap::new();
+        let (mut suggested, mut total) = (0, 0);
+        // In path order (component by component) a folder comes just before
+        // what is inside it, so a match inside another of a sum follows the
+        // last one counted in it.
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_by(|&a, &b| items[a].found.path.cmp(&items[b].found.path));
+        let mut last: HashMap<Summed, PathBuf> = HashMap::new();
+        let mut counts = |sum: Summed, path: &Path| {
+            let inside = last.get(&sum).is_some_and(|p| path.starts_with(p));
+            if !inside {
+                last.insert(sum, path.to_owned());
+            }
+            !inside
+        };
+        for i in order {
+            let m = &mut items[i];
+            let (path, size) = (&m.found.path, m.found.allocated);
+            let [level, category] = m.groups();
+            for g in [level, category] {
+                sums.entry(g).or_default().count += 1;
+            }
+            m.counted = Counted {
+                level: counts(Summed::Group(level), path),
+                category: counts(Summed::Group(category), path),
+                suggested: m.suggested() && counts(Summed::Suggested, path),
+                total: counts(Summed::Total, path),
+            };
+            let c = m.counted;
+            for (g, counted) in [(level, c.level), (category, c.category)] {
+                if counted {
+                    sums.entry(g).or_default().frees += size;
+                }
+            }
+            suggested += if c.suggested { size } else { 0 };
+            total += if c.total { size } else { 0 };
+        }
+        let frees = |g: Group| sums.get(&g).map_or(0, |s| s.frees);
+        items.sort_by(|a, b| {
+            let (ga, gb) = (a.groups()[1], b.groups()[1]);
+            a.level()
+                .cmp(&b.level())
+                .then_with(|| frees(gb).cmp(&frees(ga)))
+                .then_with(|| a.found.rule.category.cmp(b.found.rule.category))
+                .then_with(|| b.found.allocated.cmp(&a.found.allocated))
+                .then_with(|| a.found.path.cmp(&b.found.path))
+        });
+        Matches {
+            items,
+            sums,
+            suggested,
+            total,
+            mends: 0,
+        }
+    }
+
+    /// Takes out every match `gone` says has gone, and what it counted.
+    fn drop_where(&mut self, gone: impl Fn(&Match) -> bool) {
+        let before = self.items.len();
+        let (sums, suggested, total) = (&mut self.sums, &mut self.suggested, &mut self.total);
+        self.items.retain(|m| {
+            if !gone(m) {
+                return true;
+            }
+            let (c, size) = (m.counted, m.found.allocated);
+            let [level, category] = m.groups();
+            for (g, counted) in [(level, c.level), (category, c.category)] {
+                if let Some(s) = sums.get_mut(&g) {
+                    s.count -= 1;
+                    s.frees -= if counted { size } else { 0 };
+                }
+            }
+            *suggested -= if c.suggested { size } else { 0 };
+            *total -= if c.total { size } else { 0 };
+            false
+        });
+        if self.items.len() != before {
+            self.sums.retain(|_, s| s.count > 0);
+            self.mends += 1;
+        }
+    }
+}
+
+/// Puts right, at once, what `change` takes away: matches in folders gone,
+/// and files of a folder gone from it.
+fn mend(m: &mut Matches, tree: &Tree, change: Change) {
+    match change {
+        Change::Removed { .. } | Change::Folded(_) => m.drop_where(|x| !tree.is_live(x.found.at.dir())),
+        Change::Files(d) | Change::Listed(d) => m.drop_where(|x| {
+            matches!(&x.found.at, At::File { dir, .. } if *dir == d) && model::entry(tree, x.item()).is_none()
+        }),
+        Change::Scanning(_) | Change::Scanned(_) => {}
+    }
+}
+
+/// Whether git tracks a path, as asked so far.
+type Asked = Arc<Mutex<HashMap<PathBuf, bool>>>;
+
+/// The job that matches the rules against a clone of the tree, with the
+/// slow checks.
+fn work(
+    rules: Arc<Rules>,
+    asked: Asked,
+    deleter: Option<Arc<Deleter>>,
+) -> impl FnOnce(&Tree, &Cancel) -> Option<Matches> + Send + 'static {
+    move |tree, cancel| {
+        let root = PathBuf::from(names::to_os(&tree.path(tree.root())));
+        let found = rules.find(tree, &root, &|| cancel.is_cancelled())?;
+        let running = if found.iter().any(|f| !f.rule.guard.not_running.is_empty()) {
+            tss_os::processes::running()
+        } else {
+            HashSet::new()
+        };
+        let now = tss_os::time::unix_now();
+        let mut asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
+        // Answers for paths no longer matched go.
+        let mut kept = HashMap::new();
+        let mut items = Vec::with_capacity(found.len());
+        for f in found {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            // Git is asked once the match's folder is finished.
+            let checks = Checks::of(&f, &running, |p| {
+                if f.scanning {
+                    return false;
+                }
+                let tracked = *asked
+                    .entry(p.to_owned())
+                    .or_insert_with(|| tss_smart::tracked_by_git(p));
+                kept.insert(p.to_owned(), tracked);
+                tracked
+            });
+            let protected = deleter
+                .as_ref()
+                .and_then(|d| d.protect().refuses(&f.path))
+                .map(Protected::Refused)
+                .or(checks.tracked.then_some(Protected::Tracked));
+            let why = tss_smart::suggest(&f, &checks, now);
+            items.push(Match {
+                found: f,
+                why,
+                protected,
+                counted: Counted::default(),
+            });
+        }
+        *asked = kept;
+        Some(Matches::new(items))
+    }
+}
+
+/// A line of the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Group(Group),
+    /// A match, by its place in the list.
+    Item(usize),
+}
+
+/// What a line shows, to find it again once the list is built anew.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Chosen {
+    Group(Group),
+    Item(PathBuf),
+}
+
+/// The ticked items, checked again before the delete dialog opens: those
+/// that pass, and a note for each that doesn't.
+type Rechecked = (Vec<Item>, Vec<String>);
+
+/// The figure the matches are worked out for: the whole tree.
+const WHOLE: For = (DirId::ROOT, 0);
+
+/// The tab's state.
+#[derive(Debug)]
+pub struct Smart {
+    /// The rules on here; none, nothing is matched (demo mode).
+    rules: Option<Arc<Rules>>,
+    asked: Asked,
+    found: Below<Matches>,
+    /// Groups opened or closed from how they start.
+    toggled: HashSet<Group>,
+    rows: Vec<Row>,
+    /// The rows are for the matches as of this many mends, and are to be
+    /// built again when they aren't.
+    built: Option<u64>,
+    cursor: usize,
+    chosen: Option<Chosen>,
+    scroll: usize,
+    /// The list's height as last drawn, for a page.
+    page: usize,
+    rechecking: Option<Running<Rechecked>>,
+}
+
+impl Smart {
+    pub fn new(rules: Option<Arc<Rules>>) -> Smart {
+        Smart {
+            rules,
+            asked: Asked::default(),
+            found: Below::default(),
+            toggled: HashSet::new(),
+            rows: Vec::new(),
+            built: None,
+            cursor: 0,
+            chosen: None,
+            scroll: 0,
+            page: 10,
+            rechecking: None,
+        }
+    }
+
+    /// The matches, once worked out.
+    pub fn matches(&self) -> Option<&Matches> {
+        self.found.get(WHOLE)
+    }
+
+    /// Every match, in the list's order.
+    pub fn items(&self) -> &[Match] {
+        self.matches().map_or(&[], |m| &m.items)
+    }
+
+    /// When the loop must wake to work the matches out again.
+    pub fn wake_in(&self, now: f64) -> Option<f64> {
+        self.found.wake_in(now)
+    }
+
+    fn open(&self, g: Group) -> bool {
+        g.open_at_first() != self.toggled.contains(&g)
+    }
+
+    /// The list's lines, built again if the matches or the groups opened
+    /// changed.
+    fn rows(&mut self) -> &[Row] {
+        let mends = self.matches().map(|m| m.mends);
+        if self.built.is_none() || self.built != mends {
+            self.rows = match self.matches() {
+                Some(m) => rows(m, |g| self.open(g)),
+                None => Vec::new(),
+            };
+            self.built = mends;
+            // The line chosen stays chosen where it still shows.
+            let items = self.items();
+            let at = self.chosen.as_ref().and_then(|c| {
+                self.rows.iter().position(|r| match (r, c) {
+                    (Row::Group(g), Chosen::Group(h)) => g == h,
+                    (Row::Item(i), Chosen::Item(p)) => items[*i].found.path == *p,
+                    _ => false,
+                })
+            });
+            self.cursor = at.unwrap_or(self.cursor).min(self.rows.len().saturating_sub(1));
+        }
+        &self.rows
+    }
+
+    /// Moves the cursor to line `at`, and notes what it shows.
+    fn choose(&mut self, at: usize) {
+        let last = self.rows().len().saturating_sub(1);
+        self.cursor = at.min(last);
+        self.chosen = match self.rows.get(self.cursor) {
+            Some(Row::Group(g)) => Some(Chosen::Group(*g)),
+            Some(Row::Item(i)) => Some(Chosen::Item(self.items()[*i].found.path.clone())),
+            None => None,
+        };
+    }
+
+    fn row(&mut self) -> Option<Row> {
+        let cursor = self.cursor;
+        self.rows().get(cursor).copied()
+    }
+
+    /// Opens or closes group `g`, the cursor on it.
+    fn toggle(&mut self, g: Group) {
+        if !self.toggled.remove(&g) {
+            self.toggled.insert(g);
+        }
+        self.built = None;
+        self.chosen = Some(Chosen::Group(g));
+        self.rows();
+    }
+}
+
+/// The lines of the list: each level, its categories where it is open, and
+/// their items where each is.
+fn rows(m: &Matches, open: impl Fn(Group) -> bool) -> Vec<Row> {
+    let mut out = Vec::new();
+    let (mut level, mut category) = (None, None);
+    // The items come by level, then by category.
+    for (i, x) in m.items.iter().enumerate() {
+        let [l, c] = x.groups();
+        if level != Some(l) {
+            out.push(Row::Group(l));
+            (level, category) = (Some(l), None);
+        }
+        if !open(l) {
+            continue;
+        }
+        if category != Some(c) {
+            out.push(Row::Group(c));
+            category = Some(c);
+        }
+        if open(c) {
+            out.push(Row::Item(i));
+        }
+    }
+    out
+}
+
+/// Each pass of the loop: the matches brought up to date with the tree,
+/// and the ticked items checked again come back. True when what the tab
+/// shows changed.
+pub fn poll(app: &mut App) -> bool {
+    let Some(rules) = app.smart.rules.clone() else {
+        return false;
+    };
+    let shown = app.tabs().contains(&Tab::Smart);
+    let deleter = app.changes.as_ref().and_then(|c| c.deleter.clone());
+    let asked = Arc::clone(&app.smart.asked);
+    let waker = app.waker();
+    let mut pass = Pass {
+        scanning: app.scanning(),
+        engine: &mut app.engine,
+        waker,
+        now: app.now,
+    };
+    let s = &mut app.smart;
+    let changed = s
+        .found
+        .refresh(&mut pass, shown.then_some(WHOLE), || work(rules, asked, deleter), mend);
+    let rechecked = match s.rechecking.as_ref().map(Running::poll) {
+        Some(Polled::Done(r)) => Some(r),
+        Some(Polled::GaveUp) | None => None,
+        Some(Polled::Running) => return changed,
+    };
+    s.rechecking = None;
+    if let Some((items, notes)) = rechecked {
+        if items.is_empty() {
+            app.say(app.words.smart.all_left_out);
+        } else {
+            crate::delete::ask_for(app, items, notes);
+        }
+        return true;
+    }
+    changed
+}
+
+/// The figure beside the tab's name: what the suggested items would free.
+pub fn tab_figure(app: &App) -> Option<String> {
+    app.smart.matches().map(|m| text::size(m.suggested))
+}
+
+/// What a key does on the tab.
+pub fn act(app: &mut App, action: Action) {
+    let s = &mut app.smart;
+    let cursor = s.cursor;
+    let page = s.page.max(1);
+    match action {
+        Action::Down => s.choose(cursor + 1),
+        Action::Up => s.choose(cursor.saturating_sub(1)),
+        Action::PageDown => s.choose(cursor + page),
+        Action::PageUp => s.choose(cursor.saturating_sub(page)),
+        Action::Home => s.choose(0),
+        Action::End => s.choose(usize::MAX),
+        Action::Expand => {
+            if let Some(Row::Group(g)) = s.row()
+                && !s.open(g)
+            {
+                s.toggle(g);
+            }
+        }
+        Action::Parent => match s.row() {
+            Some(Row::Group(g)) if s.open(g) => s.toggle(g),
+            Some(Row::Group(Group::Category(level, _))) => {
+                let at = s.rows().iter().position(|r| *r == Row::Group(Group::Level(level)));
+                s.choose(at.unwrap_or(cursor));
+            }
+            Some(Row::Item(i)) => {
+                let category = s.items()[i].groups()[1];
+                let at = s.rows().iter().position(|r| *r == Row::Group(category));
+                s.choose(at.unwrap_or(cursor));
+            }
+            _ => {}
+        },
+        Action::Open => match s.row() {
+            Some(Row::Group(g)) => s.toggle(g),
+            Some(Row::Item(i)) => {
+                let item = s.items()[i].item();
+                show(app, item);
+            }
+            None => {}
+        },
+        Action::Mark => tick(app),
+        Action::TickSuggested => tick_suggested(app),
+        Action::Delete => delete(app),
+        Action::Rescan => {
+            if let Some(Row::Item(i)) = s.row() {
+                let dir = s.items()[i].found.at.dir();
+                app.rescan(dir);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Shows `item` on the ncdu tab, chosen in its folder.
+fn show(app: &mut App, item: Item) {
+    let Some(tree) = app.tree() else {
+        return;
+    };
+    if model::entry(tree, item).is_none() {
+        app.say(app.words.smart.gone);
+        return;
+    }
+    let dir = match item {
+        Item::Dir(d) => tree.parent(d).unwrap_or(d),
+        Item::File { dir, .. } => dir,
+    };
+    app.tab = Tab::Ncdu;
+    app.open(dir, Some(item));
+}
+
+/// Why a match can't be ticked, said as the status bar says it.
+fn cannot_tick(w: &'static Strings, m: &Match) -> String {
+    let rule = m.found.rule;
+    match m.protected {
+        Some(p) => strings::fill(w.smart.protected_because, &[("why", &protected_why(w, p))]),
+        None => match rule.native {
+            Some(n) if rule.safety == Safety::Manual => {
+                strings::fill(w.smart.manual_only, &[("command", &n.command.join(" "))])
+            }
+            _ => w.smart.report_only.to_owned(),
+        },
+    }
+}
+
+fn protected_why(w: &'static Strings, p: Protected) -> &'static str {
+    match p {
+        Protected::Refused(why) => why,
+        Protected::Tracked => w.smart.tracked,
+    }
+}
+
+/// Ticks or unticks the chosen item, or every item of the chosen group:
+/// those that may be ticked.
+fn tick(app: &mut App) {
+    let w = app.words;
+    if app.read_only {
+        app.say(w.delete.read_only);
+        return;
+    }
+    let s = &mut app.smart;
+    let Some(row) = s.row() else {
+        return;
+    };
+    let items: Vec<Item> = match row {
+        Row::Item(i) => {
+            let m = &s.items()[i];
+            if !m.tickable() {
+                let said = cannot_tick(w, m);
+                app.say(said);
+                return;
+            }
+            vec![m.item()]
+        }
+        Row::Group(g) => s
+            .items()
+            .iter()
+            .filter(|m| g.holds(m) && m.tickable())
+            .map(Match::item)
+            .collect(),
+    };
+    if items.iter().all(|i| app.marks.contains(i)) {
+        for i in &items {
+            app.marks.remove(i);
+        }
+    } else {
+        app.marks.extend(items);
+    }
+}
+
+/// Ticks every suggested item.
+fn tick_suggested(app: &mut App) {
+    let w = app.words;
+    if app.read_only {
+        app.say(w.delete.read_only);
+        return;
+    }
+    let Some(m) = app.smart.matches() else {
+        return;
+    };
+    let items: Vec<Item> = m.items.iter().filter(|x| x.suggested()).map(Match::item).collect();
+    let size = m.suggested;
+    if items.is_empty() {
+        app.say(w.smart.nothing_suggested);
+        return;
+    }
+    let said = strings::fill(w.smart.ticked, &[("count", &items.len()), ("size", &text::size(size))]);
+    app.marks.extend(items);
+    app.say(said);
+}
+
+/// Deletes the ticked items, or the chosen one when nothing is ticked,
+/// once the slow checks pass again for each match among them.
+fn delete(app: &mut App) {
+    let w = app.words;
+    if app.read_only {
+        app.say(w.delete.read_only);
+        return;
+    }
+    let Some(changes) = &app.changes else {
+        return;
+    };
+    let deleter = changes.deleter.clone();
+    let s = &mut app.smart;
+    let items: Vec<Item> = if app.marks.is_empty() {
+        match s.row() {
+            Some(Row::Item(i)) if s.items()[i].tickable() => vec![s.items()[i].item()],
+            Some(Row::Item(i)) => {
+                let said = cannot_tick(w, &s.items()[i]);
+                app.say(said);
+                return;
+            }
+            _ => return,
+        }
+    } else {
+        app.marks.iter().copied().collect()
+    };
+    let wanted: HashSet<Item> = items.iter().copied().collect();
+    let again: Vec<(Item, Found)> = s
+        .items()
+        .iter()
+        .filter(|m| wanted.contains(&m.item()))
+        .map(|m| (m.item(), m.found.clone()))
+        .collect();
+    let checked: HashSet<Item> = again.iter().map(|(i, _)| *i).collect();
+    let others: Vec<Item> = items.into_iter().filter(|i| !checked.contains(i)).collect();
+    let waker = app.waker();
+    let mut pass = Pass {
+        scanning: false,
+        engine: &mut app.engine,
+        waker,
+        now: app.now,
+    };
+    app.smart.rechecking = pass.start(move |_, cancel| {
+        let running = tss_os::processes::running();
+        let mut keep = others;
+        let mut notes = Vec::new();
+        for (item, found) in again {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let checks = Checks::of(&found, &running, tss_smart::tracked_by_git);
+            let refused = deleter.as_ref().and_then(|d| d.protect().refuses(&found.path));
+            let why = match (checks.tracked, checks.running, refused) {
+                (true, _, _) => w.smart.tracked.to_owned(),
+                (_, Some(p), _) => strings::fill(w.smart.running, &[("program", &p)]),
+                (_, _, Some(r)) => r.to_owned(),
+                _ => {
+                    keep.push(item);
+                    continue;
+                }
+            };
+            let path = names::escape(&names::to_bytes(found.path.as_os_str())).into_owned();
+            notes.push(strings::fill(w.smart.left_out, &[("path", &path), ("why", &why)]));
+        }
+        Some((keep, notes))
+    });
+    app.say(w.smart.checking);
+}
+
+/// The level's word, and what it means.
+fn level_words(w: &'static Strings, l: Level) -> (&'static str, &'static str) {
+    let s = &w.smart;
+    match l {
+        Level::Safe => (s.safe, s.safe_what),
+        Level::Regenerable => (s.regenerable, s.regenerable_what),
+        Level::Review => (s.review, s.review_what),
+        Level::Manual => (s.manual, s.manual_what),
+        Level::Protected => (s.protected, s.protected_what),
+    }
+}
+
+/// A category's words; its id where it has none.
+pub fn category_name(w: &'static Strings, id: &'static str) -> &'static str {
+    let c = &w.smart_category;
+    match id {
+        "app.browser" => c.app_browser,
+        "content.broken-links" => c.content_broken_links,
+        "content.empty" => c.content_empty,
+        "content.extracted" => c.content_extracted,
+        "content.installers" => c.content_installers,
+        "content.large-old" => c.content_large_old,
+        "content.media" => c.content_media,
+        "dev.android" => c.dev_android,
+        "dev.build" => c.dev_build,
+        "dev.containers" => c.dev_containers,
+        "dev.deps" => c.dev_deps,
+        "dev.ide" => c.dev_ide,
+        "dev.pkgcache" => c.dev_pkgcache,
+        "dev.toolchains" => c.dev_toolchains,
+        "dev.xcode" => c.dev_xcode,
+        "sys.cache" => c.sys_cache,
+        "sys.crash" => c.sys_crash,
+        "sys.logs" => c.sys_logs,
+        "sys.trash" => c.sys_trash,
+        other => other,
+    }
+}
+
+/// Why a match is or isn't suggested, in a few words.
+fn why_words(w: &'static Strings, m: &Match) -> String {
+    let s = &w.smart;
+    if let Some(p) = m.protected {
+        return strings::fill(s.protected_because, &[("why", &protected_why(w, p))]);
+    }
+    match m.why {
+        Why::Suggested if m.tickable() => s.suggested.to_owned(),
+        Why::Suggested => cannot_tick(w, m),
+        Why::NotSafeEnough(_) => {
+            let level = level_words(w, m.level()).0.to_lowercase();
+            strings::fill(s.not_safe, &[("level", &level)])
+        }
+        Why::Scanning => s.scanning.to_owned(),
+        Why::Tracked => s.tracked.to_owned(),
+        Why::Running(p) => strings::fill(s.running, &[("program", &p)]),
+        Why::Small(least) => strings::fill(s.small, &[("size", &text::size(least))]),
+        Why::Recent(days) => strings::fill(s.recent, &[("days", &days)]),
+    }
+}
+
+/// Draws the tab in `r`.
+pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
+    let th = app.theme.clone();
+    let w = app.words;
+    ui::fill(buf, r, th.bg);
+    // Too small to hold a row, it shows nothing.
+    if r.height < 8 || r.width < ui::MIN_WIDTH {
+        return;
+    }
+    let scanning = app.scanning();
+    let marks = app.marks.clone();
+    let (Some(tree), s) = (app.engine.tree(), &mut app.smart) else {
+        return;
+    };
+    let say = |buf: &mut Buffer, text: &str| {
+        ui::put(
+            buf,
+            r.x + 4,
+            r.y + 1,
+            text,
+            r.width.saturating_sub(8),
+            Ink::new(th.dim, th.bg),
+        );
+    };
+    if s.rules.is_none() {
+        say(buf, w.smart.off);
+        return;
+    }
+    let Some(m) = s.found.get(WHOLE) else {
+        say(buf, w.smart.waiting);
+        return;
+    };
+    // The header: what the suggestions free, and the keys.
+    ui::fill(buf, Rect::new(r.x, r.y, r.width, 2), th.panel);
+    let mut head = strings::fill(
+        w.smart.head,
+        &[
+            ("size", &text::size(m.suggested)),
+            ("total", &text::size(m.total)),
+            ("count", &text::count(m.items.len() as u64)),
+        ],
+    );
+    if scanning {
+        head = format!("{head} · {}", w.smart.matching);
+    }
+    let ink = if scanning {
+        Ink::new(th.text, th.panel).bold()
+    } else {
+        Ink::new(th.good, th.panel).bold()
+    };
+    ui::put(buf, r.x + 2, r.y, &head, r.width.saturating_sub(4), ink);
+    ui::put(
+        buf,
+        r.x + 2,
+        r.y + 1,
+        w.smart.keys,
+        r.width.saturating_sub(4),
+        Ink::new(th.faint, th.panel),
+    );
+    if m.items.is_empty() {
+        ui::put(
+            buf,
+            r.x + 4,
+            r.y + 3,
+            w.smart.none,
+            r.width.saturating_sub(8),
+            Ink::new(th.dim, th.bg),
+        );
+        return;
+    }
+    // The list, and under it what the chosen item is.
+    const DETAIL: u16 = 3;
+    let body = Rect::new(r.x, r.y + 3, r.width, r.height.saturating_sub(3 + DETAIL + 1));
+    let h = usize::from(body.height).max(1);
+    s.page = h;
+    s.rows();
+    let cursor = s.cursor;
+    if cursor < s.scroll {
+        s.scroll = cursor;
+    } else if cursor >= s.scroll + h {
+        s.scroll = cursor + 1 - h;
+    }
+    let s = &*s;
+    let Some(m) = s.found.get(WHOLE) else {
+        return;
+    };
+    let top = tree.path(tree.root());
+    let now = tss_os::time::unix_now();
+    for (i, row) in s.rows.iter().enumerate().skip(s.scroll).take(h) {
+        let y = body.y + (i - s.scroll) as u16;
+        let chosen = i == cursor;
+        let bg = if chosen { th.chrome_hi } else { th.bg };
+        ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
+        if chosen {
+            ui::put(buf, r.x, y, "▌", 1, Ink::new(th.accent, bg));
+        }
+        let open = |g: Group| {
+            if g.open_at_first() != s.toggled.contains(&g) {
+                "▾ "
+            } else {
+                "▸ "
+            }
+        };
+        match *row {
+            Row::Group(g) => {
+                let sum = m.sums.get(&g).copied().unwrap_or_default();
+                let (x, name, ink) = match g {
+                    Group::Level(l) => {
+                        let (name, what) = level_words(w, l);
+                        (r.x + 2, format!("{name} · {what}"), Ink::new(th.text, bg).bold())
+                    }
+                    Group::Category(_, id) => (r.x + 4, category_name(w, id).to_owned(), Ink::new(th.text, bg)),
+                };
+                let x = ui::put(buf, x, y, open(g), 2, Ink::new(th.dim, bg));
+                let right = format!(
+                    "{}  {:>9}",
+                    strings::fill(w.smart.items, &[("count", &text::count(sum.count as u64))]),
+                    text::size(sum.frees)
+                );
+                let room = r.right().saturating_sub(x + text::width(&right) as u16 + 4);
+                ui::put(buf, x, y, &text::truncate_end(&name, usize::from(room)), room, ink);
+                ui::put_right(buf, r.right() - 2, y, &right, Ink::new(th.dim, bg));
+            }
+            Row::Item(n) => {
+                let it = &m.items[n];
+                let ticked = marks.contains(&it.item());
+                let (mark, mark_ink) = match (ticked, it.tickable()) {
+                    (true, _) => ("●", Ink::new(th.accent, bg)),
+                    (false, true) => ("○", Ink::new(th.dim, bg)),
+                    (false, false) => ("·", Ink::new(th.faint, bg)),
+                };
+                let mut x = ui::put(buf, r.x + 6, y, mark, 1, mark_ink) + 1;
+                x = ui::put(
+                    buf,
+                    x,
+                    y,
+                    &format!("{:>9}", text::size(it.found.allocated)),
+                    9,
+                    Ink::new(th.text, bg).bold(),
+                ) + 2;
+                let status = why_words(w, it);
+                let days = now.saturating_sub(it.found.newest) / 86_400;
+                let modified = strings::fill(w.smart.modified, &[("age", &text::age(days))]);
+                let right = format!("{modified}  {status}");
+                let room = r.right().saturating_sub(x + text::width(&right) as u16 + 4);
+                let path = relative(&top, &it.found.path);
+                let ink = Ink::new(if it.tickable() { th.text } else { th.dim }, bg);
+                ui::put(buf, x, y, &text::truncate_middle(&path, usize::from(room)), room, ink);
+                let status_ink = if it.suggested() {
+                    Ink::new(th.good, bg)
+                } else {
+                    Ink::new(th.faint, bg)
+                };
+                let sx = ui::put_right(buf, r.right() - 2, y, &status, status_ink);
+                ui::put_right(buf, sx.saturating_sub(2), y, &modified, Ink::new(th.faint, bg));
+            }
+        }
+    }
+    // What the chosen item is, and what deleting it loses.
+    let detail = Rect::new(r.x, r.bottom().saturating_sub(DETAIL), r.width, DETAIL);
+    ui::fill(buf, detail, th.panel);
+    let Some(Row::Item(n)) = s.rows.get(cursor).copied() else {
+        return;
+    };
+    let it = &m.items[n];
+    let rule = it.found.rule;
+    let width = r.width.saturating_sub(4);
+    let mut lines = vec![
+        (
+            format!("{} — {}", rule.name, rule.explanation),
+            Ink::new(th.text, th.panel),
+        ),
+        (
+            strings::fill(w.smart.lost, &[("lost", &rule.lost)]),
+            Ink::new(th.dim, th.panel),
+        ),
+    ];
+    let third = match (it.found.degraded, rule.native) {
+        (Some(reason), _) => Some(reason.to_owned()),
+        (None, Some(n)) => Some(strings::fill(w.smart.native, &[("command", &n.command.join(" "))])),
+        (None, None) => None,
+    };
+    lines.extend(third.map(|t| (t, Ink::new(th.faint, th.panel))));
+    for (k, (line, ink)) in lines.iter().enumerate() {
+        ui::put(
+            buf,
+            r.x + 2,
+            detail.y + k as u16,
+            &text::truncate_end(line, usize::from(width)),
+            width,
+            *ink,
+        );
+    }
+}
+
+/// `path` below the folder at `top`, made safe to print.
+fn relative(top: &[u8], path: &Path) -> String {
+    let bytes = names::to_bytes(path.as_os_str());
+    let inside = bytes
+        .strip_prefix(top)
+        .map(|rest| rest.strip_prefix(names::SEPARATOR).unwrap_or(rest))
+        .unwrap_or(&bytes);
+    names::escape(inside).into_owned()
+}
+
+#[cfg(test)]
+mod tests;

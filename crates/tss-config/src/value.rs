@@ -198,14 +198,15 @@ macro_rules! choices {
 
 choices! {
     /// The tab tss opens on.
-    StartTab("ncdu|duplicates") { Ncdu = "ncdu", Duplicates = "duplicates" } default Ncdu
+    StartTab("ncdu|smart|duplicates") { Ncdu = "ncdu", Smart = "smart", Duplicates = "duplicates" } default Ncdu
 }
 
 choices! {
     /// The one tab shown, or all of them (plan, section 11.1).
-    ShowOnly("all|ncdu|duplicates") {
+    ShowOnly("all|ncdu|smart|duplicates") {
         All = "all",
         Ncdu = "ncdu",
+        Smart = "smart",
         Duplicates = "duplicates"
     } default All
 }
@@ -232,7 +233,13 @@ choices! {
 }
 
 choices! {
-    /// The ncdu tab's bars (plan, section 8.2).
+    /// The interface's theme (plan, section 7.4): tss's own dark
+    /// background, or the terminal's own light one.
+    ColourScheme("dark|light") { Dark = "dark", Light = "light" } default Dark
+}
+
+choices! {
+    /// The ncdu tab's bars (plan, section 7.3).
     NcduBars("classic|purple|type") { Classic = "classic", Purple = "purple", Type = "type" } default Purple
 }
 

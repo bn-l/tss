@@ -4,9 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tss_fakefs::memfs::MemFs;
+use tss_fakefs::{EntryId, Kind, Shape, Tree};
 use tss_scan::{ScanOptions, Total, estimate, volume};
-use tss_sim::memfs::MemFs;
-use tss_sim::{EntryId, Kind, Shape, Tree};
 
 /// What Knuth's walks estimate: the bytes of every name a scan could read
 /// below the root, a file with several names counted at each.
@@ -40,7 +40,7 @@ fn the_estimate_is_unbiased_and_its_interval_holds_the_true_total_nearly_every_t
     let mut lines = Vec::new();
 
     for seed in 0..40u64 {
-        let sim = Arc::new(tss_sim::generate(&Shape::new(seed, 4_000)));
+        let sim = Arc::new(tss_fakefs::generate(&Shape::new(seed, 4_000)));
         let want = truth(&sim);
 
         // Act

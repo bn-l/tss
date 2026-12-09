@@ -6,8 +6,8 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tss_config::NcduBars;
-use tss_config::settings::NCDU_BARS;
+use tss_config::settings::{NCDU_BARS, THEME};
+use tss_config::{ColourScheme, NcduBars};
 
 use crate::app::{App, Overlay};
 use crate::color::Rgb;
@@ -19,6 +19,7 @@ use crate::ui::{self, Ink};
 /// One thing the options set, in screen order, a section's together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
+    Theme,
     NcduBars,
 }
 
@@ -26,15 +27,18 @@ pub enum Choice {
 const WIDTH: u16 = 48;
 
 impl Choice {
-    const ALL: [Choice; 1] = [Choice::NcduBars];
+    const ALL: [Choice; 2] = [Choice::Theme, Choice::NcduBars];
 
-    /// The settings that change something on this screen: without colour,
-    /// or without braille, the bars are Classic whatever is chosen.
+    /// The settings that change something on this screen: with 16 colours
+    /// or none, the terminal's own colours are used whatever the theme;
+    /// without colour, or without braille, the bars are Classic whatever is
+    /// chosen.
     pub fn shown(app: &App) -> Vec<Choice> {
         let term = app.terminal();
         Choice::ALL
             .into_iter()
             .filter(|c| match c {
+                Choice::Theme => term.themed(),
                 Choice::NcduBars => term.palette != Palette::None && !term.ascii,
             })
             .collect()
@@ -42,24 +46,27 @@ impl Choice {
 
     fn section(self, app: &App) -> &'static str {
         match self {
-            Choice::NcduBars => app.words.options.style,
+            Choice::Theme | Choice::NcduBars => app.words.options.style,
         }
     }
 
     fn label(self, app: &App) -> &'static str {
         match self {
+            Choice::Theme => app.words.options.theme,
             Choice::NcduBars => app.words.options.ncdu_bars,
         }
     }
 
     fn about(self, app: &App) -> &'static str {
         match self {
+            Choice::Theme => app.words.options.theme_about,
             Choice::NcduBars => app.words.options.ncdu_bars_about,
         }
     }
 
     fn choices(self, app: &App) -> Vec<&'static str> {
         match self {
+            Choice::Theme => app.words.options.theme_choices.to_vec(),
             Choice::NcduBars => app.words.options.ncdu_bars_choices.to_vec(),
         }
     }
@@ -67,6 +74,7 @@ impl Choice {
     /// Which choice is in force.
     fn current(self, app: &App) -> usize {
         match self {
+            Choice::Theme => index_of(ColourScheme::ALL, app.look.scheme),
             Choice::NcduBars => index_of(NcduBars::ALL, app.look.ncdu),
         }
     }
@@ -74,9 +82,14 @@ impl Choice {
     /// Puts choice `i` in force, and saves it.
     fn set(self, app: &mut App, i: usize) {
         match self {
+            Choice::Theme => {
+                let scheme = ColourScheme::ALL[i];
+                app.set_look(Look { scheme, ..app.look });
+                app.save(&THEME, &scheme);
+            }
             Choice::NcduBars => {
                 let bars = NcduBars::ALL[i];
-                app.set_look(Look { ncdu: bars });
+                app.set_look(Look { ncdu: bars, ..app.look });
                 app.save(&NCDU_BARS, &bars);
             }
         }

@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use globset::{GlobBuilder, GlobMatcher};
 use proptest::prelude::*;
-use tss_engine::{Engine, Keep};
+use tss_fakefs::memfs::MemFs;
+use tss_fakefs::{EntryId, Kind, NOW, Rng, Shape};
+use tss_ingest::{Engine, Keep};
 use tss_scan::{Scan, ScanOptions};
-use tss_sim::memfs::MemFs;
-use tss_sim::{EntryId, Kind, NOW, Rng, Shape};
 use tss_tree::{DirId, File, FileFlags, FileKind, Tree};
 
+use super::filtered::ancestors;
 use super::*;
 
 fn file(name: &[u8], allocated: u64, mtime: i64) -> File<'_> {
@@ -160,11 +161,11 @@ fn ages_read_in_days_weeks_months_and_years() {
 }
 
 /// A generated tree, scanned by the real workers into a real tree.
-fn scanned(seed: u64, entries: u64) -> (Arc<tss_sim::Tree>, Engine) {
-    let sim = Arc::new(tss_sim::generate(&Shape::new(seed, entries)));
+fn scanned(seed: u64, entries: u64) -> (Arc<tss_fakefs::Tree>, Engine) {
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(seed, entries)));
     let scan = Scan::new(MemFs::new(Arc::clone(&sim)), PathBuf::from("/"), ScanOptions::default());
     let mut engine = Engine::new(b"home", Keep::Tree);
-    tss_sim::run_scan(&scan, 2, seed, |m| engine.apply(m));
+    tss_fakefs::run_scan(&scan, 2, seed, |m| engine.apply(m));
     assert!(engine.is_finished(), "the scan ended");
     (sim, engine)
 }
@@ -198,7 +199,7 @@ fn rules(text: &str) -> Vec<Rule> {
 
 /// Whether any of `rules` matches the file `id` of `sim`, or a folder
 /// above it below the root, tested one pattern and one folder at a time.
-fn any_matches(sim: &tss_sim::Tree, rules: &[Rule], id: EntryId) -> bool {
+fn any_matches(sim: &tss_fakefs::Tree, rules: &[Rule], id: EntryId) -> bool {
     let e = sim.entry(id);
     let mut folders = Vec::new();
     let mut at = e.parent;
@@ -223,7 +224,7 @@ fn any_matches(sim: &tss_sim::Tree, rules: &[Rule], id: EntryId) -> bool {
 
 /// What `filter` keeps of each folder of `sim`, by its path below the
 /// root, worked out from the generated tree itself.
-fn expected(sim: &tss_sim::Tree, filter: &Filter) -> HashMap<Vec<u8>, Sums> {
+fn expected(sim: &tss_fakefs::Tree, filter: &Filter) -> HashMap<Vec<u8>, Sums> {
     let (include, exclude) = (rules(&filter.include), rules(&filter.exclude));
     let mut out: HashMap<Vec<u8>, Sums> = HashMap::new();
     for id in sim.ids() {
@@ -272,7 +273,7 @@ fn plain(name: &[u8]) -> Option<String> {
 }
 
 /// Patterns drawn from what is in `sim`, so they match something.
-fn patterns(sim: &tss_sim::Tree, rng: &mut Rng) -> String {
+fn patterns(sim: &tss_fakefs::Tree, rng: &mut Rng) -> String {
     let dirs: Vec<EntryId> = sim
         .ids()
         .filter(|&id| id != EntryId::ROOT && matches!(sim.entry(id).kind, Kind::Dir(_)))
@@ -305,7 +306,7 @@ fn patterns(sim: &tss_sim::Tree, rng: &mut Rng) -> String {
         .join(", ")
 }
 
-fn any_filter(sim: &tss_sim::Tree, seed: u64) -> Filter {
+fn any_filter(sim: &tss_fakefs::Tree, seed: u64) -> Filter {
     let mut rng = Rng::new(seed);
     Filter {
         include: if rng.chance(0.6) {
@@ -488,4 +489,125 @@ fn folded_directories_propagate_folded_count_up_to_ancestors_unless_excluded() {
     assert_eq!(filtered_excl.sums(DirId(2)).folded, 0);
     assert_eq!(filtered_excl.sums(DirId(1)).folded, 0);
     assert_eq!(filtered_excl.sums(DirId::ROOT).folded, 0);
+}
+
+/// Each of `steps` takes a folder, or a folder's first file, out of
+/// `engine`'s tree: what changed, as [`Filtered::follow`] takes it.
+fn take_out(engine: &mut Engine, steps: &[(bool, u32)]) -> Vec<Changed> {
+    let mut out = Vec::new();
+    for &(whole, pick) in steps {
+        let tree = engine.tree().expect("a tree");
+        let below_root: Vec<DirId> = tree.top_down(DirId::ROOT).into_iter().skip(1).collect();
+        let Some(&dir) = below_root.get(pick as usize % below_root.len().max(1)) else {
+            break;
+        };
+        let parent = tree.parent(dir).expect("below the root");
+        let files = tree.file_count(dir);
+        if whole {
+            engine.forget(dir).expect("taken out");
+            out.push(Changed {
+                folders: vec![parent],
+                below: Vec::new(),
+            });
+        } else if files > 0 && engine.forget_files(dir, &[0]) {
+            out.push(Changed {
+                folders: vec![dir],
+                below: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// A view followed through folders and files taken out matches one
+    /// worked out afresh, folder by folder.
+    #[test]
+    fn a_view_followed_through_changes_matches_one_worked_out_afresh(
+        tree_seed in 0u64..6,
+        filter_seed: u64,
+        steps in proptest::collection::vec(any::<(bool, u32)>(), 1..8),
+    ) {
+        // Arrange
+        let (sim, mut engine) = scanned(tree_seed, 3_000);
+        let matcher = any_filter(&sim, filter_seed).compile(NOW).expect("patterns made to be valid");
+        let mut filtered = Filtered::new(engine.tree().expect("a tree"), matcher.clone());
+
+        // Act
+        for changed in take_out(&mut engine, &steps) {
+            prop_assert!(filtered.follow(engine.tree().expect("a tree"), &changed, u64::MAX));
+        }
+
+        // Assert
+        let tree = engine.tree().expect("a tree");
+        let fresh = Filtered::new(tree, matcher);
+        for d in tree.top_down(DirId::ROOT) {
+            prop_assert_eq!(filtered.sums(d), fresh.sums(d), "folder {:?}", d);
+        }
+    }
+}
+
+#[test]
+fn following_one_folder_works_out_only_it_and_a_folder_scanned_again_works_out_all_below_it() {
+    // Arrange: a folder three levels down, with folders below it.
+    let (_, engine) = scanned(4, 3_000);
+    let tree = engine.tree().expect("a tree");
+    let matcher = Filter {
+        larger_than: 1,
+        ..Filter::default()
+    }
+    .compile(NOW)
+    .expect("valid");
+    let mut filtered = Filtered::new(tree, matcher);
+    let deep = tree
+        .top_down(DirId::ROOT)
+        .into_iter()
+        .find(|&d| ancestors(tree, d).count() == 4 && tree.children(d).next().is_some())
+        .expect("a folder three levels down with folders in it");
+    let below = tree.top_down(deep).len() as u64;
+
+    // Act
+    let before = filtered.worked_out();
+    let one = Changed {
+        folders: vec![deep],
+        below: Vec::new(),
+    };
+    let followed_one = filtered.follow(tree, &one, u64::MAX);
+    let after_one = filtered.worked_out();
+    let all = Changed {
+        folders: Vec::new(),
+        below: vec![deep],
+    };
+    let followed_all = filtered.follow(tree, &all, u64::MAX);
+    let after_all = filtered.worked_out();
+
+    // Assert
+    assert!(followed_one && followed_all);
+    assert_eq!(after_one - before, 1);
+    assert_eq!(after_all - after_one, below);
+}
+
+#[test]
+fn a_change_bigger_than_asked_for_is_left_alone_and_stopping_gives_nothing() {
+    // Arrange
+    let (_, engine) = scanned(2, 3_000);
+    let tree = engine.tree().expect("a tree");
+    let matcher = Filter::default().compile(NOW).expect("valid");
+    let mut filtered = Filtered::new(tree, matcher.clone());
+    let everything = Changed {
+        folders: Vec::new(),
+        below: vec![DirId::ROOT],
+    };
+
+    // Act
+    let before = filtered.worked_out();
+    let followed = filtered.follow(tree, &everything, tree.totals(DirId::ROOT).items - 1);
+    let stopped = Filtered::unless(tree, matcher, || true);
+
+    // Assert
+    assert!(!followed);
+    assert_eq!(filtered.worked_out(), before, "nothing worked out");
+    assert!(stopped.is_none());
 }

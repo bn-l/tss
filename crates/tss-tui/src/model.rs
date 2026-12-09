@@ -6,7 +6,7 @@
 //! and again after a rescan; its name doesn't. So the selection and marks
 //! keep following it (plan, section 5.3).
 
-use tss_filter::{FileClass, Filtered};
+use tss_filter::{FileClass, Filtered, InDir};
 use tss_scan::DirId;
 use tss_tree::{DirFlags, File, FileFlags, FileKind, Name, Tree};
 
@@ -37,7 +37,7 @@ impl Item {
 /// one folder never meet in practice. Only the interface's identities use
 /// it; nothing is ever decided by it alone.
 pub fn name_hash(name: &[u8]) -> u64 {
-    tss_sys::fs::fnv1a64(name)
+    tss_os::fs::fnv1a64(name)
 }
 
 /// What an entry is, as the interface draws it.
@@ -290,29 +290,8 @@ impl<'t> View<'t> {
     /// The places of the `k` largest of `dir`'s files that show, largest
     /// first.
     pub fn largest_files(&self, dir: DirId, k: usize) -> Vec<u32> {
-        let tree = self.tree;
-        let Some(f) = self.filter else {
-            return tree.largest_files(dir, k);
-        };
-        let test = f.in_dir(tree, dir);
-        if tree.flags(dir).contains(DirFlags::LISTED) {
-            // Largest first already: the first k it keeps.
-            let all = 0..tree.file_count(dir) as u32;
-            all.clone()
-                .zip(tree.files_at(dir, all))
-                .filter(|(_, file)| test.keeps(file))
-                .map(|(p, _)| p)
-                .take(k)
-                .collect()
-        } else {
-            let mut kept: Vec<u32> = tree
-                .largest_files(dir, k.max(STAGED_LOOK))
-                .into_iter()
-                .filter(|&p| test.keeps(&tree.file(dir, p)))
-                .collect();
-            kept.truncate(k);
-            kept
-        }
+        let test = self.filter.map(|f| f.in_dir(self.tree, dir));
+        largest_files(self.tree, test.as_ref(), dir, k)
     }
 
     /// Whether `item` shows: it is in the tree and, filtered, kept.
@@ -380,6 +359,32 @@ impl<'t> View<'t> {
             .map(|d| self.dir_entry(d))
             .chain(files.into_iter().map(|(_, e)| e))
             .collect()
+    }
+}
+
+/// The places of the `k` largest of `dir`'s files that `test` keeps,
+/// largest first.
+pub fn largest_files(tree: &Tree, test: Option<&InDir<'_>>, dir: DirId, k: usize) -> Vec<u32> {
+    let Some(test) = test else {
+        return tree.largest_files(dir, k);
+    };
+    if tree.flags(dir).contains(DirFlags::LISTED) {
+        // Largest first already: the first k it keeps.
+        let all = 0..tree.file_count(dir) as u32;
+        all.clone()
+            .zip(tree.files_at(dir, all))
+            .filter(|(_, file)| test.keeps(file))
+            .map(|(p, _)| p)
+            .take(k)
+            .collect()
+    } else {
+        let mut kept: Vec<u32> = tree
+            .largest_files(dir, k.max(STAGED_LOOK))
+            .into_iter()
+            .filter(|&p| test.keeps(&tree.file(dir, p)))
+            .collect();
+        kept.truncate(k);
+        kept
     }
 }
 

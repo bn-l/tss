@@ -1,6 +1,6 @@
 //! The native Windows backend (plan, section 4.4): each folder listed a
 //! 64 KiB buffer at a time, every entry's sizes, times and file id with its
-//! name (`tss_sys::windir`), so no file is asked about on its own. Folders
+//! name (`tss_os::windir`), so no file is asked about on its own. Folders
 //! are opened relative to their parent's handle. Symbolic links, junctions
 //! and mount points are never gone through unless links are followed
 //! (`-L`). It first runs in phase 9; until then it is built and linted.
@@ -15,7 +15,7 @@ use std::io;
 use std::os::windows::io::{AsHandle, OwnedHandle};
 use std::path::Path;
 
-use tss_sys::windir::{self, Entry, Own, ReadMode};
+use tss_os::windir::{self, Entry, Own, ReadMode};
 
 use crate::names;
 use crate::{Backend, Child, EntryBatch, EntryFlags, EntryKind, RawEntry};

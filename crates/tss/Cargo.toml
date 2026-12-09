@@ -1,0 +1,47 @@
+[package]
+name = "tss"
+description = "A fast disk-usage analyser with an ncdu view, a cleanup tab and a duplicate finder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tss"
+path = "src/main.rs"
+
+[dependencies]
+crossterm.workspace = true
+clap.workspace = true
+eyre.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+tss-config.workspace = true
+tss-ingest.workspace = true
+tss-snapshot.workspace = true
+tss-watch.workspace = true
+# -o writes ncdu exports compressed when the name ends .zst.
+zstd.workspace = true
+tss-tui.workspace = true
+tss-filter.workspace = true
+tss-delete.workspace = true
+# sim: demo mode reads the generated files' contents.
+tss-duplicates = { workspace = true, features = ["fakefs"] }
+tss-scan.workspace = true
+tss-smart.workspace = true
+# Demo mode's tree and in-memory file system.
+tss-fakefs.workspace = true
+tss-os.workspace = true
+tss-tree.workspace = true
+
+[dev-dependencies]
+cap-std.workspace = true
+tempfile = "3"
+# The interface driven in a pseudo-terminal, its screen parsed (plan, section 12.3).
+portable-pty = "0.9"
+vt100 = "0.18"
+
+[lints]
+workspace = true

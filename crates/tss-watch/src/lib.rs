@@ -2,7 +2,7 @@
 //! which folders of a scanned tree changed, from the OS, for the interface to
 //! read again.
 //!
-//! - **macOS:** one directory-level FSEvents stream (via `tss_sys::fsevents`)
+//! - **macOS:** one directory-level FSEvents stream (via `tss_os::fsevents`)
 //!   covers the whole tree cheaply and can replay changes from a saved event
 //!   cursor.
 //! - **Windows:** `ReadDirectoryChangesW` on the root, recursive, covers the
@@ -69,7 +69,7 @@ impl Changes {
 /// FSEvents event id. Other systems keep no history to replay, so none.
 pub fn current_cursor() -> Option<u64> {
     #[cfg(target_os = "macos")]
-    return Some(tss_sys::fsevents::current_event_id());
+    return Some(tss_os::fsevents::current_event_id());
     #[cfg(not(target_os = "macos"))]
     None
 }
@@ -79,7 +79,7 @@ pub fn current_cursor() -> Option<u64> {
 #[cfg(target_os = "macos")]
 pub fn volume_id(path: &Path) -> Option<String> {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    tss_sys::fsevents::volume_uuid(&canonical)
+    tss_os::fsevents::volume_uuid(&canonical)
 }
 
 /// Called as each event arrives, to wake whoever waits for them.
@@ -117,8 +117,8 @@ impl WatchFeed {
 enum Backend {
     #[cfg(target_os = "macos")]
     Mac {
-        _stream: tss_sys::fsevents::Stream,
-        events: Receiver<tss_sys::fsevents::Event>,
+        _stream: tss_os::fsevents::Stream,
+        events: Receiver<tss_os::fsevents::Event>,
         overflow: Arc<AtomicBool>,
     },
     #[cfg(not(target_os = "macos"))]
@@ -185,7 +185,7 @@ impl Watch {
         let waking = Arc::clone(&wake);
         let overflow_cb = Arc::clone(&overflow);
 
-        let stream = tss_sys::fsevents::Stream::start(
+        let stream = tss_os::fsevents::Stream::start(
             &canonical_root,
             since,
             std::time::Duration::from_millis(200),
@@ -364,13 +364,13 @@ impl Watch {
                 }
                 for event in events.try_iter() {
                     match event {
-                        tss_sys::fsevents::Event::Dir { path, id } => {
+                        tss_os::fsevents::Event::Dir { path, id } => {
                             bump_cursor(&mut out.cursor, id);
                             if let Some(translated) = self.translate(&path) {
                                 out.dirs.insert(translated);
                             }
                         }
-                        tss_sys::fsevents::Event::Subtree { path, id } => {
+                        tss_os::fsevents::Event::Subtree { path, id } => {
                             bump_cursor(&mut out.cursor, id);
                             if let Some(translated) = self.translate(&path) {
                                 if translated == self.display_root {
@@ -382,14 +382,14 @@ impl Watch {
                                 out.rescan_all = true;
                             }
                         }
-                        tss_sys::fsevents::Event::RescanAll { id } => {
+                        tss_os::fsevents::Event::RescanAll { id } => {
                             bump_cursor(&mut out.cursor, id);
                             warn!(
                                 "FSEvents reported lost/wrapped/root-changed events; the whole tree will be read again"
                             );
                             out.rescan_all = true;
                         }
-                        tss_sys::fsevents::Event::HistoryDone { id } => {
+                        tss_os::fsevents::Event::HistoryDone { id } => {
                             bump_cursor(&mut out.cursor, id);
                             out.history_done = true;
                         }
@@ -533,6 +533,30 @@ mod tests {
             "expected {:?} in {seen:?}",
             root.join("music")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn more_changes_than_the_queue_holds_before_they_are_read_ask_for_everything_again() {
+        // Arrange: a followed folder, nothing read from the watch.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = std::fs::canonicalize(dir.path()).expect("its real path");
+        let mut watch = Watch::start(&root).expect("watching");
+        watch.follow(std::slice::from_ref(&root));
+        std::thread::sleep(Duration::from_millis(200));
+
+        // Act: more files made than the queue between inotify and tss
+        // holds, then the watch read once they have all arrived.
+        for i in 0..(2 * CHANNEL_CAP) {
+            std::fs::write(root.join(format!("f{i}")), b"x").expect("a file");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let first = watch.changed();
+        let second = watch.changed();
+
+        // Assert: the overflow asks for everything once, then is over.
+        assert!(first.rescan_all, "{first:?}");
+        assert!(!second.rescan_all);
     }
 
     #[cfg(target_os = "linux")]

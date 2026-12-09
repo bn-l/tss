@@ -128,6 +128,11 @@ impl Deleter {
         Deleter { mode, protect, journal }
     }
 
+    /// What it refuses, for those who would offer something to delete.
+    pub fn protect(&self) -> &Protect {
+        &self.protect
+    }
+
     /// Deletes `t`, once it is checked to be what the scan saw and not
     /// protected, with the intent written down first.
     ///
@@ -203,8 +208,7 @@ fn check(t: &Target) -> Result<(), Refused> {
         io::ErrorKind::NotFound => Refused::Gone,
         _ => Refused::Failed(e.to_string()),
     })?;
-    let now_id =
-        tss_sys::identity::from_metadata(&meta).or_else(|| tss_sys::identity::from_path_nofollow(&t.path).ok());
+    let now_id = tss_os::identity::from_metadata(&meta).or_else(|| tss_os::identity::from_path_nofollow(&t.path).ok());
 
     match t.expect {
         Expect::Dir { inode } => {
@@ -234,7 +238,7 @@ fn check(t: &Target) -> Result<(), Refused> {
             if meta.len() != size {
                 return Err(Refused::Changed("its length changed"));
             }
-            let modified = meta.modified().ok().map(tss_sys::time::unix_seconds);
+            let modified = meta.modified().ok().map(tss_os::time::unix_seconds);
             if modified.is_some_and(|m| m != mtime) {
                 return Err(Refused::Changed("it was modified"));
             }
@@ -244,7 +248,7 @@ fn check(t: &Target) -> Result<(), Refused> {
                 {
                     return Err(Refused::Changed("another file has its name"));
                 }
-                let now_mtime_ns = meta.modified().ok().map(tss_sys::time::unix_nanos);
+                let now_mtime_ns = meta.modified().ok().map(tss_os::time::unix_nanos);
                 if ex.mtime_ns.is_some() && now_mtime_ns != ex.mtime_ns {
                     return Err(Refused::Changed("it was modified"));
                 }
@@ -260,14 +264,14 @@ fn check(t: &Target) -> Result<(), Refused> {
 
 fn read_exact(path: &Path) -> io::Result<Exact> {
     let meta = fs::symlink_metadata(path)?;
-    let id = match tss_sys::identity::from_metadata(&meta) {
+    let id = match tss_os::identity::from_metadata(&meta) {
         Some(id) => id,
-        None => tss_sys::identity::from_path_nofollow(path)?,
+        None => tss_os::identity::from_path_nofollow(path)?,
     };
     Ok(Exact {
         device: id.device,
         inode: id.inode,
-        mtime_ns: meta.modified().ok().map(tss_sys::time::unix_nanos),
+        mtime_ns: meta.modified().ok().map(tss_os::time::unix_nanos),
         ctime_ns: ctime_nanos(&meta),
     })
 }
@@ -297,9 +301,7 @@ fn act(path: &Path, expect: &Expect, mode: &Mode) -> Result<(), Refused> {
         Mode::Folder(folder) => {
             fs::create_dir_all(folder).map_err(|e| failed(e.to_string()))?;
             let name = path.file_name().map_or_else(|| OsString::from("item"), OsString::from);
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
+            let stamp = tss_os::time::unix_nanos(std::time::SystemTime::now());
             let mut into = folder.join(&name);
             if fs::symlink_metadata(&into).is_ok() {
                 let prefix = truncate_name(&name, 190);

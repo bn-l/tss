@@ -12,7 +12,7 @@ source "$(dirname "$0")/lib/fixture-guard.sh"
 tree=$(require_fixture "${1:-}")
 cd "$(dirname "$0")/.."
 
-cargo build --release --quiet -p tss-sys --example bulk_spike
+cargo build --release --quiet -p tss-os --example bulk_spike
 spike=target/release/examples/bulk_spike
 out=target/bench/spike-bulk.csv
 mkdir -p target/bench

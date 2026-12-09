@@ -1,0 +1,637 @@
+//! The Smart tab end to end (PLAN_responsive-interface.md, 8.7): a real
+//! home folder in a temporary folder, scanned, matched on the tab's worker,
+//! and acted on with keys as the user would.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crossterm::event::KeyCode;
+use tss_smart::{Os, Places, RULES, Rule};
+
+use super::*;
+use crate::app::Options;
+use crate::strings::STRINGS;
+use crate::testing::{frame, on_disk, press, text, until, until_asking};
+
+/// A home folder: its folder, and its path as the scan sees it.
+struct Home {
+    dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+/// Writes `bytes` at `rel` below `root`, making the folders above it.
+fn put(root: &Path, rel: &str, bytes: &[u8]) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().expect("a folder above")).expect("make the folders");
+    std::fs::write(path, bytes).expect("write the file");
+}
+
+const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+
+/// A home folder holding, all of it two months old:
+/// - `proj/node_modules`, beside its lockfile: regenerable, suggested;
+/// - `cache`, a tagged cache: safe, suggested;
+/// - `loose/node_modules`, with no lockfile: to review, not suggested;
+/// - `.config/tool`, a tagged cache in a protected folder;
+/// - `keep.txt`, nothing.
+fn home() -> Home {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    put(&root, "proj/package.json", b"{}");
+    put(&root, "proj/package-lock.json", b"{}");
+    put(&root, "proj/node_modules/x/index.js", &[1; 9_000]);
+    put(&root, "cache/CACHEDIR.TAG", TAG);
+    put(&root, "cache/blob", &[2; 30_000]);
+    put(&root, "loose/package.json", b"{}");
+    put(&root, "loose/node_modules/y/index.js", &[3; 5_000]);
+    put(&root, ".config/tool/CACHEDIR.TAG", TAG);
+    put(&root, "keep.txt", b"kept");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 86_400);
+    for e in walk(&root) {
+        std::fs::File::open(&e)
+            .and_then(|f| f.set_modified(old))
+            .expect("two months back");
+    }
+    let root = root.canonicalize().expect("its path");
+    Home { dir, root }
+}
+
+/// Everything at and below `root`, deepest first.
+fn walk(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(root).expect("a folder").flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            out.extend(walk(&e.path()));
+        }
+        out.push(e.path());
+    }
+    out.push(root.to_owned());
+    out
+}
+
+/// The built-in rules, any size worth suggesting, for a home at `home`.
+fn rules(home: &Path) -> Arc<Rules> {
+    let any_size: Vec<Rule> = RULES.iter().map(|r| Rule { min_size: 0, ..*r }).collect();
+    let rules: &'static [Rule] = Box::leak(any_size.into_boxed_slice());
+    let places = Places::on(Os::here(), Some(home.to_string_lossy().into_owned()), Vec::new());
+    Arc::new(Rules::new(rules, Os::here(), &places))
+}
+
+/// The interface over `home`, on the Smart tab, deleting into a stand-in
+/// Trash beside it and refusing tss's protected paths, its matches in.
+fn app(home: &Home, options: Options) -> App {
+    let (engine, _) = on_disk(&home.root);
+    let deleter = tss_delete::Deleter::new(
+        tss_delete::Mode::Folder(home.dir.path().join("trash")),
+        tss_delete::Protect::new(Some(&home.root), &home.root, &[]),
+        tss_delete::Journal::at(home.dir.path().join("journal.jsonl")),
+    );
+    let mut app = App::new(
+        engine,
+        Options {
+            tab: Tab::Smart,
+            smart: Some(rules(&home.root)),
+            ..options
+        },
+    )
+    .with_changes(crate::delete::Changes {
+        deleter: Some(Arc::new(deleter)),
+        replacer: None,
+        permanent: false,
+    });
+    until(&mut app, |a| a.smart.matches().is_some());
+    app
+}
+
+/// Each match: its path below the home folder, and its level.
+fn listed(app: &App, home: &Home) -> Vec<(String, Level)> {
+    app.smart
+        .items()
+        .iter()
+        .map(|m| (below(home, &m.found.path), m.level()))
+        .collect()
+}
+
+fn below(home: &Home, path: &Path) -> String {
+    path.strip_prefix(&home.root)
+        .expect("below the home folder")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The item of the match at `rel` below the home folder.
+fn item(app: &App, home: &Home, rel: &str) -> Item {
+    app.smart
+        .items()
+        .iter()
+        .find(|m| m.found.path == home.root.join(rel))
+        .map(Match::item)
+        .unwrap_or_else(|| panic!("{rel} matched"))
+}
+
+/// Moves the cursor to the line `is` picks.
+fn choose(app: &mut App, is: impl Fn(&App, Row) -> bool) {
+    let rows = app.smart.rows().to_vec();
+    let at = rows.iter().position(|&r| is(app, r)).expect("a line to choose");
+    app.smart.choose(at);
+}
+
+/// The line of the match at `rel`, opening its category first.
+fn choose_item(app: &mut App, home: &Home, rel: &str) {
+    let path = home.root.join(rel);
+    let category = app
+        .smart
+        .items()
+        .iter()
+        .find(|m| m.found.path == path)
+        .map(|m| m.groups()[1])
+        .expect("a match there");
+    if !app.smart.open(category) {
+        app.smart.toggle(category);
+    }
+    choose(
+        app,
+        |a, r| matches!(r, Row::Item(i) if a.smart.items()[i].found.path == path),
+    );
+}
+
+#[test]
+fn the_matches_are_grouped_by_level_protected_last_and_none_is_ticked_as_the_tab_opens() {
+    // Arrange
+    let home = home();
+
+    // Act
+    let mut app = app(&home, Options::default());
+    let screen = text(&frame(&mut app));
+
+    // Assert
+    let mut found = listed(&app, &home);
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            (".config/tool".to_owned(), Level::Protected),
+            ("cache".to_owned(), Level::Safe),
+            ("loose/node_modules".to_owned(), Level::Review),
+            ("proj/node_modules".to_owned(), Level::Regenerable),
+        ]
+    );
+    let levels: Vec<Level> = app.smart.items().iter().map(Match::level).collect();
+    assert!(levels.is_sorted(), "{levels:?}");
+    assert!(app.marks.is_empty());
+    assert!(
+        screen.contains(STRINGS.smart.safe) && screen.contains(STRINGS.smart.protected),
+        "{screen}"
+    );
+}
+
+#[test]
+fn s_ticks_exactly_the_suggested_items_and_the_label_shows_what_they_free() {
+    // Arrange
+    let home = home();
+    let mut app = app(&home, Options::default());
+    let suggested = [item(&app, &home, "proj/node_modules"), item(&app, &home, "cache")];
+    let tree = app.tree().expect("a tree");
+    let frees: u64 = suggested
+        .iter()
+        .map(|&i| model::entry(tree, i).expect("there").allocated)
+        .sum();
+
+    // Act
+    press(&mut app, KeyCode::Char('s'));
+    let bar = text(&frame(&mut app)).chars().take(140).collect::<String>();
+
+    // Assert
+    assert_eq!(app.marks, suggested.into_iter().collect());
+    assert!(bar.contains(&format!("Smart  {}", text::size(frees))), "{bar}");
+    assert_eq!(app.smart.matches().map(|m| m.suggested), Some(frees));
+}
+
+#[test]
+fn space_on_a_category_ticks_its_items_and_again_unticks_them() {
+    // Arrange
+    let home = home();
+    let mut app = app(&home, Options::default());
+    choose(&mut app, |_, r| {
+        matches!(r, Row::Group(Group::Category(Level::Review, "dev.deps")))
+    });
+
+    // Act
+    press(&mut app, KeyCode::Char(' '));
+    let ticked = app.marks.clone();
+    press(&mut app, KeyCode::Char(' '));
+
+    // Assert
+    assert_eq!(ticked, [item(&app, &home, "loose/node_modules")].into());
+    assert!(app.marks.is_empty());
+}
+
+#[test]
+fn a_protected_item_can_t_be_ticked_by_hand_or_as_a_suggestion() {
+    // Arrange
+    let home = home();
+    let mut app = app(&home, Options::default());
+    choose_item(&mut app, &home, ".config/tool");
+
+    // Act
+    press(&mut app, KeyCode::Char(' '));
+    let by_hand = app.marks.clone();
+    press(&mut app, KeyCode::Char('s'));
+
+    // Assert
+    let tool = item(&app, &home, ".config/tool");
+    assert!(by_hand.is_empty());
+    assert!(!app.marks.contains(&tool));
+    let protected = app.smart.items().iter().find(|m| m.item() == tool).expect("listed");
+    assert_eq!(
+        protected.protected,
+        Some(Protected::Refused("it holds tools' configuration"))
+    );
+}
+
+#[test]
+fn enter_on_an_item_shows_it_chosen_on_the_ncdu_tab() {
+    // Arrange
+    let home = home();
+    let mut app = app(&home, Options::default());
+    choose_item(&mut app, &home, "proj/node_modules");
+    let modules = item(&app, &home, "proj/node_modules");
+    let proj = app.tree().and_then(|t| t.parent(modules.folder())).expect("its folder");
+
+    // Act
+    press(&mut app, KeyCode::Enter);
+
+    // Assert
+    assert_eq!((app.tab, app.cwd, app.selected), (Tab::Ncdu, proj, Some(modules)));
+}
+
+#[test]
+fn d_deletes_only_the_ticked_items_once_checked_again_and_the_totals_drop() {
+    // Arrange: the suggestions ticked.
+    let home = home();
+    let mut app = app(&home, Options::default());
+    press(&mut app, KeyCode::Char('s'));
+    let before = app.tree().expect("a tree").totals(DirId::ROOT).allocated;
+
+    // Act
+    press(&mut app, KeyCode::Char('d'));
+    until_asking(&mut app);
+    let dialog = text(&frame(&mut app));
+    press(&mut app, KeyCode::Char('y'));
+    let start = std::time::Instant::now();
+    while crate::delete::poll(&mut app) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    frame(&mut app);
+    let at_once = (app.smart.items().len(), app.smart.matches().map(|m| m.suggested));
+    until(&mut app, |a| a.smart.items().len() == 2);
+
+    // Assert: on disk, gone to the stand-in Trash; the rest stays.
+    assert!(dialog.contains("Move 2 items"), "{dialog}");
+    assert_eq!(
+        at_once,
+        (2, Some(0)),
+        "the matches deleted go at once, not at the next match"
+    );
+    assert!(!home.root.join("proj/node_modules").exists() && !home.root.join("cache").exists());
+    assert!(home.root.join("loose/node_modules").exists());
+    let tree = app.tree().expect("a tree");
+    let (fresh, _) = on_disk(&home.root);
+    assert_eq!(
+        tree.totals(DirId::ROOT),
+        fresh.tree().expect("a tree").totals(DirId::ROOT)
+    );
+    assert!(tree.totals(DirId::ROOT).allocated < before);
+    let mut left = listed(&app, &home);
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            (".config/tool".to_owned(), Level::Protected),
+            ("loose/node_modules".to_owned(), Level::Review),
+        ]
+    );
+    assert_eq!(app.smart.matches().map(|m| m.suggested), Some(0));
+}
+
+#[test]
+fn an_item_git_tracks_by_the_time_d_is_pressed_is_left_out_of_the_dialog_with_a_note() {
+    // Arrange: both suggestions ticked, then the cache added to git.
+    let home = home();
+    let mut app = app(&home, Options::default());
+    press(&mut app, KeyCode::Char('s'));
+    for args in [&["init", "-q"][..], &["add", "cache/blob"]] {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&home.root)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("git runs")
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    // Act
+    press(&mut app, KeyCode::Char('d'));
+    until(&mut app, |a| a.overlay.is_some());
+
+    // Assert: only node_modules is asked about, and why the cache isn't is
+    // said.
+    let Some(crate::app::Overlay::Delete { summary, .. }) = &app.overlay else {
+        panic!("the delete dialog");
+    };
+    assert_eq!(summary.items, [item(&app, &home, "proj/node_modules")]);
+    let cache = names::escape(&names::to_bytes(home.root.join("cache").as_os_str())).into_owned();
+    let note = strings::fill(
+        STRINGS.smart.left_out,
+        &[("path", &cache), ("why", &STRINGS.smart.tracked)],
+    );
+    assert_eq!(summary.notes, [note]);
+}
+
+#[test]
+fn read_only_ticks_nothing_and_says_so() {
+    // Arrange
+    let home = home();
+    let mut app = app(
+        &home,
+        Options {
+            read_only: true,
+            ..Options::default()
+        },
+    );
+
+    // Act
+    press(&mut app, KeyCode::Char('s'));
+
+    // Assert
+    assert!(app.marks.is_empty());
+    assert_eq!(app.message(), Some(STRINGS.delete.read_only));
+}
+
+#[test]
+fn a_folder_that_becomes_a_match_while_tss_runs_appears_in_the_tab() {
+    // Arrange: the interface over the home folder, watching it.
+    let home = home();
+    let (engine, ids) = on_disk(&home.root);
+    let sent = Arc::default();
+    let rescanner = crate::testing::DiskRescanner {
+        root: home.root.clone(),
+        ids: ids.into(),
+        sent: Arc::clone(&sent),
+    };
+    let (watch, feed) = tss_watch::Watch::manual(&home.root, tss_watch::Reach::Whole);
+    let mut app = App::new(
+        engine,
+        Options {
+            tab: Tab::Smart,
+            smart: Some(rules(&home.root)),
+            ..Options::default()
+        },
+    )
+    .with_rescanner(Box::new(rescanner))
+    .with_watch(watch);
+    until(&mut app, |a| a.smart.matches().is_some());
+    let before = app.smart.items().len();
+
+    // Act: a cache appears, and the watch says the home folder changed.
+    put(&home.root, "fresh/CACHEDIR.TAG", TAG);
+    feed.send(tss_watch::Changes {
+        dirs: [home.root.clone()].into(),
+        ..tss_watch::Changes::default()
+    });
+    app.watch_tick();
+    app.now += 1.0;
+    app.watch_tick();
+    app.watch_tick();
+    for m in sent.lock().expect("the messages").drain(..) {
+        app.scanning_engine().apply(m);
+    }
+    app.scan_finished();
+    let fresh = home.root.join("fresh");
+    until(&mut app, |a| a.smart.items().iter().any(|m| m.found.path == fresh));
+
+    // Assert
+    assert_eq!(app.smart.items().len(), before + 1);
+}
+
+#[test]
+fn every_category_of_the_rules_has_words() {
+    // Arrange
+    let words = &STRINGS;
+
+    // Act
+    let missing: Vec<&str> = RULES
+        .iter()
+        .map(|r| r.category)
+        .filter(|&c| category_name(words, c) == c)
+        .collect();
+
+    // Assert
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+/// A match of rule `id` at `path`, `size` bytes, suggested or not.
+fn a_match(id: &str, path: &str, size: u64, suggested: bool) -> Match {
+    let rule = RULES.iter().find(|r| r.id == id).expect("a rule of that id");
+    Match {
+        found: tss_smart::Found {
+            rule,
+            at: At::Dir(DirId::ROOT),
+            path: PathBuf::from(path),
+            safety: rule.safety,
+            degraded: None,
+            allocated: size,
+            newest: 0,
+            scanning: false,
+        },
+        why: if suggested { Why::Suggested } else { Why::Recent(7) },
+        protected: None,
+        counted: Counted::default(),
+    }
+}
+
+#[test]
+fn a_match_inside_another_is_counted_once_in_each_sum_and_taking_both_out_leaves_the_sums_right() {
+    // Arrange: the caches folder, a cache in it, a node_modules in it, and
+    // a node_modules elsewhere.
+    let mut m = Matches::new(vec![
+        a_match("sys.user-caches", "/h/Library/Caches", 100, true),
+        a_match("pip.cache", "/h/Library/Caches/pip", 30, true),
+        a_match("node.node_modules", "/h/Library/Caches/x/node_modules", 10, true),
+        a_match("node.node_modules", "/h/proj/node_modules", 50, true),
+    ]);
+    let frees = |m: &Matches, g: Group| m.sums.get(&g).map(|s| (s.count, s.frees));
+    let safe = Group::Level(Level::Safe);
+    let regenerable = Group::Level(Level::Regenerable);
+    let pkgcache = Group::Category(Level::Safe, "dev.pkgcache");
+    let first = (
+        frees(&m, safe),
+        frees(&m, pkgcache),
+        frees(&m, regenerable),
+        m.total,
+        m.suggested,
+    );
+
+    // Act: the caches folder deleted, with all inside it.
+    m.drop_where(|x| x.found.path.starts_with("/h/Library/Caches"));
+
+    // Assert
+    assert_eq!(
+        first,
+        (Some((2, 100)), Some((1, 30)), Some((2, 60)), 150, 150),
+        "pip is inside the caches folder, and so is one node_modules"
+    );
+    assert_eq!(
+        (frees(&m, safe), frees(&m, regenerable), m.total, m.suggested),
+        (None, Some((1, 50)), 50, 50),
+        "the safe level, emptied, is gone"
+    );
+}
+
+#[test]
+fn the_tab_draws_into_any_width_without_panicking() {
+    // Arrange: matches in, a category open and an item chosen.
+    let home = home();
+    let mut app = app(&home, Options::default());
+    choose_item(&mut app, &home, "cache");
+    let mut buf = ratatui::buffer::Buffer::empty(crate::testing::AREA);
+
+    // Act, assert: each width from nothing to a few columns, at either side.
+    for width in 0..24 {
+        for x in [0, crate::testing::AREA.width - width] {
+            draw(&mut app, &mut buf, Rect::new(x, 2, width, 20));
+        }
+    }
+}
+
+/// A home folder holding nested matches: projects with node_modules, some
+/// inside tagged caches, caches inside caches, and files beside them.
+fn busy_home(seed: u64) -> Home {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    let mut rng = tss_fakefs::Rng::new(seed);
+    // The user's caches folder matches without stopping below, so what is
+    // in it matches too: a match inside another of another level.
+    let user_caches = if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        ".cache"
+    };
+    put(&root, &format!("{user_caches}/app/data"), &[4; 8_000]);
+    for p in 0..12 {
+        let at = match rng.range(0, 4) {
+            0 => format!("p{p}"),
+            1 => format!("cache{}/p{p}", rng.range(0, 3)),
+            2 => format!("{user_caches}/p{p}"),
+            _ => format!("deep/a{}/p{p}", rng.range(0, 2)),
+        };
+        put(&root, &format!("{at}/package.json"), b"{}");
+        if rng.range(0, 2) == 0 {
+            put(&root, &format!("{at}/package-lock.json"), b"{}");
+        }
+        put(
+            &root,
+            &format!("{at}/node_modules/m/index.js"),
+            &vec![1; rng.range(1, 40) as usize * 1_000],
+        );
+        put(&root, &format!("{at}/src.rs"), b"fn main() {}");
+    }
+    for c in 0..3 {
+        put(&root, &format!("cache{c}/CACHEDIR.TAG"), TAG);
+        put(&root, &format!("cache{c}/inner/CACHEDIR.TAG"), TAG);
+        put(
+            &root,
+            &format!("cache{c}/blob"),
+            &vec![2; rng.range(1, 60) as usize * 1_000],
+        );
+    }
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 86_400);
+    for e in walk(&root) {
+        std::fs::File::open(&e)
+            .and_then(|f| f.set_modified(old))
+            .expect("two months back");
+    }
+    let root = root.canonicalize().expect("its path");
+    Home { dir, root }
+}
+
+#[test]
+fn after_each_change_the_matches_kept_agree_with_ones_worked_out_from_scratch() {
+    for seed in 1..=12 {
+        // Arrange
+        let home = busy_home(seed);
+        let mut app = app(&home, Options::default());
+        let mut rng = tss_fakefs::Rng::new(seed ^ 0x5eed);
+
+        for step in 0..8 {
+            // Act: a folder or a file somewhere deleted from the tree, as
+            // deleting does, and a pass of the loop to mend the matches.
+            let tree = app.tree().expect("a tree");
+            let folders: Vec<DirId> = std::iter::successors(Some(vec![DirId::ROOT]), |level| {
+                let next: Vec<DirId> = level.iter().flat_map(|&d| tree.children(d)).collect();
+                (!next.is_empty()).then_some(next)
+            })
+            .flatten()
+            .filter(|&d| d != DirId::ROOT)
+            .collect();
+            if folders.is_empty() {
+                break;
+            }
+            let d = folders[rng.range(0, folders.len() as u64) as usize];
+            if rng.range(0, 3) == 0 && tree.file_count(d) > 0 {
+                assert!(app.engine.forget_files(d, &[0]));
+            } else {
+                app.engine.forget(d).expect("taken out");
+            }
+            app.after_tree_change();
+            frame(&mut app);
+
+            // Assert: what is kept is in the tree, and its sums are what
+            // counting it afresh gives.
+            let tree = app.tree().expect("a tree");
+            let kept = app.smart.matches().expect("matches");
+            for m in &kept.items {
+                assert!(
+                    model::entry(tree, m.item()).is_some(),
+                    "seed {seed}, step {step}: {:?} kept, gone from the tree",
+                    m.found.path
+                );
+            }
+            let afresh = Matches::new(
+                kept.items
+                    .iter()
+                    .map(|m| Match {
+                        counted: Counted::default(),
+                        ..m.clone()
+                    })
+                    .collect(),
+            );
+            assert_eq!(
+                (&kept.sums, kept.suggested, kept.total),
+                (&afresh.sums, afresh.suggested, afresh.total),
+                "seed {seed}, step {step}"
+            );
+        }
+
+        // Assert: once matched again, the same as a match of the tree from
+        // scratch.
+        let tree = app.tree().expect("a tree");
+        let fresh = rules(&home.root)
+            .find(tree, &home.root, &|| false)
+            .expect("not stopped");
+        let fresh: std::collections::BTreeSet<(PathBuf, &str)> =
+            fresh.into_iter().map(|f| (f.path, f.rule.id)).collect();
+        until(&mut app, |a| {
+            let kept: std::collections::BTreeSet<(PathBuf, &str)> = a
+                .smart
+                .items()
+                .iter()
+                .map(|m| (m.found.path.clone(), m.found.rule.id))
+                .collect();
+            kept == fresh
+        });
+    }
+}

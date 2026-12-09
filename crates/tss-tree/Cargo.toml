@@ -13,7 +13,7 @@ imbl.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
 tss-scan.workspace = true
-tss-sys.workspace = true
+tss-os.workspace = true
 # File names, a block at a time (plan, section 5.4).
 zstd.workspace = true
 
@@ -23,7 +23,7 @@ counting = []
 
 [dev-dependencies]
 proptest.workspace = true
-tss-sim.workspace = true
+tss-fakefs.workspace = true
 
 [lints]
 workspace = true

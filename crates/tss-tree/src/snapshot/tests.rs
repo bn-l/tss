@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use proptest::prelude::*;
+use tss_fakefs::memfs::MemFs;
+use tss_fakefs::{EntryId, Kind, Shape, run_scan};
 use tss_scan::{DirIds, DirStatus, Message, Scan, ScanOptions};
-use tss_sim::memfs::MemFs;
-use tss_sim::{EntryId, Kind, Shape, run_scan};
 
 use super::*;
 use crate::tests::{by_path, readable, scan};
@@ -43,7 +43,7 @@ fn a_tree_written_out_and_read_back_is_the_same_tree() {
     let (mut linked, mut unreadable) = (0, 0);
     for seed in 0..8 {
         // Arrange
-        let sim = tss_sim::generate(&Shape::new(seed, 3_000));
+        let sim = tss_fakefs::generate(&Shape::new(seed, 3_000));
         linked += sim
             .ids()
             .filter(|&e| matches!(sim.entry(e).kind, Kind::HardLink(_)))
@@ -67,7 +67,7 @@ fn a_tree_written_out_and_read_back_is_the_same_tree() {
 fn a_tree_with_folders_taken_out_and_scanned_again_and_files_deleted_reads_back_without_them() {
     // Arrange: a folder detached and scanned again, so the arena holds the
     // old one too; files taken out of the root.
-    let sim = tss_sim::generate(&Shape::new(5, 3_000));
+    let sim = tss_fakefs::generate(&Shape::new(5, 3_000));
     let (mut tree, of) = scan(&sim, 5);
     let target = sim
         .children(EntryId::ROOT)
@@ -116,7 +116,7 @@ fn a_tree_with_folders_taken_out_and_scanned_again_and_files_deleted_reads_back_
 #[test]
 fn a_tree_still_being_scanned_isnt_written() {
     // Arrange: the root opened, its listing not yet closed.
-    let sim = tss_sim::generate(&Shape::new(1, 50));
+    let sim = tss_fakefs::generate(&Shape::new(1, 50));
     let scan = Scan::new(MemFs::new(Arc::new(sim)), PathBuf::from("/"), ScanOptions::default());
     let mut tree = None;
     run_scan(&scan, 1, 1, |m| {
@@ -131,7 +131,7 @@ fn a_tree_still_being_scanned_isnt_written() {
 
 /// The sections of a small scanned tree.
 fn sections() -> Sections {
-    let sim = tss_sim::generate(&Shape::new(3, 400));
+    let sim = tss_fakefs::generate(&Shape::new(3, 400));
     scan(&sim, 3).0.to_sections().expect("a finished tree")
 }
 

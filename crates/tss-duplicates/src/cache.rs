@@ -9,11 +9,19 @@
 //! stale hash (fclones documents this), which is why every action compares
 //! the bytes again first (section 9.6).
 //!
-//! The file is the entries one after another, 100 bytes each, behind a magic
-//! number: written whole to a temporary name and renamed, mode 0600, via
-//! `tss_sys::fs::write_atomic`. An entry unused for [`KEEP_DAYS`] is dropped.
-//! It loads on first use, on a reader thread, and saves when last dropped or
-//! asked.
+//! What is remembered of a file is what lockstep hashing learned of it
+//! (PLAN_responsive-interface.md, 6.1): the hash of its bytes to the end of
+//! each of lockstep's blocks in turn, as far as it was read, and its whole
+//! hash if it was read to the end. Lockstep's blocks are the same from run
+//! to run, so a file set apart early is told apart again without reading
+//! it, and a second look reads no more than the first.
+//!
+//! The file is the entries one after another behind a magic number: each
+//! its key, the day it was last used, whether a whole hash follows and how
+//! many hashes of its first bytes, then those. It is written whole to a
+//! temporary name and renamed, mode 0600, via `tss_os::fs::write_atomic`.
+//! An entry unused for [`KEEP_DAYS`] is dropped. It loads on first use, on a
+//! reader thread, and saves when last dropped or asked.
 
 use std::collections::HashMap;
 use std::fs;
@@ -26,10 +34,18 @@ use tracing::{debug, warn};
 
 use crate::Identity;
 
-/// The file's first bytes, and the version of its layout (128-bit inodes).
-const MAGIC: &[u8; 8] = b"tsshash2";
-/// Device (8), inode (16), length (8), two times (32), hash (32), day (4).
-const RECORD: usize = 8 + 16 + 8 + 16 * 2 + 32 + 4;
+/// The file's first bytes, and the version of its layout: the hashes of
+/// files' first bytes too. An older cache is dropped and built again.
+const MAGIC: &[u8; 8] = b"tsshash3";
+/// Device (8), inode (16), length (8), two times (32), day (4), whether a
+/// whole hash follows (1), how many prefixes do (1).
+const HEAD: usize = 8 + 16 + 8 + 16 * 2 + 4 + 2;
+/// A prefix's hash is kept to 16 bytes: it is only compared with another
+/// file's of the same length, never trusted alone.
+pub type Prefix = [u8; 16];
+/// Prefixes remembered of a file at most: lockstep's first eight blocks,
+/// nearly 16 MiB, past which few files are still told apart.
+pub const PREFIXES: usize = 8;
 /// Entries unused this many days are dropped.
 pub const KEEP_DAYS: u32 = 90;
 
@@ -49,11 +65,36 @@ pub struct Key {
     pub stamp: Stamp,
 }
 
+/// What lockstep hashing learned of a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Learned {
+    /// The hashes of its first bytes, to the end of each of lockstep's
+    /// blocks in turn, as far as it was read: [`PREFIXES`] at most.
+    pub prefixes: Vec<Prefix>,
+    /// Its whole contents' hash, if it was read to the end.
+    pub whole: Option<blake3::Hash>,
+}
+
+impl Learned {
+    /// What `other`, learned since of the same file, adds.
+    fn merge(&mut self, other: Learned) {
+        if other.prefixes.len() > self.prefixes.len() {
+            self.prefixes = other.prefixes;
+        }
+        self.whole = other.whole.or(self.whole);
+    }
+}
+
+/// A hash cut to a [`Prefix`].
+pub fn prefix(hash: &blake3::Hash) -> Prefix {
+    hash.as_bytes()[..16].try_into().expect("16 bytes")
+}
+
 /// Hashes remembered between runs.
 #[derive(Debug)]
 pub struct HashCache {
     path: PathBuf,
-    entries: OnceLock<Mutex<HashMap<Key, (blake3::Hash, u32)>>>,
+    entries: OnceLock<Mutex<HashMap<Key, (Learned, u32)>>>,
     dirty: AtomicBool,
 }
 
@@ -67,7 +108,7 @@ impl HashCache {
         }
     }
 
-    fn entries(&self) -> MutexGuard<'_, HashMap<Key, (blake3::Hash, u32)>> {
+    fn entries(&self) -> MutexGuard<'_, HashMap<Key, (Learned, u32)>> {
         self.entries
             .get_or_init(|| Mutex::new(self.load()))
             .lock()
@@ -75,7 +116,7 @@ impl HashCache {
     }
 
     /// What the file holds; nothing if it is missing or not one of ours.
-    fn load(&self) -> HashMap<Key, (blake3::Hash, u32)> {
+    fn load(&self) -> HashMap<Key, (Learned, u32)> {
         let bytes = match fs::read(&self.path) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return HashMap::new(),
@@ -88,26 +129,59 @@ impl HashCache {
             warn!(path = %self.path.display(), "the hash cache isn't one tss wrote, so starting without it");
             return HashMap::new();
         };
-        let out: HashMap<_, _> = records.as_chunks::<RECORD>().0.iter().map(decode).collect();
+        let mut out = HashMap::new();
+        let mut rest = records;
+        while !rest.is_empty() {
+            let Some((key, entry, after)) = decode(rest) else {
+                warn!(path = %self.path.display(), "the hash cache ends part way through an entry; keeping those before it");
+                break;
+            };
+            out.insert(key, entry);
+            rest = after;
+        }
         debug!(entries = out.len(), "hash cache loaded");
         out
     }
 
-    /// The hash remembered for the file `key` names, if it hasn't changed.
-    pub fn get(&self, key: &Key) -> Option<blake3::Hash> {
+    /// What was learned of the file `key` names, if it hasn't changed.
+    pub fn learned(&self, key: &Key) -> Option<Learned> {
         let mut entries = self.entries();
-        let (hash, used) = entries.get_mut(key)?;
+        let (learned, used) = entries.get_mut(key)?;
         let today = today();
         if *used != today {
             *used = today;
             self.dirty.store(true, Ordering::Relaxed);
         }
-        Some(*hash)
+        Some(learned.clone())
     }
 
-    pub fn put(&self, key: Key, hash: blake3::Hash) {
-        self.entries().insert(key, (hash, today()));
+    /// The whole hash remembered for the file `key` names, if it hasn't
+    /// changed.
+    pub fn get(&self, key: &Key) -> Option<blake3::Hash> {
+        self.learned(key)?.whole
+    }
+
+    /// Remembers `learned` of the file `key` names, beside what was.
+    pub fn learn(&self, key: Key, learned: Learned) {
+        self.entries()
+            .entry(key)
+            .and_modify(|(old, used)| {
+                old.merge(learned.clone());
+                *used = today();
+            })
+            .or_insert_with(|| (learned, today()));
         self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Remembers the whole hash of the file `key` names.
+    pub fn put(&self, key: Key, hash: blake3::Hash) {
+        self.learn(
+            key,
+            Learned {
+                prefixes: Vec::new(),
+                whole: Some(hash),
+            },
+        );
     }
 
     /// Writes what changed to the file, leaving out what has gone unused.
@@ -121,10 +195,10 @@ impl HashCache {
         }
         let oldest = today().saturating_sub(KEEP_DAYS);
         let mut out = MAGIC.to_vec();
-        for (key, (hash, used)) in self.entries().iter().filter(|(_, (_, used))| *used >= oldest) {
-            encode(&mut out, key, hash, *used);
+        for (key, (learned, used)) in self.entries().iter().filter(|(_, (_, used))| *used >= oldest) {
+            encode(&mut out, key, learned, *used);
         }
-        if let Err(e) = tss_sys::fs::write_atomic(&self.path, |w| w.write_all(&out)) {
+        if let Err(e) = tss_os::fs::write_atomic(&self.path, |w| w.write_all(&out)) {
             self.dirty.store(true, Ordering::Relaxed);
             return Err(e);
         }
@@ -143,22 +217,31 @@ impl Drop for HashCache {
 
 /// Days since 1970.
 fn today() -> u32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| (d.as_secs() / 86_400) as u32)
+    u32::try_from(tss_os::time::unix_now().max(0) / 86_400).unwrap_or(u32::MAX)
 }
 
-fn encode(out: &mut Vec<u8>, key: &Key, hash: &blake3::Hash, used: u32) {
+fn encode(out: &mut Vec<u8>, key: &Key, learned: &Learned, used: u32) {
+    let prefixes = &learned.prefixes[..learned.prefixes.len().min(PREFIXES)];
     out.extend_from_slice(&key.identity.device.to_le_bytes());
     out.extend_from_slice(&key.identity.inode.to_le_bytes());
     out.extend_from_slice(&key.size.to_le_bytes());
     out.extend_from_slice(&key.stamp.modified.to_le_bytes());
     out.extend_from_slice(&key.stamp.changed.to_le_bytes());
-    out.extend_from_slice(hash.as_bytes());
     out.extend_from_slice(&used.to_le_bytes());
+    out.push(u8::from(learned.whole.is_some()));
+    out.push(prefixes.len() as u8);
+    if let Some(whole) = &learned.whole {
+        out.extend_from_slice(whole.as_bytes());
+    }
+    for p in prefixes {
+        out.extend_from_slice(p);
+    }
 }
 
-fn decode(r: &[u8; RECORD]) -> (Key, (blake3::Hash, u32)) {
+/// The entry at the start of `bytes`, and what follows it; none if it is
+/// cut short or says more than it may.
+fn decode(bytes: &[u8]) -> Option<(Key, (Learned, u32), &[u8])> {
+    let (r, rest) = bytes.split_at_checked(HEAD)?;
     let u64_at = |i: usize| u64::from_le_bytes(r[i..i + 8].try_into().expect("8 bytes"));
     let u128_at = |i: usize| u128::from_le_bytes(r[i..i + 16].try_into().expect("16 bytes"));
     let i128_at = |i: usize| i128::from_le_bytes(r[i..i + 16].try_into().expect("16 bytes"));
@@ -173,7 +256,19 @@ fn decode(r: &[u8; RECORD]) -> (Key, (blake3::Hash, u32)) {
             changed: i128_at(48),
         },
     };
-    let hash = blake3::Hash::from_bytes(r[64..96].try_into().expect("32 bytes"));
-    let used = u32::from_le_bytes(r[96..100].try_into().expect("4 bytes"));
-    (key, (hash, used))
+    let used = u32::from_le_bytes(r[64..68].try_into().expect("4 bytes"));
+    let (has_whole, count) = (r[68], usize::from(r[69]));
+    if has_whole > 1 || count > PREFIXES {
+        return None;
+    }
+    let (whole, rest) = match has_whole {
+        1 => {
+            let (w, rest) = rest.split_at_checked(32)?;
+            (Some(blake3::Hash::from_bytes(w.try_into().expect("32 bytes"))), rest)
+        }
+        _ => (None, rest),
+    };
+    let (p, rest) = rest.split_at_checked(16 * count)?;
+    let prefixes = p.as_chunks::<16>().0.to_vec();
+    Some((key, (Learned { prefixes, whole }, used), rest))
 }

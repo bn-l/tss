@@ -152,15 +152,19 @@ deps:
 
 # The simulator, release-built, over seeds 0 to SEEDS-1 (`just check` runs 5,000; before a phase's gate, 200,000)
 sim SEEDS="5000":
-    TSS_SIM_SEEDS={{SEEDS}} {{guard}} cargo test --release -p tss-engine --test sim
+    TSS_SIM_SEEDS={{SEEDS}} {{guard}} cargo test --release -p tss-ingest --test sim
 
 # Replay one simulator seed, such as one a failure printed
 sim-seed SEED:
-    TSS_SIM_SEED={{SEED}} {{guard}} cargo test --release -p tss-engine --test sim
+    TSS_SIM_SEED={{SEED}} {{guard}} cargo test --release -p tss-ingest --test sim
 
 # How fast the engine applies a scan's messages on one core (phase 3's gate: 3 million entries a second)
 bench-engine:
-    {{guard}} cargo bench -p tss-engine --bench apply
+    {{guard}} cargo bench -p tss-ingest --bench apply
+
+# How long a fixture takes to reopen from the scan cache after five files are added, and a fresh scan, on macOS: `just bench-reopen large`
+bench-reopen TREE *OPTIONS:
+    {{guard}} scripts/reopen-time.sh fixtures/{{TREE}} {{OPTIONS}}
 
 # How quickly the interface answers on a 10M-entry tree in memory that never stops changing, after its scan (TSS_BUSY_ENTRIES, TSS_BUSY_SECONDS)
 bench-busy:
@@ -172,7 +176,7 @@ bench-filter:
 
 # A scan's exact heap, at its peak and at the end, on a fixture: `just heap large`
 heap TREE THREADS="8":
-    {{guard}} cargo run --release -q -p tss-engine --example heap -- fixtures/{{TREE}} {{THREADS}}
+    {{guard}} cargo run --release -q -p tss-ingest --example heap -- fixtures/{{TREE}} {{THREADS}}
 
 # Everything checked locally on the Mac; `just test-linux` checks Linux
 check: fmt-check deps clippy clippy-windows clippy-linux test sim

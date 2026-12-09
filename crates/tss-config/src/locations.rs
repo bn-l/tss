@@ -62,10 +62,10 @@ impl Locations {
     pub fn from_env() -> Result<Locations, LocationError> {
         Locations::for_user(
             Platform::current(),
-            tss_sys::user::is_root(),
+            tss_os::user::is_root(),
             |name| std::env::var_os(name),
             std::env::home_dir(),
-            tss_sys::user::root_home,
+            tss_os::user::root_home,
         )
     }
 
@@ -338,6 +338,34 @@ mod tests {
             err.to_string(),
             "can't find your home folder, so set TSS_CACHE_DIR to say where tss should keep its cache"
         );
+    }
+
+    #[test]
+    fn without_a_home_folder_every_path_given_is_enough_on_every_platform() {
+        // Arrange
+        let given = [
+            ("TSS_CONFIG_PATH", "/s/config.json"),
+            ("TSS_CACHE_DIR", "/s/cache"),
+            ("TSS_LOG", "/s/tss.log"),
+        ];
+
+        // Act
+        let found: Vec<_> = [Platform::MacOs, Platform::Unix, Platform::Windows]
+            .into_iter()
+            .map(|p| resolve(p, &given, None).map(|l| paths(&l).map(Path::to_path_buf)))
+            .collect();
+
+        // Assert
+        for f in found {
+            assert_eq!(
+                f.expect("no home folder needed"),
+                [
+                    Path::new("/s/config.json"),
+                    Path::new("/s/cache"),
+                    Path::new("/s/tss.log")
+                ]
+            );
+        }
     }
 
     #[test]

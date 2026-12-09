@@ -7,13 +7,13 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-tss-sim.workspace = true
+tss-fakefs.workspace = true
 clap.workspace = true
 eyre.workspace = true
 cargo_metadata = "0.23.1"
 serde_json.workspace = true
 tss-scan.workspace = true
-tss-engine.workspace = true
+tss-ingest.workspace = true
 tss-tree.workspace = true
 # hotkeys.md is written from the interface's key bindings.
 tss-tui.workspace = true

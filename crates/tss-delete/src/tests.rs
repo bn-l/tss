@@ -35,13 +35,13 @@ impl Setup {
         let meta = fs::symlink_metadata(&path).expect("there");
         let expect = if meta.is_dir() {
             Expect::Dir {
-                inode: tss_sys::identity::from_path_nofollow(&path).map_or(0, |id| fold_inode(id.inode)),
+                inode: tss_os::identity::from_path_nofollow(&path).map_or(0, |id| fold_inode(id.inode)),
             }
         } else {
             Expect::File {
                 kind: Kind::File,
                 size: meta.len(),
-                mtime: meta.modified().map(tss_sys::time::unix_seconds).expect("a time"),
+                mtime: meta.modified().map(tss_os::time::unix_seconds).expect("a time"),
             }
         };
         Target::new(path, expect)
@@ -114,6 +114,8 @@ fn protected_paths_are_refused_whatever_is_asked() {
     let refused: Vec<Option<&str>> = [
         "home",
         "home/.ssh/id_ed25519",
+        "home/.cargo/bin/tss",
+        "home/.docker/config.json",
         "scan",
         "scan/stuff/inner/x",
         "scan/doomed.txt",
@@ -127,6 +129,8 @@ fn protected_paths_are_refused_whatever_is_asked() {
         refused,
         [
             Some("it is your home folder"),
+            Some("it holds credentials"),
+            Some("it holds installed programs"),
             Some("it holds credentials"),
             Some("it is the folder being scanned"),
             Some("the config file protects it"),

@@ -92,7 +92,11 @@ mod tests {
         // Assert
         assert_eq!(part.get(), &[10, 2, 3]);
         assert_eq!(clone.get(), &[1, 20, 3]);
-        assert_eq!(clone.get().as_ptr(), before, "the clone's was its alone: taken back, not copied");
+        assert_eq!(
+            clone.get().as_ptr(),
+            before,
+            "the clone's was its alone: taken back, not copied"
+        );
         assert!(matches!((&part, &clone), (Part::Own(_), Part::Own(_))));
     }
 }

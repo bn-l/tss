@@ -1,4 +1,4 @@
-//! tss's one theme (plan, section 7.4), as the playground's `accepted` and
+//! tss's theme (plan, section 7.4), as the playground's `accepted` and
 //! `accepted-fallbacks` pages draw it, in whatever the terminal can show.
 //!
 //! The interface is in Sonokai, the terminal's own colours. The ncdu bars
@@ -6,10 +6,16 @@
 //! the accent lavender too, and type-coloured bars give each file type its
 //! own hue.
 //!
-//! xtask's `look` test checks every value here against the playground's
-//! `Theme::for_terminal`, for every look in every terminal.
+//! The Light theme is the same look on the terminal's own light background
+//! and text ([`Colours`]): the interface's shades are the background
+//! darkened a step at a time, and every colour keeps its hue and chroma at
+//! the lightness that sits as far from the light background as it does
+//! from Sonokai's dark one.
+//!
+//! xtask's `look` test checks every value of the Dark theme against the
+//! playground's `Theme::for_terminal`, for every look in every terminal.
 
-pub use tss_config::NcduBars;
+pub use tss_config::{ColourScheme, NcduBars};
 use tss_filter::FileClass;
 
 use crate::color::{Lch, Rgb};
@@ -36,13 +42,42 @@ pub struct Terminal {
     /// No braille, box lines or symbols: ASCII, and the half and full blocks
     /// every console font has.
     pub ascii: bool,
+    /// Its own text and background, once it has said them (OSC 10 and 11):
+    /// asked only for the Light theme.
+    pub colours: Option<Colours>,
+}
+
+impl Terminal {
+    /// Whether the theme changes anything here: with 16 colours or none,
+    /// the terminal's own colours are used whatever is chosen.
+    pub fn themed(&self) -> bool {
+        matches!(self.palette, Palette::Rgb | Palette::Fixed256)
+    }
+}
+
+/// A terminal's own text and background colours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Colours {
+    pub text: Rgb,
+    pub background: Rgb,
 }
 
 /// What the user chose in the options (plan, section 8.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Look {
     pub ncdu: NcduBars,
+    pub scheme: ColourScheme,
 }
+
+/// The Light theme's background where the terminal gives none that is
+/// light, and its text where the terminal's doesn't read on it: near
+/// white and near black, a little blue, as the playground's light looks.
+const PAPER: Lch = Lch::new(0.97, 0.006, 265.0);
+const INK: Lch = Lch::new(0.24, 0.02, 265.0);
+
+/// The least chroma a colour has on the Light theme's background, so it
+/// still reads as a colour once darkened.
+const LIGHT_CHROMA: f64 = 0.08;
 
 /// How the ncdu bars are drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +140,9 @@ impl Theme {
         use sonokai::*;
         let purple = look.ncdu != NcduBars::Type;
         let mut t = Theme::chosen(look, purple);
+        if look.scheme == ColourScheme::Light && terminal.themed() {
+            t = t.on_light(terminal.colours);
+        }
         let few = matches!(terminal.palette, Palette::Ansi16 | Palette::None);
         if terminal.ascii || terminal.palette == Palette::None {
             t.bars = Bars::Classic;
@@ -192,6 +230,54 @@ impl Theme {
         }
     }
 
+    /// This look on a light background: `own`'s, the terminal's, where it
+    /// is light, else [`PAPER`]. Each shade of the interface is the
+    /// background darkened a step; the text is the terminal's where it reads
+    /// on that, else [`INK`]; and every colour keeps its hue and chroma, at
+    /// the lightness as far below the light background as it was above
+    /// Sonokai's dark one. A pale colour, such as the lavender, darkened
+    /// that far would be grey, so a colour has at least [`LIGHT_CHROMA`].
+    fn on_light(self, own: Option<Colours>) -> Theme {
+        let ground = own
+            .map(|c| Lch::from_rgb(c.background))
+            .filter(|g| g.l >= 0.75)
+            .unwrap_or(PAPER);
+        let bg = ground.to_rgb();
+        let text = own
+            .map(|c| c.text)
+            .filter(|t| ground.l - t.lightness() >= 0.35)
+            .unwrap_or_else(|| INK.to_rgb());
+        let dark = Lch::from_rgb(sonokai::BG0).l;
+        let mirror = |c: Lch| {
+            let c = if c.c >= 0.03 {
+                c.with_c(c.c.max(LIGHT_CHROMA))
+            } else {
+                c
+            };
+            c.with_l((ground.l - (c.l - dark)).clamp(0.2, 0.9))
+        };
+        let mirror_rgb = |c: Rgb| mirror(Lch::from_rgb(c)).to_rgb();
+        let shade = |by: f64| ground.with_l(ground.l - by).to_rgb();
+        Theme {
+            bg,
+            panel: shade(0.03),
+            chrome: shade(0.07),
+            chrome_hi: shade(0.13),
+            text,
+            dim: text.mix(bg, 0.3),
+            faint: text.mix(bg, 0.5),
+            accent: mirror_rgb(self.accent),
+            accent_text: bg,
+            error: mirror_rgb(self.error),
+            good: mirror_rgb(self.good),
+            warn: mirror_rgb(self.warn),
+            classes: self.classes.map(mirror),
+            folder: mirror(self.folder),
+            list_kind: self.list_kind.map(|(folders, files)| (mirror(folders), mirror(files))),
+            ..self
+        }
+    }
+
     /// The colour of an item of `class`.
     pub fn class_lch(&self, class: FileClass) -> Lch {
         match class {
@@ -217,3 +303,6 @@ pub fn class_hue(class: FileClass) -> f64 {
         FileClass::Other | FileClass::Folder => 262.0,
     }
 }
+
+#[cfg(test)]
+mod tests;

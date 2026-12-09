@@ -18,7 +18,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use eyre::{Result, WrapErr, bail, ensure};
-use tss_sim::Rng;
+use tss_fakefs::Rng;
 
 /// A block of names, compressed on its own so any one can be read alone.
 const BLOCK: usize = 64 << 10;

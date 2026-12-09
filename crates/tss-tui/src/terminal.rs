@@ -30,7 +30,11 @@ pub fn choose(vars: impl Fn(&str) -> Option<String>, colour: Colour, mode: Colou
         Glyphs::Unicode => false,
         Glyphs::Ascii => true,
     };
-    Terminal { palette, ascii }
+    Terminal {
+        palette,
+        ascii,
+        colours: None,
+    }
 }
 
 /// What the environment says the terminal can show.
@@ -53,6 +57,7 @@ pub fn detect(vars: impl Fn(&str) -> Option<String>) -> Terminal {
     Terminal {
         palette,
         ascii: term == "linux",
+        colours: None,
     }
 }
 

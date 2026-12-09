@@ -2866,6 +2866,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "terminal-colorsaurus"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a46bb5364467da040298c573c8a95dbf9a512efc039630409a03126e3703e90"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "memchr",
+ "mio",
+ "terminal-trx",
+ "windows-sys 0.61.2",
+ "xterm-color",
+]
+
+[[package]]
+name = "terminal-trx"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b3f27d9a8a177e57545481faec87acb45c6e854ed1e5a3658ad186c106f38ed"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "terminal_size"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3190,12 +3216,13 @@ dependencies = [
  "tss-config",
  "tss-delete",
  "tss-duplicates",
- "tss-engine",
+ "tss-fakefs",
  "tss-filter",
+ "tss-ingest",
+ "tss-os",
  "tss-scan",
- "tss-sim",
- "tss-store",
- "tss-sys",
+ "tss-smart",
+ "tss-snapshot",
  "tss-tree",
  "tss-tui",
  "tss-watch",
@@ -3212,7 +3239,7 @@ dependencies = [
  "strsim",
  "tempfile",
  "thiserror 2.0.21",
- "tss-sys",
+ "tss-os",
 ]
 
 [[package]]
@@ -3223,8 +3250,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "trash",
+ "tss-os",
  "tss-scan",
- "tss-sys",
 ]
 
 [[package]]
@@ -3242,27 +3269,20 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "tss-delete",
- "tss-engine",
+ "tss-fakefs",
+ "tss-ingest",
+ "tss-os",
  "tss-scan",
- "tss-sim",
- "tss-sys",
  "tss-tree",
  "xattr",
 ]
 
 [[package]]
-name = "tss-engine"
+name = "tss-fakefs"
 version = "0.1.0"
 dependencies = [
- "crossbeam-channel",
- "divan",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
+ "proptest",
  "tss-scan",
- "tss-sim",
- "tss-sys",
- "tss-tree",
 ]
 
 [[package]]
@@ -3274,10 +3294,39 @@ dependencies = [
  "proptest",
  "rayon",
  "thiserror 2.0.21",
- "tss-engine",
+ "tss-fakefs",
+ "tss-ingest",
  "tss-scan",
- "tss-sim",
  "tss-tree",
+]
+
+[[package]]
+name = "tss-ingest"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "divan",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "tss-fakefs",
+ "tss-os",
+ "tss-scan",
+ "tss-tree",
+]
+
+[[package]]
+name = "tss-os"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "linux-raw-sys",
+ "objc2-core-foundation",
+ "objc2-core-services",
+ "proptest",
+ "rustix",
+ "tempfile",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3293,7 +3342,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "tss-sim",
+ "tss-fakefs",
  "unicode-segmentation",
  "unicode-width",
 ]
@@ -3310,20 +3359,26 @@ dependencies = [
  "rustix",
  "tempfile",
  "tracing",
- "tss-sim",
- "tss-sys",
+ "tss-fakefs",
+ "tss-os",
 ]
 
 [[package]]
-name = "tss-sim"
+name = "tss-smart"
 version = "0.1.0"
 dependencies = [
- "proptest",
+ "globset",
+ "tempfile",
+ "tracing",
+ "tss-fakefs",
+ "tss-ingest",
+ "tss-os",
  "tss-scan",
+ "tss-tree",
 ]
 
 [[package]]
-name = "tss-store"
+name = "tss-snapshot"
 version = "0.1.0"
 dependencies = [
  "crc32c",
@@ -3333,25 +3388,11 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "tss-fakefs",
+ "tss-os",
  "tss-scan",
- "tss-sim",
- "tss-sys",
  "tss-tree",
  "zstd",
-]
-
-[[package]]
-name = "tss-sys"
-version = "0.1.0"
-dependencies = [
- "libc",
- "linux-raw-sys",
- "objc2-core-foundation",
- "objc2-core-services",
- "proptest",
- "rustix",
- "tempfile",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3362,9 +3403,9 @@ dependencies = [
  "proptest",
  "rayon",
  "thiserror 2.0.21",
+ "tss-fakefs",
+ "tss-os",
  "tss-scan",
- "tss-sim",
- "tss-sys",
  "zstd",
 ]
 
@@ -3383,16 +3424,18 @@ dependencies = [
  "rayon",
  "serde_json",
  "tempfile",
+ "terminal-colorsaurus",
  "toml",
  "tracing",
  "tss-config",
  "tss-delete",
  "tss-duplicates",
- "tss-engine",
+ "tss-fakefs",
  "tss-filter",
+ "tss-ingest",
+ "tss-os",
  "tss-scan",
- "tss-sim",
- "tss-sys",
+ "tss-smart",
  "tss-tree",
  "tss-watch",
  "unicode-segmentation",
@@ -3407,7 +3450,7 @@ dependencies = [
  "notify",
  "tempfile",
  "tracing",
- "tss-sys",
+ "tss-os",
 ]
 
 [[package]]
@@ -3950,15 +3993,21 @@ dependencies = [
  "reflink-copy",
  "serde_json",
  "tempfile",
- "tss-engine",
+ "tss-fakefs",
+ "tss-ingest",
  "tss-playground",
  "tss-scan",
- "tss-sim",
  "tss-tree",
  "tss-tui",
  "xattr",
  "zstd",
 ]
+
+[[package]]
+name = "xterm-color"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7008a9d8ba97a7e47d9b2df63fcdb8dade303010c5a7cd5bf2469d4da6eba673"
 
 [[package]]
 name = "xxhash-rust"

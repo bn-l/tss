@@ -68,7 +68,7 @@ impl Source for Disk {
     type File = File;
 
     fn open(&self, path: &Path) -> io::Result<Opened<File>> {
-        let file = tss_sys::fs::open_read_nofollow_nonblock(path)?;
+        let file = tss_os::fs::open_read_nofollow_nonblock(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -77,7 +77,7 @@ impl Source for Disk {
         if let Err(e) = rustix::fs::fcntl_nocache(&file, true) {
             tracing::debug!(path = %path.display(), "reading through the cache: F_NOCACHE refused: {e}");
         }
-        let fid = tss_sys::identity::from_file(&file)?;
+        let fid = tss_os::identity::from_file(&file)?;
         let identity = Identity {
             device: fid.device,
             inode: fid.inode,
@@ -136,8 +136,14 @@ impl Source for Disk {
     }
 
     fn data(&self, file: &File, identity: Identity) -> Option<(u64, u64)> {
+        // A compressed file's clone id is left out: its bytes on disk are
+        // compressed, and what decompressing gives isn't vouched for by it.
         #[cfg(target_os = "macos")]
-        return match tss_sys::bulk::clone_id(std::os::fd::AsFd::as_fd(file)) {
+        if tss_os::bulk::compressed(file) {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        return match tss_os::bulk::clone_id(std::os::fd::AsFd::as_fd(file)) {
             Ok(id) => id.map(|id| (identity.device, id)),
             Err(e) => {
                 tracing::debug!("no clone id: {e}");
@@ -145,7 +151,7 @@ impl Source for Disk {
             }
         };
         #[cfg(target_os = "linux")]
-        return match tss_sys::extents::physical(std::os::fd::AsFd::as_fd(file)) {
+        return match tss_os::extents::physical(std::os::fd::AsFd::as_fd(file)) {
             // Where its data lies: clones' lies in the same places at the same
             // logical offsets (preventing sparse-file holes at different
             // offsets from matching).

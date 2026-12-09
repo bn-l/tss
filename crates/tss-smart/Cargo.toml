@@ -1,0 +1,23 @@
+[package]
+name = "tss-smart"
+description = "The logic behind tss's Smart tab: what can go, dfdu's cleanup rules converted into Rust, the matcher and the suggestions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+globset.workspace = true
+tracing.workspace = true
+tss-scan.workspace = true
+tss-os.workspace = true
+tss-tree.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tss-ingest.workspace = true
+tss-scan.workspace = true
+tss-fakefs.workspace = true
+
+[lints]
+workspace = true

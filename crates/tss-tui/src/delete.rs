@@ -23,7 +23,7 @@ use crate::model::{self, Item};
 use crate::panes;
 use crate::strings;
 use crate::text;
-use crate::ui::{self, Ink};
+use crate::ui::Ink;
 
 /// How deleting, and replacing duplicates, are set up for this run.
 #[derive(Clone)]
@@ -50,20 +50,40 @@ pub struct Summary {
     pub hidden: bool,
     /// What else to know, as the asker says it.
     pub notes: Vec<String>,
+    /// Each item's identity on disk, captured off the interface's thread as
+    /// the dialog opened, so what is deleted is what was asked about: until
+    /// it is in, nothing is.
+    pub captured: Option<Vec<Captured>>,
 }
+
+/// An item's identity on disk as the dialog opened, or why it can't go.
+pub type Captured = (Item, Result<Target, Refused>);
 
 /// A deletion under way: each item's result, as it comes.
 pub struct Deleting {
-    results: Receiver<(Item, Result<(), Refused>)>,
-    /// The folders that hold the items, with their own sizes before: a
-    /// folder's own size can change as entries leave it.
-    holders: Vec<(DirId, std::path::PathBuf, (u64, u64))>,
+    results: Receiver<Deleted>,
     left: usize,
+    /// The thread has measured the folders that held the items, after.
+    measured: bool,
     done: usize,
     /// How many were refused, each said as it was.
     refused: usize,
     size: u64,
     permanent: bool,
+}
+
+/// A folder that held items deleted: its own sizes, allocated and apparent,
+/// before and after, and when it was modified after.
+type Resized = (DirId, (u64, u64), (u64, u64), i64);
+
+/// What the deleting thread says.
+enum Deleted {
+    /// An item deleted, or refused.
+    Item(Item, Result<(), Refused>),
+    /// Once all are: the folders that held them, each with its own sizes
+    /// before and after, and when it was modified after: a folder's own
+    /// size can change as entries leave it.
+    Holders(Vec<Resized>),
 }
 
 /// `d`: opens the dialog for what `app` acts on, or says why not.
@@ -82,7 +102,7 @@ pub fn ask_for(app: &mut App, items: Vec<Item>, notes: Vec<String>) {
     if app.changes.is_none() {
         return;
     }
-    if app.mutating() {
+    if app.mutating_at(&items) {
         app.say(words.scanning);
         return;
     }
@@ -90,6 +110,25 @@ pub fn ask_for(app: &mut App, items: Vec<Item>, notes: Vec<String>) {
         return;
     };
     summary.notes = notes;
+    let targets: Vec<(Item, Target)> = summary
+        .items
+        .iter()
+        .filter_map(|&item| Some((item, target(app, item)?)))
+        .collect();
+    let on_disk = app.changes.as_ref().is_some_and(|c| c.deleter.is_some());
+    if on_disk {
+        match capture(targets, app.waker()) {
+            Ok(capturing) => app.capturing = Some(capturing),
+            Err(e) => {
+                warn!("can't check what to delete: {e}");
+                app.say(e.to_string());
+                return;
+            }
+        }
+    } else {
+        // Demo mode's paths are made up: what the scan saw is all there is.
+        summary.captured = Some(targets.into_iter().map(|(i, t)| (i, Ok(t))).collect());
+    }
     app.dialog_seen.set(false);
     app.overlay = Some(Overlay::Delete {
         summary,
@@ -97,9 +136,24 @@ pub fn ask_for(app: &mut App, items: Vec<Item>, notes: Vec<String>) {
     });
 }
 
-/// Sizes and warnings for `items`, those still in the tree.
+/// Sizes and warnings for `items`, those still in the tree; one inside a
+/// folder among them goes with it, so it is counted and deleted once.
 fn summarise(app: &App, items: Vec<Item>) -> Option<Summary> {
     let tree = app.tree()?;
+    let folders: std::collections::HashSet<DirId> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Dir(d) => Some(*d),
+            Item::File { .. } => None,
+        })
+        .collect();
+    let inside_another = |item: Item| {
+        let above = match item {
+            Item::Dir(d) => tree.parent(d),
+            Item::File { dir, .. } => Some(dir),
+        };
+        std::iter::successors(above, |&d| tree.parent(d)).any(|d| folders.contains(&d))
+    };
     let mut s = Summary {
         items: Vec::new(),
         size: 0,
@@ -107,9 +161,10 @@ fn summarise(app: &App, items: Vec<Item>) -> Option<Summary> {
         hard_links: false,
         hidden: false,
         notes: Vec::new(),
+        captured: None,
     };
     let filtered = app.filter.filtered().is_some();
-    for item in items {
+    for item in items.into_iter().filter(|&i| !inside_another(i)) {
         let Some(e) = model::entry(tree, item) else {
             continue;
         };
@@ -170,39 +225,23 @@ pub fn key(app: &mut App, k: KeyEvent) {
             _ => false,
         }
     };
-    // Unseen, or with the tree changing under it, it waits.
-    if confirm && app.dialog_seen.get() && !app.mutating() {
+    // Unseen, its items not yet checked on disk, or with the tree changing
+    // under it, it waits.
+    if confirm && app.dialog_seen.get() && summary.captured.is_some() && !app.mutating_at(&summary.items) {
         app.overlay = None;
         start(app, summary);
     }
 }
 
-/// Deletes the items on a thread of their own.
+/// Deletes the items on a thread of their own, which measures the folders
+/// that hold them before and after: no disk is touched on the interface's
+/// thread (PLAN_responsive-interface.md, 3.9).
 fn start(app: &mut App, summary: Summary) {
     let Some(changes) = app.changes.clone() else {
         return;
     };
-    let targets: Vec<(Item, Target)> = summary
-        .items
-        .iter()
-        .filter_map(|&item| Some((item, target(app, item)?)))
-        .collect();
-    let (send, results) = std::sync::mpsc::channel();
-    let deleter = changes.deleter.clone();
-    let spawned = std::thread::Builder::new().name("tss-delete".into()).spawn(move || {
-        for (item, t) in targets {
-            let result = deleter.as_ref().map_or(Ok(()), |d| d.delete(&t));
-            if send.send((item, result)).is_err() {
-                return;
-            }
-        }
-    });
-    if let Err(e) = spawned {
-        warn!("can't start deleting: {e}");
-        app.say(e.to_string());
-        return;
-    }
-    let mut holders: Vec<(DirId, std::path::PathBuf, (u64, u64))> = Vec::new();
+    let targets = summary.captured.unwrap_or_default();
+    let mut holders: Vec<(DirId, std::path::PathBuf)> = Vec::new();
     if let Some(tree) = app.tree().filter(|_| changes.deleter.is_some()) {
         for &item in &summary.items {
             let holder = match item {
@@ -211,21 +250,88 @@ fn start(app: &mut App, summary: Summary) {
             };
             if let Some(h) = holder.filter(|h| !holders.iter().any(|x| x.0 == *h))
                 && let Some(path) = app.os_path(Item::Dir(h))
-                && let Some((sizes, _)) = own_sizes(&path)
             {
-                holders.push((h, path, sizes));
+                holders.push((h, path));
             }
         }
     }
+    let (send, results) = std::sync::mpsc::channel();
+    let deleter = changes.deleter.clone();
+    let spawned = std::thread::Builder::new().name("tss-delete".into()).spawn(move || {
+        let before: Vec<Option<(u64, u64)>> = holders.iter().map(|(_, p)| Some(own_sizes(p)?.0)).collect();
+        for (item, t) in targets {
+            let result = t.and_then(|t| deleter.as_ref().map_or(Ok(()), |d| d.delete(&t)));
+            if send.send(Deleted::Item(item, result)).is_err() {
+                return;
+            }
+        }
+        let resized = holders
+            .iter()
+            .zip(before)
+            .filter_map(|((d, path), then)| {
+                let (now, modified) = own_sizes(path)?;
+                Some((*d, then?, now, modified))
+            })
+            .collect();
+        let _ = send.send(Deleted::Holders(resized));
+    });
+    if let Err(e) = spawned {
+        warn!("can't start deleting: {e}");
+        app.say(e.to_string());
+        return;
+    }
     app.deleting = Some(Deleting {
         results,
-        holders,
         left: summary.items.len(),
+        measured: false,
         done: 0,
         refused: 0,
         size: 0,
         permanent: changes.permanent,
     });
+}
+
+/// Captures each target's identity on disk on a thread of its own, waking
+/// `waker` once done.
+fn capture(
+    targets: Vec<(Item, Target)>,
+    waker: Option<tss_scan::queue::Waker>,
+) -> std::io::Result<Receiver<Vec<Captured>>> {
+    let (send, captured) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("tss-capture".into()).spawn(move || {
+        let all = targets
+            .into_iter()
+            .map(|(item, t)| (item, Target::capture(t.path, t.expect)))
+            .collect();
+        if send.send(all).is_ok()
+            && let Some(w) = waker
+        {
+            w.wake();
+        }
+    })?;
+    Ok(captured)
+}
+
+/// Puts the identities captured into the dialog they were captured for.
+pub fn take_captured(app: &mut App) {
+    let Some(capturing) = &app.capturing else {
+        return;
+    };
+    let captured = match capturing.try_recv() {
+        Ok(captured) => captured,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => {
+            app.capturing = None;
+            return;
+        }
+    };
+    app.capturing = None;
+    if let Some(Overlay::Delete { summary, .. }) = &mut app.overlay
+        && captured.iter().map(|(i, _)| *i).eq(summary.items.iter().copied())
+    {
+        summary.captured = Some(captured);
+        app.dirty = true;
+    }
 }
 
 /// What the scan recorded of `item`, to check it against before deleting.
@@ -257,9 +363,14 @@ pub fn poll(app: &mut App) -> bool {
         return false;
     };
     let mut gone_files: BTreeMap<DirId, Vec<u32>> = BTreeMap::new();
+    let mut resized = Vec::new();
     loop {
         match d.results.try_recv() {
-            Ok((item, result)) => {
+            Ok(Deleted::Holders(holders)) => {
+                resized = holders;
+                d.measured = true;
+            }
+            Ok(Deleted::Item(item, result)) => {
                 d.left -= 1;
                 app.dirty = true;
                 match result {
@@ -315,17 +426,17 @@ pub fn poll(app: &mut App) -> bool {
             app.rescan_subtree(dir);
         }
     }
-    app.after_tree_change();
-    if d.left > 0 {
-        app.deleting = Some(d);
-        return true;
-    }
-    for (dir, path, then) in d.holders {
-        if let Some((now, modified)) = own_sizes(&path)
-            && app.tree().is_some_and(|t| t.is_within(dir, DirId::ROOT))
-        {
+    for (dir, then, now, modified) in resized {
+        if app.tree().is_some_and(|t| t.is_within(dir, DirId::ROOT)) {
             app.engine.resize(dir, then, now, modified);
         }
+    }
+    app.after_tree_change();
+    // Not done until the thread has measured the folders after: it ends
+    // once it has.
+    if d.left > 0 || !d.measured {
+        app.deleting = Some(d);
+        return true;
     }
     if d.done > 0 {
         let template = if d.permanent {
@@ -355,11 +466,7 @@ fn own_sizes(path: &std::path::Path) -> Option<((u64, u64), i64)> {
     };
     #[cfg(not(unix))]
     let allocated = meta.len();
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs() as i64);
+    let modified = meta.modified().map_or(0, tss_os::time::unix_seconds);
     Some(((allocated, meta.len()), modified))
 }
 
@@ -390,50 +497,35 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, typed: &
     .chain(summary.notes.iter().map(String::as_str))
     .flat_map(|warning| text::wrap(warning, usize::from(width)))
     .collect();
-    let height = 8 + warnings.len() as u16 + if permanent { 2 } else { 0 };
-    let r = panes::centred(area, outer, height);
-    // Drawn whole: what it asks is on screen, so a key may confirm it.
-    app.dialog_seen.set(r.width >= outer && r.height >= height);
-    if r.width < 8 || r.height < 6 {
-        return;
-    }
-    let title = if permanent { w.title_permanent } else { w.title };
-    ui::panel(buf, r, title, th.warn, th.panel, Ink::new(th.warn, th.panel).bold());
     let (count, size) = (summary.items.len(), text::size(summary.size));
     let question = if permanent { w.question_permanent } else { w.question };
-    let question = strings::fill(question, &[("count", &count), ("size", &size)]);
-    let (x, mut y) = (r.x + 3, r.y + 2);
-    ui::put(buf, x, y, &question, width, Ink::new(th.text, th.panel).bold());
-    y += 1;
     let frees = if permanent { w.frees } else { w.frees_later };
-    let frees = strings::fill(frees, &[("size", &text::size(summary.frees))]);
-    ui::put(buf, x, y, &frees, width, Ink::new(th.dim, th.panel));
-    y += 1;
-    for line in &warnings {
-        ui::put(buf, x, y, line, width, Ink::new(th.warn, th.panel));
-        y += 1;
-    }
-    if permanent {
-        y += 1;
-        let line = strings::fill(w.type_delete, &[("typed", &typed)]);
-        ui::put(buf, x, y, &line, width, Ink::new(th.text, th.panel));
-    }
-    let keys = if permanent { w.keys_permanent } else { w.keys };
-    let mut kx = x;
-    for (i, (key, what)) in keys.iter().filter_map(|k| strings::key_line(k)).enumerate() {
-        let ink = if i == 0 {
-            Ink::new(th.accent_text, th.accent).bold()
-        } else {
-            Ink::new(th.text, th.chrome_hi).bold()
-        };
-        kx = ui::put(buf, kx, r.bottom() - 2, &format!(" {key} "), 10, ink);
-        kx = ui::put(
-            buf,
-            kx,
-            r.bottom() - 2,
-            &format!(" {what}  "),
-            20,
+    let mut lines = vec![
+        (
+            strings::fill(question, &[("count", &count), ("size", &size)]),
+            Ink::new(th.text, th.panel).bold(),
+        ),
+        (
+            strings::fill(frees, &[("size", &text::size(summary.frees))]),
             Ink::new(th.dim, th.panel),
-        );
+        ),
+    ];
+    lines.extend(warnings.into_iter().map(|l| (l, Ink::new(th.warn, th.panel))));
+    if permanent {
+        lines.push((String::new(), Ink::new(th.dim, th.panel)));
+        let line = strings::fill(w.type_delete, &[("typed", &typed)]);
+        lines.push((line, Ink::new(th.text, th.panel)));
     }
+    let title = if permanent { w.title_permanent } else { w.title };
+    let keys = if permanent { w.keys_permanent } else { w.keys };
+    let whole = panes::Dialog {
+        title,
+        width: outer,
+        border: th.warn,
+        lines: &lines,
+        keys,
+    }
+    .draw(th, buf, area);
+    // Drawn whole: what it asks is on screen, so a key may confirm it.
+    app.dialog_seen.set(whole);
 }

@@ -137,7 +137,7 @@ impl Backend for Getdents {
             Err(e) => return Err(e.into()),
         };
         self.by_inode.store(
-            tss_sys::disk::rotational_in(Path::new("/sys"), major, minor).unwrap_or(false),
+            tss_os::disk::rotational_in(Path::new("/sys"), major, minor).unwrap_or(false),
             Ordering::Relaxed,
         );
         let top = std::fs::canonicalize(path).is_ok_and(|p| p == Path::new("/"));
@@ -310,7 +310,7 @@ fn exclusive(dir: &Dir, name: &[u8]) -> Option<u64> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let own = rustix::fs::openat(&dir.fd, name, flags, Mode::empty())
         .map_err(io::Error::from)
-        .and_then(|file| tss_sys::extents::exclusive(file.as_fd()));
+        .and_then(|file| tss_os::extents::exclusive(file.as_fd()));
     match own {
         Ok(own) => Some(own),
         Err(e) => {
@@ -431,13 +431,13 @@ fn kind(t: FileType) -> EntryKind {
 
 #[cfg(test)]
 fn rotational(sys: &Path, major: u32, minor: u32) -> bool {
-    tss_sys::disk::rotational_in(sys, major, minor).unwrap_or(false)
+    tss_os::disk::rotational_in(sys, major, minor).unwrap_or(false)
 }
 
 /// True when `path` is on a spinning disk, where one thread reads fastest
 /// (plan, section 4.5).
 pub(crate) fn spins(path: &Path) -> bool {
-    tss_sys::disk::is_rotational(path)
+    tss_os::disk::is_rotational(path)
 }
 
 #[cfg(test)]

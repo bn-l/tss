@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 29dc8d1f18a97f0c74406c4e86df4fa570f6b2b9138d4bba93e7ff50e836f051 # shrinks to tree_seed = 0, filter_seed = 16953508762342454174
+cc 38d55d5317e7932534380bf4a424d5fba4b16b769c8f09b8f8f1644b8c4998fd # shrinks to tree_seed = 0, filter_seed = 498702305850761916, steps = [(false, 3461327639)]

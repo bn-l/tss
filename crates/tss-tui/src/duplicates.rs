@@ -1,4 +1,4 @@
-//! Tab 2, Duplicates (plan, section 9): identical files and folders below
+//! Tab 3, Duplicates (plan, section 9): identical files and folders below
 //! the folder the tab was opened on, and what removing the extra copies
 //! would free. It reads nothing until the tab is first opened, and waits
 //! for that folder's scan to finish, so it never competes with the scan.
@@ -35,13 +35,14 @@ use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tracing::warn;
+use tracing::{info, warn};
 use tss_config::settings::{DUPLICATES_ORIGINAL, DUPLICATES_REFERENCE};
 use tss_config::{Original, Paths};
 use tss_duplicates::folders::{self, Running as InRunning};
 use tss_duplicates::replace::How;
 use tss_duplicates::{Candidate, Finder, First, FolderGroup, Found, Group, Held, Job, MIN_SIZE, SizeGroups};
-use tss_engine::{Change, Cursor, Engine};
+use tss_filter::Matcher;
+use tss_ingest::{Change, Cursor, Engine};
 use tss_scan::queue::Waker;
 use tss_scan::{DirId, names};
 use tss_tree::{DirFlags, Tree};
@@ -203,6 +204,11 @@ pub struct Dupes {
     listing: Option<Running<Vec<Listed>>>,
     /// Lists built so far: what a change has cost.
     builds: u64,
+    /// When the search began, once its folder's scan was over.
+    began: Option<std::time::Instant>,
+    /// The filter in force when the list was last asked for, by the
+    /// number that changes with it ([`crate::filter::FilterState::in_force`]).
+    filter_seen: u64,
 }
 
 /// While results come in, the list is built at most this often.
@@ -248,6 +254,8 @@ impl Dupes {
             matching: None,
             listing: None,
             builds: 0,
+            began: None,
+            filter_seen: 0,
         }
     }
 
@@ -590,10 +598,11 @@ fn advance(app: &mut App) -> bool {
                 return false;
             }
             let (top, min) = (d.top, d.min_size);
-            d.sizing = job(engine, waker, move |t, _| {
+            d.sizing = background::start_on(engine, waker, move |t, _| {
                 Some(tss_duplicates::size_groups(t, top, min))
             });
             d.stage = Stage::Sizing;
+            d.began.get_or_insert_with(std::time::Instant::now);
             false
         }
         Stage::Sizing => match d.sizing.as_ref().map(Running::poll) {
@@ -635,6 +644,14 @@ fn advance(app: &mut App) -> bool {
                 d.hashes = hashes;
                 d.stage = Stage::Done;
                 d.relist();
+                info!(
+                    seconds = d.began.map_or(0.0, |b| b.elapsed().as_secs_f64()),
+                    groups = d.groups.len(),
+                    folders = d.folders.len(),
+                    read = d.finder.as_ref().map_or(d.read, Finder::read),
+                    unreadable = d.failed,
+                    "the duplicates search finished"
+                );
                 true
             }
             Some(Polled::Running) => false,
@@ -646,18 +663,6 @@ fn advance(app: &mut App) -> bool {
         },
         Stage::Done => false,
     }
-}
-
-/// Starts `work` on a clone of `engine`'s tree, waking the loop through
-/// `waker` when it is done.
-fn job<T: Send + 'static>(
-    engine: &mut Engine,
-    waker: Option<Waker>,
-    work: impl FnOnce(&Tree, &background::Cancel) -> Option<T> + Send + 'static,
-) -> Option<Running<T>> {
-    let cursor = engine.feed_now();
-    let tree = engine.share_tree()?;
-    Some(background::start(tree, cursor, waker, work))
 }
 
 /// Hands the size groups to the readers, largest first.
@@ -719,7 +724,7 @@ fn take_in(d: &mut Dupes, engine: &mut Engine, waker: Option<Waker>) -> bool {
     }
     if d.out == 0 && d.stage == Stage::Hashing {
         let (top, min, groups) = (d.top, d.min_size, d.groups.clone());
-        d.finding = job(engine, waker, move |t, _| Some(folders::running(t, top, &groups, min)));
+        d.finding = background::start_on(engine, waker, move |t, _| Some(folders::running(t, top, &groups, min)));
         d.stage = Stage::Finding;
         return true;
     }
@@ -730,7 +735,7 @@ fn take_in(d: &mut Dupes, engine: &mut Engine, waker: Option<Waker>) -> bool {
             std::mem::take(&mut d.hashes),
             d.same_layout,
         );
-        d.matching = job(engine, waker, move |t, _| {
+        d.matching = background::start_on(engine, waker, move |t, _| {
             let groups = folders::folder_groups(t, &possible, &hashes, same_layout);
             Some((groups, hashes))
         });
@@ -745,10 +750,18 @@ fn take_in(d: &mut Dupes, engine: &mut Engine, waker: Option<Waker>) -> bool {
 /// built in, with what was taken off since it started.
 fn list(app: &mut App) -> bool {
     let (now, waker) = (app.now, app.waker());
+    let (in_force, matcher) = app.filter.in_force();
     let (Some(d), engine) = (app.dupes.as_mut(), &mut app.engine) else {
         return false;
     };
     let mut changed = false;
+    // Another filter lists other copies: built again, from the top.
+    if in_force != d.filter_seen {
+        d.filter_seen = in_force;
+        d.cursor = 0;
+        d.scroll = 0;
+        d.relist();
+    }
     if let Some(job) = &d.listing {
         match job.poll() {
             Polled::Done(mut list) => {
@@ -785,8 +798,9 @@ fn list(app: &mut App) -> bool {
         first: d.first,
         data: d.data.clone(),
         view: d.view,
+        filter: matcher.cloned(),
     };
-    d.listing = job(engine, waker, move |t, cancel| build(t, &input, cancel));
+    d.listing = background::start_on(engine, waker, move |t, cancel| build(t, &input, cancel));
     changed
 }
 
@@ -799,18 +813,43 @@ struct ListInput {
     data: HashMap<PathBuf, (u64, u64)>,
     /// Only copies at or below this folder are listed.
     view: DirId,
+    /// The filter in force: only the copies it keeps are listed (plan,
+    /// section 8.4).
+    filter: Option<Matcher>,
 }
 
 /// Every group as listed, largest waste first, folders before files, each
 /// with what it frees beyond the folder groups holding its copies; a file
 /// group they free all of isn't listed, unless its copies are clones. Only
 /// copies at or below the folder shown count, and a group needs two there.
+///
+/// A filter picks files: with one, only the copies it keeps count, and
+/// folders, which it can't keep, are listed by their files.
 fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<Vec<Listed>> {
     let view = input.view;
     let shown = |dir: DirId| tree.is_within(dir, view);
+    let mut tests: HashMap<DirId, tss_filter::InDir<'_>> = HashMap::new();
+    let mut kept = |m: &Candidate| {
+        let Some(matcher) = &input.filter else {
+            return true;
+        };
+        let file = tss_tree::File {
+            name: m.name.as_slice().into(),
+            kind: tss_tree::FileKind::File,
+            flags: tss_tree::FileFlags::default(),
+            allocated: m.allocated,
+            apparent: m.size,
+            mtime: m.mtime,
+        };
+        tests
+            .entry(m.dir)
+            .or_insert_with(|| matcher.in_dir(tree, m.dir))
+            .keeps(&file)
+    };
     let folders: Vec<FolderGroup> = input
         .folders
         .iter()
+        .filter(|_| input.filter.is_none())
         .filter_map(|g| {
             let dirs: Vec<DirId> = g.dirs.iter().copied().filter(|&d| shown(d)).collect();
             (dirs.len() >= 2).then(|| FolderGroup { dirs, ..g.clone() })
@@ -838,7 +877,7 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
         if cancel.is_cancelled() {
             return None;
         }
-        let members: Vec<Candidate> = g.members.iter().filter(|m| shown(m.dir)).cloned().collect();
+        let members: Vec<Candidate> = g.members.iter().filter(|m| shown(m.dir) && kept(m)).cloned().collect();
         if members.len() < 2 {
             continue;
         }
@@ -1093,7 +1132,8 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let (Some(tree), Some(d)) = (app.engine.tree(), app.dupes.as_mut()) else {
         return;
     };
-    if r.height < 5 {
+    // Too small to hold a row, it shows nothing.
+    if r.height < 5 || r.width < ui::MIN_WIDTH {
         return;
     }
     if d.before.is_some() {
@@ -1211,7 +1251,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         return;
     }
     let top = tree.path(d.view);
-    let now = tss_sys::time::unix_now();
+    let now = tss_os::time::unix_now();
     for (i, row) in d.rows.iter().enumerate().skip(d.scroll).take(h) {
         let y = body.y + (i - d.scroll) as u16;
         let chosen = i == d.cursor;

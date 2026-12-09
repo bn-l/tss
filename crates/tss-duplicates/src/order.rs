@@ -17,13 +17,13 @@ pub fn readers() -> usize {
 
 /// True when `path` is on a spinning disk, as far as can be told.
 pub fn spinning(path: &Path) -> bool {
-    tss_sys::disk::is_rotational(path)
+    tss_os::disk::is_rotational(path)
 }
 
 /// What the sysfs at `sys` says of block device `major`:`minor`: whether it
 /// spins; for a partition, whether its disk does. None if it doesn't say.
 pub fn spinning_in(sys: &Path, major: u32, minor: u32) -> Option<bool> {
-    tss_sys::disk::rotational_in(sys, major, minor)
+    tss_os::disk::rotational_in(sys, major, minor)
 }
 
 /// Puts `groups` in the order their first file's data lies on its disk,
@@ -36,8 +36,8 @@ pub fn by_place(groups: &mut [Vec<Candidate>]) {
 fn place(path: &Path) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let file = tss_sys::fs::open_read_nofollow_nonblock(path).ok()?;
-        let extents = tss_sys::extents::physical(std::os::fd::AsFd::as_fd(&file)).ok()??;
+        let file = tss_os::fs::open_read_nofollow_nonblock(path).ok()?;
+        let extents = tss_os::extents::physical(std::os::fd::AsFd::as_fd(&file)).ok()??;
         extents.first().map(|e| e.at)
     }
     #[cfg(not(target_os = "linux"))]

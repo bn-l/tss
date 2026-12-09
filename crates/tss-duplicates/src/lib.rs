@@ -16,14 +16,14 @@
 //! [`original`] chooses which copy of each group is the one to keep.
 
 pub mod cache;
+#[cfg(any(test, feature = "fakefs"))]
+pub mod fakefs;
 pub mod folders;
 mod lockstep;
 pub mod order;
 mod original;
 pub mod replace;
 mod runner;
-#[cfg(any(test, feature = "sim"))]
-pub mod sim;
 mod source;
 
 use std::collections::{HashMap, HashSet};

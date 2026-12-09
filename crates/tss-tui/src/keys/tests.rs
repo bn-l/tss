@@ -69,6 +69,17 @@ fn the_keys_read_as_people_write_them() {
 }
 
 #[test]
+fn the_tab_keys_name_every_tab() {
+    // Act
+    let said = STRINGS.keys.tabs;
+
+    // Assert
+    for tab in crate::app::Tab::ALL {
+        assert!(said.contains(tab.label(&STRINGS)), "{tab:?} missing from {said:?}");
+    }
+}
+
+#[test]
 fn the_list_of_keys_has_every_place_and_row() {
     // Act
     let md = markdown(&STRINGS);

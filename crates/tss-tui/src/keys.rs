@@ -19,6 +19,7 @@ pub enum Scope {
     /// Every tab.
     All,
     Ncdu,
+    Smart,
     Duplicates,
     /// The delete and replace dialogs.
     Dialog,
@@ -30,9 +31,10 @@ pub enum Scope {
 
 impl Scope {
     /// In the order the help lists them.
-    pub const ORDER: [Scope; 8] = [
+    pub const ORDER: [Scope; 9] = [
         Scope::All,
         Scope::Ncdu,
+        Scope::Smart,
         Scope::Duplicates,
         Scope::Dialog,
         Scope::Options,
@@ -46,6 +48,7 @@ impl Scope {
         match self {
             Scope::All => k.all,
             Scope::Ncdu => k.ncdu,
+            Scope::Smart => k.smart,
             Scope::Duplicates => k.duplicates,
             Scope::Dialog => k.dialogs,
             Scope::Options => k.options,
@@ -59,6 +62,7 @@ impl Scope {
     pub fn note(self, w: &Strings) -> &'static str {
         let k = &w.keys;
         match self {
+            Scope::Smart => k.smart_note,
             Scope::Duplicates => k.duplicates_note,
             Scope::Dialog => k.dialogs_note,
             Scope::Options => k.options_note,
@@ -104,6 +108,8 @@ pub enum Action {
     Largest,
     /// Opens or closes a group of copies.
     Expand,
+    /// Ticks every suggested item on the Smart tab.
+    TickSuggested,
     Pause,
     /// Marks the chosen copy's folder as holding originals.
     Reference,
@@ -321,6 +327,27 @@ pub static ROWS: &[Row] = &[
     row(Scope::Ncdu, &[(Code(K::Esc), A::ClearMarks)], |w| w.keys.clear_marks),
     row(Scope::Ncdu, &[(C('y'), A::Copy)], |w| w.keys.copy),
     row(Scope::Ncdu, &[(C('d'), A::Delete)], |w| w.keys.delete_open),
+    // The Smart tab.
+    row(Scope::Smart, ARROWS, |w| w.keys.navigate),
+    row(
+        Scope::Smart,
+        &[(Code(K::PageUp), A::PageUp), (Code(K::PageDown), A::PageDown)],
+        |w| w.keys.page,
+    ),
+    row(Scope::Smart, &[(Code(K::Home), A::Home), (Code(K::End), A::End)], |w| {
+        w.keys.first_last
+    }),
+    row(Scope::Smart, &[(Code(K::Right), A::Expand), (C('l'), A::Expand)], |w| {
+        w.keys.open_group
+    }),
+    row(Scope::Smart, &[(Code(K::Left), A::Parent), (C('h'), A::Parent)], |w| {
+        w.keys.close_group
+    }),
+    row(Scope::Smart, &[(Code(K::Enter), A::Open)], |w| w.keys.show_or_open),
+    row(Scope::Smart, &[(C(' '), A::Mark)], |w| w.keys.tick),
+    row(Scope::Smart, &[(C('s'), A::TickSuggested)], |w| w.keys.tick_suggested),
+    row(Scope::Smart, &[(Code(K::Esc), A::ClearMarks)], |w| w.keys.untick),
+    row(Scope::Smart, &[(C('d'), A::Delete)], |w| w.keys.delete_ticked),
     // The Duplicates tab.
     row(Scope::Duplicates, ARROWS, |w| w.keys.navigate),
     row(
@@ -369,7 +396,12 @@ pub static ROWS: &[Row] = &[
     row(Scope::Options, TABS, |w| w.keys.tabs_open),
     row(
         Scope::Options,
-        &[(C('q'), A::Close), (C('o'), A::Close), (Code(K::Esc), A::Close)],
+        &[
+            (Code(K::Enter), A::Close),
+            (C('q'), A::Close),
+            (C('o'), A::Close),
+            (Code(K::Esc), A::Close),
+        ],
         |w| w.keys.close,
     ),
     // The filter.

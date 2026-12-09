@@ -30,8 +30,8 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::json;
 use tracing::{info, warn};
 use tss_delete::{Journal, Protect, hex, unhex};
+use tss_os::identity::FileIdentity;
 use tss_scan::names;
-use tss_sys::identity::FileIdentity;
 
 use crate::Candidate;
 
@@ -137,7 +137,7 @@ impl Replacer {
 
         let abs_copy = journal_path(&copy.path);
         let abs_orig = journal_path(&original.path);
-        let (temp, id) = match tss_sys::fs::create_beside_unique(&abs_copy, |candidate| {
+        let (temp, id) = match tss_os::fs::create_beside_unique(&abs_copy, |candidate| {
             if fs::symlink_metadata(candidate).is_ok() {
                 return Err(io::Error::from(io::ErrorKind::AlreadyExists));
             }
@@ -305,12 +305,12 @@ fn take_on_clone(temp: &Path, copy: (&Path, &fs::Metadata)) -> Result<(), Refuse
 #[cfg(target_os = "linux")]
 fn share(copy: &Candidate, snap_c: Snapshot, original: &Candidate, snap_o: Snapshot) -> Result<(), Refused> {
     use std::os::fd::AsFd;
-    use tss_sys::extents::{Deduped, dedupe};
+    use tss_os::extents::{Deduped, dedupe};
 
-    let o = tss_sys::fs::open_read_nofollow(&original.path)?;
+    let o = tss_os::fs::open_read_nofollow(&original.path)?;
     // Linux FIDEDUPERANGE requires FMODE_WRITE on dest_fd for non-root users
     // (unless CAP_SYS_ADMIN).
-    let c = tss_sys::fs::open_read_write_nofollow(&copy.path)?;
+    let c = tss_os::fs::open_read_write_nofollow(&copy.path)?;
     if file_snapshot(&o)? != snap_o {
         return Err(Refused::Changed(escaped_path(&original.path)));
     }
@@ -390,7 +390,7 @@ pub fn recover(path: &Path) -> io::Result<Vec<Recovered>> {
 /// long and as old as when read.
 fn still(c: &Candidate) -> Result<(fs::Metadata, Snapshot), Refused> {
     let meta = fs::symlink_metadata(&c.path)?;
-    let modified = meta.modified().ok().map(tss_sys::time::unix_seconds);
+    let modified = meta.modified().ok().map(tss_os::time::unix_seconds);
     if meta.file_type().is_symlink()
         || !meta.is_file()
         || meta.len() != c.size
@@ -398,14 +398,14 @@ fn still(c: &Candidate) -> Result<(fs::Metadata, Snapshot), Refused> {
     {
         return Err(Refused::Changed(escaped_path(&c.path)));
     }
-    let identity = match tss_sys::identity::from_metadata(&meta) {
+    let identity = match tss_os::identity::from_metadata(&meta) {
         Some(id) => id,
-        None => tss_sys::identity::from_path_nofollow(&c.path)?,
+        None => tss_os::identity::from_path_nofollow(&c.path)?,
     };
     let snap = Snapshot {
         identity,
         len: meta.len(),
-        mtime_ns: meta.modified().ok().map(tss_sys::time::unix_nanos),
+        mtime_ns: meta.modified().ok().map(tss_os::time::unix_nanos),
         ctime_ns: ctime_nanos(&meta),
     };
     Ok((meta, snap))
@@ -416,14 +416,14 @@ fn matches_snapshot(path: &Path, expected: Snapshot) -> Result<(), Refused> {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(Refused::Changed(escaped_path(path)));
     }
-    let identity = match tss_sys::identity::from_metadata(&meta) {
+    let identity = match tss_os::identity::from_metadata(&meta) {
         Some(id) => id,
-        None => tss_sys::identity::from_path_nofollow(path)?,
+        None => tss_os::identity::from_path_nofollow(path)?,
     };
     let actual = Snapshot {
         identity,
         len: meta.len(),
-        mtime_ns: meta.modified().ok().map(tss_sys::time::unix_nanos),
+        mtime_ns: meta.modified().ok().map(tss_os::time::unix_nanos),
         ctime_ns: ctime_nanos(&meta),
     };
     if actual != expected {
@@ -437,11 +437,11 @@ fn file_snapshot(file: &File) -> io::Result<Snapshot> {
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
-    let identity = tss_sys::identity::from_file(file)?;
+    let identity = tss_os::identity::from_file(file)?;
     Ok(Snapshot {
         identity,
         len: meta.len(),
-        mtime_ns: meta.modified().ok().map(tss_sys::time::unix_nanos),
+        mtime_ns: meta.modified().ok().map(tss_os::time::unix_nanos),
         ctime_ns: ctime_nanos(&meta),
     })
 }
@@ -464,8 +464,8 @@ fn escaped_path(path: &Path) -> String {
 /// True when the files at `a` and `b` hold the same bytes and still match
 /// their initial snapshots before and after reading (opening with `O_NOFOLLOW`).
 fn same_bytes(a: &Path, snap_a: Snapshot, b: &Path, snap_b: Snapshot) -> Result<bool, Refused> {
-    let mut fa = tss_sys::fs::open_read_nofollow(a)?;
-    let mut fb = tss_sys::fs::open_read_nofollow(b)?;
+    let mut fa = tss_os::fs::open_read_nofollow(a)?;
+    let mut fb = tss_os::fs::open_read_nofollow(b)?;
     if file_snapshot(&fa)? != snap_a {
         return Err(Refused::Changed(escaped_path(a)));
     }
@@ -513,7 +513,7 @@ fn read_retry(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 /// A name beside `path`, used by tests that simulate an interrupted
-/// replacement. Production code uses [`tss_sys::fs::create_beside_unique`].
+/// replacement. Production code uses [`tss_os::fs::create_beside_unique`].
 #[cfg(test)]
 pub(crate) fn beside(path: &Path) -> PathBuf {
     let name = path.file_name().map_or_else(|| "copy".into(), |n| n.to_os_string());

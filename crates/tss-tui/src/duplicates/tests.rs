@@ -22,16 +22,22 @@ fn bytes(seed: u8, len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn scan(root: &Path) -> tss_engine::Engine {
+fn scan(root: &Path) -> tss_ingest::Engine {
     let scan = tss_scan::Scan::new(
         tss_scan::portable::Portable,
         root.to_owned(),
         tss_scan::ScanOptions::default(),
     );
-    let mut engine = tss_engine::Engine::new(&names::to_bytes(root.as_os_str()), tss_engine::Keep::Tree);
-    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    let mut engine = tss_ingest::Engine::new(&names::to_bytes(root.as_os_str()), tss_ingest::Keep::Tree);
+    tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
     engine
+}
+
+/// One pass of the loop: its tick, then a frame into `buf`.
+fn pass(app: &mut App, buf: &mut Buffer) {
+    app.tick();
+    crate::frame::render(app, buf, AREA);
 }
 
 fn text(buf: &Buffer) -> String {
@@ -63,17 +69,17 @@ fn the_tab_finds_copied_files_and_folders_on_disk_lists_folders_first_and_frees_
     )
     .with_finder(Box::new(|| Finder::start(Arc::new(Disk), 2, Reading::default())));
 
-    // Act: frames, as the loop draws them, until the readers are done.
+    // Act: passes of the loop until the readers are done.
     let start = Instant::now();
     let mut buf = Buffer::empty(AREA);
     while app.dupes.as_ref().is_none_or(|d| !d.settled()) && start.elapsed() < Duration::from_secs(20) {
-        crate::frame::render(&mut app, &mut buf, AREA);
+        pass(&mut app, &mut buf);
         std::thread::sleep(Duration::from_millis(10));
     }
-    crate::frame::render(&mut app, &mut buf, AREA);
+    pass(&mut app, &mut buf);
     let closed = text(&buf);
     app.handle(&Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
-    crate::frame::render(&mut app, &mut buf, AREA);
+    pass(&mut app, &mut buf);
     let open = text(&buf);
 
     // Assert
@@ -134,10 +140,10 @@ fn with_a_finished_search_ten_frames_on_either_tab_build_the_list_once_at_most()
     let mut buf = Buffer::empty(AREA);
     let start = Instant::now();
     while app.dupes.as_ref().is_none_or(|d| !d.settled()) && start.elapsed() < Duration::from_secs(20) {
-        crate::frame::render(&mut app, &mut buf, AREA);
+        pass(&mut app, &mut buf);
         std::thread::sleep(Duration::from_millis(10));
     }
-    crate::frame::render(&mut app, &mut buf, AREA);
+    pass(&mut app, &mut buf);
     assert!(text(&buf).contains("file ×2"), "the search found the copy");
     let before = app.dupes.as_ref().expect("the tab").builds;
 
@@ -147,7 +153,7 @@ fn with_a_finished_search_ten_frames_on_either_tab_build_the_list_once_at_most()
         app.tab = tab;
         for _ in 0..5 {
             app.dirty = true;
-            crate::frame::render(&mut app, &mut buf, AREA);
+            pass(&mut app, &mut buf);
         }
     }
 
@@ -180,7 +186,7 @@ fn r_makes_the_chosen_copys_folder_hold_originals_and_o_changes_what_comes_first
     let mut buf = Buffer::empty(AREA);
     let start = Instant::now();
     while app.dupes.as_ref().is_none_or(|d| !d.settled()) && start.elapsed() < Duration::from_secs(20) {
-        crate::frame::render(&mut app, &mut buf, AREA);
+        pass(&mut app, &mut buf);
         std::thread::sleep(Duration::from_millis(10));
     }
     let original = |app: &App| {
@@ -208,6 +214,7 @@ fn r_makes_the_chosen_copys_folder_hold_originals_and_o_changes_what_comes_first
 
     // Assert
     assert_eq!((before.as_str(), after.as_str()), ("a.bin", "b.bin"));
+    app.flush_settings();
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&config).expect("saved")).expect("JSON");
     let keep = root.join("keep").to_string_lossy().into_owned();
     assert_eq!(saved["duplicates"]["reference"], serde_json::json!([keep]));
@@ -216,30 +223,39 @@ fn r_makes_the_chosen_copys_folder_hold_originals_and_o_changes_what_comes_first
 
 /// The tab on `root`, able to change files, read to the end.
 fn settled(root: &Path, trash: &Path) -> App {
+    settled_over(
+        App::new(
+            scan(root),
+            Options {
+                tab: Tab::Duplicates,
+                ..Options::default()
+            },
+        ),
+        root,
+        trash,
+    )
+}
+
+/// The same, over `app`, the interface over the tree at `root`.
+fn settled_over(app: App, root: &Path, trash: &Path) -> App {
     let deleter = tss_delete::Deleter::new(
         tss_delete::Mode::Folder(trash.to_owned()),
         tss_delete::Protect::new(None, root, &[]),
         tss_delete::Journal::at(trash.with_extension("journal")),
     );
-    let mut app = App::new(
-        scan(root),
-        Options {
-            tab: Tab::Duplicates,
-            ..Options::default()
-        },
-    )
-    .with_finder(Box::new(|| Finder::start(Arc::new(Disk), 2, Reading::default())))
-    .with_changes(crate::delete::Changes {
-        deleter: Some(Arc::new(deleter)),
-        replacer: Some(Arc::new(tss_duplicates::replace::Replacer::new(
-            tss_delete::Protect::new(None, root, &[]),
-            tss_delete::Journal::at(trash.with_extension("replacing")),
-        ))),
-        permanent: false,
-    });
+    let mut app = app
+        .with_finder(Box::new(|| Finder::start(Arc::new(Disk), 2, Reading::default())))
+        .with_changes(crate::delete::Changes {
+            deleter: Some(Arc::new(deleter)),
+            replacer: Some(Arc::new(tss_duplicates::replace::Replacer::new(
+                tss_delete::Protect::new(None, root, &[]),
+                tss_delete::Journal::at(trash.with_extension("replacing")),
+            ))),
+            permanent: false,
+        });
     let start = Instant::now();
     while app.dupes.as_ref().is_none_or(|d| !d.settled()) && start.elapsed() < Duration::from_secs(20) {
-        crate::frame::render(&mut app, &mut Buffer::empty(AREA), AREA);
+        pass(&mut app, &mut Buffer::empty(AREA));
         std::thread::sleep(Duration::from_millis(10));
     }
     app
@@ -250,13 +266,13 @@ fn press(app: &mut App, code: KeyCode) -> String {
     rest(app)
 }
 
-/// Frames, as the loop draws them, until the tab's list is built as it
-/// now stands; the last one.
+/// Passes of the loop, each a tick and a frame, until the tab's list is
+/// built as it now stands; the last frame.
 fn rest(app: &mut App) -> String {
     let mut buf = Buffer::empty(AREA);
     let start = Instant::now();
     loop {
-        crate::frame::render(app, &mut buf, AREA);
+        pass(app, &mut buf);
         if app.dupes.as_ref().is_none_or(Dupes::settled) || start.elapsed() > Duration::from_secs(20) {
             return text(&buf);
         }
@@ -453,7 +469,11 @@ fn going_into_a_folder_below_the_one_searched_shows_its_own_copies_without_searc
     rest(&mut app);
     let searched = names_of(&app);
     let tree = app.tree().expect("a tree");
-    let child = |name: &[u8]| tree.children(DirId::ROOT).find(|&c| tree.name(c) == name).expect("a folder");
+    let child = |name: &[u8]| {
+        tree.children(DirId::ROOT)
+            .find(|&c| tree.name(c) == name)
+            .expect("a folder")
+    };
     let (x, y) = (child(b"x"), child(b"y"));
 
     // Act: into x, then into y.
@@ -472,4 +492,296 @@ fn going_into_a_folder_below_the_one_searched_shows_its_own_copies_without_searc
     let d = app.dupes.as_ref().expect("the tab");
     assert_eq!(d.top, DirId::ROOT, "not searched again");
     assert!(in_x.contains("file ×2"), "{in_x}");
+}
+
+#[test]
+fn the_tab_follows_the_filter_listing_only_the_copies_it_keeps_without_searching_again() {
+    // Arrange: x/ and y/ the same, big.dat in each; a.bin and b.bin copies;
+    // p.mkv and q.mkv copies. Searched with no filter first.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    for d in ["x", "y"] {
+        std::fs::create_dir_all(root.join(d)).expect("a folder");
+        std::fs::write(root.join(d).join("big.dat"), bytes(3, 3 << 20)).expect("a file");
+    }
+    for (f, seed) in [("a.bin", 1), ("b.bin", 1), ("p.mkv", 4), ("q.mkv", 4)] {
+        std::fs::write(root.join(f), bytes(seed, 2 << 20)).expect("a file");
+    }
+    let mut app = App::new(
+        scan(&root),
+        Options {
+            tab: Tab::Duplicates,
+            ..Options::default()
+        },
+    )
+    .with_finder(Box::new(|| Finder::start(Arc::new(Disk), 2, Reading::default())));
+    rest(&mut app);
+    let unfiltered = names_of(&app);
+    let only = |include: &str| tss_filter::Filter {
+        include: include.to_owned(),
+        ..tss_filter::Filter::default()
+    };
+
+    // Act
+    app.set_filter(only("*.bin"));
+    let bins_screen = rest(&mut app);
+    let bins = names_of(&app);
+    let bins_figure = tab_figure(&app);
+    app.set_filter(only("*.dat"));
+    rest(&mut app);
+    let dats = (
+        names_of(&app),
+        app.dupes.as_ref().expect("the tab").list.iter().any(|l| l.folder),
+    );
+    app.set_filter(tss_filter::Filter {
+        exclude: "b.bin".to_owned(),
+        ..only("*.bin")
+    });
+    rest(&mut app);
+    let one_kept = names_of(&app);
+    app.set_filter(tss_filter::Filter::default());
+    rest(&mut app);
+    let cleared = names_of(&app);
+
+    // Assert
+    let names = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(unfiltered.len(), 3, "the folders and two file groups: {unfiltered:?}");
+    assert_eq!(bins, [names(&["a.bin", "b.bin"])]);
+    assert!(
+        !bins_screen.contains(".mkv") && !bins_screen.contains("folder ×2"),
+        "{bins_screen}"
+    );
+    let a = app.tree().map(|t| {
+        let a = t.files_at(DirId::ROOT, 0..t.file_count(DirId::ROOT) as u32);
+        a.into_iter().find(|f| &*f.name == b"a.bin").expect("a.bin").allocated
+    });
+    assert_eq!(
+        bins_figure,
+        a.map(text::size),
+        "the figure is what the filtered list frees"
+    );
+    assert_eq!(
+        dats,
+        (vec![names(&["big.dat", "big.dat"])], false),
+        "the folders listed by their files"
+    );
+    assert!(
+        one_kept.is_empty(),
+        "a group with one copy kept is no group: {one_kept:?}"
+    );
+    assert_eq!(cleared, unfiltered);
+    let d = app.dupes.as_ref().expect("the tab");
+    assert_eq!((d.top, d.stage), (DirId::ROOT, Stage::Done), "searched again");
+}
+
+#[test]
+fn the_tab_draws_into_any_width_without_panicking() {
+    // Arrange: a group found and opened, so there are rows to draw.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    for f in ["a.bin", "b.bin"] {
+        std::fs::write(root.join(f), bytes(3, 2 << 20)).expect("a file");
+    }
+    let mut app = settled(&root, &dir.path().join("trash"));
+    press(&mut app, KeyCode::Enter);
+    let mut buf = Buffer::empty(AREA);
+
+    // Act, assert: each width from nothing to a few columns, at either side.
+    for width in 0..24 {
+        for x in [0, AREA.width - width] {
+            draw(&mut app, &mut buf, Rect::new(x, 2, width, 20));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_header_says_how_many_files_could_not_be_read() {
+    // Arrange: two copies, and a third file their size nobody may read;
+    // nobody but root, whom permissions don't stop.
+    use std::os::unix::fs::PermissionsExt;
+    if tss_os::user::is_root() {
+        eprintln!("skipped: root reads any file, so none is unreadable here");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    for f in ["a.bin", "b.bin"] {
+        std::fs::write(root.join(f), bytes(5, 2 << 20)).expect("a file");
+    }
+    std::fs::write(root.join("locked.bin"), bytes(6, 2 << 20)).expect("a file");
+    std::fs::set_permissions(root.join("locked.bin"), std::fs::Permissions::from_mode(0o000)).expect("locked");
+
+    // Act
+    let mut app = settled(&root, &dir.path().join("trash"));
+    let mut buf = Buffer::empty(AREA);
+    pass(&mut app, &mut buf);
+    std::fs::set_permissions(root.join("locked.bin"), std::fs::Permissions::from_mode(0o600)).expect("unlocked");
+
+    // Assert
+    let head = text(&buf);
+    let said = strings::fill(app.words.duplicates.failed, &[("count", &1)]);
+    assert!(head.contains(&said), "{head}");
+}
+
+/// A tree on disk: `a/x.bin`, `a/b/x.bin` and `c/x.bin`, scanned; and the
+/// folders `a`, `a/b` and `c` by name.
+fn nested() -> (tempfile::TempDir, tss_ingest::Engine, [DirId; 3]) {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    for f in ["a/x.bin", "a/b/x.bin", "c/x.bin"] {
+        std::fs::create_dir_all(root.join(f).parent().expect("a folder")).expect("folders");
+        std::fs::write(root.join(f), bytes(9, 4_096)).expect("a file");
+    }
+    let engine = scan(&root);
+    let tree = engine.tree().expect("a tree");
+    let child = |d: DirId, n: &str| {
+        tree.children(d)
+            .find(|&c| tree.name(c) == n.as_bytes())
+            .expect("the folder")
+    };
+    let a = child(DirId::ROOT, "a");
+    let ids = [a, child(a, "b"), child(DirId::ROOT, "c")];
+    (dir, engine, ids)
+}
+
+/// `x.bin` in folder `dir`, as the finder lists it.
+fn copy_in(tree: &Tree, dir: DirId) -> Candidate {
+    Candidate {
+        dir,
+        name: b"x.bin".to_vec(),
+        path: PathBuf::from(names::to_os(&names::join([tree.path(dir).as_slice(), b"x.bin"]))),
+        size: 4_096,
+        allocated: 4_096,
+        mtime: 0,
+        data: None,
+    }
+}
+
+#[test]
+fn a_delete_or_a_change_takes_off_exactly_the_copies_and_folders_it_makes_uncertain() {
+    // Arrange
+    let (_dir, engine, [a, b, c]) = nested();
+    let tree = engine.tree().expect("a tree");
+    let edits = [
+        ("folder a deleted", Edit::Forget(Item::Dir(a))),
+        ("folder a/b deleted", Edit::Forget(Item::Dir(b))),
+        ("a/b/x.bin deleted", Edit::Forget(Item::file(b, b"x.bin"))),
+        ("a/b read again", Edit::Changed(b)),
+    ];
+
+    // Act: which of the files in a, a/b and c go, and which of the
+    // folders a, a/b and c, as copies of others.
+    let gone: Vec<(&str, [bool; 3], [bool; 3])> = edits
+        .iter()
+        .map(|(what, e)| {
+            let files = [a, b, c].map(|d| copy_gone(tree, e, &copy_in(tree, d)));
+            let folders = [a, b, c].map(|d| folder_gone(tree, e, d));
+            (*what, files, folders)
+        })
+        .collect();
+
+    // Assert: a folder goes with anything inside it, and with anything it
+    // is inside; c, untouched, stays.
+    assert_eq!(
+        gone,
+        [
+            ("folder a deleted", [true, true, false], [true, true, false]),
+            ("folder a/b deleted", [false, true, false], [true, true, false]),
+            ("a/b/x.bin deleted", [false, true, false], [true, true, false]),
+            ("a/b read again", [false, true, false], [true, true, false]),
+        ]
+    );
+}
+
+#[test]
+fn a_group_left_with_one_copy_leaves_the_list_and_one_left_with_more_is_weighed_again() {
+    // Arrange: two groups of three: one in a, a/b and c; one in c and two
+    // copies of it elsewhere in c's folder.
+    let (_dir, engine, [a, b, c]) = nested();
+    let tree = engine.tree().expect("a tree");
+    let listed = |copies: Vec<Candidate>| Listed {
+        key: Key::Files(blake3::hash(copies[0].path.as_os_str().as_encoded_bytes())),
+        folder: false,
+        original: 0,
+        removable: vec![1, 2],
+        waste: tss_duplicates::waste(&copies),
+        size: 4_096,
+        clones: false,
+        copies,
+    };
+    let in_c = |name: &str| Candidate {
+        name: name.as_bytes().to_vec(),
+        path: PathBuf::from(names::to_os(&names::join([tree.path(c).as_slice(), name.as_bytes()]))),
+        ..copy_in(tree, c)
+    };
+    let mut list = vec![
+        listed(vec![copy_in(tree, a), copy_in(tree, b), copy_in(tree, c)]),
+        listed(vec![copy_in(tree, b), in_c("y.bin"), in_c("z.bin")]),
+    ];
+
+    // Act: folder a deleted, with a/b inside it.
+    let changed = edit_list(tree, &Edit::Forget(Item::Dir(a)), &mut list, &[], First::default());
+
+    // Assert: the first group, left with c's copy alone, goes; the second
+    // keeps two, and wastes one copy's bytes.
+    assert!(changed);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].copies.len(), 2);
+    assert_eq!(list[0].waste, 4_096);
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_linking_a_copy_reads_both_its_folder_and_its_original_s_again_so_the_link_counts_once() {
+    // Arrange: x/a.bin, the original, and its copy y/a.bin; the interface
+    // able to scan folders again.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    for d in ["x", "y"] {
+        std::fs::create_dir_all(root.join(d)).expect("a folder");
+        std::fs::write(root.join(d).join("a.bin"), bytes(4, 2 << 20)).expect("a file");
+    }
+    older(&root, &["x/a.bin"]);
+    let (engine, ids) = crate::testing::on_disk(&root);
+    let sent = Arc::default();
+    let rescanner = crate::testing::DiskRescanner {
+        root: root.clone(),
+        ids: ids.into(),
+        sent: Arc::clone(&sent),
+    };
+    let app = App::new(
+        engine,
+        Options {
+            tab: Tab::Duplicates,
+            ..Options::default()
+        },
+    )
+    .with_rescanner(Box::new(rescanner));
+    let mut app = settled_over(app, &root, &dir.path().join("trash"));
+
+    // Act: L on the group, confirmed; then what was scanned again, applied.
+    choose(&mut app, |r, _| *r == Row::Group(0));
+    press(&mut app, KeyCode::Char('L'));
+    press(&mut app, KeyCode::Char('y'));
+    // The tab settles only once the folders read again are back.
+    let start = Instant::now();
+    while replacing::poll(&mut app) && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for m in sent.lock().expect("the messages").drain(..) {
+        app.scanning_engine().apply(m);
+    }
+    app.scan_finished();
+    rest(&mut app);
+
+    // Assert: one file with two names, counted once, as a fresh scan has it.
+    assert_eq!(inode(&root.join("x/a.bin")), inode(&root.join("y/a.bin")));
+    let fresh = scan(&root);
+    assert_eq!(
+        app.tree().expect("a tree").totals(DirId::ROOT),
+        fresh.tree().expect("a tree").totals(DirId::ROOT)
+    );
 }

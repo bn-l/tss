@@ -5,8 +5,9 @@
 //! from or written to disk, and frames are drawn into a buffer.
 //!
 //! Five folders change a second, each with a file in it grown, through the
-//! watch's manual feed, and a key is pressed every 50 ms on the ncdu and
-//! Duplicates tabs. It runs twice: once with the Duplicates search finished
+//! watch's manual feed, and a key is pressed every 50 ms on the ncdu, Smart
+//! and Duplicates tabs. The Smart tab's rules are on, the generated tree its
+//! home folder, so its worker matches the whole tree again as it changes. It runs twice: once with the Duplicates search finished
 //! before it starts, and once with the search reading all through it.
 //!
 //!   just bench-busy
@@ -21,10 +22,11 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use tss_engine::{Engine, Keep};
+use tss_fakefs::memfs::{Growth, MemFs};
+use tss_fakefs::{EntryId, Kind, Rng, Shape, Tree as Sim};
+use tss_ingest::{Engine, Keep};
 use tss_scan::{Scan, ScanOptions, names, queue};
-use tss_sim::memfs::{Growth, MemFs};
-use tss_sim::{EntryId, Kind, Rng, Shape, Tree as Sim};
+use tss_smart::{Os, Places, RULES, Rules};
 use tss_tui::jobs::{self, Summary};
 use tss_tui::rescan::{ScanRescanner, ScanSetup};
 use tss_tui::run::{Headless, run_on};
@@ -41,7 +43,7 @@ const FOLDERS_A_SECOND: usize = 5;
 const LIMIT: u64 = 1 << 30;
 
 /// The keys pressed in turn: down the list, into a folder and out, and over
-/// to the Duplicates tab and back.
+/// to the Smart and Duplicates tabs and back.
 const KEYS: &[KeyCode] = &[
     KeyCode::Down,
     KeyCode::Down,
@@ -49,6 +51,9 @@ const KEYS: &[KeyCode] = &[
     KeyCode::Down,
     KeyCode::Left,
     KeyCode::Char('2'),
+    KeyCode::Down,
+    KeyCode::Up,
+    KeyCode::Char('3'),
     KeyCode::Down,
     KeyCode::Down,
     KeyCode::Up,
@@ -59,7 +64,7 @@ fn main() {
     let entries = setting("TSS_BUSY_ENTRIES", 10_000_000);
     let seconds = setting("TSS_BUSY_SECONDS", 30);
     let made = Instant::now();
-    let sim = Arc::new(tss_sim::generate(&Shape::new(1, entries)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(1, entries)));
     println!(
         "{} entries generated in {:.1} s; {seconds} s a run, at {}×{}",
         sim.len(),
@@ -89,20 +94,42 @@ fn one_run(sim: &Arc<Sim>, searched: bool, length: Duration) -> (Duration, u64, 
     let (engine, rescanner, receive) = scanned(sim, fs);
     println!("scanned in {:.1} s", started.elapsed().as_secs_f64());
     let (watch, feed) = Watch::manual(Path::new(ROOT), Reach::Whole);
-    let source = Arc::new(tss_duplicates::sim::SimSource::new(Arc::clone(sim), ROOT.as_bytes()));
-    let mut app = App::new(engine, Options::default())
+    let source = Arc::new(tss_duplicates::fakefs::FakeSource::new(
+        Arc::clone(sim),
+        ROOT.as_bytes(),
+    ));
+    let places = Places::on(Os::here(), Some(ROOT.to_owned()), Vec::new());
+    let rules = Arc::new(Rules::new(RULES, Os::here(), &places));
+    let matching = Instant::now();
+    let found = rules
+        .find(engine.tree().expect("a tree"), Path::new(ROOT), &|| false)
+        .expect("not stopped");
+    println!(
+        "the cleanup rules matched {} in {:.2} s",
+        found.len(),
+        matching.elapsed().as_secs_f64()
+    );
+    let options = Options {
+        smart: Some(rules),
+        ..Options::default()
+    };
+    let mut app = App::new(engine, options)
         .with_rescanner(Box::new(rescanner))
         .with_watch(watch)
         .with_finder(Box::new(move || {
             tss_duplicates::Finder::start(
                 Arc::clone(&source),
                 tss_duplicates::order::readers(),
-                tss_duplicates::Reading::default(),
+                tss_duplicates::Reading {
+                    // As the interface's tab reads (PLAN_responsive-interface.md, 6.2).
+                    priority: tss_os::priority::Priority::Utility,
+                    ..tss_duplicates::Reading::default()
+                },
             )
         }));
     if searched {
         let searching = Instant::now();
-        app.switch_tab(1);
+        app.switch_tab(2);
         while app.dupes.as_ref().is_none_or(tss_tui::duplicates::Dupes::busy) {
             tss_tui::duplicates::poll(&mut app);
             std::thread::sleep(Duration::from_millis(20));

@@ -5,9 +5,66 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use crate::color::Rgb;
+use crate::strings;
 use crate::text;
 use crate::theme::Theme;
 use crate::ui::{self, Ink};
+
+/// A dialog asking to go ahead: a box in the middle of the screen, its
+/// lines in it, and its keys on its last row inside, the first in the
+/// accent.
+pub struct Dialog<'a> {
+    pub title: &'a str,
+    /// The box's width, its border included.
+    pub width: u16,
+    pub border: Rgb,
+    pub lines: &'a [(String, Ink)],
+    /// Lines `` `key` what ``.
+    pub keys: &'a [&'static str],
+}
+
+impl Dialog<'_> {
+    /// Draws it over `area`. Lines that don't fit are left out, so nothing
+    /// is drawn outside its box. True when it is drawn whole: only then has
+    /// what it asks been seen.
+    pub fn draw(&self, th: &Theme, buf: &mut Buffer, area: Rect) -> bool {
+        let height = 6 + self.lines.len() as u16;
+        let r = centred(area, self.width, height);
+        let whole = r.width >= self.width && r.height >= height;
+        if r.width < 8 || r.height < 6 {
+            return whole;
+        }
+        ui::panel(
+            buf,
+            r,
+            self.title,
+            self.border,
+            th.panel,
+            Ink::new(self.border, th.panel).bold(),
+        );
+        let (x, width) = (r.x + 3, r.width.saturating_sub(6));
+        let keys_row = r.bottom() - 2;
+        for (y, (line, ink)) in (r.y + 2..keys_row).zip(self.lines) {
+            ui::put(buf, x, y, line, width, *ink);
+        }
+        keys(th, buf, x, keys_row, self.keys);
+        whole
+    }
+}
+
+/// `keys` from `x` along row `y`, the first in the accent.
+fn keys(th: &Theme, buf: &mut Buffer, x: u16, keys_row: u16, keys: &[&'static str]) {
+    let mut kx = x;
+    for (i, (key, what)) in keys.iter().filter_map(|k| strings::key_line(k)).enumerate() {
+        let ink = if i == 0 {
+            Ink::new(th.accent_text, th.accent).bold()
+        } else {
+            Ink::new(th.text, th.chrome_hi).bold()
+        };
+        kx = ui::put(buf, kx, keys_row, &format!(" {key} "), 10, ink);
+        kx = ui::put(buf, kx, keys_row, &format!(" {what}  "), 20, Ink::new(th.dim, th.panel));
+    }
+}
 
 /// A `w` by `h` rectangle in the middle of `area`, smaller if it must be.
 pub fn centred(area: Rect, w: u16, h: u16) -> Rect {

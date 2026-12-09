@@ -9,10 +9,10 @@ use std::sync::Arc;
 use divan::Bencher;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tss_engine::{Engine, Keep};
+use tss_fakefs::memfs::MemFs;
+use tss_fakefs::{Shape, run_scan};
+use tss_ingest::{Engine, Keep};
 use tss_scan::{Scan, ScanOptions};
-use tss_sim::memfs::MemFs;
-use tss_sim::{Shape, run_scan};
 use tss_tui::{App, Options, Tab};
 
 fn main() {
@@ -41,7 +41,7 @@ fn whole_frame(bencher: Bencher) {
 
 /// A generated tree of about a million entries, scanned whole.
 fn scanned() -> Engine {
-    let sim = Arc::new(tss_sim::generate(&Shape::new(1, 1_000_000)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(1, 1_000_000)));
     let scan = Scan::new(MemFs::new(sim), PathBuf::from("/"), ScanOptions::default());
     let mut engine = Engine::new(b"home", Keep::Tree);
     run_scan(&scan, 4, 1, |m| engine.apply(m));

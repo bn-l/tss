@@ -15,9 +15,9 @@ tss-tree.workspace = true
 [dev-dependencies]
 divan = "0.1.21"
 proptest.workspace = true
-tss-engine.workspace = true
+tss-ingest.workspace = true
 tss-scan.workspace = true
-tss-sim.workspace = true
+tss-fakefs.workspace = true
 
 [[bench]]
 name = "filter"

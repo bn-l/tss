@@ -407,7 +407,7 @@ impl<B: Backend> Scan<B> {
         send(Message::Close {
             dir,
             status: DirStatus::Unreadable {
-                error: tss_sys::errno::TIMED_OUT,
+                error: tss_os::errno::TIMED_OUT,
                 operation,
             },
         });
@@ -437,7 +437,7 @@ impl<B: Backend> Scan<B> {
                 send(Message::Close {
                     dir,
                     status: DirStatus::Unreadable {
-                        error: tss_sys::errno::TIMED_OUT,
+                        error: tss_os::errno::TIMED_OUT,
                         operation,
                     },
                 });

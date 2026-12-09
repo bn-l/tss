@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use tracing::warn;
-use tss_engine::{Engine, Keep};
+use tss_ingest::{Engine, Keep};
 use tss_scan::{Backend, DirId, DirIds, Message, Scan, ScanOptions, Total, queue};
 
 use crate::app::{Listed, Rescanner};

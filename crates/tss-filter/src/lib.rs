@@ -15,7 +15,7 @@ mod filtered;
 mod patterns;
 
 pub use class::FileClass;
-pub use filtered::{Filtered, InDir, Sums};
+pub use filtered::{Changed, Filtered, InDir, Sums};
 use patterns::Patterns;
 use tss_tree::{File, FileKind, Stats};
 

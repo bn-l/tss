@@ -15,8 +15,8 @@ use clap::{Arg, ArgAction, ArgMatches};
 
 use crate::file::ConfigFile;
 use crate::value::{
-    Colour, ColourMode, Delete, Glyphs, Hidden, MemoryLimit, NcduBars, NcduSort, Original, Paths, ShowOnly, Size,
-    StartTab, Threads, Value,
+    Colour, ColourMode, ColourScheme, Delete, Glyphs, Hidden, MemoryLimit, NcduBars, NcduSort, Original, Paths,
+    ShowOnly, Size, StartTab, Threads, Value,
 };
 
 /// The groups settings come in: a heading in `--help`, and an object in the
@@ -100,7 +100,7 @@ pub static THREADS: Setting<Threads> = Setting {
     key: "threads",
     long: "threads",
     short: Some('j'),
-    help: "Scan threads [default: auto: every core, up to 8 on macOS and 16 elsewhere]",
+    help: "Scan threads [default: auto: on macOS the performance cores and two more, up to 8; elsewhere every core, up to 16]",
     default: Threads::Auto,
 };
 
@@ -204,6 +204,15 @@ pub static GLYPHS: Setting<Glyphs> = Setting {
     short: None,
     help: "ascii: no braille, box lines or symbols [default: auto]",
     default: Glyphs::Auto,
+};
+
+pub static THEME: Setting<ColourScheme> = Setting {
+    group: Group::Ui,
+    key: "theme",
+    long: "theme",
+    short: None,
+    help: "light: the terminal's own background and text, with colours that read on them [default: dark]",
+    default: ColourScheme::Dark,
 };
 
 pub static MOUSE: Setting<bool> = Setting {
@@ -374,6 +383,7 @@ pub static ALL: &[&dyn Defined] = &[
     &COLOR,
     &COLOR_MODE,
     &GLYPHS,
+    &THEME,
     &MOUSE,
     &NCDU_BARS,
     &NCDU_SORT,

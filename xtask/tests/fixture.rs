@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use tss_sim::{Content, EntryId, Kind, Shape, Storage, Tree, listing};
+use tss_fakefs::{Content, EntryId, Kind, Shape, Storage, Tree, listing};
 use xtask::Size;
 use xtask::fixture::{self, Data, remove_written, write};
 
@@ -38,17 +38,17 @@ impl Drop for Written {
 }
 
 fn small(seed: u64) -> Tree {
-    tss_sim::generate(&Size::Small.shape(seed))
+    tss_fakefs::generate(&Size::Small.shape(seed))
 }
 
 fn quick(seed: u64) -> Tree {
-    tss_sim::generate(&Shape {
-        names: tss_sim::NameRules::native(),
+    tss_fakefs::generate(&Shape {
+        names: tss_fakefs::NameRules::native(),
         ..Shape::new(seed, 4_000)
     })
 }
 
-fn find(tree: &Tree, test: impl Fn(&tss_sim::Entry) -> bool) -> EntryId {
+fn find(tree: &Tree, test: impl Fn(&tss_fakefs::Entry) -> bool) -> EntryId {
     tree.ids().find(|&id| test(tree.entry(id))).expect("the tree has one")
 }
 

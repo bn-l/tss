@@ -1,4 +1,4 @@
-//! Tab 2, the classic ncdu list (plan, section 8.2): ncdu's columns and
+//! Tab 1, the classic ncdu list (plan, section 7): ncdu's columns and
 //! keys, with better drawing.
 //!
 //! A folder's rows are sorted once and kept, by where each item is in its
@@ -12,10 +12,14 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tss_config::settings::{NCDU_FOLDERS_FIRST, NCDU_HIDDEN, NCDU_SHOW_ITEMS, NCDU_SHOW_MODIFIED};
 use tss_config::{Hidden, NcduSort};
+use tss_filter::Matcher;
+use tss_ingest::{Change, Cursor};
 use tss_scan::{DirId, names};
 use tss_tree::{DirFlags, Name, Tree};
 
 use crate::app::App;
+use crate::background::{Cancel, Pass};
+use crate::below::Below;
 use crate::keys::Action;
 use crate::model::{self, Entry, Flags, Item, View};
 use crate::strings;
@@ -50,7 +54,7 @@ pub struct ListOptions {
     pub hide_hidden: bool,
 }
 
-/// How many files the largest-files list holds (section 8.2).
+/// How many files the largest-files list holds (section 7.5).
 const LARGEST: usize = 1_000;
 
 /// Rows are sorted again at most this often while the scan changes them.
@@ -87,7 +91,6 @@ struct RowsKey {
     reverse: bool,
     dirs_first: bool,
     hide_hidden: bool,
-    largest: bool,
 }
 
 #[derive(Debug, Default)]
@@ -95,7 +98,17 @@ struct Rows {
     key: Option<RowsKey>,
     at: f64,
     listed: Listed,
+    /// Where in the engine's feed the rows were last checked against.
+    seen: Option<Cursor>,
+    /// The largest files below the folder, worked out on a worker.
+    largest: Below<Listed>,
 }
+
+/// No rows: the largest files until they are worked out.
+static NOTHING: Listed = Listed {
+    rows: Vec::new(),
+    items: Vec::new(),
+};
 
 /// A folder's rows that show, sorted, each with its item: worked out once
 /// each time they change, not each frame or key, so a wide folder's names
@@ -131,8 +144,17 @@ impl ListState {
             reverse: self.reverse,
             dirs_first: self.dirs_first,
             hide_hidden: self.hide_hidden,
-            largest: self.largest,
         }
+    }
+
+    /// Whether the largest files are being worked out, or are to be.
+    pub fn working(&self) -> bool {
+        self.largest && self.rows.borrow().largest.working()
+    }
+
+    /// When the loop must look again to work the largest files out anew.
+    pub fn wake_in(&self, now: f64) -> Option<f64> {
+        self.rows.borrow().largest.wake_in(now).filter(|_| self.largest)
     }
 
     /// The rows of folder `dir` that show, sorted as the list is, at `now`.
@@ -143,8 +165,14 @@ impl ListState {
     /// The same, each with its item. While the folder is scanned they are
     /// sorted again at most every [`RESORT_SECS`]; otherwise as soon as it
     /// changes, as deleting from it or reading it again does, so no row
-    /// outlives the file it names.
+    /// outlives the file it names. The largest files below it are as last
+    /// worked out ([`ListState::refresh_largest`]).
     pub fn listed(&self, view: View<'_>, dir: DirId, now: f64) -> Ref<'_, Listed> {
+        if self.largest {
+            return Ref::map(self.rows.borrow(), |c| {
+                c.largest.get((dir, view.stamp())).unwrap_or(&NOTHING)
+            });
+        }
         let key = self.key(view, dir);
         let mut cache = self.rows.borrow_mut();
         let stale = match &cache.key {
@@ -159,7 +187,6 @@ impl ListState {
                     k.reverse,
                     k.dirs_first,
                     k.hide_hidden,
-                    k.largest,
                 ) == (
                     key.filter,
                     key.dir,
@@ -169,18 +196,13 @@ impl ListState {
                     key.reverse,
                     key.dirs_first,
                     key.hide_hidden,
-                    key.largest,
                 );
                 let throttled = key.scanning && now - cache.at < RESORT_SECS;
                 !same_place || (k.version != key.version && !throttled)
             }
         };
         if stale {
-            cache.listed = if self.largest {
-                largest(view, dir)
-            } else {
-                self.sorted(view, dir)
-            };
+            cache.listed = self.sorted(view, dir);
             cache.key = Some(key);
             cache.at = now;
         }
@@ -219,21 +241,71 @@ impl ListState {
     }
 }
 
-/// The largest files anywhere below `dir` that show. Each folder's files
-/// are kept largest first, so this reads only the first few of each
-/// (section 8.2).
-fn largest(view: View<'_>, dir: DirId) -> Listed {
-    let tree = view.tree;
+impl ListState {
+    /// Brings the rows up to date with the tree's changes, before anything
+    /// reads them (PLAN_responsive-interface.md, 3.6). A folder's rows,
+    /// otherwise sorted again at most now and then while it is scanned
+    /// below, are dropped at once by a change that moves or takes its files
+    /// or folders. The largest files below `on_screen`, while the list shows
+    /// them, are worked out on a worker: a change below drops the rows it
+    /// may have moved or taken at once, and they are worked out again,
+    /// paced. `matcher` is the filter's, and `stamp` changes with it. True
+    /// when what shows may have changed.
+    pub fn refresh(
+        &mut self,
+        pass: &mut Pass<'_>,
+        on_screen: Option<DirId>,
+        matcher: impl FnOnce() -> Option<Matcher>,
+        stamp: u64,
+    ) -> bool {
+        let engine = &*pass.engine;
+        let rows = self.rows.get_mut();
+        if let (Some(key), Some(seen)) = (&rows.key, rows.seen) {
+            let moved = engine.changes_since(seen).is_none_or(|mut changes| {
+                changes.any(|c| match c {
+                    Change::Listed(d) | Change::Files(d) | Change::Folded(d) => d == key.dir,
+                    Change::Removed { dir, parent } => dir == key.dir || parent == key.dir,
+                    Change::Scanning(_) | Change::Scanned(_) => false,
+                })
+            });
+            if moved {
+                rows.key = None;
+            }
+        }
+        rows.seen = Some(engine.feed_now());
+        let of = on_screen.filter(|_| self.largest).map(|d| (d, stamp));
+        let work = || {
+            let matcher = matcher();
+            let dir = of.map_or(DirId::ROOT, |(d, _)| d);
+            move |tree: &Tree, cancel: &Cancel| largest(tree, matcher.as_ref(), dir, cancel)
+        };
+        rows.largest.refresh(pass, of, work, drop_moved)
+    }
+}
+
+/// The largest files anywhere below `dir` that `matcher` keeps. Each
+/// folder's files are kept largest first, so this reads only the first few
+/// of each (section 7.5). Only folders whose listing has ended are read:
+/// their files stay where they are until a change the feed records, where a
+/// folder still being listed sorts them as it ends.
+fn largest(tree: &Tree, matcher: Option<&Matcher>, dir: DirId, cancel: &Cancel) -> Option<Listed> {
     let mut found: Vec<(u64, Row)> = Vec::new();
     let mut stack = vec![dir];
     while let Some(d) = stack.pop() {
-        stack.extend(view.children(d));
+        if cancel.is_cancelled() {
+            return None;
+        }
+        stack.extend(tree.children(d));
+        if !tree.flags(d).contains(DirFlags::LISTED) {
+            continue;
+        }
         let floor = if found.len() >= LARGEST {
             found[LARGEST - 1].0
         } else {
             0
         };
-        for place in view.largest_files(d, LARGEST) {
+        let test = matcher.map(|m| m.in_dir(tree, d));
+        for place in model::largest_files(tree, test.as_ref(), d, LARGEST) {
             let size = tree.file(d, place).allocated;
             if found.len() >= LARGEST && size <= floor {
                 break;
@@ -244,8 +316,42 @@ fn largest(view: View<'_>, dir: DirId) -> Listed {
         found.truncate(LARGEST);
     }
     let rows: Vec<Row> = found.into_iter().map(|(_, r)| r).collect();
-    let items = rows.iter().map(|r| r.entry(view).item).collect();
-    Listed { rows, items }
+    let items = rows
+        .iter()
+        .map(|&r| match r {
+            Row::File { dir, place } => model::file_entry(dir, &tree.file(dir, place)).item,
+            Row::Dir(d) => Item::Dir(d),
+        })
+        .collect();
+    Some(Listed { rows, items })
+}
+
+/// Drops the rows `change` may have left naming files that moved or went:
+/// those of a folder read again or with files taken out, and any below a
+/// folder folded, taken out, or scanned afresh.
+fn drop_moved(listed: &mut Listed, tree: &Tree, change: Change) {
+    let moved = |dir: DirId| {
+        !tree.is_live(dir)
+            || match change {
+                Change::Listed(x) | Change::Files(x) => dir == x,
+                Change::Folded(x) | Change::Scanning(x) => {
+                    std::iter::successors(Some(dir), |&d| tree.parent(d)).any(|d| d == x)
+                }
+                Change::Removed { dir: gone, .. } => dir == gone,
+                Change::Scanned(_) => false,
+            }
+    };
+    let keep: Vec<bool> = listed
+        .rows
+        .iter()
+        .map(|&r| match r {
+            Row::File { dir, .. } | Row::Dir(dir) => !moved(dir),
+        })
+        .collect();
+    let mut i = 0;
+    listed.rows.retain(|_| (keep[i], i += 1).0);
+    let mut i = 0;
+    listed.items.retain(|_| (keep[i], i += 1).0);
 }
 
 /// `dir/name`, from `top` down, made safe to print.
@@ -425,7 +531,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     ui::put(buf, hx + 2, r.y, title, r.right().saturating_sub(hx + 2), head);
     app.regions.list = Some((Rect::new(r.x, r.y + 1, r.width, body as u16), scroll));
 
-    let now_secs = tss_sys::time::unix_now();
+    let now_secs = tss_os::time::unix_now();
     for (i, e) in entries.iter().map(|(i, e)| (*i, e)) {
         let y = r.y + 1 + (i - scroll) as u16;
         let chosen = i == cur;
@@ -503,7 +609,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     ui::put(buf, r.x, fy, &format!(" {totals}"), r.width, Ink::new(th.dim, th.panel));
 }
 
-/// The flag column (section 8.2): `!` unreadable, `.` unreadable below,
+/// The flag column (section 7.2): `!` unreadable, `.` unreadable below,
 /// `<` excluded, `>` another file system, `^` a firmlink's target, `~`
 /// folded by the memory limit, `@` a link or special file, `H` a file with
 /// other names, `e` an empty folder.

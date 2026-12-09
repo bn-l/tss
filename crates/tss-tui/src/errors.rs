@@ -44,7 +44,7 @@ impl Group {
     /// The group of error code `code`: a call that took too long, or one
     /// the scan gave up on, is timed out.
     fn of(code: i32) -> Group {
-        if code == tss_sys::errno::TIMED_OUT {
+        if code == tss_os::errno::TIMED_OUT {
             Group::TimedOut
         } else {
             Group::Error(code)
@@ -56,7 +56,7 @@ impl Group {
     /// The error's identifier, or what happened.
     fn title(self, app: &App) -> String {
         match self {
-            Group::Error(code) => tss_sys::errno::name(code).map_or_else(|| format!("error {code}"), str::to_owned),
+            Group::Error(code) => tss_os::errno::name(code).map_or_else(|| format!("error {code}"), str::to_owned),
             Group::TimedOut => app.words.errors.timed_out.to_owned(),
         }
     }
@@ -65,7 +65,7 @@ impl Group {
     fn meaning(self, app: &App) -> String {
         let w = &app.words.errors;
         match self {
-            Group::Error(code) => match tss_sys::errno::name(code) {
+            Group::Error(code) => match tss_os::errno::name(code) {
                 Some("EPERM") => w.eperm_meaning.to_owned(),
                 Some("EACCES") => w.eacces_meaning.to_owned(),
                 _ => error_text(code),
@@ -78,7 +78,7 @@ impl Group {
     fn advice(self, app: &App) -> &'static str {
         let w = &app.words.errors;
         match self {
-            Group::Error(code) => match tss_sys::errno::name(code) {
+            Group::Error(code) => match tss_os::errno::name(code) {
                 Some("EPERM") => w.eperm_advice,
                 Some("EACCES") => w.eacces_advice,
                 _ => w.other_advice,

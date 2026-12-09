@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use tss_fakefs::memfs::{EACCES, EIO, Fault, Faults, MemDir, MemFs, MemListing};
+use tss_fakefs::{EntryId, Kind, Shape, Tree, run_scan};
 use tss_scan::{
     Backend, Child, DirId, DirStatus, EntryBatch, EntryFlags, EntryKind, Message, Operation, RawEntry, Scan,
     ScanOptions,
 };
-use tss_sim::memfs::{EACCES, EIO, Fault, Faults, MemDir, MemFs, MemListing};
-use tss_sim::{EntryId, Kind, Shape, Tree, run_scan};
 
 /// What a scan's messages said, after checking them in order.
 #[derive(Debug, Default)]
@@ -171,7 +171,7 @@ fn within(sim: &Tree, id: EntryId, top: EntryId) -> bool {
 fn every_folder_is_read_once_whatever_order_the_workers_run_in() {
     for seed in 0..24 {
         // Arrange
-        let sim = Arc::new(tss_sim::generate(&Shape::new(seed, 3_000)));
+        let sim = Arc::new(tss_fakefs::generate(&Shape::new(seed, 3_000)));
         let workers = 1 + (seed % 5) as usize;
 
         // Act
@@ -195,7 +195,7 @@ fn every_folder_is_read_once_whatever_order_the_workers_run_in() {
 /// A tree with one folder of `wide` files, read names first, so the folder
 /// is stat'ed in blocks.
 fn wide_tree(seed: u64, wide: u64) -> Arc<Tree> {
-    Arc::new(tss_sim::generate(&Shape {
+    Arc::new(tss_fakefs::generate(&Shape {
         wide: Some(wide),
         ..Shape::new(seed, 3_000)
     }))
@@ -330,7 +330,7 @@ fn a_folder_listed_faster_than_its_sizes_are_read_holds_only_a_few_blocks_of_nam
 #[test]
 fn a_scan_capped_below_the_folders_it_holds_open_still_reads_everything_holding_fewer() {
     // Arrange: how many folders a scan holds open when nothing stops it.
-    let sim = Arc::new(tss_sim::generate(&Shape::new(8, 3_000)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(8, 3_000)));
     let free = Scan::new(MemFs::new(Arc::clone(&sim)), PathBuf::from("/"), ScanOptions::default());
     run_scan(&free, 3, 8, |_| {});
     let natural = free.peak_handles();
@@ -357,7 +357,7 @@ fn a_scan_capped_below_the_folders_it_holds_open_still_reads_everything_holding_
 #[test]
 fn the_same_seed_sends_the_same_messages() {
     // Arrange
-    let sim = Arc::new(tss_sim::generate(&Shape::new(9, 2_000)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(9, 2_000)));
     let run = || format!("{:?}", scan(MemFs::new(Arc::clone(&sim)), ScanOptions::default(), 4, 9));
 
     // Act
@@ -370,7 +370,7 @@ fn the_same_seed_sends_the_same_messages() {
 #[test]
 fn a_folder_that_refuses_to_open_is_closed_unreadable_and_the_rest_is_read() {
     // Arrange
-    let sim = Arc::new(tss_sim::generate(&Shape::new(1, 3_000)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(1, 3_000)));
     let locked = folder_with(&sim, 3);
     let mut faults = Faults::default();
     faults.set(locked, Fault::DenyOpen);
@@ -399,7 +399,7 @@ fn a_folder_that_refuses_to_open_is_closed_unreadable_and_the_rest_is_read() {
 #[test]
 fn a_listing_that_fails_part_way_keeps_the_entries_read_before_it() {
     // Arrange: fail after 300 entries, past the first batch of 256.
-    let sim = Arc::new(tss_sim::generate(&Shape::new(2, 3_000)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(2, 3_000)));
     let wide = folder_with(&sim, 400);
     let mut faults = Faults::default();
     faults.set(wide, Fault::FailAfter(300));
@@ -432,7 +432,7 @@ fn a_listing_that_fails_part_way_keeps_the_entries_read_before_it() {
 #[test]
 fn a_panic_in_the_backend_marks_one_folder_unreadable_and_the_scan_goes_on() {
     // Arrange
-    let sim = Arc::new(tss_sim::generate(&Shape::new(3, 3_000)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(3, 3_000)));
     let bad = folder_with(&sim, 2);
     let mut faults = Faults::default();
     faults.set(bad, Fault::PanicOnOpen);
@@ -477,7 +477,7 @@ fn a_panic_in_the_backend_marks_one_folder_unreadable_and_the_scan_goes_on() {
 #[test]
 fn a_folder_that_vanishes_is_reported_once_and_never_opened() {
     // Arrange
-    let sim = Arc::new(tss_sim::generate(&Shape::new(4, 3_000)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(4, 3_000)));
     let gone = folder_with(&sim, 1);
     let mut faults = Faults::default();
     faults.set(gone, Fault::Vanish);
@@ -546,7 +546,7 @@ fn folders_marked_as_the_systems_or_as_firmlinks_targets_are_left_out_only_when_
         (EntryFlags::FIRMLINKED, DirStatus::Firmlink),
     ] {
         // Arrange
-        let sim = Arc::new(tss_sim::generate(&Shape::new(5, 3_000)));
+        let sim = Arc::new(tss_fakefs::generate(&Shape::new(5, 3_000)));
         let marked = folder_with(&sim, 3);
         let fs = || Marking {
             fs: MemFs::new(Arc::clone(&sim)),
@@ -575,7 +575,7 @@ fn folders_marked_as_the_systems_or_as_firmlinks_targets_are_left_out_only_when_
 #[test]
 fn one_file_system_stops_at_a_mount_and_reads_everything_else() {
     // Arrange
-    let sim = Arc::new(tss_sim::generate(&Shape::new(5, 3_000)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(5, 3_000)));
     let mounted = folder_with(&sim, 3);
     let fs = MemFs::new(Arc::clone(&sim)).mount(mounted);
     let x = ScanOptions {
@@ -638,7 +638,7 @@ impl Backend for Slow {
 fn threads_read_the_tree_and_the_watchdog_reports_a_slow_call_and_its_end() {
     // Arrange: one folder takes 900 ms to open; the stall timeout is 400 ms,
     // so the call is reported, but returns before it would be given up on.
-    let sim = Arc::new(tss_sim::generate(&Shape::new(6, 5_000)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(6, 5_000)));
     let slow = folder_with(&sim, 2);
     let backend = Slow {
         fs: MemFs::new(Arc::clone(&sim)),
@@ -700,7 +700,7 @@ fn subtree(sim: &Tree, top: EntryId) -> Vec<EntryId> {
 fn a_folder_in_focus_and_everything_below_it_are_read_before_anything_else_waiting() {
     for seed in 0..6 {
         // Arrange: one worker, so the order is the scheduler's alone.
-        let sim = Arc::new(tss_sim::generate(&Shape::new(seed, 4_000)));
+        let sim = Arc::new(tss_fakefs::generate(&Shape::new(seed, 4_000)));
         let scan = Scan::new(MemFs::new(Arc::clone(&sim)), PathBuf::from("/"), ScanOptions::default());
         let mut named: HashMap<DirId, EntryId> = HashMap::from([(DirId::ROOT, EntryId::ROOT)]);
         let mut started: Vec<DirId> = Vec::new();
@@ -758,7 +758,7 @@ fn a_folder_in_focus_and_everything_below_it_are_read_before_anything_else_waiti
 fn a_folder_put_first_while_already_queued_is_opened_once() {
     for seed in 0..8 {
         // Arrange
-        let sim = Arc::new(tss_sim::generate(&Shape::new(seed, 4_000)));
+        let sim = Arc::new(tss_fakefs::generate(&Shape::new(seed, 4_000)));
         let scan = Scan::new(MemFs::new(Arc::clone(&sim)), PathBuf::from("/"), ScanOptions::default());
         let mut named: Vec<DirId> = Vec::new();
         let mut log = Vec::new();
@@ -827,7 +827,7 @@ fn stuck_stat_task_is_abandoned_and_scan_finishes_cleanly() {
     // hands off `Task::Stat` blocks to another worker.
     let mut shape = Shape::new(11, 6_000);
     shape.wide = Some(2_500);
-    let sim = Arc::new(tss_sim::generate(&shape));
+    let sim = Arc::new(tss_fakefs::generate(&shape));
     let hung = Arc::new(AtomicBool::new(false));
     let backend = HangFirstStat {
         fs: MemFs::new(Arc::clone(&sim)).names_first(),
@@ -849,7 +849,7 @@ fn stuck_stat_task_is_abandoned_and_scan_finishes_cleanly() {
                 Message::Close {
                     status: DirStatus::Unreadable { error, .. },
                     ..
-                } if error == tss_sys::errno::TIMED_OUT
+                } if error == tss_os::errno::TIMED_OUT
             ) {
                 timed_out += 1;
             }
@@ -866,7 +866,7 @@ fn stuck_stat_task_is_abandoned_and_scan_finishes_cleanly() {
             Message::Close {
                 status: DirStatus::Unreadable { error, .. },
                 ..
-            } if error == tss_sys::errno::TIMED_OUT
+            } if error == tss_os::errno::TIMED_OUT
         ) {
             timed_out += 1;
         }
@@ -881,7 +881,7 @@ fn stuck_stat_task_is_abandoned_and_scan_finishes_cleanly() {
 #[test]
 fn replaced_worker_with_low_handle_cap_does_not_livelock() {
     // Arrange: one folder hangs on open, handle_cap = 1, 2 workers.
-    let sim = Arc::new(tss_sim::generate(&Shape::new(12, 500)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(12, 500)));
     let victim = folder_with(&sim, 1);
     let mut faults = Faults::default();
     faults.set(victim, Fault::HangOnOpen);
@@ -906,7 +906,7 @@ fn replaced_worker_with_low_handle_cap_does_not_livelock() {
         for m in taken.drain(..) {
             if let Message::Close { status, .. } = m {
                 closed += 1;
-                if matches!(status, DirStatus::Unreadable { error, .. } if error == tss_sys::errno::TIMED_OUT) {
+                if matches!(status, DirStatus::Unreadable { error, .. } if error == tss_os::errno::TIMED_OUT) {
                     timed_out += 1;
                 }
             }
@@ -920,7 +920,7 @@ fn replaced_worker_with_low_handle_cap_does_not_livelock() {
     for m in taken.drain(..) {
         if let Message::Close { status, .. } = m {
             closed += 1;
-            if matches!(status, DirStatus::Unreadable { error, .. } if error == tss_sys::errno::TIMED_OUT) {
+            if matches!(status, DirStatus::Unreadable { error, .. } if error == tss_os::errno::TIMED_OUT) {
                 timed_out += 1;
             }
         }
@@ -966,7 +966,7 @@ fn late_returning_skipped_open_root_does_not_emit_root_message() {
     // Arrange: open_root takes 1.5 s. Give-up comes at 3 * 100 ms after the
     // watchdog first sees the call, and it looks every 250 ms: by 800 ms at
     // the latest, well before the call returns.
-    let sim = Arc::new(tss_sim::generate(&Shape::new(13, 200)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(13, 200)));
     let scan = Arc::new(Scan::new(
         DelayedRoot {
             fs: MemFs::new(Arc::clone(&sim)),
@@ -998,7 +998,7 @@ fn late_returning_skipped_open_root_does_not_emit_root_message() {
             Message::Close {
                 dir: DirId::ROOT,
                 status: DirStatus::Unreadable { error, .. }
-            } if *error == tss_sys::errno::TIMED_OUT
+            } if *error == tss_os::errno::TIMED_OUT
         )),
         "root must have been closed as TIMED_OUT: {log:?}"
     );
@@ -1007,7 +1007,7 @@ fn late_returning_skipped_open_root_does_not_emit_root_message() {
 #[test]
 fn memfs_open_root_honors_faults_and_dir_cursor_is_one_shot() {
     // Arrange
-    let sim = Arc::new(tss_sim::generate(&Shape::new(14, 100)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(14, 100)));
     let mut faults = Faults::default();
     faults.set(EntryId::ROOT, Fault::Vanish);
     let vanish_fs = MemFs::with_faults(Arc::clone(&sim), faults);

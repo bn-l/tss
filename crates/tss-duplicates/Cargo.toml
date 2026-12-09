@@ -19,19 +19,19 @@ tracing.workspace = true
 # The journal and protected paths, shared with deleting.
 tss-delete.workspace = true
 tss-scan.workspace = true
-tss-sys.workspace = true
+tss-os.workspace = true
 tss-tree.workspace = true
 # The `sim` feature: files' contents from a generated tree in memory.
-tss-sim = { workspace = true, optional = true }
+tss-fakefs = { workspace = true, optional = true }
 
 [features]
-sim = ["dep:tss-sim"]
+fakefs = ["dep:tss-fakefs"]
 
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
-tss-engine.workspace = true
-tss-sim.workspace = true
+tss-ingest.workspace = true
+tss-fakefs.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 xattr = "1.7"

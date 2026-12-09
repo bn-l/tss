@@ -19,24 +19,24 @@ unused_must_use = "deny"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
-tss-sim = { path = "crates/tss-sim" }
+tss-fakefs = { path = "crates/tss-fakefs" }
 tss-config = { path = "crates/tss-config" }
 tss-scan = { path = "crates/tss-scan" }
 tss-tree = { path = "crates/tss-tree" }
-tss-engine = { path = "crates/tss-engine" }
+tss-ingest = { path = "crates/tss-ingest" }
 tss-filter = { path = "crates/tss-filter" }
 tss-tui = { path = "crates/tss-tui" }
 tss-delete = { path = "crates/tss-delete" }
 tss-duplicates = { path = "crates/tss-duplicates" }
-tss-store = { path = "crates/tss-store" }
+tss-snapshot = { path = "crates/tss-snapshot" }
 tss-watch = { path = "crates/tss-watch" }
-tss-sys = { path = "crates/tss-sys" }
+tss-os = { path = "crates/tss-os" }
+tss-smart = { path = "crates/tss-smart" }
 
-# These three move fast and must agree with each other, so they are pinned
+# These two move fast and must agree with each other, so they are pinned
 # exactly and upgraded together, on purpose.
 ratatui = "=0.30.2"
 crossterm = "=0.29.0"
-tachyonfx = "=0.25.2"
 
 unicode-width = "0.2"
 unicode-segmentation = "1.13"
@@ -57,7 +57,7 @@ crossbeam-deque = "0.8"
 # preserve_order: a config file tss rewrites keeps its keys in their order.
 serde_json = { version = "1", features = ["preserve_order"] }
 strsim = "0.11"
-# Atomic temporary files, shared through tss-sys.
+# Atomic temporary files, shared through tss-os.
 tempfile = "3"
 # Snapshots, exports and the tree's file names.
 zstd = "0.14.5"

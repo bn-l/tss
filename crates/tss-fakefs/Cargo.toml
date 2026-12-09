@@ -1,0 +1,16 @@
+[package]
+name = "tss-fakefs"
+description = "Made-up file systems: seeded file trees, and a scanner backend serving them, for tss's tests, demo mode, fixture and playground"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tss-scan.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

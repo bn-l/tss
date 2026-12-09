@@ -1,4 +1,4 @@
-//! Listing a tree on disk, line for line as `tss_sim::listing` lists a
+//! Listing a tree on disk, line for line as `tss_fakefs::listing` lists a
 //! generated one.
 
 use std::ffi::OsStr;
@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
-use tss_sim::listing::{Line, What};
+use tss_fakefs::listing::{Line, What};
 
 /// Every entry below `root`, by path. A folder nobody may list (mode 000) is
 /// listed but not entered, whoever runs this, root included.

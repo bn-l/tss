@@ -12,7 +12,7 @@ cap-fs-ext = "4.0.3"
 crossbeam-channel.workspace = true
 crossbeam-deque.workspace = true
 tracing.workspace = true
-tss-sys.workspace = true
+tss-os.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }
@@ -22,7 +22,7 @@ linux-raw-sys = { version = "0.12", default-features = false, features = ["gener
 
 [dev-dependencies]
 tempfile = "3"
-tss-sim.workspace = true
+tss-fakefs.workspace = true
 
 [lints]
 workspace = true

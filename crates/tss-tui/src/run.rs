@@ -1,8 +1,10 @@
 //! The interactive loop (plan, section 6.1). Each pass handles all pending
 //! input first, so a key is never queued behind scan work; then applies the
 //! scan's messages for at most 4 ms; then draws a frame if something visible
-//! changed and a frame is due (section 6.2): at once after input, 10 a
-//! second while the scan changes what is on screen, and none when idle.
+//! changed and a frame is due (PLAN_responsive-interface.md, 4): at once
+//! after input, at most 10 a second while what is on screen changes, at
+//! most 2 while changes show only in the path and status bars, and none
+//! when nothing changes.
 //! Between passes it sleeps on the scan's queue, which the thread reading
 //! the keyboard wakes, so an idle tss uses no CPU. Every job on this thread
 //! is timed ([`crate::jobs`]).
@@ -25,20 +27,26 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tracing::{info, warn};
+use tss_ingest::Finish;
 use tss_scan::Message;
 use tss_scan::queue::{self, Disconnected};
 
 use base64::Engine as _;
 
-use crate::app::{App, Request};
+use crate::app::{App, Request, Shown};
 use crate::strings;
+use crate::theme::Colours;
 use crate::{frame, jobs};
 
 /// The longest slice of scan work between looks at the keyboard.
 const SLICE: Duration = Duration::from_millis(4);
 
-/// While the scan changes what is on screen, a frame at most this often.
+/// While the tree changes what is on screen, a frame at most this often.
 const SCAN_FRAME: f64 = 0.1;
+
+/// While it changes only what the path and status bars show, at most this
+/// often.
+const ELSEWHERE_FRAME: f64 = 0.5;
 
 /// Where the loop draws its frames and carries out what the interface asks
 /// for: the terminal, or, in benchmarks and tests, a buffer in memory.
@@ -92,16 +100,14 @@ pub fn run_on(
     let mut taken = Vec::new();
     let mut scan_open = true;
     let mut last_frame = f64::NEG_INFINITY;
-    // Scan results applied since the last frame.
-    let mut stale = false;
+    // What the tree's changes since the last frame show.
+    let mut shown = Shown::Nothing;
     let mut timings = Timings::default();
     app.set_waker(messages.waker());
     if let Some(watch) = &app.watch {
         let waker = messages.waker();
         watch.wake_with(move || waker.wake());
     }
-    let mut scanned = false;
-    let mut was_scanning = true;
     loop {
         app.now = start.elapsed().as_secs_f64();
         loop {
@@ -125,16 +131,19 @@ pub fn run_on(
             break;
         }
         surface.carry_out(&mut app)?;
-        jobs::timed("tick", || app.tick());
         jobs::timed("deleting", || crate::delete::poll(&mut app));
         jobs::timed("replacing", || crate::duplicates::replacing::poll(&mut app));
-        stale |= app.scanning_engine().take_sorted();
-        let scanning = !app.scanning_engine().is_finished();
-        if was_scanning && !scanning {
+        // A big folder sorted aside, put in, may be the one on screen.
+        if app.scanning_engine().take_aside() {
+            shown = Shown::Screen;
+        }
+        // Each end is reported once, however soon after it started
+        // (PLAN_responsive-interface.md, 5.1).
+        if let Some(finish) = app.scanning_engine().take_finish() {
             let p = app.scanning_engine().progress();
             jobs::timed("scan finished", || app.scan_finished());
-            if !scanned {
-                scanned = true;
+            // Only a scan of everything, not a snapshot opened (5.6).
+            if finish == Finish::Everything {
                 info!(
                     seconds = start.elapsed().as_secs_f64(),
                     entries = p.entries,
@@ -144,13 +153,12 @@ pub fn run_on(
                 );
             }
         }
-        was_scanning = scanning;
-        stale |= jobs::timed("watch tick", || app.watch_tick());
+        jobs::timed("watch tick", || app.watch_tick());
         let slice = Instant::now();
         while slice.elapsed() < SLICE {
             if let Some(m) = pending.pop_front() {
+                shown = shown.max(shown_by(&app, &m));
                 jobs::timed(kind(&m), || app.scanning_engine().apply(m));
-                stale = true;
                 continue;
             }
             if !scan_open {
@@ -162,27 +170,30 @@ pub fn run_on(
                 Ok(()) => pending.extend(taken.drain(..)),
             }
         }
+        // What is worked out from the tree follows its changes before
+        // anything reads it: the frame, then the next pass's keys.
+        jobs::timed("tick", || app.tick());
+        shown = shown.max(app.changes_shown());
         // How long until a frame is due, if one is.
         let since = app.now - last_frame;
-        let due_in = [
-            app.dirty.then_some(0.0),
-            stale.then_some(SCAN_FRAME - since),
-            app.next_frame_in().map(|n| n - since),
-        ]
-        .into_iter()
-        .flatten()
-        .reduce(f64::min);
-        if due_in.is_some_and(|d| d <= 0.0) {
+        let frame_in = match shown {
+            _ if app.dirty => Some(0.0),
+            Shown::Screen => Some(SCAN_FRAME - since),
+            Shown::Elsewhere => Some(ELSEWHERE_FRAME - since),
+            Shown::Nothing => None,
+        };
+        if frame_in.is_some_and(|d| d <= 0.0) {
             jobs::timed("frame", || surface.draw(&mut app))?;
             timings.frame();
             last_frame = app.now;
-            stale = false;
+            shown = Shown::Nothing;
             continue;
         }
         if !pending.is_empty() {
             continue;
         }
-        let wait = due_in.map_or(Duration::from_secs(3600), Duration::from_secs_f64);
+        let due_in = [frame_in, app.wake_in()].into_iter().flatten().reduce(f64::min);
+        let wait = due_in.map_or(Duration::from_secs(3600), |d| Duration::from_secs_f64(d.max(0.0)));
         let waiting = Instant::now();
         if scan_open {
             let took = messages.take(&mut taken, wait);
@@ -216,6 +227,8 @@ pub struct Headless {
     buf: Buffer,
     /// When each frame was drawn.
     pub drawn: Vec<Instant>,
+    /// What the terminal says its colours are, when asked.
+    colours: Option<Colours>,
 }
 
 impl Headless {
@@ -223,6 +236,15 @@ impl Headless {
         Headless {
             buf: Buffer::empty(area),
             drawn: Vec::new(),
+            colours: None,
+        }
+    }
+
+    /// The same, saying its colours are `colours` when asked.
+    pub fn saying(self, colours: Colours) -> Headless {
+        Headless {
+            colours: Some(colours),
+            ..self
         }
     }
 
@@ -241,7 +263,11 @@ impl Surface for Headless {
     }
 
     fn carry_out(&mut self, app: &mut App) -> io::Result<()> {
-        app.requests.clear();
+        for request in std::mem::take(&mut app.requests) {
+            if let Request::Colours = request {
+                app.colours_answered(self.colours);
+            }
+        }
         Ok(())
     }
 }
@@ -287,6 +313,24 @@ impl Timings {
         if let Some(read) = self.waiting.take() {
             jobs::record("key to frame", read.elapsed());
         }
+    }
+}
+
+/// What applying `m` would show: the folder on screen changing, or only
+/// the status bar's figures. A fresh scan of everything behind the tree
+/// shows only there until it takes the tree's place.
+fn shown_by(app: &App, m: &Message) -> Shown {
+    let dir = match m {
+        Message::Root { dir, .. }
+        | Message::Chunk { dir, .. }
+        | Message::Close { dir, .. }
+        | Message::Stalled { dir, .. }
+        | Message::Resumed { dir } => *dir,
+        Message::Total { .. } => return Shown::Elsewhere,
+    };
+    match app.tree() {
+        Some(tree) if app.incoming.is_none() => app.where_shown(tree, dir),
+        _ => Shown::Elsewhere,
     }
 }
 
@@ -394,6 +438,14 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
                     app.say(said);
                 }
             }
+            Request::Colours => {
+                // The answer comes back on the keyboard, so its thread
+                // must not read it first.
+                input.pause();
+                let colours = terminal_colours();
+                input.resume();
+                app.colours_answered(colours);
+            }
             Request::Shell(dir) => {
                 input.pause();
                 screen.suspend();
@@ -413,6 +465,29 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
         }
     }
     Ok(())
+}
+
+/// The terminal's own text and background colours, asked for with OSC 10
+/// and 11 (plan, section 6.4); none if it doesn't answer.
+fn terminal_colours() -> Option<Colours> {
+    match terminal_colorsaurus::color_palette(terminal_colorsaurus::QueryOptions::default()) {
+        Ok(palette) => {
+            let rgb = |c: terminal_colorsaurus::Color| {
+                let (r, g, b) = c.scale_to_8bit();
+                crate::color::Rgb(r, g, b)
+            };
+            let colours = Colours {
+                text: rgb(palette.foreground),
+                background: rgb(palette.background),
+            };
+            info!(?colours, "the terminal said its colours");
+            Some(colours)
+        }
+        Err(e) => {
+            warn!("the terminal didn't say its colours, so the Light theme uses its own: {e}");
+            None
+        }
+    }
 }
 
 /// The terminal while the interface owns it: raw, on the alternate

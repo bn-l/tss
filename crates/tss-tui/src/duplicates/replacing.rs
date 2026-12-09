@@ -23,10 +23,11 @@ use tss_scan::{DirId, names};
 
 use crate::app::{App, Overlay};
 use crate::keys::{self, Action, Scope};
+use crate::model::{self, Item};
 use crate::panes;
 use crate::strings;
 use crate::text;
-use crate::ui::{self, Ink};
+use crate::ui::Ink;
 
 /// What the dialog offers to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +40,21 @@ pub struct Plan {
     pub original: Option<Candidate>,
     /// What replacing them frees.
     pub frees: u64,
+}
+
+impl Plan {
+    /// What it acts on: every copy and original, and the folders replaced.
+    fn items(&self) -> Vec<Item> {
+        let file = |c: &Candidate| Item::File {
+            dir: c.dir,
+            name: model::name_hash(&c.name),
+        };
+        self.pairs
+            .iter()
+            .flat_map(|(copy, original)| [file(copy), file(original)])
+            .chain(self.folders.iter().map(|f| Item::Dir(f.dir)))
+            .collect()
+    }
 }
 
 /// Replacing under way: each pair's result, as it comes.
@@ -63,7 +79,7 @@ pub fn ask(app: &mut App, plan: Option<Plan>) {
         app.say(w.busy);
         return;
     }
-    if app.mutating() {
+    if plan.as_ref().is_some_and(|p| app.mutating_at(&p.items())) {
         app.say(w.scanning);
         return;
     }
@@ -84,7 +100,7 @@ pub fn key(app: &mut App, k: KeyEvent) {
     };
     match keys::action(Scope::Dialog, &k) {
         Some(Action::Keep) => app.overlay = None,
-        Some(Action::Confirm) if app.dialog_seen.get() && !app.mutating() => {
+        Some(Action::Confirm) if app.dialog_seen.get() && !app.mutating_at(&plan.items()) => {
             app.overlay = None;
             start(app, plan);
         }
@@ -284,34 +300,14 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, plan: &Plan) {
             lines.push((l, Ink::new(th.warn, th.panel)));
         }
     }
-    let height = 5 + lines.len() as u16;
-    let r = panes::centred(area, outer, height);
+    let whole = panes::Dialog {
+        title,
+        width: outer,
+        border: th.accent,
+        lines: &lines,
+        keys: w.keys,
+    }
+    .draw(th, buf, area);
     // Drawn whole: what it asks is on screen, so a key may confirm it.
-    app.dialog_seen.set(r.width >= outer && r.height >= height);
-    if r.width < 8 || r.height < 6 {
-        return;
-    }
-    ui::panel(buf, r, title, th.accent, th.panel, Ink::new(th.accent, th.panel).bold());
-    let (x, mut y) = (r.x + 3, r.y + 2);
-    for (line, ink) in &lines {
-        ui::put(buf, x, y, line, width, *ink);
-        y += 1;
-    }
-    let mut kx = x;
-    for (i, (key, what)) in w.keys.iter().filter_map(|k| strings::key_line(k)).enumerate() {
-        let ink = if i == 0 {
-            Ink::new(th.accent_text, th.accent).bold()
-        } else {
-            Ink::new(th.text, th.chrome_hi).bold()
-        };
-        kx = ui::put(buf, kx, r.bottom() - 2, &format!(" {key} "), 10, ink);
-        kx = ui::put(
-            buf,
-            kx,
-            r.bottom() - 2,
-            &format!(" {what}  "),
-            20,
-            Ink::new(th.dim, th.panel),
-        );
-    }
+    app.dialog_seen.set(whole);
 }

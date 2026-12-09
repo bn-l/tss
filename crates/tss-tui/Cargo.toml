@@ -1,6 +1,6 @@
 [package]
 name = "tss-tui"
-description = "tss's terminal interface: the ncdu and Duplicates tabs, the overlays, and the loop that scans and draws"
+description = "tss's terminal interface: the ncdu, Smart and Duplicates tabs, the overlays, and the loop that scans and draws"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,14 +8,15 @@ publish.workspace = true
 
 [dependencies]
 tss-config.workspace = true
-tss-sys.workspace = true
+tss-os.workspace = true
 tss-delete.workspace = true
 tss-duplicates.workspace = true
 tss-filter.workspace = true
 tss-scan.workspace = true
+tss-smart.workspace = true
 tss-tree.workspace = true
 tss-watch.workspace = true
-tss-engine.workspace = true
+tss-ingest.workspace = true
 # The readers' hashes, for the Duplicates tab's groups.
 blake3 = "1.8"
 ratatui.workspace = true
@@ -28,6 +29,9 @@ tracing.workspace = true
 base64 = "0.22"
 # Ctrl-r: show the item in the file manager (plan, section 8.7).
 opener = { version = "0.9", features = ["reveal"] }
+# The Light theme: the terminal's own colours, asked for with OSC 10 and 11
+# (plan, section 6.4).
+terminal-colorsaurus = "1.0.3"
 unicode-width.workspace = true
 unicode-segmentation.workspace = true
 
@@ -39,9 +43,9 @@ divan = "0.1.21"
 proptest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tss-sim.workspace = true
+tss-fakefs.workspace = true
 # The busy-tree benchmark reads the generated files' contents.
-tss-duplicates = { workspace = true, features = ["sim"] }
+tss-duplicates = { workspace = true, features = ["fakefs"] }
 
 [[bench]]
 name = "frame"

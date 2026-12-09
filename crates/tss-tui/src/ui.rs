@@ -8,6 +8,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::color::Rgb;
 use crate::text;
 
+/// The narrowest a tab of rows is drawn: narrower, it shows nothing.
+pub const MIN_WIDTH: u16 = 20;
+
 /// Fills `area` with spaces on `bg`.
 pub fn fill(buf: &mut Buffer, area: Rect, bg: Rgb) {
     let area = area.intersection(buf.area);

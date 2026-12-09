@@ -16,10 +16,42 @@ use std::collections::HashSet;
 
 use tss_scan::DirId;
 
-use crate::Tree;
 use crate::chunked::Chunked;
 use crate::names::Names;
-use crate::records::{DirFlags, NONE};
+use crate::records::{DirFlags, FileRec, NONE};
+use crate::{ARENA_CHUNK, BigMap, Tree};
+
+/// A tree's file arena compacted, worked out from a clone of it on another
+/// thread ([`Tree::compacted`]), to be taken in by the tree it came from
+/// ([`Tree::put_compacted`]) (PLAN_responsive-interface.md, 3.7).
+#[derive(Debug)]
+pub struct Compacted {
+    files: Chunked<FileRec, ARENA_CHUNK>,
+    names: Names,
+    big: BigMap,
+    order: Chunked<(u32, DirId), 131_072>,
+    /// Each folder moved: where its files were, and where they are now.
+    moved: Vec<(DirId, u32, u32)>,
+    /// How much of the close order it covers: a folder placed after that
+    /// was placed since it was worked out.
+    covered: usize,
+}
+
+impl Compacted {
+    /// Adds the `len` files from `start` of `tree`'s arena to the end:
+    /// where they now start.
+    fn copy(&mut self, tree: &Tree, start: u32, len: u32) -> u32 {
+        let at = u32::try_from(self.files.len()).expect("fewer than 2^32 files");
+        for (place, name) in (start..start + len).zip(tree.file_names.from(start)) {
+            self.files.push(tree.files[place as usize]);
+            self.names.push(&name);
+            if let Some(b) = tree.big.get(&place) {
+                self.big.insert(at + (place - start), *b);
+            }
+        }
+        at
+    }
+}
 
 impl Tree {
     /// Folds finished folder `dir` to its record: false, changing nothing,
@@ -76,12 +108,14 @@ impl Tree {
         for d in below {
             self.set_live(d, false);
             let r = &mut self.dirs[d.index()];
+            self.live_files -= u64::from(r.files_len);
             r.parent = NONE;
             r.first_child = NONE;
             r.next_sibling = NONE;
             r.files_len = 0;
         }
         let r = &mut self.dirs[dir.index()];
+        self.live_files -= u64::from(r.files_len);
         r.first_child = NONE;
         r.files_len = 0;
         r.flags.insert(DirFlags::FOLDED);
@@ -97,6 +131,12 @@ impl Tree {
     /// File records no folder in the tree holds any more: what compacting
     /// would free, beside their names.
     pub fn dead_files(&self) -> usize {
+        self.files.len() - self.live_files as usize
+    }
+
+    /// [`Tree::dead_files`], counted afresh from every folder in the tree:
+    /// for the tests that check the count kept.
+    pub fn dead_files_counted(&self) -> usize {
         let mut live = 0usize;
         let mut stack = vec![DirId::ROOT];
         while let Some(d) = stack.pop() {
@@ -104,6 +144,69 @@ impl Tree {
             live += self.dirs[d.index()].files_len as usize;
         }
         self.files.len().saturating_sub(live)
+    }
+
+    /// The file arena compacted, as [`Tree::compact`] would leave it, worked
+    /// out without changing the tree: on a clone, on another thread, for
+    /// the tree it came from to take in. None while a folder's files are
+    /// being sorted elsewhere.
+    pub fn compacted(&self) -> Option<Compacted> {
+        if !self.closing.is_empty() {
+            return None;
+        }
+        let mut out = Compacted {
+            files: Chunked::default(),
+            names: Names::packed(),
+            big: BigMap::new(),
+            order: Chunked::default(),
+            moved: Vec::new(),
+            covered: self.close_order.len(),
+        };
+        for i in 0..self.close_order.len() {
+            let (start, d) = self.close_order[i];
+            let r = self.dirs[d.index()];
+            if !self.is_live(d) || r.files_len == 0 || r.files_start != start {
+                continue;
+            }
+            let at = out.copy(self, start, r.files_len);
+            out.order.push((at, d));
+            out.moved.push((d, start, at));
+        }
+        Some(out)
+    }
+
+    /// Takes in `c`, this tree's arena compacted on a clone of it: each
+    /// folder whose files haven't moved since points into it, and the files
+    /// of each folder placed since are copied onto its end, so the work here
+    /// is in proportion to what changed. False, changing nothing, while a
+    /// folder's files are being sorted elsewhere.
+    pub fn put_compacted(&mut self, mut c: Compacted) -> bool {
+        if !self.closing.is_empty() {
+            return false;
+        }
+        c.names.take_packer(&mut self.file_names);
+        // A folder placed since starts past the arena as it was, so none of
+        // its old places.
+        for &(d, was, now) in &c.moved {
+            let r = &mut self.dirs[d.index()];
+            if r.files_start == was {
+                r.files_start = now;
+            }
+        }
+        for i in c.covered..self.close_order.len() {
+            let (start, d) = self.close_order[i];
+            let r = self.dirs[d.index()];
+            if self.is_live(d) && r.files_len > 0 && r.files_start == start {
+                let at = c.copy(self, start, r.files_len);
+                c.order.push((at, d));
+                self.dirs[d.index()].files_start = at;
+            }
+        }
+        self.files = c.files;
+        self.file_names = c.names;
+        self.big = c.big;
+        self.close_order = c.order;
+        true
     }
 
     /// Moves every folder's files down over the holes folding and folders
@@ -152,6 +255,7 @@ impl Tree {
             self.dirs[d.index()].files_start = at;
             order.push((at, d));
         }
+        names.take_packer(&mut old_names);
         self.files = files;
         self.file_names = names;
         self.big = big;

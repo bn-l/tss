@@ -1,18 +1,101 @@
-//! The info panel (plan, section 7.7): the chosen item's path, sizes,
-//! dates and flags in words, and for a folder, its bytes by type.
+//! The info panel (plan, section 7.7): the chosen item's path, sizes, what
+//! deleting it would free, its dates and flags in words, and for a folder,
+//! its bytes and files by type and by extension.
+
+use std::collections::HashMap;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tss_filter::FileClass;
-use tss_scan::names;
+use tss_scan::{DirId, names};
+use tss_tree::Tree;
 
 use crate::app::App;
+use crate::background::Cancel;
 use crate::model::{self, Flags, Item};
 use crate::text;
 use crate::ui::{self, Ink};
 
-/// Entries the panel reads below a folder for its bytes by type.
-const BY_TYPE: usize = 200_000;
+/// Files the panel reads below a folder for its breakdown.
+pub const MOST: usize = 200_000;
+
+/// Extensions the panel lists.
+const EXTENSIONS: usize = 5;
+
+/// What a folder holds, by type and by extension.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Breakdown {
+    /// Each type's bytes and files, the most bytes first.
+    pub types: Vec<(FileClass, u64, u64)>,
+    /// The extensions with the most bytes, lowercased, with their files:
+    /// at most [`EXTENSIONS`], the most bytes first.
+    pub extensions: Vec<(Vec<u8>, u64, u64)>,
+    /// Files counted.
+    pub files: u64,
+    /// The folder holds more files than were counted.
+    pub partial: bool,
+}
+
+/// The folder whose breakdown the panel shows, while it is `open`: the
+/// one `selected`, or else the one on screen, `cwd`.
+pub fn by_type_of(selected: Option<Item>, cwd: DirId, open: bool) -> Option<DirId> {
+    match selected.unwrap_or(Item::Dir(cwd)) {
+        Item::Dir(d) if open => Some(d),
+        _ => None,
+    }
+}
+
+/// `dir`'s breakdown, from up to `most` of the files below it: worked out
+/// on a worker ([`crate::below`]).
+pub fn breakdown(tree: &Tree, dir: DirId, most: usize, cancel: &Cancel) -> Option<Breakdown> {
+    let mut types: Vec<(FileClass, u64, u64)> = FileClass::FILES.iter().map(|&c| (c, 0, 0)).collect();
+    let mut extensions: HashMap<Vec<u8>, (u64, u64)> = HashMap::new();
+    let (mut files, mut partial) = (0u64, false);
+    let mut stack = vec![dir];
+    'walk: while let Some(d) = stack.pop() {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        stack.extend(tree.children(d));
+        for place in 0..tree.file_count(d) as u32 {
+            if files >= most as u64 {
+                partial = true;
+                break 'walk;
+            }
+            files += 1;
+            let f = model::file_entry(d, &tree.file(d, place));
+            if let Some(slot) = types.iter_mut().find(|s| s.0 == f.class()) {
+                slot.1 += f.allocated;
+                slot.2 += 1;
+            }
+            if let Some(ext) = extension(&f.name) {
+                let slot = extensions.entry(ext.to_ascii_lowercase()).or_default();
+                slot.0 += f.allocated;
+                slot.1 += 1;
+            }
+        }
+    }
+    types.sort_by_key(|t| std::cmp::Reverse(t.1));
+    let mut extensions: Vec<(Vec<u8>, u64, u64)> = extensions.into_iter().map(|(e, (b, n))| (e, b, n)).collect();
+    // Ties in a steady order, so the list doesn't shuffle.
+    extensions.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    extensions.truncate(EXTENSIONS);
+    Some(Breakdown {
+        types,
+        extensions,
+        files,
+        partial,
+    })
+}
+
+/// A file name's extension, after its last dot: none for a name without
+/// one, one with only a leading dot (`.bashrc`), or a tail too long to be
+/// an extension.
+fn extension(name: &[u8]) -> Option<&[u8]> {
+    let dot = name.iter().rposition(|&b| b == b'.')?;
+    let ext = &name[dot + 1..];
+    (dot > 0 && !ext.is_empty() && ext.len() <= 10).then_some(ext)
+}
 
 pub fn draw(app: &App, buf: &mut Buffer, r: Rect) {
     let th = &app.theme;
@@ -70,12 +153,31 @@ pub fn draw(app: &App, buf: &mut Buffer, r: Rect) {
     let normal = Ink::new(th.text, th.panel);
     line(w_.disk, text::size(e.allocated), normal, &mut y);
     line(w_.apparent, text::size(e.apparent), normal, &mut y);
+    // What deleting it frees: a folder's data less what names outside it
+    // keep; nothing for a file whose other names keep its data.
+    match item {
+        Item::Dir(d) => {
+            let shared = tree.shared(d);
+            line(w_.frees, text::size(e.allocated.saturating_sub(shared)), normal, &mut y);
+            if shared > 0 {
+                let value = app.fill(w_.shared_value, &[("size", &text::size(shared))]);
+                line(w_.shared, value, Ink::new(th.warn, th.panel), &mut y);
+            }
+        }
+        Item::File { .. } if e.flags.contains(Flags::HARD_LINKED) => {
+            line(
+                w_.frees,
+                w_.frees_nothing.to_owned(),
+                Ink::new(th.warn, th.panel),
+                &mut y,
+            );
+        }
+        Item::File { .. } => {}
+    }
     if e.is_dir() {
         line(w_.items, text::count(e.items), normal, &mut y);
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+    let now = tss_os::time::unix_now();
     line(
         if e.is_dir() { w_.newest } else { w_.modified },
         text::age(now.saturating_sub(e.mtime) / 86_400),
@@ -113,69 +215,43 @@ pub fn draw(app: &App, buf: &mut Buffer, r: Rect) {
     if y + 4 >= r.bottom() {
         return;
     }
+    let Some(by) = app.info_breakdown.get((d, 0)) else {
+        y += 1;
+        ui::put(buf, x, y, w_.by_type, w, Ink::new(th.faint, th.panel));
+        return;
+    };
+    let total = by.types.iter().map(|t| t.1).sum::<u64>().max(1);
+    // A name, a bar, the bytes and the files, on one line.
+    let row = |buf: &mut Buffer, name: &str, bytes: u64, files: u64, colour: crate::color::Rgb, y: &mut u16| {
+        if *y + 1 >= r.bottom() {
+            return;
+        }
+        let lx = ui::put(buf, x, *y, &format!("{name:<10}"), 10, Ink::new(th.dim, th.panel));
+        let bw = w.saturating_sub(29).min(16);
+        ui::bar(buf, lx, *y, bw, bytes as f64 / total as f64, colour, th.bg);
+        let figures = format!("{:>9} {:>7}", text::size(bytes), text::count(files));
+        ui::put(buf, lx + bw + 1, *y, &figures, 17, Ink::new(th.text, th.panel));
+        *y += 1;
+    };
     y += 1;
     ui::put(buf, x, y, w_.by_type, w, Ink::new(th.faint, th.panel));
     y += 1;
-    let version = tree.version(d);
-    let by = {
-        let mut cache = app.info_types.borrow_mut();
-        match &*cache {
-            Some(((cd, cv), cached)) if *cd == d && *cv == version => cached.clone(),
-            _ => {
-                let mut by: Vec<(FileClass, u64)> = FileClass::FILES.iter().map(|&c| (c, 0)).collect();
-                let mut stack = vec![d];
-                let mut seen = 0;
-                'walk: while let Some(dir) = stack.pop() {
-                    stack.extend(tree.children(dir));
-                    for place in 0..tree.file_count(dir) as u32 {
-                        seen += 1;
-                        if seen > BY_TYPE {
-                            break 'walk;
-                        }
-                        let f = model::file_entry(dir, &tree.file(dir, place));
-                        if let Some(slot) = by.iter_mut().find(|s| s.0 == f.class()) {
-                            slot.1 += f.allocated;
-                        }
-                    }
-                }
-                by.sort_by_key(|e| std::cmp::Reverse(e.1));
-                *cache = Some(((d, version), by.clone()));
-                by
-            }
-        }
-    };
-    let total = by.iter().map(|e| e.1).sum::<u64>().max(1);
-    for (c, bytes) in by.into_iter().filter(|e| e.1 > 0).take(8) {
-        if y + 1 >= r.bottom() {
-            break;
-        }
-        let lx = ui::put(
-            buf,
-            x,
-            y,
-            &format!("{:<10}", class_name(app, c)),
-            10,
-            Ink::new(th.dim, th.panel),
-        );
-        let bw = w.saturating_sub(22).min(16);
-        ui::bar(
-            buf,
-            lx,
-            y,
-            bw,
-            bytes as f64 / total as f64,
-            th.class_lch(c).to_rgb(),
-            th.bg,
-        );
-        ui::put(
-            buf,
-            lx + bw + 1,
-            y,
-            &format!("{:>9}", text::size(bytes)),
-            10,
-            Ink::new(th.text, th.panel),
-        );
+    for &(c, bytes, files) in by.types.iter().filter(|t| t.1 > 0).take(8) {
+        row(buf, class_name(app, c), bytes, files, th.class_lch(c).to_rgb(), &mut y);
+    }
+    if !by.extensions.is_empty() && y + 3 < r.bottom() {
         y += 1;
+        ui::put(buf, x, y, w_.by_extension, w, Ink::new(th.faint, th.panel));
+        y += 1;
+        for (ext, bytes, files) in &by.extensions {
+            let name = format!(".{}", names::escape(ext));
+            let class = FileClass::from_name(format!("x{name}").as_bytes());
+            row(buf, &name, *bytes, *files, th.class_lch(class).to_rgb(), &mut y);
+        }
+    }
+    if by.partial && y + 1 < r.bottom() {
+        let said = app.fill(w_.partial, &[("count", &text::count(by.files))]);
+        ui::put(buf, x, y + 1, &said, w, Ink::new(th.faint, th.panel));
     }
 }
 

@@ -1,12 +1,14 @@
-//! tss's terminal interface (plan, sections 6 to 8): the ncdu and Duplicates
-//! tabs, the overlays, and the loop that applies the scan's results and
-//! draws, in the look settled in the playground's `accepted` pages.
+//! tss's terminal interface (plan, sections 6 to 9): the ncdu, Smart and
+//! Duplicates tabs, the overlays, and the loop that applies the scan's
+//! results and draws, in the look settled in the playground's `accepted`
+//! pages.
 
 pub mod ansi;
 pub mod app;
 pub mod ascii;
 pub mod ascii_words;
 pub mod background;
+pub mod below;
 pub mod blocks;
 pub mod color;
 pub mod delete;
@@ -24,6 +26,8 @@ pub mod options;
 pub mod panes;
 pub mod rescan;
 pub mod run;
+pub mod saving;
+pub mod smart;
 pub mod strings;
 pub mod terminal;
 pub mod text;

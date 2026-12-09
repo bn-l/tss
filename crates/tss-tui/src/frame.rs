@@ -31,10 +31,6 @@ pub fn render(app: &mut App, buf: &mut Buffer, area: Rect) {
 
 fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
     app.dirty = false;
-    jobs::timed("frame: filter", || app.refresh_filter());
-    jobs::timed("frame: carried marks", || app.take_back_marks());
-    jobs::timed("frame: keep view", || app.keep_view());
-    jobs::timed("frame: duplicates poll", || crate::duplicates::poll(app));
     let th = app.theme.clone();
     ui::fill(buf, area, th.bg);
     if area.height < 6 || area.width < 30 {
@@ -67,6 +63,7 @@ fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
     }
     match app.tab {
         Tab::Ncdu => jobs::timed("frame: ncdu", || ncdu::draw(app, buf, body)),
+        Tab::Smart => jobs::timed("frame: smart", || crate::smart::draw(app, buf, body)),
         Tab::Duplicates => jobs::timed("frame: duplicates", || crate::duplicates::draw(app, buf, body)),
     }
     if app.overlay.is_some() {
@@ -104,9 +101,11 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
             (false, _) => (th.dim, th.chrome_hi),
         };
         let start = x + 1;
-        let figure = (tab == Tab::Duplicates)
-            .then(|| crate::duplicates::tab_figure(app))
-            .flatten();
+        let figure = match tab {
+            Tab::Ncdu => None,
+            Tab::Smart => crate::smart::tab_figure(app),
+            Tab::Duplicates => crate::duplicates::tab_figure(app),
+        };
         let label = match figure {
             Some(f) => format!(" {} {}  {f} ", i + 1, tab.label(words)),
             None => format!(" {} {} ", i + 1, tab.label(words)),
@@ -194,7 +193,7 @@ fn breadcrumb(app: &mut App, buf: &mut Buffer, r: Rect) {
 /// message, and the tab's main keys.
 fn status_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
     if app.resident.is_none_or(|(at, _)| app.now - at >= 1.0) {
-        app.resident = tss_sys::memory::resident().map(|bytes| (app.now, bytes));
+        app.resident = tss_os::memory::resident().map(|bytes| (app.now, bytes));
     }
     let mut unreadable = None;
     status_bar_text(app, buf, r, &mut unreadable);
@@ -207,7 +206,7 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
     ui::fill(buf, r, th.chrome);
     let mut x = r.x + 1;
     if let Some(catch_up) = app.catch_up() {
-        let age = text::ago(wall_now() - catch_up.since);
+        let age = text::ago(tss_os::time::unix_now() - catch_up.since);
         let s = if catch_up.folders == 0 {
             strings::fill(words.status.catching_up_check, &[("age", &age)])
         } else {
@@ -286,6 +285,7 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
     }
     let hints: Vec<(&str, &str)> = match app.tab {
         Tab::Ncdu => words.hints.ncdu,
+        Tab::Smart => words.hints.smart,
         Tab::Duplicates => words.hints.duplicates,
     }
     .iter()
@@ -299,11 +299,4 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
             hx = ui::put(buf, hx, r.y, &format!(" {v}  "), 12, Ink::new(th.faint, th.chrome));
         }
     }
-}
-
-/// Seconds since 1970, now.
-fn wall_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
 }

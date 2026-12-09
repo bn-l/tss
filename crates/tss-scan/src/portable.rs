@@ -117,11 +117,8 @@ fn raw(meta: &Metadata) -> RawEntry {
 /// is the length rounded up to 4 KiB, and every file is its only link.
 #[cfg(windows)]
 fn raw(meta: &Metadata) -> RawEntry {
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.into_std().duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs() as i64);
+    // Before 1970 too, as the other backends give it.
+    let mtime = meta.modified().map_or(0, |t| tss_os::time::unix_seconds(t.into_std()));
     RawEntry {
         kind: kind(&meta.file_type()),
         flags: EntryFlags::STATTED,

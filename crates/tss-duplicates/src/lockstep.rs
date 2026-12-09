@@ -4,10 +4,12 @@
 //! 70 MB cost about 140 MB of reading, not 20 GB, and identical files are
 //! read exactly once, with no second pass to confirm them.
 //!
-//! With a [`HashCache`], files whose hash is remembered aren't read at all.
-//! If some of a group's are, the rest are read whole, as only a whole
-//! file's hash can be compared with a remembered one; whole hashes reached
-//! are remembered.
+//! With a [`HashCache`], what was learned of each file is remembered: the
+//! hash of its bytes to the end of each block, as far as it was read, and
+//! its whole hash if it was read to the end. A file learned of before is
+//! told apart by that and not read, so a second look reads no more than the
+//! first, and a third, with nothing changed, reads nothing
+//! (PLAN_responsive-interface.md, 6.1).
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -17,13 +19,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rayon::prelude::*;
 use tracing::warn;
 
-use crate::cache::{HashCache, Key};
+use crate::cache::{HashCache, Key, Learned, PREFIXES, Prefix, prefix};
 use crate::{Candidate, Group, Identity, Opened, Source};
 
 /// The first block read of each file; each after is twice the one before,
 /// up to [`LAST_BLOCK`].
 pub const FIRST_BLOCK: usize = 64 << 10;
-pub const LAST_BLOCK: usize = 16 << 20;
+/// Read ahead while the block before is hashed, 4 MiB blocks were as quick
+/// as 16 MiB, in half the memory, and split groups sooner
+/// (PLAN_responsive-interface.md, 6.3).
+pub const LAST_BLOCK: usize = 4 << 20;
+
+/// Blocks at least this long are read ahead on a thread of their own while
+/// the one before is hashed: reading and hashing a big file each take about
+/// as long, and one waiting on the other wasted half of each.
+const READ_AHEAD: usize = 1 << 20;
 
 /// Comparing bytes as well (`--duplicates-paranoid`, as rmlint's paranoid
 /// mode), each of a set's kinds of block is kept while the set is read:
@@ -52,7 +62,9 @@ pub struct Lockstep {
     pub failed: Vec<(PathBuf, io::Error)>,
 }
 
-/// A file being read.
+/// A file of a size group: read, or told apart by what was learned of it
+/// on an earlier run (PLAN_responsive-interface.md, 6.1), until that runs
+/// out.
 struct Member<F> {
     candidate: Candidate,
     /// Kept open for normal-sized groups (`<= MAX_OPEN_PER_GROUP`); `None` in
@@ -66,6 +78,54 @@ struct Member<F> {
     hasher: blake3::Hasher,
     /// What its hash is remembered under.
     key: Option<Key>,
+    /// What was learned of it before; none, it is read from the start.
+    learned: Option<Learned>,
+    /// It is being read, not told apart by what was learned of it.
+    reading: bool,
+    /// The hashes of its first bytes, to each block's end, as it is read.
+    prefixes: Vec<Prefix>,
+    /// Which stored copy of its bytes it is ([`Candidate::data`]), read as
+    /// it is opened.
+    data: Option<(u64, u64)>,
+    /// Its clones: files storing the same bytes, so of the same contents,
+    /// which take its result without being read (PLAN_responsive-
+    /// interface.md, 6.4).
+    clones: Vec<Member<F>>,
+}
+
+/// How many files a set of `members` stands for, each with its clones.
+fn files<F>(members: &[Member<F>]) -> usize {
+    members.iter().map(|m| 1 + m.clones.len()).sum()
+}
+
+impl<F> Member<F> {
+    /// Whether what was learned of it tells what it agrees by at the end of
+    /// block `round`, the file's last if `last`.
+    fn knows(&self, round: usize, last: bool) -> bool {
+        self.learned.as_ref().is_some_and(|l| match last {
+            true => l.whole.is_some(),
+            false => l.prefixes.get(round).is_some(),
+        })
+    }
+
+    /// What it agrees with others by at the end of block `round`: the hash
+    /// of everything read, whole at the file's end.
+    fn agrees_by(&self, round: usize, last: bool) -> Agree {
+        match (&self.learned, self.reading, last) {
+            (_, true, true) => Agree::Whole(self.hasher.finalize()),
+            (_, true, false) => Agree::Prefix(prefix(&self.hasher.finalize())),
+            (Some(l), false, true) => Agree::Whole(l.whole.expect("known")),
+            (Some(l), false, false) => Agree::Prefix(l.prefixes[round]),
+            (None, false, _) => unreachable!("a member not read was learned of"),
+        }
+    }
+}
+
+/// What files agree by, block by block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Agree {
+    Prefix(Prefix),
+    Whole(blake3::Hash),
 }
 
 /// Blocks at least this long are hashed across every core.
@@ -137,11 +197,13 @@ fn verify_eof<S: Source>(source: &S, file: &mut S::File, size: u64, known_len: b
 }
 
 /// Hashes `candidates`, files of one size, in lockstep, reading through
-/// `buf` and adding every byte read to `read`, remembering whole hashes in
-/// `cache`. Before each block `go` is asked whether to go on, and may wait
-/// (a pause); if it says no, nothing is found. If `paranoid`, files agree
-/// only if their bytes do too, not only their hashes, and no remembered
-/// hash stands in for reading.
+/// `buf` and adding every byte read to `read`, remembering in `cache` what
+/// was learned of each. A file learned of before is told apart by that, and
+/// read only if it still agrees with another past what was learned: then
+/// from the start, as a hash can't be resumed. Before each block `go` is
+/// asked whether to go on, and may wait (a pause); if it says no, nothing is
+/// found. If `paranoid`, files agree only if their bytes do too, not only
+/// their hashes, and nothing remembered stands in for reading.
 pub fn lockstep<S: Source>(
     source: &S,
     candidates: Vec<Candidate>,
@@ -155,11 +217,11 @@ pub fn lockstep<S: Source>(
     let Some(size) = candidates.first().map(|c| c.size) else {
         return out;
     };
+    let cache = cache.filter(|_| !paranoid);
     let mut keep_open = size > 0 && candidates.len() <= MAX_OPEN_PER_GROUP;
     let mut seen: HashSet<Identity> = HashSet::new();
     let mut members = Vec::with_capacity(candidates.len());
-    let mut known: Vec<(Candidate, blake3::Hash)> = Vec::new();
-    for mut candidate in candidates {
+    for candidate in candidates {
         match source.open(&candidate.path) {
             Ok(opened) => {
                 if let Some(actual) = opened.len
@@ -175,20 +237,21 @@ pub fn lockstep<S: Source>(
                     continue;
                 }
                 let key = key_of(&opened, size);
-                match key.zip(cache.filter(|_| !paranoid)).and_then(|(k, c)| c.get(&k)) {
-                    Some(hash) => {
-                        candidate.data = source.data(&opened.file, opened.identity);
-                        known.push((candidate, hash));
-                    }
-                    None => members.push(Member {
-                        candidate,
-                        file: keep_open.then_some(opened.file),
-                        identity: opened.identity,
-                        known_len: opened.len.is_some(),
-                        hasher: blake3::Hasher::new(),
-                        key,
-                    }),
-                }
+                let learned = key.zip(cache).and_then(|(k, c)| c.learned(&k));
+                let data = source.data(&opened.file, opened.identity);
+                members.push(Member {
+                    candidate,
+                    file: keep_open.then_some(opened.file),
+                    identity: opened.identity,
+                    known_len: opened.len.is_some(),
+                    hasher: blake3::Hasher::new(),
+                    key,
+                    reading: learned.is_none(),
+                    learned,
+                    prefixes: Vec::new(),
+                    data,
+                    clones: Vec::new(),
+                });
             }
             Err(e) => {
                 warn!(path = %candidate.path.display(), "can't open a possible duplicate: {e}");
@@ -196,195 +259,497 @@ pub fn lockstep<S: Source>(
             }
         }
     }
-    if !known.is_empty() {
-        let (groups, failed) = settle(source, known, members, buf, read, go, cache);
-        out.groups = groups;
-        out.failed.extend(failed);
-        return out;
-    }
-    let mut sets = vec![members];
-    let (mut offset, mut block) = (0u64, FIRST_BLOCK);
-    loop {
-        sets.retain(|s| s.len() >= 2);
-        if sets.is_empty() || offset >= size {
-            break;
-        }
-        if !go() {
-            sets.clear();
-            break;
-        }
-        let total_remaining: usize = sets.iter().map(Vec::len).sum();
-        if !keep_open && total_remaining <= MAX_OPEN_PER_GROUP {
-            keep_open = true;
-        }
-        let widest = sets.iter().map(Vec::len).max().unwrap_or(1);
-        let block_now = if paranoid {
-            block.min((PARANOID_MEMORY / widest).max(4096))
-        } else {
-            block
-        };
-        let len = block_now.min(usize::try_from(size - offset).unwrap_or(usize::MAX));
-        // The files are read together, each into its own part of `buf`, as
-        // many at once as fit in READ_MEMORY and within MAX_OPEN_PER_GROUP.
-        let together = (READ_MEMORY / len).clamp(1, MAX_OPEN_PER_GROUP);
-        let mut next = Vec::with_capacity(sets.len());
-        for mut set in sets {
-            // The files that still agree, by the hash of everything read;
-            // if paranoid, split again by this block's bytes.
-            let mut agreeing: HashMap<blake3::Hash, Vec<Kind<S::File>>> = HashMap::new();
-            while !set.is_empty() {
-                let mut now: Vec<Member<S::File>> = set.drain(..together.min(set.len())).collect();
-                buf.resize(now.len() * len, 0);
-                let got: Vec<io::Result<usize>> = now
-                    .par_iter_mut()
-                    .zip(buf.par_chunks_mut(len))
-                    .map(|(m, block)| {
-                        if m.file.is_none() {
-                            m.file = Some(reopen_member(source, m, size)?);
-                        }
-                        let file = m.file.as_mut().expect("opened above");
-                        let n = source.read_at(file, offset, block)?;
-                        if n == len {
-                            read.fetch_add(len as u64, Ordering::Relaxed);
-                            feed(&mut m.hasher, block);
-                        }
+    // A big file's next block is read on a thread of its own while the one
+    // before is hashed, once there is one.
+    std::thread::scope(|scope| {
+        let mut ahead: Option<Ahead<'_, '_, S>> = None;
+        // One of each family of clones is read; paranoid, every file is.
+        let members = if paranoid { members } else { families(members) };
+        let mut sets = vec![members];
+        // Sets settled by the whole hashes learned of every member.
+        let mut settled: Vec<Vec<Member<S::File>>> = Vec::new();
+        let (mut offset, mut block, mut round) = (0u64, FIRST_BLOCK, 0usize);
+        loop {
+            // A file set apart: what was learned of it is remembered.
+            let (apart, together): (Vec<_>, Vec<_>) = sets.into_iter().partition(|s| files(s) < 2);
+            sets = together;
+            for m in apart.into_iter().flatten() {
+                remember(cache, m, None);
+            }
+            if sets.is_empty() || offset >= size {
+                break;
+            }
+            if !go() {
+                return out;
+            }
+            let (known, unknown): (Vec<_>, Vec<_>) = sets.into_iter().partition(|s| {
+                s.iter()
+                    .all(|m| !m.reading && m.learned.as_ref().is_some_and(|l| l.whole.is_some()))
+            });
+            settled.extend(known);
+            sets = unknown;
+            if sets.is_empty() {
+                break;
+            }
+            let total_remaining: usize = sets.iter().map(Vec::len).sum();
+            if !keep_open && total_remaining <= MAX_OPEN_PER_GROUP {
+                keep_open = true;
+            }
+            let widest = sets.iter().map(Vec::len).max().unwrap_or(1);
+            let block_now = if paranoid {
+                block.min((PARANOID_MEMORY / widest).max(4096))
+            } else {
+                block
+            };
+            let len = block_now.min(usize::try_from(size - offset).unwrap_or(usize::MAX));
+            let last = offset + len as u64 == size;
+            // The files are read together, each into its own part of `buf`, as
+            // many at once as fit in READ_MEMORY and within MAX_OPEN_PER_GROUP.
+            let together = (READ_MEMORY / len).clamp(1, MAX_OPEN_PER_GROUP);
+            let mut next = Vec::with_capacity(sets.len());
+            for set in sets {
+                // The files that still agree, by the hash of everything read;
+                // if paranoid, split again by this block's bytes.
+                let mut agreeing: HashMap<Agree, Vec<Kind<S::File>>> = HashMap::new();
+                let (mut to_read, told): (Vec<_>, Vec<_>) =
+                    set.into_iter().partition(|m| m.reading || !m.knows(round, last));
+                for m in told {
+                    let by = m.agrees_by(round, last);
+                    agreeing.entry(by).or_default().push((Vec::new(), vec![m]));
+                }
+                // Once reading ahead, on to the end: a last block shorter than
+                // the threshold may be read already.
+                if (len >= READ_AHEAD || ahead.is_some()) && !paranoid {
+                    let ahead = ahead.get_or_insert_with(|| Ahead::start(scope, source));
+                    let then = (!last).then(|| {
+                        let at = offset + len as u64;
+                        (
+                            at,
+                            (block * 2)
+                                .min(LAST_BLOCK)
+                                .min(usize::try_from(size - at).unwrap_or(usize::MAX)),
+                        )
+                    });
+                    let got = ahead.round(source, &mut to_read, offset, len, then, size, read);
+                    for (mut m, got) in to_read.drain(..).zip(got) {
+                        // A block read ahead keeps its file till its turn.
                         if !keep_open {
                             m.file = None;
                         }
-                        Ok(n)
-                    })
-                    .collect();
-                for ((m, block), got) in now.into_iter().zip(buf.chunks(len)).zip(got) {
-                    match got {
-                        Ok(n) if n == len => {
-                            let kinds = agreeing.entry(m.hasher.finalize()).or_default();
-                            match kinds
-                                .iter_mut()
-                                .find(|(bytes, _)| !paranoid || bytes.as_slice() == block)
-                            {
-                                Some((_, members)) => members.push(m),
-                                None => {
-                                    if !kinds.is_empty() {
-                                        warn!(path = %m.candidate.path.display(), "a BLAKE3 hash matched different bytes");
-                                    }
-                                    kinds.push((if paranoid { block.to_vec() } else { Vec::new() }, vec![m]));
+                        match got {
+                            Ok(n) if n == len => {
+                                let by = m.agrees_by(round, last);
+                                if let Agree::Prefix(p) = by
+                                    && m.prefixes.len() == round
+                                    && round < PREFIXES
+                                {
+                                    m.prefixes.push(p);
                                 }
+                                agreeing.entry(by).or_default().push((Vec::new(), vec![m]));
+                            }
+                            Ok(n) => {
+                                let e =
+                                    io::Error::new(io::ErrorKind::UnexpectedEof, format!("{n} bytes where {len} were"));
+                                warn!(path = %m.candidate.path.display(), "a possible duplicate changed length: {e}");
+                                out.failed.push((m.candidate.path, e));
+                            }
+                            Err(e) => {
+                                warn!(path = %m.candidate.path.display(), "can't read a possible duplicate: {e}");
+                                out.failed.push((m.candidate.path, e));
                             }
                         }
-                        Ok(n) => {
-                            let e = io::Error::new(io::ErrorKind::UnexpectedEof, format!("{n} bytes where {len} were"));
-                            warn!(path = %m.candidate.path.display(), "a possible duplicate changed length: {e}");
-                            out.failed.push((m.candidate.path, e));
-                        }
-                        Err(e) => {
-                            warn!(path = %m.candidate.path.display(), "can't read a possible duplicate: {e}");
-                            out.failed.push((m.candidate.path, e));
+                    }
+                }
+                while !to_read.is_empty() {
+                    let mut now: Vec<Member<S::File>> = to_read.drain(..together.min(to_read.len())).collect();
+                    buf.resize(now.len() * len, 0);
+                    let got: Vec<io::Result<usize>> = now
+                        .par_iter_mut()
+                        .zip(buf.par_chunks_mut(len))
+                        .map(|(m, block)| {
+                            if m.file.is_none() {
+                                m.file = Some(reopen_member(source, m, size)?);
+                            }
+                            let file = m.file.as_mut().expect("opened above");
+                            // What was learned of it ran out: read from the start.
+                            if !m.reading {
+                                m.reading = true;
+                                m.prefixes = m.learned.as_ref().map(|l| l.prefixes.clone()).unwrap_or_default();
+                                catch_up(source, file, &mut m.hasher, offset, block, read)?;
+                            }
+                            let n = source.read_at(file, offset, block)?;
+                            if n == len {
+                                read.fetch_add(len as u64, Ordering::Relaxed);
+                                feed(&mut m.hasher, block);
+                            }
+                            if !keep_open {
+                                m.file = None;
+                            }
+                            Ok(n)
+                        })
+                        .collect();
+                    for ((mut m, block), got) in now.into_iter().zip(buf.chunks(len)).zip(got) {
+                        match got {
+                            Ok(n) if n == len => {
+                                let by = m.agrees_by(round, last);
+                                if let Agree::Prefix(p) = by
+                                    && m.prefixes.len() == round
+                                    && round < PREFIXES
+                                {
+                                    m.prefixes.push(p);
+                                }
+                                let kinds = agreeing.entry(by).or_default();
+                                match kinds
+                                    .iter_mut()
+                                    .find(|(bytes, _)| !paranoid || bytes.as_slice() == block)
+                                {
+                                    Some((_, members)) => members.push(m),
+                                    None => {
+                                        if !kinds.is_empty() {
+                                            warn!(path = %m.candidate.path.display(), "a BLAKE3 hash matched different bytes");
+                                        }
+                                        kinds.push((if paranoid { block.to_vec() } else { Vec::new() }, vec![m]));
+                                    }
+                                }
+                            }
+                            Ok(n) => {
+                                let e =
+                                    io::Error::new(io::ErrorKind::UnexpectedEof, format!("{n} bytes where {len} were"));
+                                warn!(path = %m.candidate.path.display(), "a possible duplicate changed length: {e}");
+                                out.failed.push((m.candidate.path, e));
+                            }
+                            Err(e) => {
+                                warn!(path = %m.candidate.path.display(), "can't read a possible duplicate: {e}");
+                                out.failed.push((m.candidate.path, e));
+                            }
                         }
                     }
                 }
+                // Those learned of and those read that agree by one hash are one
+                // kind; paranoid, only those read are ever there.
+                next.extend(
+                    agreeing
+                        .into_values()
+                        .map(|kinds| kinds.into_iter().flat_map(|(_, m)| m).collect()),
+                );
             }
-            next.extend(agreeing.into_values().flatten().map(|(_, members)| members));
+            sets = next;
+            offset += len as u64;
+            block = (block * 2).min(LAST_BLOCK);
+            round += 1;
         }
-        sets = next;
-        offset += len as u64;
-        block = (block * 2).min(LAST_BLOCK);
+        // Sets read to the end agree by their whole hash; those settled by what
+        // was learned are split by it.
+        let mut whole: Vec<(blake3::Hash, Vec<Member<S::File>>)> = sets
+            .into_iter()
+            .map(|set| {
+                let hash = match set[0].agrees_by(round.saturating_sub(1), true) {
+                    Agree::Whole(h) => h,
+                    Agree::Prefix(_) => unreachable!("a set read to the end agrees by its whole hash"),
+                };
+                (hash, set)
+            })
+            .collect();
+        for set in settled {
+            let mut by_hash: HashMap<blake3::Hash, Vec<Member<S::File>>> = HashMap::new();
+            for m in set {
+                let hash = m.learned.as_ref().and_then(|l| l.whole).expect("settled by it");
+                by_hash.entry(hash).or_default().push(m);
+            }
+            whole.extend(by_hash.into_iter().filter(|(_, s)| files(s) >= 2));
+        }
+        for (hash, set) in whole {
+            let mut verified = Vec::with_capacity(set.len());
+            let mut kept = Vec::with_capacity(set.len());
+            for mut m in set {
+                let mut file = match m.file.take() {
+                    Some(f) => f,
+                    None => match reopen_member(source, &m, size) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            warn!(path = %m.candidate.path.display(), "a possible duplicate changed: {e}");
+                            out.failed.push((m.candidate.path, e));
+                            continue;
+                        }
+                    },
+                };
+                if m.reading
+                    && let Err(e) = verify_eof(source, &mut file, size, m.known_len)
+                {
+                    warn!(path = %m.candidate.path.display(), "a possible duplicate changed length: {e}");
+                    out.failed.push((m.candidate.path, e));
+                    continue;
+                }
+                verified.push(Candidate {
+                    data: m.data,
+                    ..m.candidate.clone()
+                });
+                verified.extend(m.clones.iter().map(|c| Candidate {
+                    data: c.data,
+                    ..c.candidate.clone()
+                }));
+                kept.push(m);
+            }
+            if verified.len() >= 2 {
+                for m in kept {
+                    remember(cache, m, Some(hash));
+                }
+                out.groups.push(Group {
+                    size,
+                    hash,
+                    members: verified,
+                });
+            }
+        }
+        out
+    })
+}
+
+/// A block asked of the read-ahead thread: whose, the file to read it from,
+/// where, and the buffer to read it into.
+struct Ask<F> {
+    who: Identity,
+    file: F,
+    offset: u64,
+    buf: Vec<u8>,
+}
+
+/// A block read, with the file and buffer given back.
+struct Got<F> {
+    who: Identity,
+    file: F,
+    offset: u64,
+    buf: Vec<u8>,
+    read: io::Result<usize>,
+}
+
+/// The thread reading a big file's next block while the one before is
+/// hashed, so the disk and the cores are both kept busy
+/// (PLAN_responsive-interface.md, 6.3): the hashing pool only hashes.
+struct Ahead<'scope, 'env, S: Source> {
+    ask: std::sync::mpsc::Sender<Ask<S::File>>,
+    got: std::sync::mpsc::Receiver<Got<S::File>>,
+    /// The block being read: whose, where, and how long.
+    flying: Option<(Identity, u64, usize)>,
+    /// Buffers read into before, to read into again.
+    spare: Vec<Vec<u8>>,
+    /// Blocks read ahead for a file that came in another turn than read
+    /// for, by whose: kept for its turn, or for its file.
+    back: HashMap<Identity, Got<S::File>>,
+    _scope: std::marker::PhantomData<&'scope std::thread::Scope<'scope, 'env>>,
+}
+
+impl<'scope, 'env, S: Source> Ahead<'scope, 'env, S> {
+    fn start(scope: &'scope std::thread::Scope<'scope, 'env>, source: &'env S) -> Ahead<'scope, 'env, S> {
+        let (ask, asked) = std::sync::mpsc::channel::<Ask<S::File>>();
+        let (give, got) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            for Ask {
+                who,
+                mut file,
+                offset,
+                mut buf,
+            } in asked
+            {
+                let read = source.read_at(&mut file, offset, &mut buf);
+                if give
+                    .send(Got {
+                        who,
+                        file,
+                        offset,
+                        buf,
+                        read,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Ahead {
+            ask,
+            got,
+            flying: None,
+            spare: Vec::new(),
+            back: HashMap::new(),
+            _scope: std::marker::PhantomData,
+        }
     }
-    let mut groups = Vec::with_capacity(sets.len());
-    for set in sets {
-        let hash = set[0].hasher.finalize();
-        let mut verified = Vec::with_capacity(set.len());
-        let mut keys_to_cache = Vec::with_capacity(set.len());
-        for mut m in set {
-            let mut file = match m.file.take() {
-                Some(f) => f,
-                None => match reopen_member(source, &m, size) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        warn!(path = %m.candidate.path.display(), "a possible duplicate changed: {e}");
-                        out.failed.push((m.candidate.path, e));
-                        continue;
-                    }
-                },
-            };
-            if let Err(e) = verify_eof(source, &mut file, size, m.known_len) {
-                warn!(path = %m.candidate.path.display(), "a possible duplicate changed length: {e}");
-                out.failed.push((m.candidate.path, e));
+
+    /// Asks for block `offset..offset + len` of `m`, opening it again if it
+    /// isn't open, and reading it from the start first if what was learned
+    /// of it has run out. A block still being read is kept for its turn
+    /// first, so only one is ever asked for at a time.
+    fn ask(
+        &mut self,
+        source: &S,
+        m: &mut Member<S::File>,
+        offset: u64,
+        len: usize,
+        size: u64,
+        read: &AtomicU64,
+    ) -> io::Result<()> {
+        if self.flying.is_some() {
+            let g = self.take()?;
+            self.back.insert(g.who, g);
+        }
+        let back = self.back.remove(&m.identity).map(|g| {
+            self.spare.push(g.buf);
+            g.file
+        });
+        let mut file = match m.file.take().or(back) {
+            Some(f) => f,
+            None => reopen_member(source, m, size)?,
+        };
+        let mut buf = self.spare.pop().unwrap_or_default();
+        buf.resize(len, 0);
+        if !m.reading {
+            m.reading = true;
+            m.prefixes = m.learned.as_ref().map(|l| l.prefixes.clone()).unwrap_or_default();
+            catch_up(source, &mut file, &mut m.hasher, offset, &mut buf, read)?;
+        }
+        let who = m.identity;
+        self.ask
+            .send(Ask { who, file, offset, buf })
+            .map_err(|_| io::Error::other("the read-ahead thread is gone"))?;
+        self.flying = Some((who, offset, len));
+        Ok(())
+    }
+
+    /// The block being read, once it is.
+    fn take(&mut self) -> io::Result<Got<S::File>> {
+        self.flying = None;
+        self.got
+            .recv()
+            .map_err(|_| io::Error::other("the read-ahead thread is gone"))
+    }
+
+    /// Reads block `offset..offset + len` of each of `members` in turn, and
+    /// adds it to its hash: the next member's read while one's is hashed,
+    /// and while the last's is, the first's block `then`, where the next
+    /// round's starts and how long it is. Each member's result, in order.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one round of lockstep's reading, as the loop has it"
+    )]
+    fn round(
+        &mut self,
+        source: &S,
+        members: &mut [Member<S::File>],
+        offset: u64,
+        len: usize,
+        then: Option<(u64, usize)>,
+        size: u64,
+        read: &AtomicU64,
+    ) -> Vec<io::Result<usize>> {
+        let mut out: Vec<io::Result<usize>> = Vec::with_capacity(members.len());
+        for i in 0..members.len() {
+            let who = members[i].identity;
+            let kept = self
+                .back
+                .remove(&who)
+                .filter(|g| g.offset == offset && g.buf.len() == len);
+            if kept.is_none()
+                && self.flying != Some((who, offset, len))
+                && let Err(e) = self.ask(source, &mut members[i], offset, len, size, read)
+            {
+                out.push(Err(e));
                 continue;
             }
-            if let Some(key) = m.key {
-                keys_to_cache.push(key);
-            }
-            let data = source.data(&file, m.identity);
-            verified.push(Candidate { data, ..m.candidate });
-        }
-        if verified.len() >= 2 {
-            if let Some(cache) = cache {
-                for key in keys_to_cache {
-                    cache.put(key, hash);
+            let g = match kept.map_or_else(|| self.take(), Ok) {
+                Ok(g) => g,
+                Err(e) => {
+                    out.push(Err(e));
+                    continue;
                 }
+            };
+            members[i].file = Some(g.file);
+            // The next block asked for before this one is hashed.
+            let next = if i + 1 < members.len() {
+                Some((i + 1, offset, len))
+            } else {
+                then.map(|(at, next_len)| (0, at, next_len))
+            };
+            // One that can't be asked for is asked again, and the error
+            // kept, in its turn.
+            if let Some((j, at, next_len)) = next
+                && self.ask(source, &mut members[j], at, next_len, size, read).is_err()
+            {
+                self.flying = None;
             }
-            groups.push(Group {
-                size,
-                hash,
-                members: verified,
-            });
+            let m = &mut members[i];
+            out.push(g.read.inspect(|&n| {
+                if n == len {
+                    read.fetch_add(len as u64, Ordering::Relaxed);
+                    feed(&mut m.hasher, &g.buf[..len]);
+                }
+            }));
+            self.spare.push(g.buf);
+        }
+        out
+    }
+}
+
+/// Remembers in `cache` what reading `m` this run learned of it and of its
+/// clones, which hold the same bytes, `whole` its hash if it was read to
+/// the end.
+fn remember<F>(cache: Option<&HashCache>, m: Member<F>, whole: Option<blake3::Hash>) {
+    let (Some(cache), true) = (cache, m.reading) else {
+        return;
+    };
+    let learned = Learned {
+        prefixes: m.prefixes,
+        whole,
+    };
+    for key in std::iter::once(m.key).chain(m.clones.iter().map(|c| c.key)).flatten() {
+        cache.learn(key, learned.clone());
+    }
+}
+
+/// `members` with each family of clones, files sharing their stored
+/// bytes, as the first of them, the rest its clones.
+fn families<F>(members: Vec<Member<F>>) -> Vec<Member<F>> {
+    let mut first: HashMap<(u64, u64), usize> = HashMap::new();
+    let mut out: Vec<Member<F>> = Vec::with_capacity(members.len());
+    for m in members {
+        match m.data.and_then(|d| first.get(&d).copied()) {
+            Some(i) => out[i].clones.push(m),
+            None => {
+                if let Some(d) = m.data {
+                    first.insert(d, out.len());
+                }
+                out.push(m);
+            }
         }
     }
-    out.groups = groups;
     out
 }
 
-/// A group some of whose hashes are remembered, `known`: the rest,
-/// `unknown`, are read whole, and all are grouped by hash. The copies
-/// found, and the files that couldn't be read; nothing if stopped.
-fn settle<S: Source>(
+/// Feeds `hasher` `file`'s first `upto` bytes, read through `block`: a file
+/// whose learned hashes ran out, read again from the start.
+fn catch_up<S: Source>(
     source: &S,
-    mut known: Vec<(Candidate, blake3::Hash)>,
-    unknown: Vec<Member<S::File>>,
-    buf: &mut Vec<u8>,
+    file: &mut S::File,
+    hasher: &mut blake3::Hasher,
+    upto: u64,
+    block: &mut [u8],
     read: &AtomicU64,
-    go: &(dyn Fn() -> bool + Sync),
-    cache: Option<&HashCache>,
-) -> (Vec<Group>, Vec<(PathBuf, io::Error)>) {
-    let mut failed = Vec::new();
-    for mut m in unknown {
-        let mut file = match m.file.take() {
-            Some(f) => f,
-            None => match reopen_member(source, &m, m.candidate.size) {
-                Ok(f) => f,
-                Err(e) => {
-                    warn!(path = %m.candidate.path.display(), "can't reopen a possible duplicate: {e}");
-                    failed.push((m.candidate.path, e));
-                    continue;
-                }
-            },
-        };
-        match rest(source, &mut file, m.candidate.size, m.known_len, buf, read, go) {
-            Ok(Some(hash)) => {
-                if let Some((key, cache)) = m.key.zip(cache) {
-                    cache.put(key, hash);
-                }
-                let data = source.data(&file, m.identity);
-                known.push((Candidate { data, ..m.candidate }, hash));
-            }
-            Ok(None) => return (Vec::new(), failed),
-            Err(e) => {
-                warn!(path = %m.candidate.path.display(), "can't read a possible duplicate: {e}");
-                failed.push((m.candidate.path, e));
-            }
+) -> io::Result<()> {
+    let mut at = 0u64;
+    while at < upto {
+        let len = block.len().min(usize::try_from(upto - at).unwrap_or(usize::MAX));
+        let n = source.read_at(file, at, &mut block[..len])?;
+        if n < len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("{n} bytes where {len} were"),
+            ));
         }
+        read.fetch_add(len as u64, Ordering::Relaxed);
+        feed(hasher, &block[..len]);
+        at += len as u64;
     }
-    let size = known[0].0.size;
-    let mut by_hash: HashMap<blake3::Hash, Vec<Candidate>> = HashMap::new();
-    for (c, h) in known {
-        by_hash.entry(h).or_default().push(c);
-    }
-    let groups = by_hash
-        .into_iter()
-        .filter(|(_, members)| members.len() >= 2)
-        .map(|(hash, members)| Group { size, hash, members })
-        .collect();
-    (groups, failed)
+    Ok(())
 }
 
 /// The hash of `file`'s `size` bytes, read through `buf` in blocks, each

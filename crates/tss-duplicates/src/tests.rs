@@ -4,14 +4,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use tss_engine::{Engine, Keep};
+use tss_fakefs::memfs::MemFs;
+use tss_fakefs::{EntryId, PlantedKind, Shape, Tree as Sim};
+use tss_ingest::{Engine, Keep};
 use tss_scan::{Scan, ScanOptions};
-use tss_sim::memfs::MemFs;
-use tss_sim::{EntryId, PlantedKind, Shape, Tree as Sim};
 use tss_tree::Tree;
 
 use super::*;
-use crate::sim::SimSource;
+use crate::fakefs::FakeSource;
 
 /// A backend reporting no file longer than [`CAP`]: generated files claim
 /// real sizes, gigabytes of mostly zeros, too many to hash in a test.
@@ -70,7 +70,7 @@ fn scanned(sim: &Arc<Sim>) -> Engine {
         ScanOptions::default(),
     );
     let mut engine = Engine::new(b"home", Keep::Tree);
-    tss_sim::run_scan(&scan, 2, 1, |m| engine.apply(m));
+    tss_fakefs::run_scan(&scan, 2, 1, |m| engine.apply(m));
     engine.wait_sorted();
     engine
 }
@@ -121,10 +121,10 @@ fn every_planted_copy_is_found_and_nothing_else_is_matched() {
     let mut total = 0;
     for seed in 0..6 {
         // Arrange
-        let sim = Arc::new(tss_sim::generate(&Shape::new(seed, 4_000)));
+        let sim = Arc::new(tss_fakefs::generate(&Shape::new(seed, 4_000)));
         let engine = scanned(&sim);
         let tree = engine.tree().expect("a tree");
-        let source = SimSource::new(Arc::clone(&sim), b"home").capped(CAP);
+        let source = FakeSource::new(Arc::clone(&sim), b"home").capped(CAP);
 
         // Act
         let (groups, folder_groups, _) = find(tree, &source, 1);
@@ -236,9 +236,9 @@ fn every_planted_copy_is_found_and_nothing_else_is_matched() {
 #[test]
 fn no_file_is_read_more_than_once() {
     // Arrange
-    let sim = Arc::new(tss_sim::generate(&Shape::new(3, 4_000)));
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(3, 4_000)));
     let engine = scanned(&sim);
-    let source = SimSource::new(Arc::clone(&sim), b"home").capped(CAP);
+    let source = FakeSource::new(Arc::clone(&sim), b"home").capped(CAP);
 
     // Act
     find(engine.tree().expect("a tree"), &source, 1);
@@ -648,7 +648,7 @@ fn folders_pair_up_file_by_file_only_when_every_file_is_at_the_same_path() {
     }
     let scan = Scan::new(native(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
-    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
     let tree = engine.tree().expect("a tree");
     let (_, groups, _, hashes) = find_hashed(tree, &Disk, MIN_SIZE);
@@ -793,6 +793,59 @@ mod caching {
     }
 
     #[test]
+    fn a_second_look_at_files_of_one_size_reads_no_more_than_the_first_and_a_third_reads_nothing() {
+        // Arrange: 200 files of one size, each its own but for 10 pairs of
+        // copies, as raw photos or database segments are.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let size = 300usize << 10;
+        let paths: Vec<PathBuf> = (0..200).map(|i| dir.path().join(format!("f{i:03}.raw"))).collect();
+        for (i, p) in paths.iter().enumerate() {
+            let seed = if i < 20 { i / 2 } else { i } as u8;
+            let bytes: Vec<u8> = (0..size)
+                .map(|b| (b as u8).wrapping_mul(7).wrapping_add(seed))
+                .collect();
+            fs::write(p, bytes).expect("a file");
+        }
+        let file = dir.path().join("hashes.bin");
+
+        // Act
+        let first = look(&paths, &file);
+        let second = look(&paths, &file);
+        let third = look(&paths, &file);
+
+        // Assert
+        assert_eq!(first.0.len(), 10, "the ten pairs");
+        assert_eq!((second.0.clone(), third.0.clone()), (first.0.clone(), first.0.clone()));
+        assert!(second.1 <= first.1, "run 2 read {} bytes, run 1 {}", second.1, first.1);
+        assert_eq!(third.1, 0, "run 3 read {} bytes", third.1);
+    }
+
+    #[test]
+    fn a_new_copy_of_a_file_set_apart_before_is_found_reading_that_one_again_from_the_start() {
+        // Arrange: a.bin and b.bin, of one size, differing in their first
+        // block, looked at; then c.bin, a copy of a.bin, comes.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let size = 1usize << 20;
+        let a: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let mut b = a.clone();
+        b[0] ^= 1;
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin", "c.bin"].iter().map(|n| dir.path().join(n)).collect();
+        fs::write(&paths[0], &a).expect("a file");
+        fs::write(&paths[1], &b).expect("a file");
+        let file = dir.path().join("hashes.bin");
+        let first = look(&paths[..2], &file);
+        fs::write(&paths[2], &a).expect("a copy");
+
+        // Act
+        let second = look(&paths, &file);
+
+        // Assert: a.bin and c.bin read whole, b.bin not at all.
+        assert!(first.0.is_empty());
+        let ac = vec![vec!["a.bin".to_owned(), "c.bin".to_owned()]];
+        assert_eq!(second, (ac, 2 * size as u64));
+    }
+
+    #[test]
     fn a_file_rewritten_in_place_with_its_time_put_back_is_read_again() {
         // Arrange: a.bin and b.bin the same, remembered; then b.bin
         // rewritten as long and as old, different by one byte.
@@ -819,9 +872,16 @@ mod caching {
         // Act
         let second = look(&paths, &file);
 
-        // Assert: the change time gave it away; only b.bin read again.
+        // Assert: the change time gave it away: only b.bin read again, as
+        // far as the block holding the changed byte, where a.bin, told by
+        // what was learned of it, differs.
         assert_eq!(first.0.len(), 1);
-        assert_eq!(second, (Vec::<Vec<String>>::new(), size as u64));
+        assert!(second.0.is_empty());
+        assert!(
+            second.1 > size as u64 / 2 && second.1 <= size as u64,
+            "read {} of {size} bytes",
+            second.1
+        );
     }
 
     #[test]
@@ -1165,7 +1225,7 @@ fn with_the_same_layout_asked_for_folders_match_only_with_the_same_names_and_a_m
     }
     let scan = Scan::new(native(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
-    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
     let tree = engine.tree().expect("a tree");
     let (groups, _, _, hashes) = find_hashed(tree, &Disk, MIN_SIZE);
@@ -1282,7 +1342,7 @@ fn a_copy_inside_a_copied_folder_counts_once_with_its_folder_and_a_group_held_by
     std::fs::write(root.join("z.bin"), &big).expect("a file");
     let scan = Scan::new(native(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
-    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
     let tree = engine.tree().expect("a tree");
     let finder = Finder::start(Arc::new(Disk), 2, Reading::default()).expect("readers");
@@ -1340,8 +1400,8 @@ fn a_disk_spins_as_sysfs_says_a_partition_as_its_disk_does_and_a_virtual_or_unkn
 fn a_folded_folders_files_are_left_out_and_counted_as_left_out() {
     // Arrange: a tree with candidates, and a folder holding some folded, as
     // the memory limit folds one.
-    let sim = Arc::new(tss_sim::generate(&Shape::new(2, 4_000)));
-    let tss_engine::Kept::Tree(mut tree) = scanned(&sim).finish().expect("finished").kept else {
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(2, 4_000)));
+    let tss_ingest::Kept::Tree(mut tree) = scanned(&sim).finish().expect("finished").kept else {
         unreachable!("kept the tree")
     };
     let before = size_groups(&tree, tss_tree::DirId::ROOT, 1);
@@ -1389,7 +1449,7 @@ fn layout_independent_folders_match_despite_different_subdir_count() {
     std::fs::write(root.join("dir_b/sub/deep/file.bin"), &big).expect("b file");
     let scan = Scan::new(native(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
-    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
     let tree = engine.tree().expect("a tree");
 
@@ -1567,7 +1627,7 @@ fn intra_folder_duplicates_inside_kept_folder_are_still_reported() {
     }
     let scan = Scan::new(native(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
-    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
     let tree = engine.tree().expect("a tree");
     let finder = Finder::start(Arc::new(Disk), 2, Reading::default()).expect("finder");
@@ -1607,7 +1667,7 @@ fn replace_never_deletes_pre_existing_file_at_beside_path() {
             name: p.file_name().expect("name").as_encoded_bytes().to_vec(),
             size: m.len(),
             allocated: m.len(),
-            mtime: tss_sys::time::unix_seconds(m.modified().expect("time")),
+            mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
             path: p.to_owned(),
             data: None,
         }
@@ -1652,7 +1712,7 @@ fn replace_hard_link_refuses_wider_permissions_on_original() {
             name: p.file_name().expect("name").as_encoded_bytes().to_vec(),
             size: m.len(),
             allocated: m.len(),
-            mtime: tss_sys::time::unix_seconds(m.modified().expect("time")),
+            mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
             path: p.to_owned(),
             data: None,
         }
@@ -1717,7 +1777,7 @@ fn replace_refuses_when_original_mutates_between_compare_and_rename() {
             name: p.file_name().expect("name").as_encoded_bytes().to_vec(),
             size: m.len(),
             allocated: m.len(),
-            mtime: tss_sys::time::unix_seconds(m.modified().expect("time")),
+            mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
             path: p.to_owned(),
             data: None,
         }
@@ -1881,7 +1941,7 @@ fn find_surfaces_unreadable_candidates_in_report_failed() {
     std::fs::write(&locked_path, &bytes).expect("locked");
     let scan = Scan::new(native(), root.clone(), ScanOptions::default());
     let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
-    tss_sim::run_scan(&scan, 1, 1, |m| engine.apply(m));
+    tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
     let tree = engine.tree().expect("tree");
 
@@ -1945,4 +2005,184 @@ fn hash_cache_save_replaces_symlink_without_touching_target() {
 )]
 fn native() -> tss_scan::Native {
     tss_scan::Native::default()
+}
+
+/// [`Bytes`], noting the priority of the thread each file is opened on.
+struct Noting(Bytes, std::sync::Mutex<Vec<tss_os::priority::Priority>>);
+
+impl Source for Noting {
+    type File = <Bytes as Source>::File;
+
+    fn open(&self, path: &Path) -> io::Result<Opened<Self::File>> {
+        self.1
+            .lock()
+            .expect("the notes")
+            .push(tss_os::priority::of_this_thread());
+        self.0.open(path)
+    }
+
+    fn read_at(&self, file: &mut Self::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read_at(file, offset, buf)
+    }
+}
+
+#[test]
+fn the_readers_run_at_the_priority_they_are_given() {
+    use tss_os::priority::Priority;
+
+    for priority in [Priority::Normal, Priority::Utility, Priority::Background] {
+        // Arrange: two files to open.
+        let source = Arc::new(Noting(
+            Bytes(HashMap::from([
+                (PathBuf::from("a"), vec![1u8; 100]),
+                (PathBuf::from("b"), vec![1u8; 100]),
+            ])),
+            std::sync::Mutex::default(),
+        ));
+        let reading = Reading {
+            priority,
+            ..Reading::default()
+        };
+
+        // Act
+        let finder = Finder::start(Arc::clone(&source), 2, reading).expect("readers");
+        finder.give(Job::Group(vec![candidate("a", 100), candidate("b", 100)]));
+        let found = finder.next();
+        drop(finder);
+
+        // Assert: Linux has no class between normal and background.
+        let want = match priority {
+            #[cfg(not(target_os = "macos"))]
+            Priority::Utility => Priority::Normal,
+            p => p,
+        };
+        assert!(found.is_some(), "the readers answered");
+        let noted = source.1.lock().expect("the notes").clone();
+        assert!(
+            !noted.is_empty() && noted.iter().all(|&p| p == want),
+            "{priority:?}: {noted:?}"
+        );
+    }
+}
+
+/// Clones on APFS (PLAN_responsive-interface.md, 6.4).
+#[cfg(target_os = "macos")]
+mod clones {
+    use std::fs;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    /// One look for copies among `paths` on disk: the groups' sizes, and
+    /// the bytes read.
+    fn look(paths: &[PathBuf]) -> (Vec<usize>, u64) {
+        let read = AtomicU64::new(0);
+        let candidates = paths
+            .iter()
+            .map(|p| {
+                let len = fs::metadata(p).expect("its attributes").len();
+                Candidate {
+                    path: p.clone(),
+                    ..candidate("x", len)
+                }
+            })
+            .collect();
+        let l = lockstep(&Disk, candidates, &mut Vec::new(), &read, &|| true, None, false);
+        (
+            l.groups.iter().map(|g| g.members.len()).collect(),
+            read.load(Ordering::Relaxed),
+        )
+    }
+
+    #[test]
+    fn a_family_of_clones_is_read_once_and_a_clone_written_to_since_is_read() {
+        // Arrange: a file, three clones of it, and a plain copy.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let size = 1usize << 20;
+        let bytes: Vec<u8> = (0..size).map(|i| (i % 253) as u8).collect();
+        let file = dir.path().join("f.bin");
+        fs::write(&file, &bytes).expect("a file");
+        let clones: Vec<PathBuf> = (1..=3).map(|i| dir.path().join(format!("c{i}.bin"))).collect();
+        for c in &clones {
+            reflink_copy::reflink(&file, c).expect("APFS clones");
+        }
+        let copy = dir.path().join("copy.bin");
+        fs::write(&copy, &bytes).expect("a plain copy");
+        let all: Vec<PathBuf> = [file.clone()].into_iter().chain(clones.clone()).chain([copy]).collect();
+
+        // Act: a look; then one clone written to, the same bytes again.
+        let first = look(&all);
+        fs::write(&clones[2], &bytes).expect("written to");
+        let second = look(&all);
+
+        // Assert: one group of five each time; the family read once beside
+        // the copy, then the clone written to read too.
+        assert_eq!(first, (vec![5], 2 * size as u64));
+        assert_eq!(second, (vec![5], 3 * size as u64));
+    }
+}
+
+#[test]
+fn reading_ahead_reads_each_block_of_a_big_file_once_in_order() {
+    // Arrange: two copies of a file big enough to be read ahead, through a
+    // source noting each read.
+    use std::sync::Mutex;
+    struct Noted(Bytes, Mutex<Vec<(PathBuf, u64, usize)>>);
+    impl Source for Noted {
+        type File = (PathBuf, <Bytes as Source>::File);
+        fn open(&self, path: &Path) -> io::Result<Opened<Self::File>> {
+            let o = self.0.open(path)?;
+            Ok(Opened {
+                file: (path.to_owned(), o.file),
+                identity: o.identity,
+                len: o.len,
+                stamp: o.stamp,
+            })
+        }
+        fn read_at(&self, file: &mut Self::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.1
+                .lock()
+                .expect("the notes")
+                .push((file.0.clone(), offset, buf.len()));
+            self.0.read_at(&mut file.1, offset, buf)
+        }
+    }
+    let size = (9 << 20) + 12_345;
+    let bytes: Vec<u8> = (0..size).map(|i| (i % 241) as u8).collect();
+    let source = Noted(
+        Bytes(HashMap::from([
+            (PathBuf::from("a"), bytes.clone()),
+            (PathBuf::from("b"), bytes),
+        ])),
+        Mutex::default(),
+    );
+
+    // Act
+    let l = lockstep(
+        &source,
+        vec![candidate("a", size as u64), candidate("b", size as u64)],
+        &mut Vec::new(),
+        &AtomicU64::new(0),
+        &|| true,
+        None,
+        false,
+    );
+
+    // Assert: found, and each file's bytes read once, in order, then one
+    // past its end to see it ends there.
+    assert_eq!(l.groups.len(), 1);
+    let notes = source.1.lock().expect("the notes").clone();
+    for name in ["a", "b"] {
+        let reads: Vec<(u64, usize)> = notes
+            .iter()
+            .filter(|(p, ..)| p == Path::new(name))
+            .map(|&(_, at, len)| (at, len))
+            .collect();
+        let mut at = 0;
+        for &(offset, len) in &reads[..reads.len() - 1] {
+            assert_eq!(offset, at, "{name}: {reads:?}");
+            at += len as u64;
+        }
+        assert_eq!((at, reads.last().copied()), (size as u64, Some((size as u64, 1))));
+    }
 }

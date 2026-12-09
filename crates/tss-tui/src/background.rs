@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::{Receiver, TryRecvError};
-use tss_engine::Cursor;
+use tss_ingest::{Cursor, Engine};
 use tss_scan::queue::Waker;
 use tss_tree::Tree;
 
@@ -63,7 +63,8 @@ impl<T> Drop for Running<T> {
 }
 
 /// Starts `job` on `tree`, a clone of the engine's taken at `cursor`, on
-/// rayon's threads. Its result, if it gives one, wakes `waker`.
+/// rayon's threads. Its result, if it gives one, wakes `waker`; if it
+/// panics, it gives none.
 pub fn start<T: Send + 'static>(
     tree: Tree,
     cursor: Cursor,
@@ -74,7 +75,10 @@ pub fn start<T: Send + 'static>(
     let cancel = Cancel::default();
     let told = cancel.clone();
     rayon::spawn(move || {
-        let out = job(&tree, &told);
+        // A job that panics gives nothing: the panic hook has logged it, and
+        // left to rayon, which has nowhere to send it, it would abort tss
+        // with the terminal still taken.
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&tree, &told))).unwrap_or(None);
         // The clone goes before the result does, so the engine's tree,
         // once it has the result, writes without copying what it shared.
         drop(tree);
@@ -87,6 +91,80 @@ pub fn start<T: Send + 'static>(
         }
     });
     Running { result, cancel, cursor }
+}
+
+/// What a figure worked out from the tree is brought up to date with, on
+/// each pass of the loop.
+pub struct Pass<'a> {
+    pub engine: &'a mut Engine,
+    /// Wakes the loop as a job's result comes in.
+    pub waker: Option<Waker>,
+    /// The interface's seconds.
+    pub now: f64,
+    /// A scan runs, whose folders change unrecorded until it ends.
+    pub scanning: bool,
+}
+
+impl Pass<'_> {
+    /// Starts `job` on a clone of the tree, as [`start_on`] does.
+    pub fn start<T: Send + 'static>(
+        &mut self,
+        job: impl FnOnce(&Tree, &Cancel) -> Option<T> + Send + 'static,
+    ) -> Option<Running<T>> {
+        start_on(self.engine, self.waker.clone(), job)
+    }
+}
+
+/// How often a figure worked out again as the tree changes may be: at most
+/// every half second, and with at most a tenth of the time, so a job that
+/// takes long runs seldom.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pace {
+    /// When it last started, in the interface's seconds, and how long that
+    /// took.
+    at: f64,
+    cost: f64,
+}
+
+impl Pace {
+    const SHARE: f64 = 0.1;
+    const EVERY_SECS: f64 = 0.5;
+
+    /// Whether it may start again at `now`.
+    pub fn due(&self, now: f64) -> bool {
+        self.due_in(now) <= 0.0
+    }
+
+    /// How long from `now` until it may start again.
+    pub fn due_in(&self, now: f64) -> f64 {
+        (self.cost / Pace::SHARE).max(Pace::EVERY_SECS) - (now - self.at)
+    }
+
+    pub fn started(&mut self, now: f64) {
+        self.at = now;
+    }
+
+    /// It ended at `now`, or took `took` seconds where that is known
+    /// better.
+    pub fn ended(&mut self, now: f64) {
+        self.cost = now - self.at;
+    }
+
+    pub fn took(&mut self, took: f64) {
+        self.cost = took;
+    }
+}
+
+/// Starts `job` on a clone of `engine`'s tree, as [`start`] does; none if
+/// the engine keeps no tree.
+pub fn start_on<T: Send + 'static>(
+    engine: &mut Engine,
+    waker: Option<Waker>,
+    job: impl FnOnce(&Tree, &Cancel) -> Option<T> + Send + 'static,
+) -> Option<Running<T>> {
+    let cursor = engine.feed_now();
+    let tree = engine.share_tree()?;
+    Some(start(tree, cursor, waker, job))
 }
 
 #[cfg(test)]
@@ -127,6 +205,18 @@ mod tests {
         assert_eq!(settled(&job), Polled::Done(items));
         assert_eq!(job.poll(), Polled::GaveUp, "given once");
         assert_eq!(job.cursor, cursor);
+    }
+
+    #[test]
+    fn a_job_that_panics_gives_nothing_and_takes_nothing_else_down() {
+        // Arrange
+        let (tree, cursor) = tree();
+
+        // Act
+        let job = start(tree, cursor, None, |_, _| -> Option<u64> { panic!("a bug in a job") });
+
+        // Assert: the interface goes on; the job is over, with no result.
+        assert_eq!(settled(&job), Polled::GaveUp);
     }
 
     #[test]

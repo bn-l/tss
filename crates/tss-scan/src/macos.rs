@@ -6,7 +6,7 @@
 //!
 //! A directory's own sizes come from `fstatat` instead: asking
 //! `getattrlistbulk` for them cost more than a `stat` of every directory
-//! (`tss-sys`'s `bulk`), and they count, since `du` counts them.
+//! (`tss-os`'s `bulk`), and they count, since `du` counts them.
 //!
 //! **Firmlinks.** Since macOS 10.15, `/` is a read-only system volume, and
 //! the folders people write to, such as `/Users`, are firmlinks into the
@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use tracing::info;
-use tss_sys::bulk::{self, Kind, Request, SF_DATALESS, UF_COMPRESSED};
+use tss_os::bulk::{self, Kind, Request, SF_DATALESS, UF_COMPRESSED};
 
 use crate::{Backend, Child, EntryBatch, EntryFlags, EntryKind, RawEntry};
 

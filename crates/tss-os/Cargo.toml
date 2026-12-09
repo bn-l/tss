@@ -1,0 +1,63 @@
+[package]
+name = "tss-os"
+description = "All of tss's unsafe code and FFI: the macOS getattrlistbulk reader, the Windows directory reader, the allocators, and the extent calls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { workspace = true, features = ["mm", "param", "process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFBase",
+    "CFRunLoop",
+    "CFString",
+    "CFURL",
+    "CFUUID",
+] }
+objc2-core-services = { version = "0.3.2", default-features = false, features = [
+    "FSEvents",
+    "libc",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# FIEMAP's and FIDEDUPERANGE's numbers and layouts, which libc lacks.
+linux-raw-sys = { version = "0.12", features = ["general", "ioctl"] }
+rustix = { workspace = true, features = ["fs", "mm", "param", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+# The native Windows backend's calls: listing a directory a buffer at a time,
+# and opening one relative to another's handle.
+windows-sys = { version = "0.101", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile = "3"
+
+# The workspace's lints, except that this is the one crate allowed `unsafe`
+# (plan, section 3.3), and every unsafe block must say why it is sound.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"

@@ -6,7 +6,7 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 
 | Key | What it does |
 |---|---|
-| `1` `2` `3` | Switch to the ncdu or Duplicates tab. With `--show-only`, they do nothing. |
+| `1` `2` `3` | Switch to the ncdu, Smart or Duplicates tab. With `--show-only`, they do nothing. |
 | `o` | Open the options. Without colour or braille there's nothing to set, so it does nothing. |
 | `f` | Open the filter. |
 | `x` | Clear the filter. |
@@ -45,6 +45,23 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | `y` | Copy the paths of the marked items, or of the selected item when nothing is marked. |
 | `d` | Move the marked items, or the selected item when nothing is marked, to the Trash. |
 
+## Smart
+
+| Key | What it does |
+|---|---|
+| `↑` `↓`, `j` `k` | Navigate. |
+| `Page Up` `Page Down` | Move a page up or down. |
+| `Home` `End` | Go to the first or last row. |
+| `→`, `l` | Open the chosen group. |
+| `←`, `h` | Close the chosen group, or go up to it from one of its items. |
+| `Enter` | On a group, open or close it; on an item, show it on the ncdu tab. |
+| `Space` | Tick or untick the chosen item, or every item of the chosen group. |
+| `s` | Tick every suggested item. |
+| `Esc` | Untick everything. |
+| `d` | Move the ticked items, or the chosen one when nothing is ticked, to the Trash, once each is checked again: still not tracked by git, and its program not running. |
+
+Ticks are the ncdu tab's marks, so they show there too. Protected items, and those only their own tool can clean, can't be ticked.
+
 ## Duplicates
 
 | Key | What it does |
@@ -76,9 +93,9 @@ When deleting permanently (`--delete permanent`, or where there's no Trash), typ
 | `↑` `↓`, `j` `k` | Choose a setting. |
 | `←` `→`, `h` `l` | Change it. |
 | `1` `2` `3` | Switch tab, with this still open. |
-| `q` `o`, `Esc` | Close. |
+| `Enter`, `q` `o`, `Esc` | Close. |
 
-`Enter` and `Space` do nothing.
+Every change is saved as it's made. `Space` does nothing.
 
 ## Filter
 
