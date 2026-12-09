@@ -27,7 +27,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use tracing::info;
@@ -56,6 +56,15 @@ thread_local! {
 /// Set once the kernel has left out an attribute, so the fallback to
 /// `stat` is logged once rather than for every entry.
 static FELL_BACK: AtomicBool = AtomicBool::new(false);
+
+/// Entries read with `stat` instead, the kernel having left something out:
+/// one call each, where `getattrlistbulk` reads hundreds in one.
+static STAT_INSTEAD: AtomicU64 = AtomicU64::new(0);
+
+/// How many entries have been read with `stat` instead, for the log.
+pub(crate) fn stats_instead() -> u64 {
+    STAT_INSTEAD.load(Ordering::Relaxed)
+}
 
 /// The list of firmlinks, and where the data volume they lead into is.
 const FIRMLINKS: &str = "/usr/share/firmlinks";
@@ -270,8 +279,22 @@ fn own_sizes(dir: &OwnedFd, name: &[u8], entry: RawEntry) -> RawEntry {
 /// Reads an entry of `dir` whose record left something out, with
 /// `fstatat`.
 fn stat_instead(dir: &OwnedFd, name: &[u8]) -> RawEntry {
+    STAT_INSTEAD.fetch_add(1, Ordering::Relaxed);
     if !FELL_BACK.swap(true, Ordering::Relaxed) {
-        info!("getattrlistbulk left out attributes on this file system; reading those entries with stat instead");
+        // Which kind of file system, not where: the log names no folder.
+        let kind = rustix::fs::fstatfs(dir).ok().map(|fs| {
+            let name: Vec<u8> = fs
+                .f_fstypename
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as u8)
+                .collect();
+            String::from_utf8_lossy(&name).into_owned()
+        });
+        info!(
+            file_system = kind.as_deref().unwrap_or("unknown"),
+            "getattrlistbulk left out attributes on this file system; reading those entries with stat instead"
+        );
     }
     match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => from_stat(&st),

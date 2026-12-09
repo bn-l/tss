@@ -17,6 +17,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Instant;
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker as Deque};
 
@@ -196,6 +197,10 @@ pub struct Slot {
     operation: AtomicU8,
     /// True only while executing a handed-off `Task::Stat` block.
     in_stat_task: AtomicBool,
+    /// Calls made, and the time they took in all in nanoseconds, by
+    /// [`Operation`]: for the log ([`crate::report`]).
+    calls: [AtomicU64; 3],
+    call_ns: [AtomicU64; 3],
 }
 
 impl Slot {
@@ -237,6 +242,13 @@ impl Slot {
             .compare_exchange(expected, abandoned, Ordering::AcqRel, Ordering::Acquire)
             .ok()
             .map(|_| self.in_stat_task.load(Ordering::Acquire))
+    }
+
+    /// Calls made so far, and the time they took in nanoseconds, by
+    /// [`Operation`].
+    pub(crate) fn counts(&self) -> ([u64; 3], [u64; 3]) {
+        let load = |a: &[AtomicU64; 3]| a.each_ref().map(|n| n.load(Ordering::Relaxed));
+        (load(&self.calls), load(&self.call_ns))
     }
 
     /// True if the call currently in progress has been abandoned by the watchdog.
@@ -298,6 +310,11 @@ pub struct Scan<B: Backend> {
     max_handles: usize,
     /// Workers waiting for a handle to free.
     at_cap: AtomicUsize,
+    /// The folder the scan began at, and the entries and folders it has
+    /// sent: for the log.
+    root: DirId,
+    entries: AtomicU64,
+    folders: AtomicU64,
     /// Directories given up on, a call on them stuck (plan, section 4.6).
     /// Nothing more is sent for them: sending anything for a directory holds
     /// this for reading, and giving one up holds it for writing, so nothing
@@ -344,6 +361,9 @@ impl<B: Backend> Scan<B> {
             peak_handles: AtomicUsize::new(0),
             max_handles: handles::cap(),
             at_cap: AtomicUsize::new(0),
+            root,
+            entries: AtomicU64::new(0),
+            folders: AtomicU64::new(0),
             skipped: RwLock::new(HashSet::new()),
             focused: RwLock::new(HashSet::new()),
         }
@@ -490,6 +510,22 @@ impl<B: Backend> Scan<B> {
         self.peak_handles.load(Ordering::Relaxed)
     }
 
+    /// Where the scan stands, for the log: its root; entries and folders
+    /// sent; tasks still to finish; directory handles open; workers not
+    /// stuck, and those waiting for a handle.
+    pub(crate) fn standing(&self) -> Standing {
+        Standing {
+            root: self.root,
+            entries: self.entries.load(Ordering::Relaxed),
+            folders: self.folders.load(Ordering::Relaxed),
+            found: u64::from(self.dirs()),
+            waiting: self.outstanding.load(Ordering::Relaxed),
+            handles: self.handles.load(Ordering::Relaxed),
+            workers: self.live_workers.load(Ordering::Relaxed),
+            at_cap: self.at_cap.load(Ordering::Relaxed),
+        }
+    }
+
     pub(crate) fn options(&self) -> &ScanOptions {
         &self.options
     }
@@ -541,6 +577,20 @@ impl<B: Backend> Scan<B> {
         let workers = self.workers.read().expect("no worker panics holding the list");
         workers.iter().map(|m| Arc::clone(&m.slot)).collect()
     }
+}
+
+/// Where a scan stands ([`Scan::standing`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Standing {
+    pub root: DirId,
+    pub entries: u64,
+    pub folders: u64,
+    /// Folders found, read or not.
+    pub found: u64,
+    pub waiting: u64,
+    pub handles: usize,
+    pub workers: usize,
+    pub at_cap: usize,
 }
 
 /// What a step did.
@@ -865,6 +915,7 @@ impl<B: Backend> Worker<B> {
         // their records before anything from inside them can arrive. For a
         // directory given up on, nothing goes, and nothing below is read.
         let batch = std::mem::replace(&mut self.batch, scan.batches.take());
+        let entries = batch.len() as u64;
         let mut batch = Some(batch);
         let sent = scan.sending(dir.id, dir.focus, || {
             send(Message::Chunk {
@@ -877,6 +928,7 @@ impl<B: Backend> Worker<B> {
             scan.batches.give(batch.take().expect("the batch, unsent"));
             return false;
         };
+        scan.entries.fetch_add(entries, Ordering::Relaxed);
         scan.outstanding.fetch_add(tasks.len() as u64, Ordering::AcqRel);
         let depth = dir.depth.saturating_add(1);
         // In focus, what it names inherits the focus and goes first.
@@ -964,6 +1016,7 @@ fn steal<T>(mut attempt: impl FnMut() -> Steal<T>) -> Option<T> {
 fn finish<B: Backend>(scan: &Scan<B>, dir: DirId, status: DirStatus, send: &mut dyn FnMut(Message)) {
     // A directory given up on was closed, and its task counted, then.
     if scan.sending(dir, 0, || send(Message::Close { dir, status })).is_some() {
+        scan.folders.fetch_add(1, Ordering::Relaxed);
         scan.outstanding.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -985,7 +1038,11 @@ fn call<T>(
     f: impl FnOnce() -> std::io::Result<T>,
 ) -> (Result<T, i32>, bool) {
     slot.enter(dir, operation, in_stat_task);
+    let began = Instant::now();
     let result = catch_unwind(AssertUnwindSafe(f));
+    let took = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    slot.calls[operation as usize].fetch_add(1, Ordering::Relaxed);
+    slot.call_ns[operation as usize].fetch_add(took, Ordering::Relaxed);
     let abandoned = slot.leave();
     let out = match result {
         Ok(Ok(v)) => Ok(v),

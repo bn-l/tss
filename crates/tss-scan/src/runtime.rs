@@ -3,7 +3,8 @@
 //! call stuck in a hung mount can't stop tss quitting. A call stuck for the
 //! stall timeout is reported; at [`GIVE_UP`] times that, its folder is given
 //! up on, and a new worker takes the stuck one's place, at most as many in
-//! all as the scan has threads, so a hung mount can't multiply them.
+//! all as the scan has threads, so a hung mount can't multiply them. The
+//! watchdog also logs the scan's progress ([`crate::report`]).
 
 use std::io;
 use std::path::Path;
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 use tracing::{error, warn};
 
 use crate::queue::Sender;
+use crate::report::Report;
 use crate::{Backend, Scan, Step, Watchdog, Worker};
 
 /// How often the watchdog looks at the workers.
@@ -133,12 +135,14 @@ fn watch<B>(
 {
     let mut replaced = 0;
     let give_up_after = stall_timeout.saturating_mul(GIVE_UP);
+    let mut report = Report::new(threads);
     loop {
         // Read before checking: once the scan is done, every call has
         // returned, and this final check emits any remaining `Resumed`.
         let done = scan.is_done();
         let slots = scan.slots();
         let now = start.elapsed();
+        report.tick(scan.standing(), &slots);
         for m in dog.check(&slots, now) {
             if send.send(m).is_err() {
                 return;
@@ -170,6 +174,7 @@ fn watch<B>(
         // Only exit after a check pass that began with `done == true` so any
         // stall that finished during the previous iteration gets its `Resumed`.
         if done {
+            report.end(scan.standing(), &slots, scan.peak_handles());
             return;
         }
         thread::sleep(TICK);

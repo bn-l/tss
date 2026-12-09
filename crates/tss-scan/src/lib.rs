@@ -17,6 +17,7 @@ mod message;
 pub mod names;
 pub mod portable;
 pub mod queue;
+mod report;
 mod runtime;
 mod total;
 mod watchdog;
