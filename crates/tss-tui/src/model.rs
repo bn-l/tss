@@ -421,19 +421,56 @@ pub fn dir_at(tree: &Tree, path: &std::path::Path) -> Option<DirId> {
         })
 }
 
-/// The folder at `path` in `tree`, or its nearest existing ancestor in `tree`
-/// (along with `true` if `path` itself was matched directly). Returns `None`
-/// if `path` is outside the scanned root.
-pub fn nearest_dir_at(tree: &Tree, path: &std::path::Path) -> Option<(DirId, bool)> {
-    let root = std::path::PathBuf::from(tss_scan::names::to_os(&tree.path(DirId::ROOT)));
-    let rel = path.strip_prefix(&root).ok()?;
-    let mut at = DirId::ROOT;
-    for part in rel.components() {
-        let name = tss_scan::names::to_bytes(part.as_os_str());
-        match tree.children(at).find(|&c| tree.name(c) == &*name) {
-            Some(child) => at = child,
-            None => return Some((at, false)),
+/// Paths turned into folders of a tree, many at a time, as the watch's
+/// changes come. The second time a path goes through a folder, its
+/// folders are put in a map by name, so the paths through one wide folder
+/// look through it about once, not once each; a folder only one path goes
+/// through is looked through once, as before. A path new to the tree is
+/// walked once, not again from the top for every folder above it.
+pub struct Resolver<'t> {
+    tree: &'t Tree,
+    root: std::path::PathBuf,
+    /// Each folder gone through: its folders by name, from the second time.
+    named: std::collections::HashMap<DirId, Option<std::collections::HashMap<&'t [u8], DirId>>>,
+}
+
+impl<'t> Resolver<'t> {
+    pub fn new(tree: &'t Tree) -> Resolver<'t> {
+        Resolver {
+            tree,
+            root: std::path::PathBuf::from(tss_scan::names::to_os(&tree.path(DirId::ROOT))),
+            named: std::collections::HashMap::new(),
         }
     }
-    Some((at, true))
+
+    /// The folder at `path`, or the nearest above it the tree has; none if
+    /// `path` is outside the tree's top folder.
+    pub fn nearest(&mut self, path: &std::path::Path) -> Option<DirId> {
+        let tree = self.tree;
+        let mut at = DirId::ROOT;
+        for part in path.strip_prefix(&self.root).ok()?.components() {
+            let name = tss_scan::names::to_bytes(part.as_os_str());
+            let child = match self.named.get_mut(&at) {
+                None => {
+                    self.named.insert(at, None);
+                    tree.children(at).find(|&c| tree.name(c) == &*name)
+                }
+                Some(named) => named
+                    .get_or_insert_with(|| {
+                        let mut named = std::collections::HashMap::new();
+                        for c in tree.children(at) {
+                            named.entry(tree.name(c)).or_insert(c);
+                        }
+                        named
+                    })
+                    .get(&*name)
+                    .copied(),
+            };
+            match child {
+                Some(child) => at = child,
+                None => break,
+            }
+        }
+        Some(at)
+    }
 }

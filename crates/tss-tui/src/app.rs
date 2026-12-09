@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -678,10 +678,12 @@ impl App {
         let (whole, listed) = crate::jobs::timed("watch: resolve", || {
             let subtrees: Vec<PathBuf> = self.subtrees.drain().map(|(p, _)| p).collect();
             let folders: Vec<PathBuf> = self.changed.drain().map(|(p, _)| p).collect();
-            let mut whole: Vec<DirId> = subtrees.iter().filter_map(|p| self.nearest_dir(p)).collect();
+            let tree = self.engine.tree();
+            let mut resolver = tree.map(model::Resolver::new);
+            let mut nearest = |p: &PathBuf| resolver.as_mut().and_then(|r| r.nearest(p));
+            let mut whole: Vec<DirId> = subtrees.iter().filter_map(&mut nearest).collect();
             whole.sort_unstable();
             whole.dedup();
-            let tree = self.engine.tree();
             // A folder inside another read whole is read with it.
             if let Some(t) = tree {
                 let set: std::collections::HashSet<DirId> = whole.iter().copied().collect();
@@ -689,11 +691,7 @@ impl App {
             }
             // A folder below one read whole is read with it.
             let covered = |d: DirId| tree.is_some_and(|t| whole.iter().any(|&w| t.is_within(d, w)));
-            let mut listed: Vec<DirId> = folders
-                .iter()
-                .filter_map(|p| self.nearest_dir(p))
-                .filter(|&d| !covered(d))
-                .collect();
+            let mut listed: Vec<DirId> = folders.iter().filter_map(nearest).filter(|&d| !covered(d)).collect();
             listed.sort_unstable();
             listed.dedup();
             (whole, listed)
@@ -756,14 +754,6 @@ impl App {
             }
         }
         any
-    }
-
-    /// The folder at `path` if the tree has it, else the nearest folder
-    /// above it that it has: a folder new since it was read is new in one
-    /// that is, whose reading brings it in.
-    fn nearest_dir(&self, path: &Path) -> Option<DirId> {
-        let tree = self.engine.tree()?;
-        path.ancestors().find_map(|p| model::dir_at(tree, p))
     }
 
     /// Reads folder `dir`, changed, again, in place; folders new in it are

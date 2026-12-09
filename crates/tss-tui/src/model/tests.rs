@@ -98,3 +98,33 @@ fn every_child_is_listed_once() {
     names.dedup();
     assert_eq!(names.len(), 21);
 }
+
+#[test]
+fn the_resolver_finds_what_walking_from_the_top_finds_for_every_folder_new_paths_and_ones_outside() {
+    // Arrange: a generated tree, every folder's path twice over, so the
+    // second time goes through folders looked through before; paths below
+    // each, new to the tree, one and three deep; and two outside its top.
+    let engine = crate::testing::scanned(5, 4_000);
+    let tree = engine.tree().expect("a tree");
+    let path_of = |d: DirId| std::path::PathBuf::from(tss_scan::names::to_os(&tree.path(d)));
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    for _ in 0..2 {
+        for d in tree.top_down(DirId::ROOT) {
+            paths.push(path_of(d));
+            paths.push(path_of(d).join("new"));
+            paths.push(path_of(d).join("new/deeper/still"));
+        }
+    }
+    paths.push(std::path::PathBuf::from("/elsewhere/entirely"));
+    paths.push(std::path::PathBuf::from("relative/path"));
+    let walked = |p: &std::path::Path| p.ancestors().find_map(|a| dir_at(tree, a));
+
+    // Act
+    let mut resolver = Resolver::new(tree);
+    let found: Vec<Option<DirId>> = paths.iter().map(|p| resolver.nearest(p)).collect();
+
+    // Assert
+    let want: Vec<Option<DirId>> = paths.iter().map(|p| walked(p)).collect();
+    assert!(want.iter().filter(|w| w.is_some()).count() > 300, "folders to find");
+    assert_eq!(found, want);
+}
