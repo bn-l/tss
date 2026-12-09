@@ -889,12 +889,9 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let now = tss_os::time::unix_now();
     for (i, row) in s.rows.iter().enumerate().skip(s.scroll).take(h) {
         let y = body.y + (i - s.scroll) as u16;
-        let chosen = i == cursor;
-        let bg = if chosen { th.chrome_hi } else { th.bg };
+        let ticked = matches!(*row, Row::Item(n) if marks.contains(&m.items[n].item()));
+        let bg = th.row(i == cursor, ticked);
         ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
-        if chosen {
-            ui::put(buf, r.x, y, "▌", 1, Ink::new(th.accent, bg));
-        }
         let open = |g: Group| {
             if g.open_at_first() != s.toggled.contains(&g) {
                 "▾ "
@@ -924,11 +921,12 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             }
             Row::Item(n) => {
                 let it = &m.items[n];
-                let ticked = marks.contains(&it.item());
+                // A tick is the row's tint, or a dot where there is none;
+                // an item that can't be ticked has a faint dot.
                 let (mark, mark_ink) = match (ticked, it.tickable()) {
-                    (true, _) => ("●", Ink::new(th.accent, bg)),
-                    (false, true) => ("○", Ink::new(th.dim, bg)),
+                    (true, _) if !th.tints_marks() => ("●", Ink::new(th.accent, bg)),
                     (false, false) => ("·", Ink::new(th.faint, bg)),
+                    _ => (" ", Ink::new(th.text, bg)),
                 };
                 let mut x = ui::put(buf, r.x + 6, y, mark, 1, mark_ink) + 1;
                 x = ui::put(

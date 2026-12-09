@@ -534,13 +534,10 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let now_secs = tss_os::time::unix_now();
     for (i, e) in entries.iter().map(|(i, e)| (*i, e)) {
         let y = r.y + 1 + (i - scroll) as u16;
-        let chosen = i == cur;
-        let bg = if chosen { th.chrome_hi } else { th.bg };
+        let marked = app.marks.contains(&e.item);
+        let bg = th.row(i == cur, marked);
         ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
-        if chosen {
-            ui::put(buf, r.x, y, "▌", 1, Ink::new(th.accent, bg));
-        }
-        if app.marks.contains(&e.item) {
+        if marked && !th.tints_marks() {
             ui::put(buf, r.x + 1, y, "●", 1, Ink::new(th.accent, bg));
         }
         // Filtered, a folded folder's size is unknown until it is opened.

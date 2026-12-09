@@ -107,6 +107,11 @@ const PAPER: Lch = Lch::new(0.97, 0.006, 265.0);
 const LIGHT_GROUND: f64 = 0.75;
 const INK: Lch = Lch::new(0.24, 0.02, 265.0);
 
+/// How far a marked row's tint is the row's own ground rather than the
+/// accent; with the cursor on it, less, so the cursor shows.
+const MARK_TINT: f64 = 0.7;
+const CHOSEN_MARK_TINT: f64 = 0.55;
+
 /// The least chroma a colour has on the Light theme's background, so it
 /// still reads as a colour once darkened.
 const LIGHT_CHROMA: f64 = 0.08;
@@ -335,6 +340,27 @@ impl Theme {
             unlit: LIGHT_UNLIT,
             ..self
         }
+    }
+
+    /// A list row's ground: the cursor's lighter band, and a marked row's
+    /// tint of the accent, where the terminal can show a tint
+    /// ([`Theme::tints_marks`]).
+    pub fn row(&self, chosen: bool, marked: bool) -> Rgb {
+        let ground = if chosen { self.chrome_hi } else { self.bg };
+        if marked && self.tints_marks() {
+            // The cursor on a marked row: more of the accent, so it shows.
+            self.accent
+                .mix(ground, if chosen { CHOSEN_MARK_TINT } else { MARK_TINT })
+        } else {
+            ground
+        }
+    }
+
+    /// A marked row is tinted: with RGB or 256 colours. With 16 colours a
+    /// tint comes out as one of the terminal's own colours, and with none
+    /// there is no tint, so there a mark is a dot beside the row.
+    pub fn tints_marks(&self) -> bool {
+        matches!(self.palette, Palette::Rgb | Palette::Fixed256)
     }
 
     /// The colour of an item of `class`.

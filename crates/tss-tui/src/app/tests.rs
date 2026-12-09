@@ -496,7 +496,6 @@ fn space_marks_items_y_copies_their_paths_esc_clears_them_and_b_asks_for_a_shell
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Char(' '));
     let marked = app.marks.len();
-    let screen = text(&frame(&mut app));
     press(&mut app, KeyCode::Char('y'));
     let copied = std::mem::take(&mut app.requests);
     press(&mut app, KeyCode::Esc);
@@ -504,7 +503,6 @@ fn space_marks_items_y_copies_their_paths_esc_clears_them_and_b_asks_for_a_shell
 
     // Assert
     assert_eq!(marked, 2);
-    assert_eq!(screen.matches('●').count(), 2, "{screen}");
     let [Request::Copy(text)] = copied.as_slice() else {
         panic!("{copied:?}");
     };
@@ -1882,6 +1880,72 @@ fn space_marks_the_selected_item_and_moves_to_the_next_staying_on_the_last() {
     assert_eq!(after_first.1, second, "Space didn't move to the next row");
     assert!(app.marks.contains(&last));
     assert_eq!(app.selected, Some(last), "Space moved off the last row");
+}
+
+#[test]
+fn a_marked_row_is_tinted_with_the_accent_where_colour_allows_and_dotted_where_not() {
+    for palette in [Palette::Rgb, Palette::Fixed256, Palette::Ansi16, Palette::None] {
+        // Arrange: the first row marked, and the cursor moved on to the
+        // second; the third marked with the cursor on it.
+        let mut app = app(Options {
+            terminal: Terminal {
+                palette,
+                ..Terminal::default()
+            },
+            ..Options::default()
+        });
+        frame(&mut app);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Up);
+
+        // Act: a frame with the cursor on the third row, then on the
+        // fourth, which isn't marked.
+        let buf = frame(&mut app);
+        press(&mut app, KeyCode::Down);
+        let after = frame(&mut app);
+
+        // Assert
+        let (list, _) = app.regions.list.expect("the list drawn");
+        let row = |buf: &Buffer, n: u16| {
+            (list.x..list.right())
+                .map(|x| buf[(x, list.y + n)].clone())
+                .collect::<Vec<_>>()
+        };
+        let ground = |buf: &Buffer, n: u16| row(buf, n)[list.width as usize - 2].bg;
+        let dotted = |n: u16| row(&buf, n).iter().any(|c| c.symbol() == "●");
+        let (marked, plain, both) = (ground(&buf, 0), ground(&buf, 1), ground(&buf, 2));
+        let chosen = ground(&after, 3);
+        let tinted = matches!(palette, Palette::Rgb | Palette::Fixed256);
+        if tinted {
+            assert_ne!(marked, plain, "{palette:?}: a marked row looks like any other");
+            assert_ne!(both, chosen, "{palette:?}: the chosen row hides its mark");
+            assert_ne!(marked, chosen, "{palette:?}: marked looks chosen");
+            let apart = |a: ratatui::style::Color, b: ratatui::style::Color| match (a, b) {
+                (ratatui::style::Color::Rgb(r, g, b_), ratatui::style::Color::Rgb(r2, g2, b2)) => {
+                    crate::color::Rgb(r, g, b_).lightness() - crate::color::Rgb(r2, g2, b2).lightness()
+                }
+                _ => 1.0,
+            };
+            assert!(
+                apart(both, marked).abs() >= 0.1,
+                "{palette:?}: the cursor hides on a marked row"
+            );
+        }
+        assert_eq!(dotted(0), !tinted, "{palette:?}: the dot");
+        assert_eq!(dotted(2), !tinted, "{palette:?}: the dot on the chosen row");
+        assert!(!dotted(1) && !dotted(3), "{palette:?}: a dot on an unmarked row");
+        assert_eq!(
+            ground(&after, 2),
+            marked,
+            "{palette:?}: the mark's tint once the cursor left"
+        );
+        assert!(
+            !row(&buf, 2).iter().any(|c| c.symbol() == "▌"),
+            "{palette:?}: a bar on the cursor's row"
+        );
+    }
 }
 
 #[test]

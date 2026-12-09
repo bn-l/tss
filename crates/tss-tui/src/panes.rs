@@ -141,14 +141,11 @@ pub fn section(th: &Theme, buf: &mut Buffer, x: u16, y: u16, name: &str, w: u16)
     ui::put(buf, x, y, &name.to_uppercase(), w, Ink::new(th.faint, th.panel).bold());
 }
 
-/// The row at `y` across `r` lit as the cursor's: a lighter ground and the
-/// accent's mark at its left. Returns the row's ground.
+/// The row at `y` across `r` lit as the cursor's: a lighter ground.
+/// Returns the row's ground.
 pub fn cursor_row(th: &Theme, buf: &mut Buffer, r: Rect, y: u16, on: bool) -> Rgb {
     let bg = if on { th.chrome_hi } else { th.panel };
     ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
-    if on {
-        ui::put(buf, r.x, y, "▌", 1, Ink::new(th.accent, bg));
-    }
     bg
 }
 

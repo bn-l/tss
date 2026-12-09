@@ -11,7 +11,7 @@ use tss_smart::{Os, Places, RULES, Rule};
 use super::*;
 use crate::app::Options;
 use crate::strings::STRINGS;
-use crate::testing::{frame, on_disk, press, text, until, until_asking};
+use crate::testing::{AREA, frame, on_disk, press, text, until, until_asking};
 
 /// A home folder: its folder, and its path as the scan sees it.
 struct Home {
@@ -225,6 +225,44 @@ fn space_on_a_category_ticks_its_items_and_again_unticks_them() {
     // Assert
     assert_eq!(ticked, [item(&app, &home, "loose/node_modules")].into());
     assert!(app.marks.is_empty());
+}
+
+#[test]
+fn a_ticked_item_is_tinted_with_the_accent_and_one_that_can_t_be_ticked_keeps_its_dot() {
+    // Arrange: one item ticked, the cursor moved on; a protected item shown.
+    let home = home();
+    let mut app = app(&home, Options::default());
+    choose_item(&mut app, &home, ".config/tool");
+    choose_item(&mut app, &home, "loose/node_modules");
+    press(&mut app, KeyCode::Char(' '));
+
+    // Act
+    let buf = frame(&mut app);
+
+    // Assert
+    let line = |what: &str| {
+        (0..AREA.height)
+            .find(|&y| {
+                let text: String = (0..AREA.width).map(|x| buf[(x, y)].symbol()).collect();
+                text.contains(what)
+            })
+            .unwrap_or_else(|| panic!("{what} not on screen"))
+    };
+    let text = |y: u16| (0..AREA.width).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    let (ticked, protected) = (line("loose/node_modules"), line(".config/tool"));
+    let ground = |y: u16| buf[(AREA.width - 2, y)].bg;
+    assert_ne!(ground(ticked), ground(protected), "the ticked item isn't tinted");
+    assert_ne!(
+        ground(ticked),
+        app.theme.chrome_hi.to_color(),
+        "the ticked item looks chosen"
+    );
+    assert!(
+        !text(ticked).contains('●') && !text(ticked).contains('○'),
+        "{}",
+        text(ticked)
+    );
+    assert!(text(protected).contains('·'), "{}", text(protected));
 }
 
 #[test]

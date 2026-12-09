@@ -1254,12 +1254,8 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let now = tss_os::time::unix_now();
     for (i, row) in d.rows.iter().enumerate().skip(d.scroll).take(h) {
         let y = body.y + (i - d.scroll) as u16;
-        let chosen = i == d.cursor;
-        let bg = if chosen { th.chrome_hi } else { th.bg };
+        let bg = th.row(i == d.cursor, false);
         ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
-        if chosen {
-            ui::put(buf, r.x, y, "▌", 1, Ink::new(th.accent, bg));
-        }
         match *row {
             Row::Group(g) => {
                 let l = &d.list[g];
