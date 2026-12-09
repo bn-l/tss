@@ -182,3 +182,39 @@ fn auto_is_light_on_a_light_terminal_and_dark_on_any_other() {
     );
     assert_eq!(Theme::new(auto, truecolor(None)), Theme::new(dark, truecolor(None)));
 }
+
+#[test]
+fn a_marked_row_is_inverted_on_the_accent_darker_in_light_and_the_cursor_still_shows() {
+    for scheme in [ColourScheme::Dark, ColourScheme::Light] {
+        for &ncdu in NcduBars::ALL {
+            // Arrange
+            let th = Theme::new(Look { ncdu, scheme }, truecolor(Some(SOLARIZED)));
+
+            // Act
+            let (plain, marked, both) = (th.row(false, false), th.row(false, true), th.row(true, true));
+
+            // Assert
+            let what = format!("{ncdu:?} in {scheme:?}");
+            assert!(marked.inverted && both.inverted, "{what}");
+            assert_eq!(
+                (marked.bg, marked.text),
+                (th.accent, th.accent_text),
+                "{what}: not inverted"
+            );
+            for row in [marked, both] {
+                let contrast = (row.text.lightness() - row.bg.lightness()).abs();
+                assert!(contrast >= 0.35, "{what}: the text doesn't read on {:?}", row.bg);
+            }
+            assert!(
+                (both.bg.lightness() - marked.bg.lightness()).abs() >= 0.08,
+                "{what}: the cursor hides on a marked row"
+            );
+            if scheme == ColourScheme::Light {
+                assert!(
+                    plain.bg.lightness() - marked.bg.lightness() >= 0.3,
+                    "{what}: a marked row isn't dark"
+                );
+            }
+        }
+    }
+}

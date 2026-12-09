@@ -24,7 +24,7 @@ use crate::keys::Action;
 use crate::model::{self, Entry, Flags, Item, View};
 use crate::strings;
 use crate::text;
-use crate::theme::{Bars, Theme};
+use crate::theme::{Bars, RowLook, Theme};
 use crate::ui::{self, Ink};
 
 /// The list's settings and where it is scrolled to.
@@ -535,9 +535,10 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     for (i, e) in entries.iter().map(|(i, e)| (*i, e)) {
         let y = r.y + 1 + (i - scroll) as u16;
         let marked = app.marks.contains(&e.item);
-        let bg = th.row(i == cur, marked);
+        let look = th.row(i == cur, marked);
+        let bg = look.bg;
         ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
-        if marked && !th.tints_marks() {
+        if marked && !th.inverts_marks() {
             ui::put(buf, r.x + 1, y, "●", 1, Ink::new(th.accent, bg));
         }
         // Filtered, a folded folder's size is unknown until it is opened.
@@ -548,28 +549,37 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         } else {
             text::size(e.allocated)
         };
-        x = ui::put(buf, x, y, &format!("{size:>10}"), 10, Ink::new(th.text, bg)) + 1;
+        x = ui::put(buf, x, y, &format!("{size:>10}"), 10, Ink::new(look.text, bg)) + 1;
         let fill = match th.list_kind {
+            _ if look.inverted => look.text,
             Some((folder, file)) => if e.is_dir() { folder } else { file }.to_rgb(),
             None => th.class_lch(e.class()).to_rgb(),
         };
-        bar(&th, buf, x, y, e.allocated as f64 / largest as f64, fill, bg);
+        bar(&th, buf, x, y, e.allocated as f64 / largest as f64, fill, look);
         x += BAR_W + 1;
         let pct = if unknown {
             "?".to_owned()
         } else {
             format!("{:.1}%", 100.0 * e.allocated as f64 / total as f64)
         };
-        x = ui::put(buf, x, y, &format!("{pct:>6}"), 6, Ink::new(th.dim, bg)) + 1;
+        x = ui::put(buf, x, y, &format!("{pct:>6}"), 6, Ink::new(look.dim, bg)) + 1;
         if app.list.show_count {
             let items = if unknown { "?".to_owned() } else { text::count(e.items) };
-            x = ui::put(buf, x, y, &format!("{items:>9}"), 9, Ink::new(th.dim, bg)) + 1;
+            x = ui::put(buf, x, y, &format!("{items:>9}"), 9, Ink::new(look.dim, bg)) + 1;
         }
         if app.list.show_mtime {
             let days = now_secs.saturating_sub(e.mtime) / 86_400;
-            x = ui::put(buf, x, y, &format!("{:>11}", text::age(days)), 11, Ink::new(th.dim, bg)) + 1;
+            x = ui::put(
+                buf,
+                x,
+                y,
+                &format!("{:>11}", text::age(days)),
+                11,
+                Ink::new(look.dim, bg),
+            ) + 1;
         }
         let (flag, colour) = flag(tree, e, &th);
+        let colour = if look.inverted { look.text } else { colour };
         x = ui::put(buf, x, y, flag, 1, Ink::new(colour, bg)) + 1;
         let mut name = if app.list.largest {
             relative_path(tree, app.cwd, rows[i])
@@ -580,15 +590,16 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             name.push('/');
         }
         let ink = if e.is_dir() {
-            Ink::new(th.text, bg).bold()
+            Ink::new(look.text, bg).bold()
         } else {
-            Ink::new(th.text, bg)
+            Ink::new(look.text, bg)
         };
         let room = r.right().saturating_sub(x + 1);
         ui::put(buf, x, y, &text::truncate_middle(&name, usize::from(room)), room, ink);
         if e.is_dir() && e.flags.contains(Flags::SCANNING) {
             let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(app.now * 12.0) as usize % 10];
-            ui::put(buf, r.right() - 2, y, spin, 1, Ink::new(th.warn, bg));
+            let ink = if look.inverted { look.text } else { th.warn };
+            ui::put(buf, r.right() - 2, y, spin, 1, Ink::new(ink, bg));
         }
     }
     // The footer, as in ncdu.
@@ -639,18 +650,21 @@ fn flag(tree: &Tree, e: &Entry<'_>, th: &Theme) -> (&'static str, crate::color::
     }
 }
 
-/// One row's graph: braille over unlit dots, or ncdu's `[###   ]`.
-fn bar(th: &Theme, buf: &mut Buffer, x: u16, y: u16, frac: f64, fill: crate::color::Rgb, bg: crate::color::Rgb) {
+/// One row's graph, on a row drawn as `look` says: braille over unlit
+/// dots, or ncdu's `[###   ]`.
+fn bar(th: &Theme, buf: &mut Buffer, x: u16, y: u16, frac: f64, fill: crate::color::Rgb, look: RowLook) {
     let inner = usize::from(BAR_W - 2);
     let frac = frac.clamp(0.0, 1.0);
+    let bg = look.bg;
     match th.bars {
         Bars::Classic => {
             let n = (frac * inner as f64).round() as usize;
             let s = format!("[{}{}]", "#".repeat(n), " ".repeat(inner - n));
-            ui::put(buf, x, y, &s, BAR_W, Ink::new(th.classic_bar, bg));
+            let ink = if look.inverted { look.text } else { th.classic_bar };
+            ui::put(buf, x, y, &s, BAR_W, Ink::new(ink, bg));
         }
         Bars::Braille => {
-            let edge = Ink::new(th.faint, bg);
+            let edge = Ink::new(if look.inverted { look.faint } else { th.faint }, bg);
             ui::put(buf, x, y, "[", 1, edge);
             ui::put(buf, x + BAR_W - 1, y, "]", 1, edge);
             let (lit, unlit) = (Ink::new(fill, bg), Ink::new(fill.mix(bg, th.unlit), bg));

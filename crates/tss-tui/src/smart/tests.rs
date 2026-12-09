@@ -228,7 +228,7 @@ fn space_on_a_category_ticks_its_items_and_again_unticks_them() {
 }
 
 #[test]
-fn a_ticked_item_is_tinted_with_the_accent_and_one_that_can_t_be_ticked_keeps_its_dot() {
+fn a_ticked_item_is_drawn_inverted_and_one_that_can_t_be_ticked_keeps_its_dot() {
     // Arrange: one item ticked, the cursor moved on; a protected item shown.
     let home = home();
     let mut app = app(&home, Options::default());
@@ -251,7 +251,7 @@ fn a_ticked_item_is_tinted_with_the_accent_and_one_that_can_t_be_ticked_keeps_it
     let text = |y: u16| (0..AREA.width).map(|x| buf[(x, y)].symbol()).collect::<String>();
     let (ticked, protected) = (line("loose/node_modules"), line(".config/tool"));
     let ground = |y: u16| buf[(AREA.width - 2, y)].bg;
-    assert_ne!(ground(ticked), ground(protected), "the ticked item isn't tinted");
+    assert_ne!(ground(ticked), ground(protected), "the ticked item isn't inverted");
     assert_ne!(
         ground(ticked),
         app.theme.chrome_hi.to_color(),

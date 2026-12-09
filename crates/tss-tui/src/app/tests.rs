@@ -1883,7 +1883,7 @@ fn space_marks_the_selected_item_and_moves_to_the_next_staying_on_the_last() {
 }
 
 #[test]
-fn a_marked_row_is_tinted_with_the_accent_where_colour_allows_and_dotted_where_not() {
+fn a_marked_row_is_drawn_inverted_where_colour_allows_and_dotted_where_not() {
     for palette in [Palette::Rgb, Palette::Fixed256, Palette::Ansi16, Palette::None] {
         // Arrange: the first row marked, and the cursor moved on to the
         // second; the third marked with the cursor on it.
@@ -1945,6 +1945,15 @@ fn a_marked_row_is_tinted_with_the_accent_where_colour_allows_and_dotted_where_n
             !row(&buf, 2).iter().any(|c| c.symbol() == "▌"),
             "{palette:?}: a bar on the cursor's row"
         );
+        if palette == Palette::Rgb {
+            let inverted = app.theme.accent_text.to_color();
+            let name = row(&buf, 0).into_iter().rev().find(|c| !c.symbol().trim().is_empty());
+            assert_eq!(
+                name.map(|c| c.fg),
+                Some(inverted),
+                "the marked row's text isn't inverted"
+            );
+        }
     }
 }
 

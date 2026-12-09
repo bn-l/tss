@@ -1254,7 +1254,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let now = tss_os::time::unix_now();
     for (i, row) in d.rows.iter().enumerate().skip(d.scroll).take(h) {
         let y = body.y + (i - d.scroll) as u16;
-        let bg = th.row(i == d.cursor, false);
+        let bg = th.row(i == d.cursor, false).bg;
         ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
         match *row {
             Row::Group(g) => {

@@ -890,7 +890,8 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     for (i, row) in s.rows.iter().enumerate().skip(s.scroll).take(h) {
         let y = body.y + (i - s.scroll) as u16;
         let ticked = matches!(*row, Row::Item(n) if marks.contains(&m.items[n].item()));
-        let bg = th.row(i == cursor, ticked);
+        let look = th.row(i == cursor, ticked);
+        let bg = look.bg;
         ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
         let open = |g: Group| {
             if g.open_at_first() != s.toggled.contains(&g) {
@@ -905,11 +906,11 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 let (x, name, ink) = match g {
                     Group::Level(l) => {
                         let (name, what) = level_words(w, l);
-                        (r.x + 2, format!("{name} · {what}"), Ink::new(th.text, bg).bold())
+                        (r.x + 2, format!("{name} · {what}"), Ink::new(look.text, bg).bold())
                     }
-                    Group::Category(_, id) => (r.x + 4, category_name(w, id).to_owned(), Ink::new(th.text, bg)),
+                    Group::Category(_, id) => (r.x + 4, category_name(w, id).to_owned(), Ink::new(look.text, bg)),
                 };
-                let x = ui::put(buf, x, y, open(g), 2, Ink::new(th.dim, bg));
+                let x = ui::put(buf, x, y, open(g), 2, Ink::new(look.dim, bg));
                 let right = format!(
                     "{}  {:>9}",
                     strings::fill(w.smart.items, &[("count", &text::count(sum.count as u64))]),
@@ -917,16 +918,16 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 );
                 let room = r.right().saturating_sub(x + text::width(&right) as u16 + 4);
                 ui::put(buf, x, y, &text::truncate_end(&name, usize::from(room)), room, ink);
-                ui::put_right(buf, r.right() - 2, y, &right, Ink::new(th.dim, bg));
+                ui::put_right(buf, r.right() - 2, y, &right, Ink::new(look.dim, bg));
             }
             Row::Item(n) => {
                 let it = &m.items[n];
-                // A tick is the row's tint, or a dot where there is none;
-                // an item that can't be ticked has a faint dot.
+                // A tick is the row drawn inverted, or a dot where it can't
+                // be; an item that can't be ticked has a faint dot.
                 let (mark, mark_ink) = match (ticked, it.tickable()) {
-                    (true, _) if !th.tints_marks() => ("●", Ink::new(th.accent, bg)),
-                    (false, false) => ("·", Ink::new(th.faint, bg)),
-                    _ => (" ", Ink::new(th.text, bg)),
+                    (true, _) if !th.inverts_marks() => ("●", Ink::new(th.accent, bg)),
+                    (false, false) => ("·", Ink::new(look.faint, bg)),
+                    _ => (" ", Ink::new(look.text, bg)),
                 };
                 let mut x = ui::put(buf, r.x + 6, y, mark, 1, mark_ink) + 1;
                 x = ui::put(
@@ -935,7 +936,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                     y,
                     &format!("{:>9}", text::size(it.found.allocated)),
                     9,
-                    Ink::new(th.text, bg).bold(),
+                    Ink::new(look.text, bg).bold(),
                 ) + 2;
                 let status = why_words(w, it);
                 let days = now.saturating_sub(it.found.newest) / 86_400;
@@ -943,15 +944,15 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 let right = format!("{modified}  {status}");
                 let room = r.right().saturating_sub(x + text::width(&right) as u16 + 4);
                 let path = relative(&top, &it.found.path);
-                let ink = Ink::new(if it.tickable() { th.text } else { th.dim }, bg);
+                let ink = Ink::new(if it.tickable() { look.text } else { look.dim }, bg);
                 ui::put(buf, x, y, &text::truncate_middle(&path, usize::from(room)), room, ink);
-                let status_ink = if it.suggested() {
-                    Ink::new(th.good, bg)
-                } else {
-                    Ink::new(th.faint, bg)
+                let status_ink = match () {
+                    _ if look.inverted => Ink::new(look.text, bg),
+                    _ if it.suggested() => Ink::new(th.good, bg),
+                    _ => Ink::new(look.faint, bg),
                 };
                 let sx = ui::put_right(buf, r.right() - 2, y, &status, status_ink);
-                ui::put_right(buf, sx.saturating_sub(2), y, &modified, Ink::new(th.faint, bg));
+                ui::put_right(buf, sx.saturating_sub(2), y, &modified, Ink::new(look.faint, bg));
             }
         }
     }

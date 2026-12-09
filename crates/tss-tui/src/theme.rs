@@ -107,10 +107,9 @@ const PAPER: Lch = Lch::new(0.97, 0.006, 265.0);
 const LIGHT_GROUND: f64 = 0.75;
 const INK: Lch = Lch::new(0.24, 0.02, 265.0);
 
-/// How far a marked row's tint is the row's own ground rather than the
-/// accent; with the cursor on it, less, so the cursor shows.
-const MARK_TINT: f64 = 0.7;
-const CHOSEN_MARK_TINT: f64 = 0.55;
+/// How far a marked row with the cursor on it is mixed from the accent
+/// towards the cursor's band, so the cursor shows.
+const CURSOR_ON_MARK: f64 = 0.25;
 
 /// The least chroma a colour has on the Light theme's background, so it
 /// still reads as a colour once darkened.
@@ -126,6 +125,17 @@ const BAR_CHROMA: f64 = 0.14;
 /// How far the Light theme's unlit braille dots are mixed towards its
 /// background: further than Dark's, so the lit dots stand out.
 const LIGHT_UNLIT: f64 = 0.92;
+
+/// How one list row is drawn ([`Theme::row`]): its ground and its inks.
+/// On an inverted row, a marked one, everything is in its text colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowLook {
+    pub bg: Rgb,
+    pub text: Rgb,
+    pub dim: Rgb,
+    pub faint: Rgb,
+    pub inverted: bool,
+}
 
 /// How the ncdu bars are drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,24 +352,41 @@ impl Theme {
         }
     }
 
-    /// A list row's ground: the cursor's lighter band, and a marked row's
-    /// tint of the accent, where the terminal can show a tint
-    /// ([`Theme::tints_marks`]).
-    pub fn row(&self, chosen: bool, marked: bool) -> Rgb {
-        let ground = if chosen { self.chrome_hi } else { self.bg };
-        if marked && self.tints_marks() {
-            // The cursor on a marked row: more of the accent, so it shows.
-            self.accent
-                .mix(ground, if chosen { CHOSEN_MARK_TINT } else { MARK_TINT })
+    /// How a list row is drawn: the cursor's on a lighter band, and a
+    /// marked row inverted, on the accent, where the terminal can show it
+    /// ([`Theme::inverts_marks`]), a step towards the cursor's band with
+    /// the cursor on it, so the cursor still shows.
+    pub fn row(&self, chosen: bool, marked: bool) -> RowLook {
+        if marked && self.inverts_marks() {
+            let bg = if chosen {
+                self.accent.mix(self.chrome_hi, CURSOR_ON_MARK)
+            } else {
+                self.accent
+            };
+            let text = self.accent_text;
+            RowLook {
+                bg,
+                text,
+                dim: text.mix(bg, 0.25),
+                faint: text.mix(bg, 0.45),
+                inverted: true,
+            }
         } else {
-            ground
+            RowLook {
+                bg: if chosen { self.chrome_hi } else { self.bg },
+                text: self.text,
+                dim: self.dim,
+                faint: self.faint,
+                inverted: false,
+            }
         }
     }
 
-    /// A marked row is tinted: with RGB or 256 colours. With 16 colours a
-    /// tint comes out as one of the terminal's own colours, and with none
-    /// there is no tint, so there a mark is a dot beside the row.
-    pub fn tints_marks(&self) -> bool {
+    /// A marked row is drawn inverted: with RGB or 256 colours. With 16
+    /// colours a step from the accent comes out as one of the terminal's
+    /// own colours, and with none every highlight is reverse video, as the
+    /// cursor's is, so there a mark is a dot beside the row.
+    pub fn inverts_marks(&self) -> bool {
         matches!(self.palette, Palette::Rgb | Palette::Fixed256)
     }
 
