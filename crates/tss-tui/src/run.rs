@@ -48,6 +48,17 @@ const SCAN_FRAME: f64 = 0.1;
 /// often.
 const ELSEWHERE_FRAME: f64 = 0.5;
 
+/// The times of the jobs on the interface thread, and of the background
+/// jobs, are logged this often, in seconds, and when the interface closes:
+/// so a long session, or one killed, has them too.
+const SUMMARY_EVERY: f64 = 300.0;
+
+/// Logs the times of every job since last logged, and counts afresh.
+fn summarise() {
+    jobs::log();
+    crate::background::log();
+}
+
 /// Where the loop draws its frames and carries out what the interface asks
 /// for: the terminal, or, in benchmarks and tests, a buffer in memory.
 pub trait Surface {
@@ -84,7 +95,7 @@ pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
     let events = input.events.clone();
     let mut terminal = OnTerminal { screen, input };
     let ran = run_on(app, messages, &events, &mut terminal);
-    jobs::log();
+    summarise();
     ran.map(drop)
 }
 
@@ -109,6 +120,7 @@ pub fn run_on(
     // What the tree's changes since the last frame show.
     let mut shown = Shown::Nothing;
     let mut timings = Timings::default();
+    let mut summarised = 0.0;
     app.set_waker(messages.waker());
     if let Some(watch) = &app.watch {
         let waker = messages.waker();
@@ -116,6 +128,10 @@ pub fn run_on(
     }
     loop {
         app.now = start.elapsed().as_secs_f64();
+        if app.now - summarised >= SUMMARY_EVERY {
+            summarised = app.now;
+            summarise();
+        }
         loop {
             match events.try_recv() {
                 Ok((read, e)) => {

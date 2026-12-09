@@ -674,7 +674,7 @@ fn advance(app: &mut App) -> bool {
                 return false;
             }
             let (top, min) = (d.top, d.min_size);
-            d.sizing = background::start_on(engine, waker, move |t, _| {
+            d.sizing = background::start_on("duplicates: grouping by size", engine, waker, move |t, _| {
                 let sizes = tss_duplicates::size_groups(t, top, min);
                 let mix = Mix::of(sizes.groups.iter().flatten());
                 Some((sizes, mix))
@@ -840,7 +840,7 @@ fn take_in(d: &mut Dupes, engine: &mut Engine, waker: Option<Waker>) -> bool {
             "duplicates: files of a size read"
         );
         let (top, min, files) = (d.top, d.min_size, d.results.files());
-        d.finding = background::start_on(engine, waker, move |t, _| {
+        d.finding = background::start_on("duplicates: finding folders", engine, waker, move |t, _| {
             let groups: Vec<Arc<Group>> = files.values().cloned().collect();
             let running = folders::running(t, top, &groups, min);
             let mix = Mix::of(&running.small);
@@ -859,7 +859,7 @@ fn take_in(d: &mut Dupes, engine: &mut Engine, waker: Option<Waker>) -> bool {
             "duplicates: small files read, matching folders"
         );
         let (possible, hashes, same_layout) = (std::mem::take(&mut d.possible), d.results.take_hashes(), d.same_layout);
-        d.matching = background::start_on(engine, waker, move |t, _| {
+        d.matching = background::start_on("duplicates: matching folders", engine, waker, move |t, _| {
             let groups = folders::folder_groups(t, &possible, &hashes, same_layout);
             Some(Matched::new(groups, hashes))
         });
@@ -916,7 +916,9 @@ fn list(app: &mut App) -> bool {
         view: d.view,
         filter: matcher.cloned(),
     };
-    d.listing = background::start_on(engine, waker, move |t, cancel| build(t, &input, cancel));
+    d.listing = background::start_on("duplicates: the list", engine, waker, move |t, cancel| {
+        build(t, &input, cancel)
+    });
     changed
 }
 

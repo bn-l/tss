@@ -68,9 +68,16 @@ impl Cache {
     /// each said in the log.
     pub fn load(&self, root: &[u8], options: u64) -> Option<(Header, Tree)> {
         let file = self.file(root, options);
+        let began = std::time::Instant::now();
         match crate::load(&file) {
             Ok((header, tree)) if header.root == root && header.options == options => {
-                info!(path = %file.display(), "scan cache hit");
+                info!(
+                    path = %file.display(),
+                    seconds = began.elapsed().as_secs_f64(),
+                    entries = tree.totals(tss_tree::DirId::ROOT).items,
+                    tree_bytes = tree.memory(),
+                    "scan cache hit"
+                );
                 Some((header, tree))
             }
             Ok(_) => {

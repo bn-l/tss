@@ -3,7 +3,8 @@
 //! with what tss was doing at each new high, every quarter GiB above the
 //! last one logged, and once a minute: so a peak in the log can be traced
 //! to its cause. The OS's own record of the peak catches one between two
-//! readings. Nothing logged names a file or folder.
+//! readings. With the minute's line goes what the watch brought in that
+//! minute. Nothing logged names a file or folder.
 
 use tracing::info;
 use tss_os::usage::Usage;
@@ -34,9 +35,24 @@ pub struct Doing {
     pub duplicates: Option<String>,
 }
 
+/// What the watch brought since it was last logged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Live {
+    /// Folders the OS said changed, and changed all through.
+    pub said: u64,
+    pub said_all_through: u64,
+    /// Folders read again, and scanned again whole.
+    pub read_again: u64,
+    pub scanned_again: u64,
+    /// Times everything was scanned again: the OS lost track.
+    pub everything: u64,
+}
+
 /// The process's memory, read as tss runs.
 #[derive(Debug)]
 pub struct Telemetry {
+    /// What the watch has brought since the last minute's line.
+    pub live: Live,
     /// The last reading, and when it was taken, in the interface's seconds.
     last: Option<(f64, Usage)>,
     /// The footprint last logged as a high, and when a line was last
@@ -49,6 +65,7 @@ impl Default for Telemetry {
     /// The first reading is logged: where memory starts.
     fn default() -> Telemetry {
         Telemetry {
+            live: Live::default(),
             last: None,
             high: 0,
             logged: f64::NEG_INFINITY,
@@ -74,11 +91,25 @@ impl Telemetry {
         };
         self.last = Some((now, usage));
         let high = usage.footprint >= self.high.saturating_add(RISE);
-        if high || now - self.logged >= LOG_EVERY {
+        let minute = now - self.logged >= LOG_EVERY;
+        if high || minute {
             let what = if high { "memory: a new high" } else { "memory" };
             log(what, &usage, Some(&doing()));
             self.high = self.high.max(usage.footprint);
             self.logged = now;
+        }
+        let live = std::mem::take(&mut self.live);
+        if minute && live != Live::default() {
+            info!(
+                folders_changed = live.said,
+                folders_changed_all_through = live.said_all_through,
+                read_again = live.read_again,
+                scanned_again = live.scanned_again,
+                everything_again = live.everything,
+                "live changes in the last minute"
+            );
+        } else {
+            self.live = live;
         }
         true
     }

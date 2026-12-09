@@ -279,7 +279,7 @@ impl ListState {
             let dir = of.map_or(DirId::ROOT, |(d, _)| d);
             move |tree: &Tree, cancel: &Cancel| largest(tree, matcher.as_ref(), dir, cancel)
         };
-        rows.largest.refresh(pass, of, work, drop_moved)
+        rows.largest.refresh(pass, "largest files", of, work, drop_moved)
     }
 }
 

@@ -137,8 +137,14 @@ pub fn save(path: &Path, header: &Header, tree: &Tree) -> io::Result<()> {
 ///
 /// If the file can't be written.
 pub fn write(path: &Path, header: &Header, sections: &Sections) -> io::Result<()> {
+    let began = std::time::Instant::now();
     let bytes = tss_os::fs::write_atomic(path, |out| encode_to(out, header, sections))?;
-    info!(path = %path.display(), bytes, "snapshot written");
+    info!(
+        path = %path.display(),
+        bytes,
+        seconds = began.elapsed().as_secs_f64(),
+        "snapshot written"
+    );
     Ok(())
 }
 

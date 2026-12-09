@@ -67,6 +67,7 @@ impl<T: Send + 'static> Below<T> {
     pub fn refresh<J>(
         &mut self,
         pass: &mut Pass<'_>,
+        name: &'static str,
         of: Option<For>,
         work: impl FnOnce() -> J,
         mut mend: impl FnMut(&mut T, &Tree, Change),
@@ -121,7 +122,7 @@ impl<T: Send + 'static> Below<T> {
         if self.stale && self.running.is_none() && (self.value.is_none() || self.pace.due(pass.now)) {
             self.stale = false;
             self.pace.started(pass.now);
-            self.running = pass.start(work());
+            self.running = pass.start(name, work());
         }
         changed
     }

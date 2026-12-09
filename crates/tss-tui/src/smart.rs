@@ -490,9 +490,13 @@ pub fn poll(app: &mut App) -> bool {
         now: app.now,
     };
     let s = &mut app.smart;
-    let changed = s
-        .found
-        .refresh(&mut pass, shown.then_some(WHOLE), || work(rules, asked, deleter), mend);
+    let changed = s.found.refresh(
+        &mut pass,
+        "smart: matching",
+        shown.then_some(WHOLE),
+        || work(rules, asked, deleter),
+        mend,
+    );
     let rechecked = match s.rechecking.as_ref().map(Running::poll) {
         Some(Polled::Done(r)) => Some(r),
         Some(Polled::GaveUp) | None => None,
@@ -712,7 +716,7 @@ fn delete(app: &mut App) {
         waker,
         now: app.now,
     };
-    app.smart.rechecking = pass.start(move |_, cancel| {
+    app.smart.rechecking = pass.start("smart: checking again", move |_, cancel| {
         let running = tss_os::processes::running();
         let mut keep = others;
         let mut notes = Vec::new();

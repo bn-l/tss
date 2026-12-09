@@ -621,6 +621,10 @@ impl App {
         // With no watch (`--no-watch`), what tss itself asked to be read
         // again still is (PLAN_responsive-interface.md, 5.2).
         let changes = self.watch.as_ref().map(tss_watch::Watch::changed).unwrap_or_default();
+        let live = &mut self.telemetry.live;
+        live.said += changes.dirs.len() as u64;
+        live.said_all_through += changes.subtrees.len() as u64;
+        live.everything += u64::from(changes.rescan_all);
         for folder in changes.dirs {
             self.changed.entry(folder).or_insert(self.now);
         }
@@ -708,6 +712,8 @@ impl App {
             self.dirty = true;
             return true;
         }
+        self.telemetry.live.scanned_again += whole.len() as u64;
+        self.telemetry.live.read_again += listed.len() as u64;
         for dir in whole {
             self.start_rescan(dir);
         }
@@ -923,6 +929,7 @@ impl App {
         };
         let cursor = fresh.feed_now();
         self.adopting = Some(crate::background::start(
+            "matching a fresh scan's folders",
             now,
             cursor,
             self.waker.clone(),
@@ -1366,6 +1373,7 @@ impl App {
         let of = crate::info::by_type_of(self.selected, self.cwd, self.info).map(|d| (d, 0));
         let types = self.info_breakdown.refresh(
             &mut pass,
+            "info: by type",
             of,
             || {
                 let dir = of.map_or(DirId::ROOT, |(d, _)| d);

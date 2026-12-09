@@ -7,9 +7,15 @@
 //! with the changes since, or starts it again. Each kind of job is held in
 //! one place, so starting a newer one drops the older, and a dropped job is
 //! told to stop ([`Cancel`]); the loop is woken as a result arrives.
+//!
+//! Each kind of job has a name, for the log: a run taking long is logged as
+//! it ends, and each kind's runs are summed for [`log`].
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use tracing::info;
 
 use crossbeam_channel::{Receiver, TryRecvError};
 use tss_ingest::{Cursor, Engine};
@@ -71,10 +77,75 @@ pub fn running() -> usize {
     RUNNING.load(Ordering::Relaxed)
 }
 
-/// Starts `job` on `tree`, a clone of the engine's taken at `cursor`, on
-/// rayon's threads. Its result, if it gives one, wakes `waker`; if it
-/// panics, it gives none.
+/// A run at least this long is logged as it ends, at most every
+/// [`LONG_EVERY`] for each kind.
+const LONG: Duration = Duration::from_secs(2);
+const LONG_EVERY: Duration = Duration::from_secs(30);
+
+/// One kind of job's runs since they were last logged.
+struct Ran {
+    name: &'static str,
+    count: u64,
+    total: Duration,
+    longest: Duration,
+    /// Runs told to stop, or that found nothing to give.
+    gave_up: u64,
+    long_logged: Option<Instant>,
+}
+
+static RAN: Mutex<Vec<Ran>> = Mutex::new(Vec::new());
+
+/// Notes that a run of job `name` took `took`.
+fn ran(name: &'static str, took: Duration, gave_up: bool) {
+    let mut all = RAN.lock().unwrap_or_else(PoisonError::into_inner);
+    let i = all.iter().position(|r| r.name == name).unwrap_or_else(|| {
+        all.push(Ran {
+            name,
+            count: 0,
+            total: Duration::ZERO,
+            longest: Duration::ZERO,
+            gave_up: 0,
+            long_logged: None,
+        });
+        all.len() - 1
+    });
+    let r = &mut all[i];
+    r.count += 1;
+    r.total += took;
+    r.longest = r.longest.max(took);
+    r.gave_up += u64::from(gave_up);
+    if took >= LONG && r.long_logged.is_none_or(|at| at.elapsed() >= LONG_EVERY) {
+        r.long_logged = Some(Instant::now());
+        info!(
+            job = name,
+            seconds = took.as_secs_f64(),
+            gave_up,
+            "a background job ran long"
+        );
+    }
+}
+
+/// Logs each kind of job's runs since last logged: how many, their time in
+/// all and the longest; and counts afresh.
+pub fn log() {
+    let all = std::mem::take(&mut *RAN.lock().unwrap_or_else(PoisonError::into_inner));
+    for r in all {
+        info!(
+            job = r.name,
+            count = r.count,
+            total_s = r.total.as_secs_f64(),
+            longest_s = r.longest.as_secs_f64(),
+            gave_up = r.gave_up,
+            "background jobs"
+        );
+    }
+}
+
+/// Starts `job`, named `name`, on `tree`, a clone of the engine's taken at
+/// `cursor`, on rayon's threads. Its result, if it gives one, wakes
+/// `waker`; if it panics, it gives none.
 pub fn start<T: Send + 'static>(
+    name: &'static str,
     tree: Tree,
     cursor: Cursor,
     waker: Option<Waker>,
@@ -85,6 +156,7 @@ pub fn start<T: Send + 'static>(
     let told = cancel.clone();
     RUNNING.fetch_add(1, Ordering::Relaxed);
     rayon::spawn(move || {
+        let began = Instant::now();
         // A job that panics gives nothing: the panic hook has logged it, and
         // left to rayon, which has nowhere to send it, it would abort tss
         // with the terminal still taken.
@@ -93,6 +165,7 @@ pub fn start<T: Send + 'static>(
         // once it has the result, writes without copying what it shared.
         drop(tree);
         RUNNING.fetch_sub(1, Ordering::Relaxed);
+        ran(name, began.elapsed(), out.is_none() || told.is_cancelled());
         if let Some(out) = out
             && !told.is_cancelled()
             && send.send(out).is_ok()
@@ -117,12 +190,14 @@ pub struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    /// Starts `job` on a clone of the tree, as [`start_on`] does.
+    /// Starts `job`, named `name`, on a clone of the tree, as [`start_on`]
+    /// does.
     pub fn start<T: Send + 'static>(
         &mut self,
+        name: &'static str,
         job: impl FnOnce(&Tree, &Cancel) -> Option<T> + Send + 'static,
     ) -> Option<Running<T>> {
-        start_on(self.engine, self.waker.clone(), job)
+        start_on(name, self.engine, self.waker.clone(), job)
     }
 }
 
@@ -166,16 +241,17 @@ impl Pace {
     }
 }
 
-/// Starts `job` on a clone of `engine`'s tree, as [`start`] does; none if
-/// the engine keeps no tree.
+/// Starts `job`, named `name`, on a clone of `engine`'s tree, as [`start`]
+/// does; none if the engine keeps no tree.
 pub fn start_on<T: Send + 'static>(
+    name: &'static str,
     engine: &mut Engine,
     waker: Option<Waker>,
     job: impl FnOnce(&Tree, &Cancel) -> Option<T> + Send + 'static,
 ) -> Option<Running<T>> {
     let cursor = engine.feed_now();
     let tree = engine.share_tree()?;
-    Some(start(tree, cursor, waker, job))
+    Some(start(name, tree, cursor, waker, job))
 }
 
 #[cfg(test)]
@@ -210,7 +286,9 @@ mod tests {
         let items = tree.totals(tss_scan::DirId::ROOT).items;
 
         // Act
-        let job = start(tree, cursor, None, |t, _| Some(t.totals(tss_scan::DirId::ROOT).items));
+        let job = start("items", tree, cursor, None, |t, _| {
+            Some(t.totals(tss_scan::DirId::ROOT).items)
+        });
 
         // Assert
         assert_eq!(settled(&job), Polled::Done(items));
@@ -219,12 +297,33 @@ mod tests {
     }
 
     #[test]
+    fn each_run_is_counted_under_its_jobs_name_for_the_log_and_one_given_up_as_such() {
+        // Arrange
+        let ((one, cursor), (two, _)) = (tree(), tree());
+        let runs = || {
+            let all = RAN.lock().unwrap_or_else(PoisonError::into_inner);
+            all.iter().find(|r| r.name == "counted").map(|r| (r.count, r.gave_up))
+        };
+
+        // Act: one run with a result, one with none.
+        let gives = start("counted", one, cursor, None, |_, _| Some(1));
+        let gives_none = start("counted", two, cursor, None, |_, _| -> Option<u8> { None });
+
+        // Assert
+        assert_eq!(settled(&gives), Polled::Done(1));
+        assert_eq!(settled(&gives_none), Polled::GaveUp);
+        assert_eq!(runs(), Some((2, 1)));
+    }
+
+    #[test]
     fn a_job_that_panics_gives_nothing_and_takes_nothing_else_down() {
         // Arrange
         let (tree, cursor) = tree();
 
         // Act
-        let job = start(tree, cursor, None, |_, _| -> Option<u64> { panic!("a bug in a job") });
+        let job = start("panics", tree, cursor, None, |_, _| -> Option<u64> {
+            panic!("a bug in a job")
+        });
 
         // Assert: the interface goes on; the job is over, with no result.
         assert_eq!(settled(&job), Polled::GaveUp);
@@ -235,7 +334,7 @@ mod tests {
         // Arrange: a job that waits until it is told to stop.
         let (tree, cursor) = tree();
         let (told, heard) = crossbeam_channel::bounded(1);
-        let job = start(tree, cursor, None, move |_, cancel: &Cancel| {
+        let job = start("waits", tree, cursor, None, move |_, cancel: &Cancel| {
             while !cancel.is_cancelled() {
                 std::thread::sleep(Duration::from_millis(1));
             }

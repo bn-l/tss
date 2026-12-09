@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tracing::warn;
+use tracing::{info, warn};
 use tss_delete::{Deleter, Expect, Kind, Refused, Target};
 use tss_scan::{DirId, names};
 
@@ -70,6 +70,8 @@ pub struct Deleting {
     refused: usize,
     size: u64,
     permanent: bool,
+    /// When it began, for the log.
+    began: std::time::Instant,
 }
 
 /// A folder that held items deleted: its own sizes, allocated and apparent,
@@ -288,6 +290,7 @@ fn start(app: &mut App, summary: Summary) {
         refused: 0,
         size: 0,
         permanent: changes.permanent,
+        began: std::time::Instant::now(),
     });
 }
 
@@ -439,6 +442,14 @@ pub fn poll(app: &mut App) -> bool {
         app.deleting = Some(d);
         return true;
     }
+    info!(
+        deleted = d.done,
+        refused = d.refused,
+        mb = d.size / 1_000_000,
+        permanent = d.permanent,
+        seconds = d.began.elapsed().as_secs_f64(),
+        "a delete finished"
+    );
     if d.done > 0 {
         let template = if d.permanent {
             app.words.delete.deleted

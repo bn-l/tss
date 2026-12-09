@@ -272,7 +272,9 @@ impl FilterState {
             return true;
         }
         debug!(entries = tree.totals(DirId::ROOT).items, "filtering on a worker");
-        self.running = pass.start(move |tree, cancel| Filtered::unless(tree, matcher, || cancel.is_cancelled()));
+        self.running = pass.start("filter", move |tree, cancel| {
+            Filtered::unless(tree, matcher, || cancel.is_cancelled())
+        });
         false
     }
 
