@@ -27,7 +27,7 @@ items = "{count} items"
 hashing = "hashing duplicates"
 unreadable = "! {count} unreadable"
 free = "{size} free"
-memory = "{size} in memory"
+memory = "{size} MEM"
 over_limit = "! over the memory limit: a folder being listed holds more"
 
 [hints]
