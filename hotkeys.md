@@ -12,6 +12,7 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | `x` | Clear the filter. |
 | `!` | Open the errors and warnings. |
 | `i` | Show or hide the info panel. |
+| `Esc` | Close the info panel, when it's open; with it closed, what the tab's own keys say. |
 | `r` | Rescan the selected folder. |
 | `b` | Open a shell in the current folder. |
 | `Ctrl-r` `⌘r` | Show the selected item in Finder, or the system's file manager. |

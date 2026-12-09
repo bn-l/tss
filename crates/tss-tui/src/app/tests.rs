@@ -264,6 +264,47 @@ fn enter_closes_the_options_with_the_change_saved_and_opens_nothing_behind_them(
 }
 
 #[test]
+fn esc_closes_every_drawer_dialog_and_panel_one_at_a_time_before_it_clears_the_marks() {
+    // Arrange: an item marked, as Esc's last job is clearing marks; changes
+    // allowed, so `d` opens its dialog.
+    let mut app = app(Options::default()).with_changes(crate::delete::Changes {
+        deleter: None,
+        replacer: None,
+        permanent: false,
+    });
+    frame(&mut app);
+    press(&mut app, KeyCode::Char(' '));
+    let marked = app.marks.len();
+
+    // Act, assert: each opened, then Esc.
+    let openers: [&[KeyCode]; 6] = [
+        &[KeyCode::Char('?')],
+        &[KeyCode::Char('o')],
+        &[KeyCode::Char('f')],
+        // The filter with a pattern half typed in Include.
+        &[KeyCode::Char('f'), KeyCode::Down, KeyCode::Char('x')],
+        &[KeyCode::Char('!')],
+        &[KeyCode::Char('d')],
+    ];
+    for keys in openers {
+        for &k in keys {
+            press(&mut app, k);
+        }
+        assert!(app.overlay.is_some(), "{keys:?} opened nothing");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.overlay, None, "Esc left {keys:?}'s open");
+    }
+    press(&mut app, KeyCode::Char('i'));
+    press(&mut app, KeyCode::Esc);
+    let info_closed = (!app.info, app.marks.len());
+    press(&mut app, KeyCode::Esc);
+
+    // Assert: the info panel went first, the marks only with the next Esc.
+    assert_eq!(info_closed, (true, marked), "Esc didn't close the info panel alone");
+    assert!(app.marks.is_empty(), "the next Esc didn't clear the marks");
+}
+
+#[test]
 fn the_lists_sort_and_columns_are_saved_as_they_change() {
     // Arrange
     let dir = tempfile::tempdir().expect("a temporary folder");

@@ -81,6 +81,8 @@ pub enum Action {
     Filter,
     Errors,
     Info,
+    /// Closes the info panel: Esc, before anything else it does on a tab.
+    CloseInfo,
     Rescan,
     Shell,
     Reveal,
@@ -273,6 +275,7 @@ pub static ROWS: &[Row] = &[
     row(Scope::All, &[(C('x'), A::ClearFilter)], |w| w.keys.clear_filter),
     row(Scope::All, &[(C('!'), A::Errors)], |w| w.keys.errors_open),
     row(Scope::All, &[(C('i'), A::Info)], |w| w.keys.info),
+    row(Scope::All, &[(Code(K::Esc), A::CloseInfo)], |w| w.keys.close_info),
     row(Scope::All, &[(C('r'), A::Rescan)], |w| w.keys.rescan),
     row(Scope::All, &[(C('b'), A::Shell)], |w| w.keys.shell),
     row(Scope::All, &[(Ctrl('r'), A::Reveal), (Cmd('r'), A::Reveal)], |w| {
