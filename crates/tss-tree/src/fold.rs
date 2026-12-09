@@ -92,6 +92,7 @@ impl Tree {
                     }
                 }
             }
+            self.rehold(key);
             self.weigh_link(key, true);
         }
         for d in &below {

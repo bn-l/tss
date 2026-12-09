@@ -406,6 +406,8 @@ impl Tree {
             close_order,
             shared: imbl::HashMap::new(),
             named_in: imbl::HashMap::new(),
+            held: imbl::HashMap::new(),
+            most_names: 0,
             vanished,
             own: Chunked::default(),
             live_files: 0,

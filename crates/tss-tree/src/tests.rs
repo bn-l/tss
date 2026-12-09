@@ -12,6 +12,13 @@ use super::*;
 /// system, in an order drawn from `seed`. Returns the tree and each
 /// generated folder's id in it.
 pub(crate) fn scan(sim: &tss_fakefs::Tree, seed: u64) -> (Tree, HashMap<EntryId, DirId>) {
+    let (mut tree, ids) = scan_kept(sim, seed);
+    tree.finish();
+    (tree, ids)
+}
+
+/// As [`scan`], but the tree as the scan left it, nothing worked out afresh.
+fn scan_kept(sim: &tss_fakefs::Tree, seed: u64) -> (Tree, HashMap<EntryId, DirId>) {
     let scan = Scan::new(
         MemFs::new(Arc::new(sim.clone())),
         PathBuf::from("/"),
@@ -33,8 +40,7 @@ pub(crate) fn scan(sim: &tss_fakefs::Tree, seed: u64) -> (Tree, HashMap<EntryId,
         Message::Close { dir, status } => tree.as_mut().expect("the root came first").close_dir(dir, status),
         Message::Stalled { .. } | Message::Resumed { .. } | Message::Total { .. } => {}
     });
-    let mut tree = tree.expect("the root opened");
-    tree.finish();
+    let tree = tree.expect("the root opened");
     (tree, entry.into_iter().map(|(d, e)| (e, d)).collect())
 }
 
@@ -1044,6 +1050,7 @@ fn what_each_folder_shares_and_the_records_none_holds_stay_as_a_fresh_count_give
         for d in tree.top_down(DirId::ROOT) {
             assert_eq!(tree.shared(d), fresh.shared(d), "{d:?} after {what}");
         }
+        assert_eq!(tree.held, fresh.held, "each file's names in each folder after {what}");
         assert_eq!(
             tree.dead_files(),
             tree.dead_files_counted(),
@@ -1087,4 +1094,205 @@ fn what_each_folder_shares_and_the_records_none_holds_stay_as_a_fresh_count_give
         .expect("a folder above a name");
     assert!(tree.fold(folded));
     check(&mut tree, "folding");
+}
+
+#[test]
+fn what_each_folder_shares_is_kept_through_a_scan_as_a_fresh_count_gives() {
+    for seed in 0..6 {
+        // Arrange
+        let sim = tss_fakefs::generate(&Shape::new(seed, 6_000));
+
+        // Act: the tree as the scan built it, name by name.
+        let (mut tree, _) = scan_kept(&sim, seed);
+        let mut fresh = tree.share();
+        fresh.finish();
+
+        // Assert
+        for d in tree.top_down(DirId::ROOT) {
+            assert_eq!(tree.shared(d), fresh.shared(d), "seed {seed}: {d:?}");
+        }
+        assert_eq!(tree.held, fresh.held, "seed {seed}");
+        assert_eq!(tree.hard_linked(), fresh.hard_linked(), "seed {seed}");
+    }
+}
+
+#[test]
+fn files_of_many_names_some_in_one_folder_keep_every_total_and_share_exact_through_reading_again_taking_out_and_folding()
+ {
+    // Arrange: `l` has 40 names: 10 in a/a1/a11, 10 in a/a2, 10 in b/b1, 5
+    // in a and 5 in the root; `m` has 3, in a/a1/a11, a/a2 and b/b1. Each
+    // folder has a file of one name too.
+    let dir = RawEntry {
+        kind: EntryKind::Dir,
+        flags: EntryFlags::STATTED,
+        device: 1,
+        ..RawEntry::default()
+    };
+    let linked = |inode: u64, links: u32, allocated: u64| RawEntry {
+        kind: EntryKind::File,
+        flags: EntryFlags::STATTED,
+        allocated,
+        apparent: allocated,
+        inode,
+        links,
+        device: 1,
+        ..RawEntry::default()
+    };
+    let (l, m, plain) = (linked(1, 40, 1 << 20), linked(2, 3, 1 << 12), linked(0, 1, 100));
+    let listing = |folders: &[&str], l_names: usize, m_name: bool, own: u64| {
+        let mut batch = EntryBatch::default();
+        for f in folders {
+            batch.push(f.as_bytes(), dir);
+        }
+        for i in 0..l_names {
+            batch.push(format!("l{i}").as_bytes(), l);
+        }
+        if m_name {
+            batch.push(b"m", m);
+        }
+        batch.push(
+            b"plain",
+            RawEntry {
+                inode: 100 + own,
+                ..plain
+            },
+        );
+        batch
+    };
+    let ids = DirIds::default();
+    let mut tree = Tree::new(b"root", &dir);
+    let [a, b, a1, a2, b1, a11] = std::array::from_fn(|_| ids.next());
+    tree.apply_chunk(DirId::ROOT, &listing(&["a", "b"], 5, false, 0), &[a, b]);
+    tree.apply_chunk(a, &listing(&["a1", "a2"], 5, false, 1), &[a1, a2]);
+    tree.apply_chunk(b, &listing(&["b1"], 0, false, 2), &[b1]);
+    tree.apply_chunk(a1, &listing(&["a11"], 0, false, 3), &[a11]);
+    tree.apply_chunk(a2, &listing(&[], 10, true, 4), &[]);
+    tree.apply_chunk(b1, &listing(&[], 10, true, 5), &[]);
+    tree.apply_chunk(a11, &listing(&[], 10, true, 6), &[]);
+    for d in [a11, a1, a2, b1, a, b, DirId::ROOT] {
+        tree.close_dir(d, DirStatus::Listed);
+    }
+    // What a folder holds, worked out from its files and the names seen:
+    // each file once, however many of its names are below.
+    let reckoned = |tree: &Tree, d: DirId| -> u64 {
+        let below = tree.top_down(d);
+        let plain: u64 = below
+            .iter()
+            .flat_map(|&x| tree.files(x))
+            .filter(|f| !f.flags.contains(FileFlags::HARD_LINKED))
+            .map(|f| f.allocated)
+            .sum();
+        let linked: u64 = tree
+            .hard_links()
+            .iter()
+            .filter(|h| h.dirs.iter().any(|&n| below.contains(&n)))
+            .map(|h| h.allocated)
+            .sum();
+        plain + linked
+    };
+    let check = |tree: &mut Tree, what: &str, totals: bool| {
+        let mut fresh = tree.share();
+        fresh.finish();
+        for d in tree.top_down(DirId::ROOT) {
+            if totals {
+                assert_eq!(tree.totals(d).allocated, reckoned(tree, d), "{d:?} after {what}");
+            }
+            assert_eq!(tree.shared(d), fresh.shared(d), "{d:?} after {what}");
+        }
+        assert_eq!(tree.held, fresh.held, "each file's names in each folder after {what}");
+    };
+    check(&mut tree, "the scan", true);
+    assert_eq!(tree.held.len(), 2, "both files' names are counted");
+
+    // Act and assert, a change at a time: a/a1/a11 read again with half
+    // its names of `l` and none of `m`; then a/a2 taken out, which leaves
+    // `m` one name; then `a` folded.
+    tree.relist(a11, &dir, &listing(&[], 5, false, 6)).expect("read again");
+    check(&mut tree, "reading a folder again", true);
+    tree.detach(a2);
+    check(&mut tree, "taking a folder out", true);
+    assert_eq!(tree.held.len(), 1, "`m` has one name left: too few to count");
+    let before = tree.totals(DirId::ROOT);
+    assert!(tree.fold(a));
+    check(&mut tree, "folding", false);
+    assert_eq!(tree.totals(DirId::ROOT), before);
+}
+
+#[test]
+fn a_file_named_in_thousands_of_folders_costs_each_name_the_folders_above_it_not_every_name_before_it() {
+    // Arrange: one file with 2,000 names, one in each of 2,000 folders, 100
+    // under each of 20 under `t`; the scan has named every folder.
+    const NAMES: usize = 2_000;
+    let file = RawEntry {
+        kind: EntryKind::File,
+        flags: EntryFlags::STATTED,
+        allocated: 4096,
+        apparent: 4000,
+        inode: 7,
+        links: NAMES as u32,
+        device: 1,
+        ..RawEntry::default()
+    };
+    let dir = RawEntry {
+        kind: EntryKind::Dir,
+        flags: EntryFlags::STATTED,
+        device: 1,
+        ..RawEntry::default()
+    };
+    let folders = |n: usize, prefix: &str| {
+        let mut batch = EntryBatch::default();
+        for i in 0..n {
+            batch.push(format!("{prefix}{i}").as_bytes(), dir);
+        }
+        batch
+    };
+    let ids = DirIds::default();
+    let mut tree = Tree::new(b"root", &dir);
+    let t = ids.next();
+    tree.apply_chunk(DirId::ROOT, &folders(1, "t"), &[t]);
+    let groups: Vec<DirId> = (0..20).map(|_| ids.next()).collect();
+    tree.apply_chunk(t, &folders(20, "g"), &groups);
+    let mut holding = Vec::new();
+    for &g in &groups {
+        let inside: Vec<DirId> = (0..NAMES / 20).map(|_| ids.next()).collect();
+        tree.apply_chunk(g, &folders(NAMES / 20, "f"), &inside);
+        holding.extend(inside);
+    }
+
+    // Act: the names arrive a folder at a time, as a scan brings them.
+    count::reset();
+    for &f in &holding {
+        let mut batch = EntryBatch::default();
+        batch.push(b"same", file);
+        tree.apply_chunk(f, &batch, &[]);
+        tree.close_dir(f, DirStatus::Listed);
+    }
+    let visits = count::visits();
+    for d in groups.iter().chain([&t, &DirId::ROOT]) {
+        tree.close_dir(*d, DirStatus::Listed);
+    }
+
+    // Assert: each name cost about the four folders at and above it; every
+    // folder counts the file once; and what each shares is what a fresh
+    // count gives: all but `t` and the root, which hold every name.
+    assert!(
+        visits <= (NAMES * 16) as u64,
+        "{visits} records visited for {NAMES} names"
+    );
+    let mut fresh = tree.share();
+    fresh.finish();
+    for d in tree.top_down(DirId::ROOT) {
+        assert_eq!(
+            (tree.totals(d).allocated, tree.totals(d).apparent),
+            (4096, 4000),
+            "{d:?}"
+        );
+        assert_eq!(tree.shared(d), fresh.shared(d), "{d:?}");
+    }
+    assert_eq!(
+        (tree.shared(t), tree.shared(DirId::ROOT), tree.shared(groups[0])),
+        (0, 0, 4096)
+    );
+    assert_eq!(tree.held, fresh.held);
+    assert_eq!(tree.hard_linked(), (1, NAMES));
 }

@@ -291,6 +291,15 @@ type LinkKey = (u16, u64);
 /// One observed name of a hard-linked file: its directory and FNV-1a name hash.
 type LinkEntry = (DirId, u64);
 
+/// A file with more names than this has them counted in every folder at or
+/// above one ([`Tree::held`]), so a name more costs the folders above it,
+/// not a walk up from every name the file already has: that made a file of
+/// thousands of names hold the interface up for seconds. With fewer, the
+/// walks are short, and the common file of two names needs no table. Tests
+/// count from a file's third name, so every test with such files has the
+/// counts take part.
+const MANY: usize = if cfg!(test) { 2 } else { 16 };
+
 const _: () = assert!(size_of::<(LinkKey, Link)>() == 64);
 
 /// A scanned tree. [`Tree::share`] gives a clone that shares its records,
@@ -337,6 +346,11 @@ pub struct Tree {
     /// For each folder, the files with several names that have a name in
     /// it: what a change to the folder must weigh again.
     named_in: imbl::HashMap<DirId, Vec<LinkKey>>,
+    /// For each file with more than [`MANY`] names: how many of them are at
+    /// or below each folder holding one.
+    held: imbl::HashMap<LinkKey, imbl::HashMap<DirId, u32>>,
+    /// The most names any one file has had, for the log.
+    most_names: usize,
     vanished: u64,
     /// Each folder's own sizes, allocated and apparent, as its own entry was
     /// last read, by folder id: what reading it again takes off, found at
@@ -369,6 +383,8 @@ impl Tree {
             close_order: Chunked::default(),
             shared: imbl::HashMap::new(),
             named_in: imbl::HashMap::new(),
+            held: imbl::HashMap::new(),
+            most_names: 0,
             vanished: 0,
             own: Chunked::default(),
             live_files: 0,
@@ -399,6 +415,8 @@ impl Tree {
             close_order: self.close_order.share(),
             shared: self.shared.clone(),
             named_in: self.named_in.clone(),
+            held: self.held.clone(),
+            most_names: self.most_names,
             vanished: self.vanished,
             own: self.own.share(),
             live_files: self.live_files,
@@ -546,7 +564,7 @@ impl Tree {
         let key = (self.device(e.device), e.inode);
         let hash = tss_os::fs::fnv1a64(name);
         self.index_name(dir, key);
-        if !self.links.contains_key(&key) {
+        let Some(link) = self.links.get(&key) else {
             let link = Link {
                 allocated: e.allocated,
                 apparent: e.apparent,
@@ -555,23 +573,44 @@ impl Tree {
                 dirs: [dir.0, NONE],
             };
             self.links.insert(key, link);
+            self.most_names = self.most_names.max(1);
             self.weigh_link(key, true);
             return false;
-        }
-        self.weigh_link(key, false);
-        let link = &self.links[&key];
-        let (allocated, apparent) = (link.allocated, link.apparent);
-        // The lowest directory at or above `dir` that already holds one of
-        // the file's names: its size is counted there and above.
-        let stop = std::iter::successors(Some(dir), |&a| self.parent(a))
-            .find(|&a| self.names_of(&key, link).any(|p| self.is_within(p, a)));
-        let mut at = Some(dir);
-        while at != stop {
-            let a = at.expect("stop is an ancestor of dir, or nothing");
-            let rec = &mut self.dirs[a.index()];
-            rec.allocated = rec.allocated.saturating_add(allocated);
-            rec.apparent = rec.apparent.saturating_add(apparent);
-            at = rec.parent();
+        };
+        let (allocated, apparent, nlink) = (link.allocated, link.apparent, link.nlink);
+        if let Some(held) = self.held.get_mut(&key) {
+            // Every folder at or above `dir` holds a name more: one that held
+            // none counts the file's size from now on, and one may start or
+            // stop sharing it with folders outside.
+            let mut at = Some(dir);
+            while let Some(a) = at {
+                count::visit(1);
+                let had = held.get(&a).copied().unwrap_or(0);
+                held.insert(a, had + 1);
+                let rec = &mut self.dirs[a.index()];
+                if had == 0 {
+                    rec.allocated = rec.allocated.saturating_add(allocated);
+                    rec.apparent = rec.apparent.saturating_add(apparent);
+                }
+                at = rec.parent();
+                let (was, now) = (had > 0 && had < nlink, had + 1 < nlink);
+                if was != now {
+                    share(&mut self.shared, a, allocated, now);
+                }
+            }
+        } else {
+            self.weigh_link(key, false);
+            // The lowest directory at or above `dir` that already holds one
+            // of the file's names: its size is counted there and above.
+            let stop = self.lowest_holding(&key, dir);
+            let mut at = Some(dir);
+            while at != stop {
+                let a = at.expect("stop is an ancestor of dir, or nothing");
+                let rec = &mut self.dirs[a.index()];
+                rec.allocated = rec.allocated.saturating_add(allocated);
+                rec.apparent = rec.apparent.saturating_add(apparent);
+                at = rec.parent();
+            }
         }
         let link = self.links.get_mut(&key).expect("just found");
         if link.dirs[1] == NONE {
@@ -580,8 +619,81 @@ impl Tree {
         } else {
             self.more_names.entry(key).or_default().push((dir, hash));
         }
-        self.weigh_link(key, true);
+        let names = self.name_count(&key);
+        self.most_names = self.most_names.max(names);
+        if !self.held.contains_key(&key) {
+            if names > MANY {
+                self.rehold(key);
+            }
+            self.weigh_link(key, true);
+        }
         true
+    }
+
+    /// How many names of file `key` have been seen.
+    fn name_count(&self, key: &LinkKey) -> usize {
+        self.links.get(key).map_or(0, |link| {
+            1 + usize::from(link.dirs[1] != NONE) + self.more_names.get(key).map_or(0, Vec::len)
+        })
+    }
+
+    /// The lowest of `from` and the folders above it that holds a name of
+    /// file `key`, as its names are now; none if no folder does.
+    fn lowest_holding(&self, key: &LinkKey, from: DirId) -> Option<DirId> {
+        let mut up = std::iter::successors(Some(from), |&a| self.parent(a));
+        if let Some(held) = self.held.get(key) {
+            return up.find(|a| {
+                count::visit(1);
+                held.contains_key(a)
+            });
+        }
+        let link = self.links.get(key)?;
+        up.find(|&a| {
+            self.names_of(key, link).any(|p| {
+                count::visit(1);
+                self.is_within(p, a)
+            })
+        })
+    }
+
+    /// Counts file `key`'s names afresh in every folder at or above one, if
+    /// it has more than [`MANY`]; with fewer, or none, drops the counts.
+    fn rehold(&mut self, key: LinkKey) {
+        let Some(link) = self.links.get(&key).filter(|_| self.name_count(&key) > MANY) else {
+            self.held.remove(&key);
+            return;
+        };
+        let mut held: HashMap<DirId, u32> = HashMap::new();
+        for d in self.names_of(&key, link) {
+            let mut at = Some(d);
+            while let Some(a) = at {
+                count::visit(1);
+                *held.entry(a).or_default() += 1;
+                at = self.dirs[a.index()].parent();
+            }
+        }
+        self.held.insert(key, held.into_iter().collect());
+    }
+
+    /// Makes `names` file `key`'s names, the first of them at least, and
+    /// counts them afresh.
+    fn rename_link(&mut self, key: LinkKey, names: &[LinkEntry]) {
+        let link = self.links.get_mut(&key).expect("a file with several names");
+        link.dirs = [names[0].0.0, names.get(1).map_or(NONE, |e| e.0.0)];
+        link.name_hashes = [names[0].1, names.get(1).map_or(0, |e| e.1)];
+        if names.len() > 2 {
+            self.more_names.insert(key, names[2..].to_vec());
+        } else {
+            self.more_names.remove(&key);
+        }
+        self.rehold(key);
+    }
+
+    /// Forgets file `key`, no name of it left.
+    fn forget_link(&mut self, key: LinkKey) {
+        self.links.remove(&key);
+        self.more_names.remove(&key);
+        self.held.remove(&key);
     }
 
     /// Adds file `key`'s size to, or takes it from (`add` false), every
@@ -594,32 +706,38 @@ impl Tree {
             return;
         };
         let (nlink, allocated) = (link.nlink, link.allocated);
-        // Every folder holding a name, once for each name it holds: most
-        // files have two names, so sorting a few ids beats hashing them.
-        let mut above: Vec<DirId> = Vec::new();
-        for d in self.names_of(&key, link) {
-            let mut at = Some(d);
-            while let Some(a) = at {
-                count::visit(1);
-                above.push(a);
-                at = self.dirs[a.index()].parent();
-            }
-        }
-        above.sort_unstable();
-        for run in above.chunk_by(|a, b| a == b) {
-            let (dir, count) = (run[0], run.len() as u32);
-            if count >= nlink {
-                continue;
-            }
-            if add {
-                let entry = self.shared.entry(dir).or_default();
-                *entry = entry.saturating_add(allocated);
-            } else if let Some(entry) = self.shared.get_mut(&dir) {
-                *entry = entry.saturating_sub(allocated);
-                if *entry == 0 {
-                    self.shared.remove(&dir);
+        let sharing: Vec<DirId> = match self.held.get(&key) {
+            Some(held) => held
+                .iter()
+                .filter(|&(_, &count)| {
+                    count::visit(1);
+                    count < nlink
+                })
+                .map(|(&dir, _)| dir)
+                .collect(),
+            None => {
+                // Every folder holding a name, once for each name it holds:
+                // most files have two names, so sorting a few ids beats
+                // hashing them.
+                let mut above: Vec<DirId> = Vec::new();
+                for d in self.names_of(&key, link) {
+                    let mut at = Some(d);
+                    while let Some(a) = at {
+                        count::visit(1);
+                        above.push(a);
+                        at = self.dirs[a.index()].parent();
+                    }
                 }
+                above.sort_unstable();
+                above
+                    .chunk_by(|a, b| a == b)
+                    .filter(|run| (run.len() as u32) < nlink)
+                    .map(|run| run[0])
+                    .collect()
             }
+        };
+        for dir in sharing {
+            share(&mut self.shared, dir, allocated, add);
         }
     }
 
@@ -792,27 +910,17 @@ impl Tree {
                 continue;
             }
             if outside.is_empty() {
-                self.links.remove(&key);
-                self.more_names.remove(&key);
+                self.forget_link(key);
                 continue;
             }
             let (allocated, apparent) = (link.allocated, link.apparent);
-            let stop = std::iter::successors(Some(parent), |&a| self.parent(a))
-                .find(|&a| outside.iter().any(|&(o, _)| self.is_within(o, a)));
-            let mut at = stop;
+            self.rename_link(key, &outside);
+            let mut at = self.lowest_holding(&key, parent);
             while let Some(a) = at {
                 let rec = &mut self.dirs[a.index()];
                 rec.allocated = rec.allocated.saturating_add(allocated);
                 rec.apparent = rec.apparent.saturating_add(apparent);
                 at = rec.parent();
-            }
-            let link = self.links.get_mut(&key).expect("still there");
-            link.dirs = [outside[0].0.0, outside.get(1).map_or(NONE, |e| e.0.0)];
-            link.name_hashes = [outside[0].1, outside.get(1).map_or(0, |e| e.1)];
-            if outside.len() > 2 {
-                self.more_names.insert(key, outside[2..].to_vec());
-            } else {
-                self.more_names.remove(&key);
             }
             self.weigh_link(key, true);
         }
@@ -835,8 +943,12 @@ impl Tree {
                 continue;
             }
             let (allocated, apparent) = (link.allocated, link.apparent);
-            let stop = std::iter::successors(Some(dir), |&a| self.parent(a))
-                .find(|&a| kept.iter().any(|&(k, _)| self.is_within(k, a)));
+            if kept.is_empty() {
+                self.forget_link(key);
+            } else {
+                self.rename_link(key, &kept);
+            }
+            let stop = self.lowest_holding(&key, dir);
             let mut at = Some(dir);
             while at != stop {
                 let a = at.expect("stop is an ancestor of dir, or nothing");
@@ -845,18 +957,7 @@ impl Tree {
                 rec.apparent = rec.apparent.saturating_sub(apparent);
                 at = rec.parent();
             }
-            if kept.is_empty() {
-                self.links.remove(&key);
-                self.more_names.remove(&key);
-            } else {
-                let link = self.links.get_mut(&key).expect("still there");
-                link.dirs = [kept[0].0.0, kept.get(1).map_or(NONE, |e| e.0.0)];
-                link.name_hashes = [kept[0].1, kept.get(1).map_or(0, |e| e.1)];
-                if kept.len() > 2 {
-                    self.more_names.insert(key, kept[2..].to_vec());
-                } else {
-                    self.more_names.remove(&key);
-                }
+            if !kept.is_empty() {
                 self.weigh_link(key, true);
             }
         }
@@ -1282,10 +1383,14 @@ impl Tree {
             .iter()
             .map(|(key, link)| (*key, self.names_of(key, link).collect()))
             .collect();
+        self.held.clear();
+        self.most_names = 0;
         for (key, dirs) in keys {
+            self.most_names = self.most_names.max(dirs.len());
             for d in dirs {
                 self.index_name(d, key);
             }
+            self.rehold(key);
         }
         self.shared.clear();
         for (key, link) in &self.links {
@@ -1479,6 +1584,12 @@ impl Tree {
                 }
             })
             .collect()
+    }
+
+    /// How many files have several names, and the most names any one has
+    /// had: for the log.
+    pub fn hard_linked(&self) -> (usize, usize) {
+        (self.links.len(), self.most_names)
     }
 
     /// The device folder `dir` is on.
@@ -1749,11 +1860,28 @@ impl Tree {
                         .values()
                         .map(|m| m.capacity() * size_of::<(DirId, u64)>() + 48)
                         .sum::<usize>()
+                    // A count of a file's names in a folder, with its share
+                    // of the map's nodes.
+                    + self.held.values().map(|h| h.len() * 32 + 48).sum::<usize>()
                     + self.live.capacity() * 8
                     + self.device_map.capacity() * 16
                     + (self.big.len() + self.pending.capacity() + self.shared.len()) * 48,
             ),
         ]
+    }
+}
+
+/// Adds `allocated` to what folder `dir` shares with names outside it, or
+/// takes it off (`add` false), in `shared` ([`Tree::shared`]).
+fn share(shared: &mut imbl::HashMap<DirId, u64>, dir: DirId, allocated: u64, add: bool) {
+    if add {
+        let entry = shared.entry(dir).or_default();
+        *entry = entry.saturating_add(allocated);
+    } else if let Some(entry) = shared.get_mut(&dir) {
+        *entry = entry.saturating_sub(allocated);
+        if *entry == 0 {
+            shared.remove(&dir);
+        }
     }
 }
 
