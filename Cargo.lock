@@ -3418,6 +3418,7 @@ dependencies = [
  "crossbeam-channel",
  "crossterm",
  "divan",
+ "imbl",
  "opener",
  "proptest",
  "ratatui",

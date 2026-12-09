@@ -14,10 +14,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::cache::{HashCache, Key, Learned, PREFIXES, Prefix, prefix};
 use crate::{Candidate, Group, Identity, Opened, Source};
@@ -41,15 +41,45 @@ const READ_AHEAD: usize = 1 << 20;
 pub const PARANOID_MEMORY: usize = 64 << 20;
 
 /// A group's files are read together, a block each at once, in as much
-/// memory as this a reader: so a group of big files keeps several cores
-/// busy reading and hashing, not one.
-pub const READ_MEMORY: usize = 16 << 20;
+/// memory as this a group: so a group of big files keeps several cores
+/// busy reading and hashing, not one. Groups are hashed one a core at
+/// most, so this was 16 MiB with eight readers; with more readers queued,
+/// every core is on a group, and a quarter of that was as quick.
+pub const READ_MEMORY: usize = 4 << 20;
 
-/// Maximum open file handles one lockstep group holds simultaneously. With up
-/// to 8 reader threads (`order::readers()`), `8 * 24 = 192` stays safely below
-/// default `RLIMIT_NOFILE = 256` on macOS while keeping normal size groups open
-/// without reopening.
-const MAX_OPEN_PER_GROUP: usize = 24;
+/// At most this many groups are read ahead at once ([`Ahead`]), each
+/// holding up to three of the largest blocks: on a machine of many cores,
+/// as many as eight readers did. The others read each block in its turn,
+/// which, with that many reading, keeps the disk busy as well.
+const AHEAD_MOST: usize = 8;
+
+/// Readers reading ahead now, across every finder.
+static AHEAD: AtomicUsize = AtomicUsize::new(0);
+
+/// One of the [`AHEAD_MOST`] places to read ahead, given back as it drops.
+struct AheadSlot;
+
+impl AheadSlot {
+    fn take() -> Option<AheadSlot> {
+        AHEAD
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < AHEAD_MOST).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| AheadSlot)
+    }
+}
+
+impl Drop for AheadSlot {
+    fn drop(&mut self) {
+        AHEAD.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Maximum open file handles one lockstep group holds simultaneously, so
+/// normal size groups stay open without reopening; [`crate::order::readers`]
+/// keeps the readers' handles in all within the open-file limit.
+pub(crate) const MAX_OPEN_PER_GROUP: usize = 24;
 
 /// What hashing one size group came to.
 #[derive(Debug, Default)]
@@ -154,6 +184,17 @@ fn key_of<F>(opened: &Opened<F>, size: u64) -> Option<Key> {
     })
 }
 
+/// Logs that a possible copy at `path` couldn't be read, or changed: what
+/// happened at warn, and its path only at debug, so the log names no file
+/// unless asked to.
+pub(crate) fn not_read(path: &std::path::Path, what: &str, e: Option<&dyn std::fmt::Display>) {
+    match e {
+        Some(e) => warn!("{what}: {e}"),
+        None => warn!("{what}"),
+    }
+    debug!(path = %path.display(), "{what}");
+}
+
 fn length_changed(actual: u64, expected: u64) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -228,7 +269,7 @@ pub fn lockstep<S: Source>(
                     && actual != size
                 {
                     let e = length_changed(actual, size);
-                    warn!(path = %candidate.path.display(), "a possible duplicate changed length: {e}");
+                    not_read(&candidate.path, "a possible duplicate changed length", Some(&e));
                     out.failed.push((candidate.path, e));
                     continue;
                 }
@@ -254,7 +295,7 @@ pub fn lockstep<S: Source>(
                 });
             }
             Err(e) => {
-                warn!(path = %candidate.path.display(), "can't open a possible duplicate: {e}");
+                not_read(&candidate.path, "can't open a possible duplicate", Some(&e));
                 out.failed.push((candidate.path, e));
             }
         }
@@ -318,9 +359,12 @@ pub fn lockstep<S: Source>(
                     agreeing.entry(by).or_default().push((Vec::new(), vec![m]));
                 }
                 // Once reading ahead, on to the end: a last block shorter than
-                // the threshold may be read already.
-                if (len >= READ_AHEAD || ahead.is_some()) && !paranoid {
-                    let ahead = ahead.get_or_insert_with(|| Ahead::start(scope, source));
+                // the threshold may be read already. A reader finding no place
+                // free to read ahead asks again next round.
+                if ahead.is_none() && len >= READ_AHEAD && !paranoid {
+                    ahead = Ahead::start(scope, source);
+                }
+                if let Some(ahead) = ahead.as_mut() {
                     let then = (!last).then(|| {
                         let at = offset + len as u64;
                         (
@@ -350,11 +394,11 @@ pub fn lockstep<S: Source>(
                             Ok(n) => {
                                 let e =
                                     io::Error::new(io::ErrorKind::UnexpectedEof, format!("{n} bytes where {len} were"));
-                                warn!(path = %m.candidate.path.display(), "a possible duplicate changed length: {e}");
+                                not_read(&m.candidate.path, "a possible duplicate changed length", Some(&e));
                                 out.failed.push((m.candidate.path, e));
                             }
                             Err(e) => {
-                                warn!(path = %m.candidate.path.display(), "can't read a possible duplicate: {e}");
+                                not_read(&m.candidate.path, "can't read a possible duplicate", Some(&e));
                                 out.failed.push((m.candidate.path, e));
                             }
                         }
@@ -406,7 +450,7 @@ pub fn lockstep<S: Source>(
                                     Some((_, members)) => members.push(m),
                                     None => {
                                         if !kinds.is_empty() {
-                                            warn!(path = %m.candidate.path.display(), "a BLAKE3 hash matched different bytes");
+                                            not_read(&m.candidate.path, "a BLAKE3 hash matched different bytes", None);
                                         }
                                         kinds.push((if paranoid { block.to_vec() } else { Vec::new() }, vec![m]));
                                     }
@@ -415,11 +459,11 @@ pub fn lockstep<S: Source>(
                             Ok(n) => {
                                 let e =
                                     io::Error::new(io::ErrorKind::UnexpectedEof, format!("{n} bytes where {len} were"));
-                                warn!(path = %m.candidate.path.display(), "a possible duplicate changed length: {e}");
+                                not_read(&m.candidate.path, "a possible duplicate changed length", Some(&e));
                                 out.failed.push((m.candidate.path, e));
                             }
                             Err(e) => {
-                                warn!(path = %m.candidate.path.display(), "can't read a possible duplicate: {e}");
+                                not_read(&m.candidate.path, "can't read a possible duplicate", Some(&e));
                                 out.failed.push((m.candidate.path, e));
                             }
                         }
@@ -467,7 +511,7 @@ pub fn lockstep<S: Source>(
                     None => match reopen_member(source, &m, size) {
                         Ok(f) => f,
                         Err(e) => {
-                            warn!(path = %m.candidate.path.display(), "a possible duplicate changed: {e}");
+                            not_read(&m.candidate.path, "a possible duplicate changed", Some(&e));
                             out.failed.push((m.candidate.path, e));
                             continue;
                         }
@@ -476,7 +520,7 @@ pub fn lockstep<S: Source>(
                 if m.reading
                     && let Err(e) = verify_eof(source, &mut file, size, m.known_len)
                 {
-                    warn!(path = %m.candidate.path.display(), "a possible duplicate changed length: {e}");
+                    not_read(&m.candidate.path, "a possible duplicate changed length", Some(&e));
                     out.failed.push((m.candidate.path, e));
                     continue;
                 }
@@ -536,11 +580,14 @@ struct Ahead<'scope, 'env, S: Source> {
     /// Blocks read ahead for a file that came in another turn than read
     /// for, by whose: kept for its turn, or for its file.
     back: HashMap<Identity, Got<S::File>>,
+    _slot: AheadSlot,
     _scope: std::marker::PhantomData<&'scope std::thread::Scope<'scope, 'env>>,
 }
 
 impl<'scope, 'env, S: Source> Ahead<'scope, 'env, S> {
-    fn start(scope: &'scope std::thread::Scope<'scope, 'env>, source: &'env S) -> Ahead<'scope, 'env, S> {
+    /// The thread, started; none while [`AHEAD_MOST`] readers read ahead.
+    fn start(scope: &'scope std::thread::Scope<'scope, 'env>, source: &'env S) -> Option<Ahead<'scope, 'env, S>> {
+        let slot = AheadSlot::take()?;
         let (ask, asked) = std::sync::mpsc::channel::<Ask<S::File>>();
         let (give, got) = std::sync::mpsc::channel();
         scope.spawn(move || {
@@ -566,14 +613,15 @@ impl<'scope, 'env, S: Source> Ahead<'scope, 'env, S> {
                 }
             }
         });
-        Ahead {
+        Some(Ahead {
             ask,
             got,
             flying: None,
             spare: Vec::new(),
             back: HashMap::new(),
+            _slot: slot,
             _scope: std::marker::PhantomData,
-        }
+        })
     }
 
     /// Asks for block `offset..offset + len` of `m`, opening it again if it

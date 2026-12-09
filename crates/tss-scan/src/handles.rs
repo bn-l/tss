@@ -47,11 +47,15 @@ pub fn raise_open_file_limit() -> Option<u64> {
     None
 }
 
+/// The soft limit on open files now in effect; `None` means there is none.
+pub fn open_file_limit() -> Option<u64> {
+    #[cfg(unix)]
+    return rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    #[cfg(not(unix))]
+    None
+}
+
 /// The most directory handles one scan keeps open: half the soft limit.
 pub(crate) fn cap() -> usize {
-    #[cfg(unix)]
-    let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
-    #[cfg(not(unix))]
-    let soft: Option<u64> = None;
-    soft.map_or(usize::MAX, |n| usize::try_from(n / 2).unwrap_or(usize::MAX))
+    open_file_limit().map_or(usize::MAX, |n| usize::try_from(n / 2).unwrap_or(usize::MAX))
 }

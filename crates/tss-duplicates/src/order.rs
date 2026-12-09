@@ -1,18 +1,33 @@
 //! How many readers, and in what order (plan, section 9.3). On an SSD
-//! several readers in any order are fastest: one a core, up to eight, which
-//! measured fastest against fclones (`BENCHMARKS.md`). On a spinning disk
-//! they would make its head jump between them, and tools differ by up to
-//! seven times there for it. So on a spinning disk one reader goes through
-//! the size groups in the order their files' data lies on the disk, from
-//! FIEMAP on Linux, as rmlint does.
+//! many readers in any order are fastest. Each reads one small file at a
+//! time, which costs a few system calls and one read, most of it spent
+//! waiting on the disk; an SSD answers most reads at once only with dozens
+//! waiting. With one reader a core, up to eight, a search of `/` on 9 Dec
+//! read about 300 MB/s through its many small files, its CPU 40% busy.
+//! Size groups are hashed one a core at most whatever the readers
+//! ([`crate::Finder`]): there the cores, not the disk's wait, set the pace.
+//!
+//! On a spinning disk readers would make its head jump between them, and
+//! tools differ by up to seven times there for it. So on a spinning disk
+//! one reader goes through the size groups in the order their files' data
+//! lies on the disk, from FIEMAP on Linux, as rmlint does.
 
 use std::path::Path;
 
 use crate::Candidate;
+use crate::lockstep::MAX_OPEN_PER_GROUP;
 
-/// Readers for an SSD: one a core, up to eight.
+/// Readers for an SSD: about as many reads waiting as an SSD answers at
+/// once.
+pub const SSD_READERS: usize = 32;
+
+/// Readers for an SSD: [`SSD_READERS`], fewer if the open-file limit is
+/// low. They may take a quarter of it, each holding a size group's files
+/// open, a file it reads ahead, and a small file.
 pub fn readers() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get().min(8))
+    let each = (MAX_OPEN_PER_GROUP + 2) as u64;
+    let by_limit = tss_scan::open_file_limit().map_or(SSD_READERS as u64, |n| n / 4 / each);
+    usize::try_from(by_limit).unwrap_or(SSD_READERS).clamp(1, SSD_READERS)
 }
 
 /// True when `path` is on a spinning disk, as far as can be told.

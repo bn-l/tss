@@ -14,7 +14,7 @@ mod frontier;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tss_scan::queue::{Disconnected, Receiver, Waker};
 use tss_scan::{Batches, DirId, DirStatus, EntryBatch, Message, Operation, RawEntry, Total, error_text, names};
 use tss_tree::{Sorted, Sorting, Totals, Tree};
@@ -814,13 +814,15 @@ impl Engine {
             }
             Message::Stalled { dir, since } => {
                 if let Some(path) = self.try_path(dir) {
-                    warn!(path = %names::escape(&path), since = ?since, "a call has been stuck for a while");
+                    warn!(?dir, since = ?since, "a call has been stuck for a while");
+                    debug!(?dir, path = %names::escape(&path), "a call has been stuck");
                     self.stalls.insert(dir, (since, Instant::now()));
                 }
             }
             Message::Resumed { dir } => {
                 if let Some(path) = self.try_path(dir) {
-                    info!(path = %names::escape(&path), "a stuck call returned");
+                    info!(?dir, "a stuck call returned");
+                    debug!(?dir, path = %names::escape(&path), "a stuck call returned");
                 }
                 self.stalls.remove(&dir);
             }
@@ -864,7 +866,8 @@ impl Engine {
         self.grafts.insert(fresh, (parent, name));
         self.open += 1;
         self.unfinished = true;
-        info!(path = %names::escape(&path), "scanning a folder again");
+        info!(?dir, ?fresh, "scanning a folder again");
+        debug!(?dir, path = %names::escape(&path), "scanning a folder again");
         Ok(path)
     }
 
@@ -1057,11 +1060,12 @@ impl Engine {
         if let DirStatus::Unreadable { error, operation } = status {
             let path = self.try_path(dir).unwrap_or_else(|| self.root.clone());
             warn!(
-                path = %names::escape(&path),
+                ?dir,
                 error = %error_text(error),
                 operation = operation.doing(),
                 "unreadable directory"
             );
+            debug!(?dir, path = %names::escape(&path), "unreadable directory");
             if dir == DirId::ROOT {
                 self.root_error = Some((error, operation));
             }

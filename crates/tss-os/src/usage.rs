@@ -1,0 +1,177 @@
+//! What the process uses of the machine, as the OS counts it: its memory,
+//! its CPU time, and what it has read from disk (plan, section 5.6). The
+//! status bar shows the memory, and the log records all of it, with what
+//! tss was doing, so a peak can be traced to its cause.
+//!
+//! On macOS the memory that counts is the physical footprint, which is what
+//! Activity Monitor shows: what the process has in RAM of its own, with
+//! what the OS compressed or swapped out of it. Resident memory leaves out
+//! what was compressed, so under memory pressure it reads far lower.
+
+use std::time::Duration;
+
+/// The process's use of the machine, at one moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Bytes in RAM now.
+    pub resident: u64,
+    /// Bytes the OS charges the process for: the physical footprint on
+    /// macOS, resident memory and swap on Linux, private bytes on Windows.
+    pub footprint: u64,
+    /// The most `footprint` has been since the process started: Linux
+    /// gives resident memory's peak.
+    pub peak: u64,
+    /// CPU time, user and system, every thread's, since it started.
+    pub cpu: Duration,
+    /// Bytes read from the disk itself, not from the OS's cache, where the
+    /// OS counts them (macOS and Linux).
+    pub disk_read: Option<u64>,
+}
+
+/// The process's use of the machine now; none where the OS won't say.
+pub fn now() -> Option<Usage> {
+    imp()
+}
+
+/// User and system CPU time, from `getrusage`.
+#[cfg(unix)]
+fn cpu() -> Duration {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `usage` has room for the `rusage` the call fills; the process
+    // asked about is this one.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return Duration::ZERO;
+    }
+    // SAFETY: the call succeeded, so it filled the whole struct.
+    let usage = unsafe { usage.assume_init() };
+    let time = |t: libc::timeval| {
+        Duration::from_secs(u64::try_from(t.tv_sec).unwrap_or(0))
+            + Duration::from_micros(u64::try_from(t.tv_usec).unwrap_or(0))
+    };
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
+#[cfg(target_os = "macos")]
+fn imp() -> Option<Usage> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
+    // SAFETY: `info` has room for the `rusage_info_v4` this flavour writes;
+    // the process asked about is this one.
+    let ok = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V4,
+            info.as_mut_ptr().cast::<libc::rusage_info_t>(),
+        )
+    };
+    if ok != 0 {
+        return None;
+    }
+    // SAFETY: the call succeeded, so it filled the whole struct.
+    let info = unsafe { info.assume_init() };
+    Some(Usage {
+        resident: info.ri_resident_size,
+        footprint: info.ri_phys_footprint,
+        peak: info.ri_lifetime_max_phys_footprint,
+        cpu: cpu(),
+        disk_read: Some(info.ri_diskio_bytesread),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn imp() -> Option<Usage> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib = |key: &str| -> Option<u64> {
+        let line = status.lines().find(|l| l.starts_with(key))?;
+        Some(
+            line[key.len()..]
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse::<u64>()
+                .ok()?
+                * 1024,
+        )
+    };
+    let resident = kib("VmRSS:")?;
+    // Reads from the disk itself; a container may keep this file from us.
+    let disk_read = std::fs::read_to_string("/proc/self/io").ok().and_then(|io| {
+        io.lines()
+            .find_map(|l| l.strip_prefix("read_bytes:"))
+            .and_then(|n| n.trim().parse().ok())
+    });
+    Some(Usage {
+        resident,
+        footprint: resident + kib("VmSwap:").unwrap_or(0),
+        peak: kib("VmHWM:").unwrap_or(resident),
+        cpu: cpu(),
+        disk_read,
+    })
+}
+
+#[cfg(windows)]
+fn imp() -> Option<Usage> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?;
+    // SAFETY: `counters` is the struct the call fills, its size given; the
+    // process is this one, whose pseudo-handle needs no closing.
+    if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, size) } == 0 {
+        return None;
+    }
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: each pointer is to a FILETIME of ours the call fills; the
+    // process is this one.
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) };
+    // FILETIMEs count 100 ns.
+    let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    let cpu = if ok == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_nanos((ticks(kernel) + ticks(user)).saturating_mul(100))
+    };
+    Some(Usage {
+        resident: counters.WorkingSetSize as u64,
+        footprint: counters.PagefileUsage as u64,
+        peak: counters.PeakPagefileUsage as u64,
+        cpu,
+        disk_read: None,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn imp() -> Option<Usage> {
+    None
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_grows_by_about_what_is_written_and_the_peak_and_cpu_time_follow() {
+        // Arrange
+        let before = now().expect("the OS says");
+
+        // Act: 64 MiB taken and written, so every page of it is resident;
+        // and some CPU time spent.
+        let held = vec![1u8; 64 << 20];
+        let sum: u64 = held.iter().map(|&b| u64::from(b)).sum();
+        let after = now().expect("the OS says");
+
+        // Assert
+        assert_eq!(sum, 64 << 20);
+        for (what, was, is) in [
+            ("resident", before.resident, after.resident),
+            ("footprint", before.footprint, after.footprint),
+        ] {
+            let grew = is.saturating_sub(was);
+            assert!(grew >= 48 << 20, "{what} grew {grew} bytes");
+        }
+        assert!(after.peak >= after.footprint.min(after.resident), "{after:?}");
+        assert!(after.cpu > before.cpu, "{before:?} then {after:?}");
+    }
+}

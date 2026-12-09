@@ -19,6 +19,8 @@ tss-watch.workspace = true
 tss-ingest.workspace = true
 # The readers' hashes, for the Duplicates tab's groups.
 blake3 = "1.8"
+# What the Duplicates tab found, shared with a list being built at no cost.
+imbl.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 crossbeam-channel.workspace = true

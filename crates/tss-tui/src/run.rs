@@ -26,7 +26,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tss_ingest::Finish;
 use tss_scan::Message;
 use tss_scan::queue::{self, Disconnected};
@@ -223,6 +223,10 @@ pub fn run_on(
         }
     }
     info!(seconds = start.elapsed().as_secs_f64(), "the interface closed");
+    // The peak of the whole run, which the OS keeps.
+    if let Some(usage) = tss_os::usage::now() {
+        crate::telemetry::log("memory as the interface closed", &usage, None);
+    }
     Ok(app)
 }
 
@@ -439,7 +443,8 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
             }
             Request::Reveal(path) => {
                 if let Err(e) = opener::reveal(&path) {
-                    warn!(path = %path.display(), "can't reveal: {e}");
+                    warn!("can't reveal: {e}");
+                    debug!(path = %path.display(), "can't reveal");
                     let said = strings::fill(app.words.message.reveal_failed, &[("error", &e)]);
                     app.say(said);
                 }

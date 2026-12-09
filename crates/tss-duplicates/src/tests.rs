@@ -90,7 +90,7 @@ fn find_hashed<S: Source>(
     tree: &Tree,
     source: &S,
     min_size: u64,
-) -> (Vec<Group>, Vec<FolderGroup>, usize, HashMap<folders::Key, blake3::Hash>) {
+) -> (Vec<Group>, Vec<FolderGroup>, usize, folders::Hashes) {
     let sizes = size_groups(tree, tss_tree::DirId::ROOT, min_size);
     let (mut groups, mut same_file) = (Vec::new(), 0);
     let read = AtomicU64::new(0);
@@ -101,15 +101,15 @@ fn find_hashed<S: Source>(
         same_file += l.same_file;
     }
     let running = folders::running(tree, tss_tree::DirId::ROOT, &groups, min_size);
-    let mut hashes: HashMap<(tss_tree::DirId, Vec<u8>), blake3::Hash> = HashMap::new();
+    let mut hashes = folders::Hashes::default();
     for g in &groups {
         for m in &g.members {
-            hashes.insert((m.dir, m.name.clone()), g.hash);
+            hashes.insert(m.dir, m.name.clone(), g.hash);
         }
     }
     for c in running.small {
         if let Ok(h) = whole(source, &c, &mut buf, &read, None) {
-            hashes.insert((c.dir, c.name), h);
+            hashes.insert(c.dir, c.name, h);
         }
     }
     let found = folder_groups(tree, &running.folders, &hashes, false);
@@ -2185,4 +2185,46 @@ fn reading_ahead_reads_each_block_of_a_big_file_once_in_order() {
         }
         assert_eq!((at, reads.last().copied()), (size as u64, Some((size as u64, 1))));
     }
+}
+
+#[test]
+fn the_finder_counts_every_open_read_and_job_its_readers_did_for_the_log() {
+    // Arrange: two copies of a 3 MiB file and a third that differs in its
+    // first block, as one size group; and two small files to hash whole.
+    let size = 3usize << 20;
+    let same: Vec<u8> = (0..size).map(|i| (i % 241) as u8).collect();
+    let mut other = same.clone();
+    other[0] ^= 1;
+    let source = Bytes(HashMap::from([
+        (PathBuf::from("a"), same.clone()),
+        (PathBuf::from("b"), same),
+        (PathBuf::from("c"), other),
+        (PathBuf::from("s1"), b"small".to_vec()),
+        (PathBuf::from("s2"), b"small".to_vec()),
+    ]));
+    let finder = Finder::start(Arc::new(source), 3, Reading::default()).expect("readers");
+
+    // Act
+    finder.give(Job::Group(["a", "b", "c"].map(|n| candidate(n, size as u64)).to_vec()));
+    let jobs = 1 + finder.give_whole(vec![candidate("s1", 5), candidate("s2", 5)]);
+    let found: Vec<Found> = (0..jobs).filter_map(|_| finder.next()).collect();
+    let stats = finder.stats();
+
+    // Assert: a, b and c opened, and the small files; c read for its first
+    // block only; every byte read counted, and time spent on each kind.
+    assert_eq!(found.len(), jobs);
+    assert_eq!(stats.readers, 3);
+    assert_eq!((stats.jobs, stats.queued), (jobs as u64, 0));
+    assert!(stats.opens >= 5, "{stats:?}");
+    assert_eq!(stats.read, finder.read());
+    assert_eq!(
+        stats.read,
+        2 * size as u64 + crate::lockstep::FIRST_BLOCK as u64 + 10,
+        "{stats:?}"
+    );
+    assert!(
+        stats.reads >= 2 * (size / crate::lockstep::LAST_BLOCK) as u64,
+        "{stats:?}"
+    );
+    assert!(stats.busy >= stats.open_time && !stats.read_time.is_zero(), "{stats:?}");
 }

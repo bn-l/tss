@@ -325,6 +325,19 @@ Performance cores plus two, at most eight: six on this Mac, against eight before
 
 **Two 3 GiB files miss 6 GB/s by 5%.** On the large fixture each run reads 57.7 GB, since its files are mostly holes, read as zeros. The tab's search is timed from its folder's scan ending to its own end (`the duplicates search finished`, a log line added for this); `--duplicates` includes its scan, about 2.7 s.
 
+### 32 readers (9 Dec)
+
+A search of `/` on 9 Dec read about 300 MB/s through many small files with its CPU 40% busy: waiting on the disk with too few reads in flight. Readers went from one a core, up to eight, to 32 on an SSD. Size groups are still hashed one a core at most, in the hashing pool, and small files are read on the readers' own threads, 32 at once. `tss --duplicates` on the large fixture, a fresh hash cache each run, 5 runs each, this Mac, one session:
+
+| Build | Time (mean) | Peak memory |
+|---|---|---|
+| 8 readers (the new code, readers set back) | 11.06 s (10.43–12.73 s) | 132 MiB |
+| 32 readers, a hashing pool of one thread a reader | 13.24 s (12.89–13.59 s) | 237 MiB |
+| 32 readers, the pool one thread a core | 9.50 s (9.38–9.60 s) | 221 MiB |
+| The same, big read buffers given back between jobs (kept) | 10.11 s (9.88–10.23 s) | 164 MiB |
+
+The fixture's files are mostly holes, so this measures hashing, where more readers help least; what they do for small files on a real disk shows in the log of the next run of `/` (`duplicates: reading`, every 5 s). The 32 readers hold about 30 MiB more at the peak than 8 did. Target ≤ 10.8 s: met.
+
 ### Peak memory, large fixture (8 Dec)
 
 `scripts/peak-mem.sh fixtures/large --label large-responsive`, three runs each, median; the Smart tab's rules on.

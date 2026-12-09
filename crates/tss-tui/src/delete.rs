@@ -382,6 +382,7 @@ pub fn poll(app: &mut App) -> bool {
                         d.done += 1;
                         d.size += size;
                         app.marks.remove(&item);
+                        app.space.refresh();
                         if let (Some(dupes), Some(tree)) = (app.dupes.as_mut(), app.engine.tree())
                             && !dupes.forget(tree, item)
                         {

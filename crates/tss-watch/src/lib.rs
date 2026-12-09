@@ -326,7 +326,8 @@ impl Watch {
                         followed.insert(new);
                     }
                     Err(e) => {
-                        warn!(path = %new.display(), "can't watch a folder: {e}");
+                        warn!("can't watch a folder: {e}");
+                        tracing::debug!(path = %new.display(), "can't watch a folder");
                     }
                 }
             }

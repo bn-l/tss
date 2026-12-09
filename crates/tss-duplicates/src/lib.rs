@@ -25,6 +25,7 @@ mod original;
 pub mod replace;
 mod runner;
 mod source;
+mod stats;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -35,6 +36,7 @@ pub use lockstep::{Lockstep, PARANOID_MEMORY, lockstep, whole};
 pub use original::{First, is_referenced, is_referenced_path, original, removable};
 pub use runner::{Finder, Found, Job, Reading};
 pub use source::{Disk, Identity, Opened, Source};
+pub use stats::{Mix, Stats};
 use tss_scan::names;
 use tss_tree::{DirId, FileFlags, FileKind, Tree};
 
@@ -317,13 +319,17 @@ pub fn find(tree: &Tree, top: DirId, min_size: u64, same_layout: bool, finder: &
         }
     }
     let running = folders::running(tree, top, &groups, min_size);
-    let mut hashes: std::collections::HashMap<(DirId, Vec<u8>), blake3::Hash> = groups
-        .iter()
-        .flat_map(|g| g.members.iter().map(|m| ((m.dir, m.name.clone()), g.hash)))
-        .collect();
+    let mut hashes = folders::Hashes::default();
+    for g in &groups {
+        for m in &g.members {
+            hashes.insert(m.dir, m.name.clone(), g.hash);
+        }
+    }
     for _ in 0..finder.give_whole(running.small) {
         if let Some(Found::Hashed { hashed, failed: f }) = finder.next() {
-            hashes.extend(hashed.into_iter().map(|(c, h)| ((c.dir, c.name), h)));
+            for (c, h) in hashed {
+                hashes.insert(c.dir, c.name, h);
+            }
             failed.extend(f.into_iter().map(|(p, e)| (p, e.to_string())));
         }
     }

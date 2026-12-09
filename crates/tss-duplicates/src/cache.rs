@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use tracing::{debug, warn};
+use tracing::{info, warn};
 
 use crate::Identity;
 
@@ -117,6 +117,7 @@ impl HashCache {
 
     /// What the file holds; nothing if it is missing or not one of ours.
     fn load(&self) -> HashMap<Key, (Learned, u32)> {
+        let began = std::time::Instant::now();
         let bytes = match fs::read(&self.path) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return HashMap::new(),
@@ -139,7 +140,14 @@ impl HashCache {
             out.insert(key, entry);
             rest = after;
         }
-        debug!(entries = out.len(), "hash cache loaded");
+        // The file is read whole, then decoded: both held at once, a peak
+        // the memory log should be able to tell apart.
+        info!(
+            entries = out.len(),
+            file_mb = bytes.len() / 1_000_000,
+            seconds = began.elapsed().as_secs_f64(),
+            "hash cache loaded"
+        );
         out
     }
 
@@ -193,16 +201,25 @@ impl HashCache {
         if !self.dirty.swap(false, Ordering::Relaxed) {
             return Ok(());
         }
+        let began = std::time::Instant::now();
         let oldest = today().saturating_sub(KEEP_DAYS);
         let mut out = MAGIC.to_vec();
-        for (key, (learned, used)) in self.entries().iter().filter(|(_, (_, used))| *used >= oldest) {
+        let entries = self.entries();
+        for (key, (learned, used)) in entries.iter().filter(|(_, (_, used))| *used >= oldest) {
             encode(&mut out, key, learned, *used);
         }
+        let held = entries.len();
+        drop(entries);
         if let Err(e) = tss_os::fs::write_atomic(&self.path, |w| w.write_all(&out)) {
             self.dirty.store(true, Ordering::Relaxed);
             return Err(e);
         }
-        debug!(bytes = out.len(), "hash cache saved");
+        info!(
+            entries = held,
+            file_mb = out.len() / 1_000_000,
+            seconds = began.elapsed().as_secs_f64(),
+            "hash cache saved"
+        );
         Ok(())
     }
 }

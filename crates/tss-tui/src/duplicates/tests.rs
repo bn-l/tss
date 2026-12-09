@@ -660,50 +660,102 @@ fn copy_in(tree: &Tree, dir: DirId) -> Candidate {
     }
 }
 
+/// A folder no edit here touches, not in the tree: the other copy of
+/// each folder probed.
+const FAR: DirId = DirId(9_999);
+
+/// What `edit` takes off: of a group with a copy in each of `a`, `a/b`
+/// and `c`, which copies; of folder groups pairing each of them with a
+/// folder nothing touches, which folders.
+fn taken_by(tree: &Tree, dirs: [DirId; 3], edit: &Edit) -> ([bool; 3], [bool; 3]) {
+    let hash = blake3::hash(b"x.bin");
+    let probe = |d: DirId| {
+        let mut r = Results::default();
+        r.add_groups(vec![Group {
+            size: 4_096,
+            hash,
+            members: dirs.iter().map(|&x| copy_in(tree, x)).collect(),
+        }]);
+        let pair = FolderGroup {
+            dirs: vec![d, FAR],
+            allocated: 4_096,
+            files: 1,
+        };
+        let hashes = r.take_hashes();
+        r.put_matched(Matched::new(vec![pair], hashes));
+        r.apply(tree, edit)
+    };
+    let taken = probe(dirs[0]);
+    let files = dirs.map(|d| taken.files.contains(&(hash, d, b"x.bin".to_vec())));
+    let folders = dirs.map(|d| probe(d).folders.contains(&d));
+    (files, folders)
+}
+
 #[test]
 fn a_delete_or_a_change_takes_off_exactly_the_copies_and_folders_it_makes_uncertain() {
-    // Arrange
-    let (_dir, engine, [a, b, c]) = nested();
-    let tree = engine.tree().expect("a tree");
+    // Arrange: the same edits on the tree as it is, and, for a folder
+    // gone, on the tree it has already left, as the tab hears of it.
+    let (_dir, mut engine, [a, b, c]) = nested();
     let edits = [
-        ("folder a deleted", Edit::Forget(Item::Dir(a))),
-        ("folder a/b deleted", Edit::Forget(Item::Dir(b))),
-        ("a/b/x.bin deleted", Edit::Forget(Item::file(b, b"x.bin"))),
+        (
+            "folder a deleted",
+            Edit::Gone {
+                dir: a,
+                parent: Some(DirId::ROOT),
+            },
+        ),
+        (
+            "folder a/b deleted",
+            Edit::Gone {
+                dir: b,
+                parent: Some(a),
+            },
+        ),
+        (
+            "a/b/x.bin deleted",
+            Edit::File {
+                dir: b,
+                name: model::name_hash(b"x.bin"),
+            },
+        ),
         ("a/b read again", Edit::Changed(b)),
+    ];
+    let expected = [
+        ("folder a deleted", [true, true, false], [true, true, false]),
+        ("folder a/b deleted", [false, true, false], [true, true, false]),
+        ("a/b/x.bin deleted", [false, true, false], [true, true, false]),
+        ("a/b read again", [false, true, false], [true, true, false]),
     ];
 
     // Act: which of the files in a, a/b and c go, and which of the
     // folders a, a/b and c, as copies of others.
-    let gone: Vec<(&str, [bool; 3], [bool; 3])> = edits
+    let tree = engine.tree().expect("a tree");
+    let in_place: Vec<(&str, [bool; 3], [bool; 3])> = edits
         .iter()
         .map(|(what, e)| {
-            let files = [a, b, c].map(|d| copy_gone(tree, e, &copy_in(tree, d)));
-            let folders = [a, b, c].map(|d| folder_gone(tree, e, d));
+            let (files, folders) = taken_by(tree, [a, b, c], e);
             (*what, files, folders)
         })
         .collect();
+    engine.forget(a).expect("a out of the tree");
+    let tree = engine.tree().expect("a tree");
+    let after = taken_by(tree, [a, b, c], &edits[0].1);
 
     // Assert: a folder goes with anything inside it, and with anything it
     // is inside; c, untouched, stays.
-    assert_eq!(
-        gone,
-        [
-            ("folder a deleted", [true, true, false], [true, true, false]),
-            ("folder a/b deleted", [false, true, false], [true, true, false]),
-            ("a/b/x.bin deleted", [false, true, false], [true, true, false]),
-            ("a/b read again", [false, true, false], [true, true, false]),
-        ]
-    );
+    assert_eq!(in_place, expected);
+    assert_eq!(after, (expected[0].1, expected[0].2), "a, once out of the tree");
 }
 
 #[test]
 fn a_group_left_with_one_copy_leaves_the_list_and_one_left_with_more_is_weighed_again() {
-    // Arrange: two groups of three: one in a, a/b and c; one in c and two
-    // copies of it elsewhere in c's folder.
+    // Arrange: two groups of three: one in a, a/b and c; one in a/b and two
+    // copies of it elsewhere in c.
     let (_dir, engine, [a, b, c]) = nested();
     let tree = engine.tree().expect("a tree");
-    let listed = |copies: Vec<Candidate>| Listed {
-        key: Key::Files(blake3::hash(copies[0].path.as_os_str().as_encoded_bytes())),
+    let (one, two) = (blake3::hash(b"one"), blake3::hash(b"two"));
+    let listed = |hash, copies: Vec<Candidate>| Listed {
+        key: Key::Files(hash),
         folder: false,
         original: 0,
         removable: vec![1, 2],
@@ -718,19 +770,26 @@ fn a_group_left_with_one_copy_leaves_the_list_and_one_left_with_more_is_weighed_
         ..copy_in(tree, c)
     };
     let mut list = vec![
-        listed(vec![copy_in(tree, a), copy_in(tree, b), copy_in(tree, c)]),
-        listed(vec![copy_in(tree, b), in_c("y.bin"), in_c("z.bin")]),
+        listed(one, vec![copy_in(tree, a), copy_in(tree, b), copy_in(tree, c)]),
+        listed(two, vec![copy_in(tree, b), in_c("y.bin"), in_c("z.bin")]),
     ];
+    let lines = Lines::of(&list);
+    let x = b"x.bin".to_vec();
+    let taken = Taken {
+        files: vec![(one, a, x.clone()), (one, b, x.clone()), (two, b, x)],
+        folders: Vec::new(),
+    };
 
     // Act: folder a deleted, with a/b inside it.
-    let changed = edit_list(tree, &Edit::Forget(Item::Dir(a)), &mut list, &[], First::default());
+    let mut touched = take_off(&mut list, &lines, &taken, &[], First::default());
+    touched.sort_unstable();
 
-    // Assert: the first group, left with c's copy alone, goes; the second
-    // keeps two, and wastes one copy's bytes.
-    assert!(changed);
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].copies.len(), 2);
-    assert_eq!(list[0].waste, 4_096);
+    // Assert: the first group, left with c's copy alone, is no longer
+    // shown; the second keeps two, and wastes one copy's bytes.
+    assert_eq!(touched, [(0, 8_192, true), (1, 8_192, true)]);
+    assert_eq!(rows(&HashSet::new(), &list), [Row::Group(1)]);
+    assert_eq!(list[1].copies.len(), 2);
+    assert_eq!(list[1].waste, 4_096);
 }
 
 #[cfg(unix)]
@@ -784,4 +843,153 @@ fn hard_linking_a_copy_reads_both_its_folder_and_its_original_s_again_so_the_lin
         app.tree().expect("a tree").totals(DirId::ROOT),
         fresh.tree().expect("a tree").totals(DirId::ROOT)
     );
+}
+
+/// The tab on a generated tree, its search done, holding a copy of every
+/// file in about half the folders with files, two by two, and every two of
+/// those folders as copies of each other: a result many times what the
+/// busy benchmark finds. The other folders, and every folder above them,
+/// hold no copies. Returns the interface, what can read the tree's folders
+/// again, and the two kinds of folder.
+fn found_in_half() -> (App, crate::testing::SimRescanner, Vec<DirId>, Vec<DirId>) {
+    let (engine, sim, ids) = crate::testing::scan(7, 20_000);
+    let rescanner = crate::testing::SimRescanner {
+        sim,
+        ids: std::sync::Mutex::new(ids),
+        sent: Arc::default(),
+        focused: Arc::default(),
+    };
+    let mut app = App::new(engine, Options::default());
+    let tree = app.tree().expect("a tree");
+    let with_files: Vec<DirId> = tree
+        .top_down(DirId::ROOT)
+        .into_iter()
+        .filter(|&d| d != DirId::ROOT && tree.file_count(d) > 0)
+        .collect();
+    // Every other folder at the top holds copies, all through: so no folder
+    // above one holding none is a copy either.
+    let tops: Vec<DirId> = tree.children(DirId::ROOT).collect();
+    let holds = |d: DirId| {
+        let top = std::iter::successors(Some(d), |&x| tree.parent(x))
+            .take_while(|&x| x != DirId::ROOT)
+            .last();
+        tops.iter().position(|&t| Some(t) == top).is_some_and(|i| i % 2 == 0)
+    };
+    let (holding, free): (Vec<DirId>, Vec<DirId>) = with_files.into_iter().partition(|&d| holds(d));
+    assert!(free.len() >= 20, "{} folders holding nothing", free.len());
+    let files: Vec<Candidate> = holding
+        .iter()
+        .flat_map(|&dir| {
+            let folder = tree.path(dir);
+            tree.files(dir)
+                .iter()
+                .map(|f| Candidate {
+                    dir,
+                    name: f.name.to_vec(),
+                    path: PathBuf::from(names::to_os(&names::join([folder.as_slice(), &f.name]))),
+                    size: f.apparent,
+                    allocated: f.allocated,
+                    mtime: f.mtime,
+                    data: None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut d = Dupes::new(DirId::ROOT, &Settings::default(), app.engine.feed_now());
+    let groups = files
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(k, pair)| Group {
+            size: pair[0].size,
+            hash: blake3::hash(&(k as u64).to_le_bytes()),
+            members: pair.to_vec(),
+        })
+        .collect();
+    d.results.add_groups(groups);
+    let folders = holding
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| FolderGroup {
+            dirs: pair.to_vec(),
+            allocated: tree.totals(pair[0]).allocated,
+            files: 1,
+        })
+        .collect();
+    let hashes = d.results.take_hashes();
+    d.results.put_matched(Matched::new(folders, hashes));
+    d.stage = Stage::Done;
+    d.relist();
+    app.dupes = Some(d);
+    crate::testing::until(&mut app, |a| a.dupes.as_ref().is_some_and(Dupes::settled));
+    (app, rescanner, holding, free)
+}
+
+/// Folder `dir` read again, as the watch reads one that changed.
+fn read_again(app: &mut App, rescanner: &crate::testing::SimRescanner, dir: DirId) {
+    let path = PathBuf::from(names::to_os(&app.tree().expect("a tree").path(dir)));
+    let (own, batch) = rescanner.listing(&path).expect("its listing");
+    app.engine
+        .relist(dir, &own, &batch)
+        .expect("a tree")
+        .expect("read again");
+}
+
+/// The folders of the copies the list shows.
+fn listed_in(d: &Dupes) -> HashSet<DirId> {
+    d.rows
+        .iter()
+        .filter_map(|r| match r {
+            Row::Group(g) => Some(*g),
+            Row::Copy(..) => None,
+        })
+        .flat_map(|g| d.list[g].copies.iter().map(|c| c.dir))
+        .collect()
+}
+
+#[test]
+fn a_folder_read_again_costs_the_tab_only_what_it_holds_however_much_was_found() {
+    // Arrange: thousands of groups found; twenty folders holding no copy,
+    // and one holding some, about to be read again, as the watch reads
+    // folders that changed (the user's 9 Dec run of `/`: 11,744 of them
+    // held the interface up for 400 s in all).
+    let (mut app, rescanner, holding, free) = found_in_half();
+    let d = app.dupes.as_ref().expect("the tab");
+    let (files, folders) = d.results.counts();
+    assert!(files + folders > 2_000, "{} groups found", files + folders);
+    let (examined, builds) = (d.results.examined, d.builds);
+
+    // Act: the twenty read again, a pass of the loop after each.
+    for &dir in free.iter().take(20) {
+        read_again(&mut app, &rescanner, dir);
+        app.tick();
+    }
+    let d = app.dupes.as_ref().expect("the tab");
+    let (looked, built) = (d.results.examined - examined, d.builds - builds);
+    read_again(&mut app, &rescanner, holding[0]);
+    app.tick();
+
+    // Assert: each change looked at what lies in its folder and above it,
+    // and no more; nothing changed, so nothing was weighed again. The
+    // folder holding copies took them off the list at once.
+    assert!(
+        looked <= 20 * 64,
+        "{looked} things looked at for 20 folders holding nothing"
+    );
+    assert_eq!(
+        built, 0,
+        "the list was built again for changes that took nothing off it"
+    );
+    let d = app.dupes.as_ref().expect("the tab");
+    assert!(
+        !listed_in(d).contains(&holding[0]),
+        "a copy in the folder read again is still listed"
+    );
+    assert!(listed_in(d).contains(&holding[2]), "copies elsewhere stay listed");
+    // The lines, total and count kept as they went are those of the list.
+    assert_eq!(d.rows, rows(&d.open, &d.list));
+    assert_eq!(d.low, d.list.iter().map(shown_waste).sum::<u64>());
+    assert_eq!(d.shown, d.rows.iter().filter(|r| matches!(r, Row::Group(_))).count());
 }

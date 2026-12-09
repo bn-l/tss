@@ -28,7 +28,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tss_delete::{Journal, Protect, hex, unhex};
 use tss_os::identity::FileIdentity;
 use tss_scan::names;
@@ -187,12 +187,8 @@ impl Replacer {
                 if let Err(e) = self.journal.done(id) {
                     warn!("replaced, but can't write the journal: {e}");
                 }
-                info!(
-                    copy = %copy.path.display(),
-                    original = %original.path.display(),
-                    ?how,
-                    "replaced a copy"
-                );
+                info!(?how, "replaced a copy");
+                debug!(copy = %copy.path.display(), original = %original.path.display(), "replaced a copy");
                 Ok(())
             }
             Err(err) => {
@@ -200,7 +196,8 @@ impl Replacer {
                     Ok(()) => true,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => true,
                     Err(e) => {
-                        warn!(temp = %temp.display(), "couldn't remove temp file after failed replace: {e}");
+                        warn!("couldn't remove temp file after failed replace: {e}");
+                        debug!(temp = %temp.display(), "couldn't remove temp file after failed replace");
                         false
                     }
                 };
@@ -319,11 +316,13 @@ fn share(copy: &Candidate, snap_c: Snapshot, original: &Candidate, snap_o: Snaps
     }
     match dedupe(o.as_fd(), c.as_fd(), copy.size) {
         Ok(Deduped::All) => {
-            info!(copy = %copy.path.display(), original = %original.path.display(), "shared a copy's data with its original");
+            info!("shared a copy's data with its original");
+            debug!(copy = %copy.path.display(), original = %original.path.display(), "shared a copy's data");
             Ok(())
         }
         Ok(Deduped::Differs(at)) => {
-            warn!(copy = %copy.path.display(), at, "the copy differs from its original");
+            warn!(at, "the copy differs from its original");
+            debug!(copy = %copy.path.display(), "the copy differs from its original");
             Err(Refused::Changed(escaped_path(&copy.path)))
         }
         // Ranges are always aligned, so `EINVAL` is a file system that
@@ -379,7 +378,8 @@ pub fn recover(path: &Path) -> io::Result<Vec<Recovered>> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(e),
         };
-        info!(copy = %copy.display(), removed, "recovered an interrupted replacement");
+        info!(removed, "recovered an interrupted replacement");
+        debug!(copy = %copy.display(), "recovered an interrupted replacement");
         out.push(Recovered { copy, removed });
     }
     journal.clear()?;

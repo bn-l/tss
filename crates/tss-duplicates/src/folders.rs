@@ -65,6 +65,66 @@ pub struct Running {
 /// A file, by its folder and name.
 pub type Key = (DirId, Vec<u8>);
 
+/// Files' hashes, by folder and then by name, so what is known of one
+/// folder's files is found, moved or forgotten at once when it changes,
+/// whatever else is known.
+#[derive(Clone, Debug, Default)]
+pub struct Hashes {
+    by_dir: HashMap<DirId, HashMap<Vec<u8>, blake3::Hash>>,
+    len: usize,
+}
+
+impl Hashes {
+    pub fn insert(&mut self, dir: DirId, name: Vec<u8>, hash: blake3::Hash) {
+        if self.by_dir.entry(dir).or_default().insert(name, hash).is_none() {
+            self.len += 1;
+        }
+    }
+
+    pub fn get(&self, dir: DirId, name: &[u8]) -> Option<&blake3::Hash> {
+        self.by_dir.get(&dir)?.get(name)
+    }
+
+    /// Forgets the hashes of folder `dir`'s files; how many there were.
+    pub fn forget(&mut self, dir: DirId) -> usize {
+        let gone = self.by_dir.remove(&dir).map_or(0, |files| files.len());
+        self.len -= gone;
+        gone
+    }
+
+    /// What is known of folder `from`'s files, now known as `to`.
+    pub fn move_to(&mut self, from: DirId, to: DirId) {
+        if let Some(files) = self.by_dir.remove(&from) {
+            self.len -= self.by_dir.get(&to).map_or(0, HashMap::len);
+            self.by_dir.insert(to, files);
+        }
+    }
+
+    /// Whether anything is known of folder `dir`'s files.
+    pub fn holds(&self, dir: DirId) -> bool {
+        self.by_dir.contains_key(&dir)
+    }
+
+    /// The folders whose files' hashes are known.
+    pub fn dirs(&self) -> impl Iterator<Item = DirId> + '_ {
+        self.by_dir.keys().copied()
+    }
+
+    /// How many folders' files' hashes are known.
+    pub fn folders(&self) -> usize {
+        self.by_dir.len()
+    }
+
+    /// How many files' hashes are known.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 /// Folders at or below `top` whose every file of at least `min_size` bytes
 /// has a copy in `groups`, read completely, holding something, and sharing
 /// their count and length of files with another such folder: those that
@@ -155,12 +215,7 @@ pub fn running<G: std::borrow::Borrow<Group>>(tree: &Tree, top: DirId, groups: &
 /// The folders of `running` with the same contents, given every file's
 /// hash in `hashes`, and laid out alike if `same_layout`: the groups of
 /// copies, largest waste first, only the topmost of a nested set.
-pub fn folder_groups(
-    tree: &Tree,
-    running: &[DirId],
-    hashes: &HashMap<Key, blake3::Hash>,
-    same_layout: bool,
-) -> Vec<FolderGroup> {
+pub fn folder_groups(tree: &Tree, running: &[DirId], hashes: &Hashes, same_layout: bool) -> Vec<FolderGroup> {
     let wanted: HashSet<DirId> = running.iter().copied().collect();
     // Each folder's (hash_sum, file_count, file_only_bytes), children first;
     // none if a file wasn't read, so it can't be shown to match. Using file-only
@@ -187,7 +242,7 @@ pub fn folder_groups(
             let mut sum = Some(([0u64; 4], 0u64, 0u64));
             let mut layout = [0u64; 4];
             for f in tree.files_at(d, 0..tree.file_count(d) as u32) {
-                let h = hashes.get(&(d, f.name.to_vec()));
+                let h = hashes.get(d, &f.name);
                 if same_layout && let Some(h) = h {
                     layout = add(layout, named(b"f", &f.name, h.as_bytes()));
                 }
@@ -296,17 +351,12 @@ fn layout(tree: &Tree, dir: DirId) -> BTreeMap<Vec<u8>, Candidate> {
 /// for replacing them one by one (plan, section 9.6): none unless the two
 /// hold the same files at the same paths with the same contents, by
 /// `hashes`. Empty files free nothing, so they aren't paired.
-pub fn pairs(
-    tree: &Tree,
-    copy: DirId,
-    original: DirId,
-    hashes: &HashMap<Key, blake3::Hash>,
-) -> Option<Vec<(Candidate, Candidate)>> {
+pub fn pairs(tree: &Tree, copy: DirId, original: DirId, hashes: &Hashes) -> Option<Vec<(Candidate, Candidate)>> {
     let (copies, originals) = (layout(tree, copy), layout(tree, original));
     if copies.len() != originals.len() {
         return None;
     }
-    let hash = |c: &Candidate| hashes.get(&(c.dir, c.name.clone()));
+    let hash = |c: &Candidate| hashes.get(c.dir, &c.name);
     let mut out = Vec::new();
     for (rel, c) in copies {
         let o = originals.get(&rel)?;

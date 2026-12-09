@@ -27,7 +27,7 @@ mod worker;
 pub use backend::{Backend, Child, listing};
 pub use batches::Batches;
 pub use entry::{EntryBatch, EntryFlags, EntryKind, RawEntry};
-pub use handles::raise_open_file_limit;
+pub use handles::{open_file_limit, raise_open_file_limit};
 pub use ids::{DirId, DirIds};
 pub use message::{DirStatus, Message, Operation, error_text};
 pub use runtime::{default_threads, start};

@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use crossterm::event::KeyEvent;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tracing::warn;
+use tracing::{debug, warn};
 use tss_duplicates::Candidate;
 use tss_duplicates::replace::{How, Refused};
 use tss_scan::{DirId, names};
@@ -149,7 +149,8 @@ pub fn poll(app: &mut App) -> bool {
                     Ok(()) => r.ok[i] = true,
                     Err(why) => {
                         let name = names::escape(&r.plan.pairs[i].0.name).into_owned();
-                        warn!(path = %r.plan.pairs[i].0.path.display(), "not replaced: {why}");
+                        warn!("not replaced: {why}");
+                        debug!(path = %r.plan.pairs[i].0.path.display(), "not replaced");
                         let said = strings::fill(app.words.replace.refused, &[("name", &name), ("why", &why)]);
                         app.say(said);
                     }
@@ -184,6 +185,7 @@ fn finish(app: &mut App, r: &Replacing) {
     if done.is_empty() {
         return;
     }
+    app.space.refresh();
     // A folder counts once every one of its files is replaced.
     let whole: Vec<&Candidate> = r
         .plan
@@ -201,11 +203,7 @@ fn finish(app: &mut App, r: &Replacing) {
     if let (Some(d), Some(tree)) = (app.dupes.as_mut(), app.engine.tree()) {
         match r.plan.how {
             How::Link => {
-                d.unlist(
-                    tree,
-                    done.iter().map(|(copy, _)| copy.path.as_path()),
-                    whole.iter().map(|f| f.dir),
-                );
+                d.unlist(tree, done.iter().map(|(copy, _)| copy), whole.iter().map(|f| f.dir));
             }
             How::Clone => {
                 d.cloned(done.iter().map(|(c, o)| (c, o)));

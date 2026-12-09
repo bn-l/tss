@@ -192,8 +192,10 @@ fn breadcrumb(app: &mut App, buf: &mut Buffer, r: Rect) {
 /// The scan's progress or the item count, what couldn't be read, a passing
 /// message, and the tab's main keys.
 fn status_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
-    if app.resident.is_none_or(|(at, _)| app.now - at >= 1.0) {
-        app.resident = tss_os::memory::resident().map(|bytes| (app.now, bytes));
+    if let Some(tree) = app.engine.tree() {
+        let (cwd, waker) = (app.cwd, app.waker());
+        let path = || std::path::PathBuf::from(names::to_os(&tree.path(cwd)));
+        app.space.ask(app.now, tree.dir_device(cwd), path, waker);
     }
     let mut unreadable = None;
     status_bar_text(app, buf, r, &mut unreadable);
@@ -237,8 +239,13 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
         let s = strings::fill(words.status.items, &[("count", &text::count(items))]);
         x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.dim, th.chrome));
     }
-    if let Some((_, bytes)) = app.resident {
-        let s = strings::fill(words.status.memory, &[("size", &text::size(bytes))]);
+    let free = app.tree().and_then(|t| app.space.free(t.dir_device(app.cwd)));
+    if let Some(bytes) = free {
+        let s = strings::fill(words.status.free, &[("size", &text::size(bytes))]);
+        x = ui::put(buf, x + 2, r.y, &s, 20, Ink::new(th.dim, th.chrome));
+    }
+    if let Some(usage) = app.telemetry.usage() {
+        let s = strings::fill(words.status.memory, &[("size", &text::size(usage.footprint))]);
         x = ui::put(buf, x + 2, r.y, &s, 20, Ink::new(th.faint, th.chrome));
     }
     // The engine scanning: behind a cached tree, the fresh scan's.

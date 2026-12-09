@@ -8,7 +8,9 @@
 //! where the tree's blocks can't use them. `Pages` takes blocks of 64 KiB or
 //! more straight from the OS, which backs a page only once it is written,
 //! and gives them back the moment they are freed. On the large fixture it
-//! lowered tss's peak resident memory from 49.5–50.6 MiB to 48.6–48.7.
+//! lowered tss's peak resident memory from 49.5–50.6 MiB to 48.6–48.7. It
+//! counts the large blocks it holds ([`mapped`]), for the log to set beside
+//! the process's footprint.
 //!
 //! [`Counting`] counts the bytes allocated, now and at the peak, so a tool
 //! can measure a scan's heap exactly (section 12.8). Resident memory as the
@@ -65,7 +67,10 @@ unsafe impl GlobalAlloc for Pages {
         // SAFETY: a null address asks the OS to choose where to map, so no
         // memory of ours is touched.
         match unsafe { rustix::mm::mmap_anonymous(std::ptr::null_mut(), layout.size(), rw, private) } {
-            Ok(block) => block.cast(),
+            Ok(block) => {
+                MAPPED.fetch_add(layout.size(), Ordering::Relaxed);
+                block.cast()
+            }
             Err(_) => std::ptr::null_mut(),
         }
     }
@@ -87,12 +92,23 @@ unsafe impl GlobalAlloc for Pages {
             // the caller is done with it. Unmapping can fail only for a
             // range that wasn't mapped, which `large` rules out.
             let _ = unsafe { rustix::mm::munmap(block.cast(), layout.size()) };
+            MAPPED.fetch_sub(layout.size(), Ordering::Relaxed);
         } else {
             // SAFETY: `block` came from the system allocator with `layout`.
             unsafe { System.dealloc(block, layout) }
         }
     }
 }
+
+/// Bytes of large blocks [`Pages`] holds from the OS now: the tree's
+/// arrays and blocks of names, and every other buffer of 64 KiB or more.
+/// What the process uses beyond them is small blocks, its code and its
+/// threads' stacks. None on Windows, where `Pages` is the system's heap.
+pub fn mapped() -> Option<usize> {
+    cfg!(unix).then(|| MAPPED.load(Ordering::Relaxed))
+}
+
+static MAPPED: AtomicUsize = AtomicUsize::new(0);
 
 /// Windows' own heap already takes large blocks straight from the OS.
 #[cfg(not(unix))]
@@ -278,5 +294,25 @@ mod tests {
         assert!(bytes.iter().all(|&b| b == 0));
         // SAFETY: allocated just above with `layout`.
         unsafe { Pages.dealloc(block, layout) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_large_blocks_held_are_counted_until_they_are_freed() {
+        // Arrange: a block far larger than the other tests here ever hold.
+        let layout = Layout::from_size_align(64 << 20, 8).expect("a valid layout");
+
+        // Act
+        // SAFETY: a non-zero size; freed below with the same layout.
+        let block = unsafe { Pages.alloc(layout) };
+        let held = mapped().expect("counted on unix");
+        // SAFETY: allocated just above with `layout`.
+        unsafe { Pages.dealloc(block, layout) };
+        let freed = mapped().expect("counted on unix");
+
+        // Assert
+        assert!(!block.is_null());
+        assert!(held >= 64 << 20, "{held} bytes counted while held");
+        assert!(freed < 64 << 20, "{freed} bytes counted once freed");
     }
 }

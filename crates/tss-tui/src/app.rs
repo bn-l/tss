@@ -332,9 +332,11 @@ pub struct App {
     pub dialog_seen: Cell<bool>,
     /// Seconds since the interface started.
     pub now: f64,
-    /// The process's resident memory, and when it was read: once a second
-    /// is enough for the status bar (plan, section 5.6).
-    pub resident: Option<(f64, u64)>,
+    /// The process's memory, read once a second, for the status bar and
+    /// the log (plan, section 5.6).
+    pub telemetry: crate::telemetry::Telemetry,
+    /// The room left on the volume of the folder on screen.
+    pub space: crate::space::Space,
     message: Option<(String, f64)>,
     pub quit: bool,
     pub regions: Regions,
@@ -420,7 +422,8 @@ impl App {
             overlay: None,
             dialog_seen: Cell::new(false),
             now: 0.0,
-            resident: None,
+            telemetry: crate::telemetry::Telemetry::default(),
+            space: crate::space::Space::default(),
             message: None,
             quit: false,
             regions: Regions::default(),
@@ -1302,6 +1305,17 @@ impl App {
     /// tab's readers and workers are listened to whichever tab shows, and
     /// what they bring is drawn, as the tab bar shows it on every tab.
     pub fn tick(&mut self) {
+        self.telemetry.read(self.now, || crate::telemetry::Doing {
+            tree: self.engine.tree().map_or(0, |t| t.memory() as u64),
+            fresh: self.incoming.as_ref().and_then(Engine::tree).map(|t| t.memory() as u64),
+            jobs: crate::background::running(),
+            scanning: !self.engine.is_finished() || self.incoming.is_some(),
+            entries: self.engine.progress().entries,
+            duplicates: self.dupes.as_ref().map(crate::duplicates::Dupes::summary),
+        });
+        if self.space.take() {
+            self.dirty = true;
+        }
         if self
             .message
             .as_ref()

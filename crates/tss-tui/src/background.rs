@@ -9,7 +9,7 @@
 //! told to stop ([`Cancel`]); the loop is woken as a result arrives.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crossbeam_channel::{Receiver, TryRecvError};
 use tss_ingest::{Cursor, Engine};
@@ -62,6 +62,15 @@ impl<T> Drop for Running<T> {
     }
 }
 
+/// Jobs running now, each holding a clone of the tree: what the engine's
+/// writes may have to copy the tree's chunks for, for the log.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// How many jobs are running now, each on a clone of the tree.
+pub fn running() -> usize {
+    RUNNING.load(Ordering::Relaxed)
+}
+
 /// Starts `job` on `tree`, a clone of the engine's taken at `cursor`, on
 /// rayon's threads. Its result, if it gives one, wakes `waker`; if it
 /// panics, it gives none.
@@ -74,6 +83,7 @@ pub fn start<T: Send + 'static>(
     let (send, result) = crossbeam_channel::bounded(1);
     let cancel = Cancel::default();
     let told = cancel.clone();
+    RUNNING.fetch_add(1, Ordering::Relaxed);
     rayon::spawn(move || {
         // A job that panics gives nothing: the panic hook has logged it, and
         // left to rayon, which has nowhere to send it, it would abort tss
@@ -82,6 +92,7 @@ pub fn start<T: Send + 'static>(
         // The clone goes before the result does, so the engine's tree,
         // once it has the result, writes without copying what it shared.
         drop(tree);
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
         if let Some(out) = out
             && !told.is_cancelled()
             && send.send(out).is_ok()

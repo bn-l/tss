@@ -26,6 +26,7 @@ live_here = "● live: the folders on screen"
 items = "{count} items"
 hashing = "hashing duplicates"
 unreadable = "! {count} unreadable"
+free = "{size} free"
 memory = "{size} in memory"
 over_limit = "! over the memory limit: a folder being listed holds more"
 

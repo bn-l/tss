@@ -1856,6 +1856,29 @@ fn the_status_bar_shows_the_memory_in_use_and_says_when_a_scan_went_over_its_lim
 }
 
 #[test]
+fn the_status_bar_says_how_much_room_is_left_on_the_volume_of_the_folder_on_screen() {
+    // Arrange: a folder on disk, scanned.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(root.join("sub")).expect("a folder");
+    std::fs::write(root.join("sub/a.txt"), b"some bytes").expect("a file");
+    let (engine, _) = crate::testing::on_disk(&root);
+    let mut app = App::new(engine, Options::default());
+    let device = app.tree().expect("a tree").dir_device(DirId::ROOT);
+
+    // Act: passes of the loop until the answer, asked off the loop, is in.
+    until(&mut app, |a| a.space.free(device).is_some());
+    let shown = text(&frame(&mut app));
+
+    // Assert: what the volume says, as the status bar puts it.
+    let free = app.space.free(device).expect("asked");
+    let said = strings::fill(STRINGS.status.free, &[("size", &crate::text::size(free))]);
+    assert!(shown.contains(&said), "{said:?} not in {shown}");
+    let close = tss_os::space::free(&root).expect("the volume says");
+    assert!(free.abs_diff(close) < 1 << 30, "{free} against {close}");
+}
+
+#[test]
 fn space_marks_the_selected_item_and_moves_to_the_next_staying_on_the_last() {
     // Arrange
     let mut app = app(Options::default());

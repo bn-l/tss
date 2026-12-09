@@ -5,11 +5,12 @@
 //! `getattrlistbulk(2)`, names and sizes together, and parses the records it
 //! returns. The parser is safe code over a byte slice that checks every offset.
 //! And [`alloc`]: the allocator `tss` runs on, which takes large blocks
-//! straight from the OS, and one that counts bytes, for measuring tools.
-//! And [`priority`], which puts scan threads in the background, and
-//! [`errno`], the names of the OS's error codes, and [`memory`], the
-//! process's resident memory. On Linux, [`extents`]:
-//! where a file's data lies, and sharing one file's data with another.
+//! straight from the OS and counts them, and one that counts bytes, for
+//! measuring tools. And [`priority`], which puts scan threads in the
+//! background, [`errno`], the names of the OS's error codes, and [`usage`],
+//! what the process uses of the machine: memory, CPU time, disk reads;
+//! [`space`], the room left on a volume. On Linux, [`extents`]: where a
+//! file's data lies, and sharing one file's data with another.
 //! [`bulk::clone_id`] says which files are clones on macOS. [`windir`] reads
 //! Windows directories a buffer at a time; its parser is built and tested
 //! everywhere, its calls on Windows alone.
@@ -26,9 +27,10 @@ pub mod fs;
 #[cfg(target_os = "macos")]
 pub mod fsevents;
 pub mod identity;
-pub mod memory;
 pub mod priority;
 pub mod processes;
+pub mod space;
 pub mod time;
+pub mod usage;
 pub mod user;
 pub mod windir;
