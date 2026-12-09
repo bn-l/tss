@@ -5,9 +5,9 @@
 //! shows what deleting the suggested ones would free.
 //!
 //! Nothing here walks the tree on the interface thread. The rules are
-//! matched on a worker against a clone of the tree, and again as the tree
-//! changes, paced, as the figures below a folder are ([`Below`]); a change
-//! that takes a match away takes it out at once. The slow checks run there
+//! matched on a worker against a clone of the tree, and as the tree
+//! changes, only where it changed ([`kept`]); a change that takes a match
+//! away takes it out at once. The slow checks run there
 //! too: whether git tracks a match (asked once for each path, the answer
 //! kept while it matches), whether a program its rule names runs, and
 //! whether deleting it is refused. They run again, on a worker, before `d`
@@ -24,18 +24,19 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tss_delete::Deleter;
 use tss_ingest::Change;
-use tss_scan::{DirId, names};
-use tss_smart::{At, Checks, Found, Rules, Safety, Why};
+use tss_scan::names;
+use tss_smart::{At, Changed, Checks, Found, Refound, Rules, Safety, Why};
 use tss_tree::Tree;
 
 use crate::app::{App, Tab};
 use crate::background::{Cancel, Pass, Polled, Running};
-use crate::below::{Below, For};
 use crate::keys::Action;
 use crate::model::{self, Item};
 use crate::strings::{self, Strings};
 use crate::text;
 use crate::ui::{self, Ink};
+
+mod kept;
 
 /// How safe a match is to delete, as the tab groups them, the safest
 /// first; last, those it won't offer.
@@ -158,8 +159,21 @@ pub struct Matches {
     suggested: u64,
     /// What every match comes to, a match inside another counted once.
     total: u64,
-    /// Mends so far: the list's rows are built again after one.
-    mends: u64,
+    /// Which matches these are, as worked out and mended: the list's rows
+    /// are built again for another.
+    stamp: u64,
+    /// Folders decided to work them out: what that cost.
+    decided: usize,
+    /// Every match as the matcher found it, mends aside: what the next job
+    /// starts from, handed over without copying on the interface thread.
+    found: Arc<Vec<Found>>,
+}
+
+/// Each set of matches worked out or mended has a stamp of its own.
+static STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn stamp() -> u64 {
+    STAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Matches {
@@ -217,7 +231,9 @@ impl Matches {
             sums,
             suggested,
             total,
-            mends: 0,
+            stamp: stamp(),
+            decided: 0,
+            found: Arc::default(),
         }
     }
 
@@ -243,7 +259,7 @@ impl Matches {
         });
         if self.items.len() != before {
             self.sums.retain(|_, s| s.count > 0);
-            self.mends += 1;
+            self.stamp = stamp();
         }
     }
 }
@@ -264,15 +280,19 @@ fn mend(m: &mut Matches, tree: &Tree, change: Change) {
 type Asked = Arc<Mutex<HashMap<PathBuf, bool>>>;
 
 /// The job that matches the rules against a clone of the tree, with the
-/// slow checks.
+/// slow checks: the whole tree, or, given the matches before and what
+/// changed since, only where it changed.
 fn work(
     rules: Arc<Rules>,
     asked: Asked,
     deleter: Option<Arc<Deleter>>,
+    since: Option<(Arc<Vec<Found>>, Changed)>,
 ) -> impl FnOnce(&Tree, &Cancel) -> Option<Matches> + Send + 'static {
     move |tree, cancel| {
         let root = PathBuf::from(names::to_os(&tree.path(tree.root())));
-        let found = rules.find(tree, &root, &|| cancel.is_cancelled())?;
+        let (before, changed) = since.unwrap_or_else(|| (Arc::default(), Changed::whole(tree.root())));
+        let before = Arc::try_unwrap(before).unwrap_or_else(|shared| (*shared).clone());
+        let Refound { found, decided } = rules.refind(tree, &root, before, &changed, &|| cancel.is_cancelled())?;
         let running = if found.iter().any(|f| !f.rule.guard.not_running.is_empty()) {
             tss_os::processes::running()
         } else {
@@ -294,6 +314,7 @@ fn work(
         // Answers for paths no longer matched go.
         let mut kept = HashMap::new();
         let mut items = Vec::with_capacity(found.len());
+        let shared = Arc::new(found.clone());
         for f in found {
             if cancel.is_cancelled() {
                 return None;
@@ -320,7 +341,11 @@ fn work(
             });
         }
         *asked = kept;
-        Some(Matches::new(items))
+        Some(Matches {
+            decided,
+            found: shared,
+            ..Matches::new(items)
+        })
     }
 }
 
@@ -343,21 +368,17 @@ enum Chosen {
 /// that pass, and a note for each that doesn't.
 type Rechecked = (Vec<Item>, Vec<String>);
 
-/// The figure the matches are worked out for: the whole tree.
-const WHOLE: For = (DirId::ROOT, 0);
-
 /// The tab's state.
 #[derive(Debug)]
 pub struct Smart {
     /// The rules on here; none, nothing is matched (demo mode).
     rules: Option<Arc<Rules>>,
     asked: Asked,
-    found: Below<Matches>,
+    found: kept::Kept,
     /// Groups opened or closed from how they start.
     toggled: HashSet<Group>,
     rows: Vec<Row>,
-    /// The rows are for the matches as of this many mends, and are to be
-    /// built again when they aren't.
+    /// The stamp of the matches the rows are for: built again for others.
     built: Option<u64>,
     cursor: usize,
     chosen: Option<Chosen>,
@@ -372,7 +393,7 @@ impl Smart {
         Smart {
             rules,
             asked: Asked::default(),
-            found: Below::default(),
+            found: kept::Kept::default(),
             toggled: HashSet::new(),
             rows: Vec::new(),
             built: None,
@@ -386,7 +407,7 @@ impl Smart {
 
     /// The matches, once worked out.
     pub fn matches(&self) -> Option<&Matches> {
-        self.found.get(WHOLE)
+        self.found.get()
     }
 
     /// Every match, in the list's order.
@@ -406,13 +427,13 @@ impl Smart {
     /// The list's lines, built again if the matches or the groups opened
     /// changed.
     fn rows(&mut self) -> &[Row] {
-        let mends = self.matches().map(|m| m.mends);
-        if self.built.is_none() || self.built != mends {
+        let stamp = self.matches().map(|m| m.stamp);
+        if self.built.is_none() || self.built != stamp {
             self.rows = match self.matches() {
                 Some(m) => rows(m, |g| self.open(g)),
                 None => Vec::new(),
             };
-            self.built = mends;
+            self.built = stamp;
             // The line chosen stays chosen where it still shows.
             let items = self.items();
             let at = self.chosen.as_ref().and_then(|c| {
@@ -498,13 +519,9 @@ pub fn poll(app: &mut App) -> bool {
         now: app.now,
     };
     let s = &mut app.smart;
-    let changed = s.found.refresh(
-        &mut pass,
-        "smart: matching",
-        shown.then_some(WHOLE),
-        || work(rules, asked, deleter),
-        mend,
-    );
+    let changed = s
+        .found
+        .refresh(&mut pass, shown, |since| work(rules, asked, deleter, since), mend);
     let rechecked = match s.rechecking.as_ref().map(Running::poll) {
         Some(Polled::Done(r)) => Some(r),
         Some(Polled::GaveUp) | None => None,
@@ -845,7 +862,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         say(buf, w.smart.off);
         return;
     }
-    let Some(m) = s.found.get(WHOLE) else {
+    let Some(m) = s.found.get() else {
         say(buf, w.smart.waiting);
         return;
     };
@@ -900,7 +917,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         s.scroll = cursor + 1 - h;
     }
     let s = &*s;
-    let Some(m) = s.found.get(WHOLE) else {
+    let Some(m) = s.found.get() else {
         return;
     };
     let top = tree.path(tree.root());

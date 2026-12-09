@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossterm::event::KeyCode;
+use tss_scan::DirId;
 use tss_smart::{Os, Places, RULES, Rule};
 
 use super::*;
@@ -689,4 +690,239 @@ fn after_each_change_the_matches_kept_agree_with_ones_worked_out_from_scratch() 
             kept == fresh
         });
     }
+}
+
+/// The interface over a home folder, watching it as tss does: the watch's
+/// feed, for a test to say what changed, and what its rescans send.
+struct Watched {
+    app: App,
+    feed: tss_watch::WatchFeed,
+    sent: Arc<std::sync::Mutex<Vec<tss_scan::Message>>>,
+}
+
+fn watched(home: &Home) -> Watched {
+    let (engine, ids) = on_disk(&home.root);
+    let sent = Arc::default();
+    let rescanner = crate::testing::DiskRescanner {
+        root: home.root.clone(),
+        ids: ids.into(),
+        sent: Arc::clone(&sent),
+    };
+    let (watch, feed) = tss_watch::Watch::manual(&home.root, tss_watch::Reach::Whole);
+    let mut app = App::new(
+        engine,
+        Options {
+            tab: Tab::Smart,
+            smart: Some(rules(&home.root)),
+            ..Options::default()
+        },
+    )
+    .with_rescanner(Box::new(rescanner))
+    .with_watch(watch);
+    until(&mut app, |a| a.smart.found.settled());
+    Watched { app, feed, sent }
+}
+
+impl Watched {
+    /// The watch says the folders at `dirs` changed: they are read again,
+    /// what is new in them scanned, and the matches brought up to date.
+    fn changed(&mut self, dirs: &[PathBuf]) {
+        let app = &mut self.app;
+        self.feed.send(tss_watch::Changes {
+            dirs: dirs.iter().cloned().collect(),
+            ..tss_watch::Changes::default()
+        });
+        app.watch_tick();
+        app.now += 1.0;
+        app.watch_tick();
+        app.watch_tick();
+        let sent: Vec<tss_scan::Message> = self.sent.lock().expect("the messages").drain(..).collect();
+        if !sent.is_empty() {
+            for m in sent {
+                app.scanning_engine().apply(m);
+            }
+            app.scan_finished();
+        }
+        until(app, |a| a.smart.found.settled());
+    }
+
+    /// The last job's cost: the folders it decided.
+    fn decided(&self) -> usize {
+        self.app.smart.matches().expect("matches").decided
+    }
+}
+
+/// A match as compared with one found from scratch: everything worked out
+/// of the tree.
+type Whole = (
+    PathBuf,
+    &'static str,
+    tss_smart::Safety,
+    Option<&'static str>,
+    u64,
+    i64,
+    bool,
+);
+
+fn whole(f: &Found) -> Whole {
+    (
+        f.path.clone(),
+        f.rule.id,
+        f.safety,
+        f.degraded,
+        f.allocated,
+        f.newest,
+        f.scanning,
+    )
+}
+
+/// The tab's matches, and a match of its tree from scratch.
+fn kept_and_fresh(app: &App, home: &Home) -> (std::collections::BTreeSet<Whole>, std::collections::BTreeSet<Whole>) {
+    let tree = app.tree().expect("a tree");
+    let fresh = rules(&home.root)
+        .find(tree, &home.root, &|| false)
+        .expect("not stopped");
+    (
+        app.smart.items().iter().map(|m| whole(&m.found)).collect(),
+        fresh.iter().map(whole).collect(),
+    )
+}
+
+#[test]
+fn a_file_changing_in_one_folder_costs_that_folder_and_its_folders_not_the_tree() {
+    // Arrange: a home of many folders, matched whole.
+    let home = busy_home(3);
+    for i in 0..300 {
+        put(&home.root, &format!("plain/f{i}/notes.txt"), b"notes");
+    }
+    let mut w = watched(&home);
+    let at_first = w.decided();
+
+    // Act: a file written in one project folder, and the watch says so.
+    let folder = home.root.join("p1").exists().then(|| home.root.join("p1"));
+    let folder = folder.unwrap_or_else(|| home.root.join("plain/f7"));
+    put(&folder, "more.txt", b"more");
+    w.changed(std::slice::from_ref(&folder));
+
+    // Assert: that folder decided, the folders in it and those above it,
+    // not the 300 beside them; and the matches what a whole match finds.
+    let tree = w.app.tree().expect("a tree");
+    let here = model::dir_at(tree, &folder).expect("the folder in the tree");
+    let near = 1 + tree.children(here).count() + std::iter::successors(tree.parent(here), |&p| tree.parent(p)).count();
+    assert!(at_first > 300, "{at_first} decided at first");
+    assert!(w.decided() <= near, "{} decided, {near} near the change", w.decided());
+    let (kept, fresh) = kept_and_fresh(&w.app, &home);
+    assert_eq!(kept, fresh);
+}
+
+#[test]
+fn as_folders_change_on_disk_the_matches_kept_are_what_a_whole_match_finds() {
+    for seed in 1..=10 {
+        // Arrange
+        let home = busy_home(seed);
+        let mut w = watched(&home);
+        let mut rng = tss_fakefs::Rng::new(seed ^ 0xc4a9);
+        // Every category open, so the lines list every match.
+        let levels = [
+            Level::Safe,
+            Level::Regenerable,
+            Level::Review,
+            Level::Manual,
+            Level::Protected,
+        ];
+        for level in levels {
+            for r in RULES {
+                w.app.smart.toggled.insert(Group::Category(level, r.category));
+            }
+        }
+        w.app.smart.built = None;
+
+        for step in 0..10 {
+            // Act: one change on disk, and the watch says where.
+            let folders: Vec<PathBuf> = walk(&home.root).into_iter().filter(|p| p.is_dir()).collect();
+            let pick =
+                |rng: &mut tss_fakefs::Rng, among: &[PathBuf]| among[rng.range(0, among.len() as u64) as usize].clone();
+            let dir = pick(&mut rng, &folders);
+            let what = rng.range(0, 6);
+            let said = match what {
+                // A folder becomes a tagged cache, or stops being one.
+                0 => {
+                    put(&dir, "CACHEDIR.TAG", TAG);
+                    dir.clone()
+                }
+                1 => {
+                    let _ = std::fs::remove_file(dir.join("CACHEDIR.TAG"));
+                    dir.clone()
+                }
+                // A lockfile comes or goes beside a node_modules.
+                2 => {
+                    let lock = dir.join("package-lock.json");
+                    if lock.exists() {
+                        std::fs::remove_file(lock).expect("the lockfile gone");
+                    } else {
+                        put(&dir, "package-lock.json", b"{}");
+                    }
+                    dir.clone()
+                }
+                // A new project, with its dependencies.
+                3 => {
+                    let new = dir.join(format!("new{step}"));
+                    put(&new, "package.json", b"{}");
+                    put(&new, "node_modules/n/index.js", &[5; 7_000]);
+                    dir.clone()
+                }
+                // A folder deleted, with all in it.
+                4 if dir != home.root => {
+                    std::fs::remove_dir_all(&dir).expect("deleted");
+                    dir.parent().expect("a folder above").to_owned()
+                }
+                // A file grows.
+                _ => {
+                    put(&dir, "grown.bin", &vec![6; rng.range(1, 50) as usize * 1_000]);
+                    dir.clone()
+                }
+            };
+            w.changed(std::slice::from_ref(&said));
+
+            // Assert: the same as a whole match, the list's lines built for
+            // these matches.
+            let (kept, fresh) = kept_and_fresh(&w.app, &home);
+            assert_eq!(
+                kept,
+                fresh,
+                "seed {seed}, step {step}: change {what} at {}",
+                said.display()
+            );
+            let open: Vec<Row> = {
+                let s = &w.app.smart;
+                rows(s.matches().expect("matches"), |g| s.open(g))
+            };
+            assert_eq!(w.app.smart.rows(), open, "seed {seed}, step {step}: the lines");
+        }
+    }
+}
+
+#[test]
+fn a_folder_tss_deletes_no_longer_makes_the_folder_holding_it_a_match() {
+    // Arrange: a Rust project whose build folder holds only `debug`, which
+    // is what makes it one.
+    let home = home();
+    put(&home.root, "rs/Cargo.toml", b"[package]");
+    put(&home.root, "rs/target/debug/app", &[7; 20_000]);
+    let mut w = watched(&home);
+    let target = home.root.join("rs/target");
+    let matched_at_first = w.app.smart.items().iter().any(|m| m.found.path == target);
+
+    // Act: tss deletes `debug`, its folder taken out of the tree as a
+    // delete does, with nothing from the watch.
+    let debug = model::dir_at(w.app.tree().expect("a tree"), &target.join("debug")).expect("debug");
+    w.app.engine.forget(debug).expect("taken out");
+    w.app.after_tree_change();
+    until(&mut w.app, |a| a.smart.found.settled());
+
+    // Assert
+    assert!(matched_at_first);
+    let (kept, fresh) = kept_and_fresh(&w.app, &home);
+    assert!(kept.iter().all(|k| k.0 != target), "the build folder still matches");
+    assert_eq!(kept, fresh);
 }

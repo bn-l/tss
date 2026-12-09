@@ -9,7 +9,15 @@
 //! it is; until then neither it nor anything below it is matched. A scan's
 //! tree is matched part way through like this, and never wrongly: a match
 //! not yet decided comes with a later run.
+//!
+//! As the tree changes, only what a change touches is matched again
+//! ([`Rules::refind`]): a folder's decision rests on its own name and path,
+//! on what it holds, on what is beside it in its parent, and on what
+//! matched above it. So a folder listed again is decided again with its
+//! files and the folders in it, and a folder whose decision changes is
+//! matched again whole, as is a folder new to the tree.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -52,11 +60,219 @@ pub struct Found {
     pub scanning: bool,
 }
 
+/// What changed in a tree since its matches were found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// Folders whose listing changed: each is decided again, with its files
+    /// and the folders in it.
+    pub listed: HashSet<DirId>,
+    /// Folders new to the tree or scanned again, matched again whole.
+    pub scanned: HashSet<DirId>,
+}
+
+impl Changed {
+    /// Everything at and below `dir`, as a first match of a tree.
+    pub fn whole(dir: DirId) -> Changed {
+        Changed {
+            listed: HashSet::new(),
+            scanned: HashSet::from([dir]),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.listed.is_empty() && self.scanned.is_empty()
+    }
+
+    /// What `other` says changed too.
+    pub fn add(&mut self, other: Changed) {
+        self.listed.extend(other.listed);
+        self.scanned.extend(other.scanned);
+    }
+}
+
+/// Matches found again, and what finding them cost.
+#[derive(Debug)]
+pub struct Refound {
+    pub found: Vec<Found>,
+    /// Folders decided: what was looked at again.
+    pub decided: usize,
+}
+
 /// The rules on, on one machine, their patterns compiled.
 #[derive(Debug)]
 pub struct Rules {
     ready: Vec<Ready>,
     case_blind: bool,
+}
+
+/// Where a folder is, for deciding it: its path, and the rules matched
+/// above it.
+#[derive(Clone, Debug)]
+struct Place {
+    path: Vec<u8>,
+    above: Vec<usize>,
+}
+
+/// One pass over a tree: the rules split by what they match, and the time.
+struct Pass<'a> {
+    tree: &'a Tree,
+    blind: bool,
+    now: i64,
+    dir_rules: Vec<&'a Ready>,
+    file_rules: Vec<&'a Ready>,
+    /// Folders decided so far.
+    decided: usize,
+}
+
+impl<'a> Pass<'a> {
+    fn new(rules: &'a Rules, tree: &'a Tree) -> Pass<'a> {
+        let of = |kind: Kind| -> Vec<&Ready> { rules.ready.iter().filter(|r| r.rule.matcher.kind == kind).collect() };
+        Pass {
+            tree,
+            blind: rules.case_blind,
+            now: tss_os::time::unix_now(),
+            dir_rules: of(Kind::Dir),
+            file_rules: of(Kind::File),
+            decided: 0,
+        }
+    }
+
+    /// The folder rule matching folder `dir` at `at`, the highest priority's;
+    /// none if none does, or `dir` can't be decided yet.
+    fn dir_match(&mut self, dir: DirId, at: &Place) -> Option<&'a Ready> {
+        if !decided(self.tree, dir) {
+            return None;
+        }
+        self.decided += 1;
+        let text = String::from_utf8_lossy(&at.path);
+        let (tree, blind) = (self.tree, self.blind);
+        self.dir_rules
+            .iter()
+            .copied()
+            .find(|r| r.reaches(&text, false) && r.matches_dir(tree, dir, &at.path, &text, &at.above, blind))
+    }
+
+    /// The matches among the files of folder `dir`, at `path`.
+    fn files(&self, dir: DirId, path: &[u8], found: &mut Vec<Found>) {
+        let text = String::from_utf8_lossy(path);
+        let here: Vec<&Ready> = self
+            .file_rules
+            .iter()
+            .copied()
+            .filter(|r| r.reaches(&text, true))
+            .collect();
+        if here.is_empty() {
+            return;
+        }
+        // What can be told from a file's record and name first: few files
+        // pass, and only those have their paths made.
+        let mut maybe: Vec<(Stats, Vec<u8>, Vec<&Ready>)> = Vec::new();
+        self.tree
+            .for_each_file(dir, 0..file_count(self.tree, dir), |stats, name| {
+                let rules: Vec<&Ready> = here
+                    .iter()
+                    .copied()
+                    .filter(|r| r.file_may_match(&stats, name, self.now))
+                    .collect();
+                if !rules.is_empty() {
+                    maybe.push((stats, name.to_vec(), rules));
+                }
+            });
+        for (stats, name, rules) in maybe {
+            let file_path = names::join([path, &name]);
+            if let Some(r) = rules
+                .iter()
+                .find(|r| r.matches_file(self.tree, dir, &stats, &name, &file_path, self.blind))
+            {
+                let mut one = r.found(self.tree, At::File { dir, name }, &file_path, self.blind);
+                one.allocated = stats.allocated;
+                one.newest = stats.mtime;
+                found.push(one);
+            }
+        }
+    }
+
+    /// Every match at and below folder `dir`, at `at`, into `found`; none if
+    /// `stop` says to stop part way.
+    fn subtree(&mut self, dir: DirId, at: Place, found: &mut Vec<Found>, stop: &dyn Fn() -> bool) -> Option<()> {
+        let mut stack = vec![(dir, at)];
+        while let Some((dir, at)) = stack.pop() {
+            if stop() {
+                return None;
+            }
+            if !decided(self.tree, dir) {
+                continue;
+            }
+            let rule = self.dir_match(dir, &at);
+            if let Some(r) = rule {
+                found.push(r.found(self.tree, At::Dir(dir), &at.path, self.blind));
+            }
+            self.files(dir, &at.path, found);
+            let Some(above) = above_inside(&at.above, rule) else {
+                continue;
+            };
+            for c in self.tree.children(dir) {
+                stack.push((c, at.child(self.tree.name(c), above.clone())));
+            }
+        }
+        Some(())
+    }
+
+    /// Where folder `dir` is, for deciding it, as found from the top folder,
+    /// at `root`, down; none if it can't be reached: a folder above it isn't
+    /// decided, or a match above covers it. Places found are kept in
+    /// `known`.
+    fn place(&mut self, dir: DirId, root: &[u8], known: &mut HashMap<DirId, Option<Place>>) -> Option<Place> {
+        // The folders above it whose places aren't known, nearest first.
+        let mut chain = vec![dir];
+        while let Some(&d) = chain.last()
+            && !known.contains_key(&d)
+            && let Some(parent) = self.tree.parent(d)
+        {
+            chain.push(parent);
+        }
+        let top = *chain.last().expect("dir itself");
+        // Not known, it is the top folder.
+        known.entry(top).or_insert_with(|| {
+            Some(Place {
+                path: root.to_vec(),
+                above: Vec::new(),
+            })
+        });
+        for pair in chain.windows(2).rev() {
+            let (d, parent) = (pair[0], pair[1]);
+            let place = known.get(&parent).cloned().flatten().and_then(|at| {
+                let rule = decided(self.tree, parent).then(|| self.dir_match(parent, &at))?;
+                above_inside(&at.above, rule).map(|above| at.child(self.tree.name(d), above))
+            });
+            known.insert(d, place);
+        }
+        known.get(&dir).cloned().flatten()
+    }
+}
+
+impl Place {
+    /// The place of the folder `name` in this one, `above` matched down to
+    /// it.
+    fn child(&self, name: &[u8], above: Vec<usize>) -> Place {
+        Place {
+            path: names::join([self.path.as_slice(), name]),
+            above,
+        }
+    }
+}
+
+/// What matched down to the folders in a folder, `above` it and `rule` at
+/// it; none if its match covers what it holds.
+fn above_inside(above: &[usize], rule: Option<&Ready>) -> Option<Vec<usize>> {
+    let mut above = above.to_vec();
+    if let Some(r) = rule {
+        if r.rule.matcher.stop_descent {
+            return None;
+        }
+        above.push(r.index);
+    }
+    Some(above)
 }
 
 /// A rule ready to match.
@@ -126,68 +342,108 @@ impl Rules {
     /// Every match in `tree`, whose top folder is at `root` (a whole path),
     /// as the tree stands; none if `stop` says to stop part way.
     pub fn find(&self, tree: &Tree, root: &Path, stop: &dyn Fn() -> bool) -> Option<Vec<Found>> {
-        let blind = self.case_blind;
-        let now = tss_os::time::unix_now();
-        let of = |kind: Kind| -> Vec<&Ready> { self.ready.iter().filter(|r| r.rule.matcher.kind == kind).collect() };
-        let (dir_rules, file_rules) = (of(Kind::Dir), of(Kind::File));
-        let mut found = Vec::new();
-        // Each folder to look at, with its path and the rules matched above.
-        let mut stack: Vec<(DirId, Vec<u8>, Vec<usize>)> =
-            vec![(tree.root(), names::to_bytes(root.as_os_str()).into_owned(), Vec::new())];
-        while let Some((dir, path, above)) = stack.pop() {
+        self.refind(tree, root, Vec::new(), &Changed::whole(tree.root()), stop)
+            .map(|r| r.found)
+    }
+
+    /// `found`, the matches in `tree` before what `changed` says changed,
+    /// brought up to date: what `find` would find now, though only what a
+    /// change touches is looked at again. Each folder listed again is
+    /// decided again, with its files and the folders in it; one whose
+    /// decision changes is matched again whole, as is each folder scanned.
+    /// What is kept has its size as it is now. None if `stop` says to stop
+    /// part way.
+    pub fn refind(
+        &self,
+        tree: &Tree,
+        root: &Path,
+        mut found: Vec<Found>,
+        changed: &Changed,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Refound> {
+        let root = names::to_bytes(root.as_os_str()).into_owned();
+        let mut pass = Pass::new(self, tree);
+        let mut known: HashMap<DirId, Option<Place>> = HashMap::new();
+        found.retain(|f| tree.is_live(f.at.dir()));
+        let was: HashMap<DirId, &'static Rule> = found
+            .iter()
+            .filter_map(|f| match f.at {
+                At::Dir(d) => Some((d, f.rule)),
+                At::File { .. } => None,
+            })
+            .collect();
+        let same = |d: DirId, now: Option<&Ready>| was.get(&d).map(|r| r.id) == now.map(|r| r.rule.id);
+        // Folders to match again whole; and those whose own decision, or
+        // whose files', were made again here.
+        let mut whole: Vec<DirId> = changed.scanned.iter().copied().filter(|&d| tree.is_live(d)).collect();
+        let (mut redecided, mut refiled) = (HashSet::new(), HashSet::new());
+        let mut fresh = Vec::new();
+        for &dir in changed.listed.iter().filter(|&&d| tree.is_live(d)) {
             if stop() {
                 return None;
             }
-            if !decided(tree, dir) {
+            let Some(at) = pass.place(dir, &root, &mut known) else {
+                continue;
+            };
+            let rule = pass.dir_match(dir, &at);
+            if !decided(tree, dir) || !same(dir, rule) {
+                whole.push(dir);
                 continue;
             }
-            let text = String::from_utf8_lossy(&path);
-            let mut covered = false;
-            let mut matched = above.clone();
-            if let Some(r) = dir_rules
-                .iter()
-                .find(|r| r.reaches(&text, false) && r.matches_dir(tree, dir, &path, &text, &above, blind))
+            // Decided already as a folder in another listed again.
+            if redecided.insert(dir)
+                && let Some(r) = rule
             {
-                found.push(r.found(tree, At::Dir(dir), &path, blind));
-                covered = r.rule.matcher.stop_descent;
-                matched.push(r.index);
+                fresh.push(r.found(tree, At::Dir(dir), &at.path, pass.blind));
             }
-            let here: Vec<&Ready> = file_rules.iter().copied().filter(|r| r.reaches(&text, true)).collect();
-            if !here.is_empty() {
-                // What can be told from a file's record and name first: few
-                // files pass, and only those have their paths made.
-                let mut maybe: Vec<(Stats, Vec<u8>, Vec<&Ready>)> = Vec::new();
-                tree.for_each_file(dir, 0..file_count(tree, dir), |stats, name| {
-                    let rules: Vec<&Ready> = here
-                        .iter()
-                        .copied()
-                        .filter(|r| r.file_may_match(&stats, name, now))
-                        .collect();
-                    if !rules.is_empty() {
-                        maybe.push((stats, name.to_vec(), rules));
-                    }
-                });
-                for (stats, name, rules) in maybe {
-                    let file_path = names::join([path.as_slice(), &name]);
-                    if let Some(r) = rules
-                        .iter()
-                        .find(|r| r.matches_file(tree, dir, &stats, &name, &file_path, blind))
-                    {
-                        let mut one = r.found(tree, At::File { dir, name }, &file_path, blind);
-                        one.allocated = stats.allocated;
-                        one.newest = stats.mtime;
-                        found.push(one);
-                    }
+            refiled.insert(dir);
+            pass.files(dir, &at.path, &mut fresh);
+            let Some(above) = above_inside(&at.above, rule) else {
+                continue;
+            };
+            // What is beside each folder in it changed.
+            for c in tree.children(dir) {
+                let inner = at.child(tree.name(c), above.clone());
+                let rule = pass.dir_match(c, &inner);
+                if !same(c, rule) {
+                    whole.push(c);
+                } else if redecided.insert(c)
+                    && let Some(r) = rule
+                {
+                    fresh.push(r.found(tree, At::Dir(c), &inner.path, pass.blind));
                 }
             }
-            if covered {
-                continue;
-            }
-            for c in tree.children(dir) {
-                stack.push((c, names::join([path.as_slice(), tree.name(c)]), matched.clone()));
+        }
+        // A folder inside another matched whole is matched with it, and what
+        // was decided of it above is found again there.
+        let roots: HashSet<DirId> = whole.iter().copied().collect();
+        let in_roots = |d: DirId| std::iter::successors(Some(d), |&a| tree.parent(a)).any(|a| roots.contains(&a));
+        whole.retain(|&d| tree.parent(d).is_none_or(|p| !in_roots(p)));
+        whole.sort_unstable();
+        whole.dedup();
+        fresh.retain(|f: &Found| !in_roots(f.at.dir()));
+        found.retain(|f| match &f.at {
+            At::Dir(d) => !redecided.contains(d) && !in_roots(*d),
+            At::File { dir, .. } => !refiled.contains(dir) && !in_roots(*dir),
+        });
+        for dir in whole {
+            if let Some(at) = pass.place(dir, &root, &mut known) {
+                pass.subtree(dir, at, &mut fresh, stop)?;
             }
         }
-        Some(found)
+        // What is below a match kept may have changed size.
+        for f in &mut found {
+            if let At::Dir(d) = f.at {
+                let totals = tree.totals(d);
+                (f.allocated, f.newest) = (totals.allocated, totals.newest);
+                f.scanning = tree.flags(d).contains(DirFlags::SCANNING);
+            }
+        }
+        found.extend(fresh);
+        Some(Refound {
+            found,
+            decided: pass.decided,
+        })
     }
 }
 

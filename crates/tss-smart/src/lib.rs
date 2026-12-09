@@ -18,7 +18,7 @@ mod suggest;
 mod tests;
 
 pub use builtin::RULES;
-pub use matcher::{At, Found, Rules};
+pub use matcher::{At, Changed, Found, Refound, Rules};
 pub use places::Places;
 pub use suggest::{Checks, Why, suggest, tracked_by_git};
 
