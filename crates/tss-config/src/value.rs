@@ -234,8 +234,9 @@ choices! {
 
 choices! {
     /// The interface's theme (plan, section 7.4): tss's own dark
-    /// background, or the terminal's own light one.
-    ColourScheme("dark|light") { Dark = "dark", Light = "light" } default Dark
+    /// background, or the terminal's own light one; `auto`, whichever the
+    /// terminal's background is.
+    ColourScheme("auto|dark|light") { Auto = "auto", Dark = "dark", Light = "light" } default Auto
 }
 
 choices! {

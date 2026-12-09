@@ -452,7 +452,6 @@ impl App {
         if let Some(only) = app.show_only {
             app.tab = only;
         }
-        app.ask_colours();
         app
     }
 
@@ -1775,21 +1774,25 @@ impl App {
         self.ask_colours();
     }
 
-    /// Asks the terminal for its own colours if the look needs them and it
-    /// hasn't been asked: the Light theme takes its background and text.
+    /// The look needs the terminal's own colours, and it hasn't been asked
+    /// for them: the loop asks as it starts ([`crate::run::run`]).
+    pub fn wants_colours(&self) -> bool {
+        self.look.needs_colours(&self.terminal) && !self.colours_asked
+    }
+
+    /// Asks the terminal for its own colours, if the look now in force
+    /// wants them ([`App::wants_colours`]).
     fn ask_colours(&mut self) {
-        let needed = self.look.scheme == crate::theme::ColourScheme::Light
-            && self.terminal.themed()
-            && self.terminal.colours.is_none();
-        if needed && !self.colours_asked {
+        if self.wants_colours() {
             self.colours_asked = true;
             self.requests.push(Request::Colours);
         }
     }
 
-    /// The terminal's answer to [`Request::Colours`]: its own text and
+    /// The terminal's answer to its colours being asked: its own text and
     /// background, or none if it didn't say. The theme is drawn with them.
     pub fn colours_answered(&mut self, colours: Option<crate::theme::Colours>) {
+        self.colours_asked = true;
         self.terminal.colours = colours;
         self.theme = Theme::new(self.look, self.terminal);
         self.dirty = true;

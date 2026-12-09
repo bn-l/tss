@@ -650,13 +650,13 @@ fn bar(th: &Theme, buf: &mut Buffer, x: u16, y: u16, frac: f64, fill: crate::col
         Bars::Classic => {
             let n = (frac * inner as f64).round() as usize;
             let s = format!("[{}{}]", "#".repeat(n), " ".repeat(inner - n));
-            ui::put(buf, x, y, &s, BAR_W, Ink::new(th.dim, bg));
+            ui::put(buf, x, y, &s, BAR_W, Ink::new(th.classic_bar, bg));
         }
         Bars::Braille => {
             let edge = Ink::new(th.faint, bg);
             ui::put(buf, x, y, "[", 1, edge);
             ui::put(buf, x + BAR_W - 1, y, "]", 1, edge);
-            let (lit, unlit) = (Ink::new(fill, bg), Ink::new(fill.mix(bg, 0.8), bg));
+            let (lit, unlit) = (Ink::new(fill, bg), Ink::new(fill.mix(bg, th.unlit), bg));
             let total = (frac * (inner * 8) as f64).round() as usize;
             for i in 0..inner {
                 let k = total.saturating_sub(i * 8).min(8);

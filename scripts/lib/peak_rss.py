@@ -35,6 +35,7 @@ def main() -> int:
     out = bytearray()
     deadline = time.time() + seconds
     pressed = False
+    answered = 0
     while time.time() < deadline:
         ready, _, _ = select.select([fd], [], [], 0.1)
         if ready:
@@ -44,12 +45,15 @@ def main() -> int:
                 break
             if not chunk:
                 break
-            # The keyboard protocol query, answered as a terminal without
-            # it would, with its device attributes alone, so the program
-            # doesn't wait for an answer that never comes.
-            if b"\x1b[?u" in chunk:
-                os.write(fd, b"\x1b[?62;c")
             out += chunk
+            # Every device attributes query (DA1) answered, as a terminal
+            # without the keyboard protocol or colour reports answers: the
+            # program's keyboard and colour queries each end with one, so
+            # it doesn't wait for an answer that never comes.
+            asked = out.count(b"\x1b[c")
+            for _ in range(answered, asked):
+                os.write(fd, b"\x1b[?62;c")
+            answered = asked
         seen = out
         if log is not None:
             try:

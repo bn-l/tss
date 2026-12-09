@@ -224,10 +224,11 @@ keys = "↑↓ choose  ←→ change  ↵ close"
 style = "Style"
 theme = "Theme"
 theme_choices = [
+    "Auto",
     "Dark",
     "Light",
 ]
-theme_about = "Dark is tss's own dark background. Light takes your terminal's own background and text, which should be light, with colours that read on them."
+theme_about = "Dark is tss's own dark background. Light takes your terminal's own background and text, which should be light, with colours that read on them. Auto is Light on a light terminal, and Dark on any other."
 ncdu_bars = "ncdu bars"
 ncdu_bars_choices = [
     "Classic",

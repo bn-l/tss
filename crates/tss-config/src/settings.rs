@@ -211,8 +211,9 @@ pub static THEME: Setting<ColourScheme> = Setting {
     key: "theme",
     long: "theme",
     short: None,
-    help: "light: the terminal's own background and text, with colours that read on them [default: dark]",
-    default: ColourScheme::Dark,
+    help: "light: the terminal's own background and text, with colours that read on them; auto: light on a \
+           light terminal, else dark [default: auto]",
+    default: ColourScheme::Auto,
 };
 
 pub static MOUSE: Setting<bool> = Setting {

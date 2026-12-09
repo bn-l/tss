@@ -57,7 +57,7 @@ def main() -> int:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, cols * CELL[0], rows * CELL[1]))
     start = time.time()
     events = []
-    answered = False
+    answered = 0
     seen = bytearray()
     at = start + 0.5
     deadline = None
@@ -73,11 +73,14 @@ def main() -> int:
                 break
             events.append([round(time.time() - start, 4), "o", chunk.decode("utf-8", "replace")])
             seen += chunk
-            # The keyboard protocol query: answered as a terminal without
-            # it, with only its device attributes, so tss doesn't wait.
-            if not answered and b"\x1b[?u" in seen:
+            # Every device attributes query (DA1) answered, as a terminal
+            # without the keyboard protocol or colour reports answers: tss's
+            # keyboard and colour queries each end with one, so it doesn't
+            # wait.
+            asked = seen.count(b"\x1b[c")
+            for _ in range(answered, asked):
                 os.write(fd, b"\x1b[?62;22c")
-                answered = True
+            answered = asked
         now = time.time()
         if steps and now >= at:
             kind, value = steps.pop(0)

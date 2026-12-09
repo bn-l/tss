@@ -62,6 +62,34 @@ pub struct Colours {
     pub background: Rgb,
 }
 
+impl Colours {
+    /// The background is light enough for the Light theme to take it:
+    /// Auto's test.
+    pub fn light(&self) -> bool {
+        self.background.lightness() >= LIGHT_GROUND
+    }
+}
+
+impl Look {
+    /// Whether the look is drawn light on `terminal`: Light, or Auto on a
+    /// terminal that says its background is light; never with 16 colours
+    /// or none, where the terminal's own colours are used anyway.
+    pub fn light_on(&self, terminal: &Terminal) -> bool {
+        terminal.themed()
+            && match self.scheme {
+                ColourScheme::Light => true,
+                ColourScheme::Auto => terminal.colours.is_some_and(|c| c.light()),
+                ColourScheme::Dark => false,
+            }
+    }
+
+    /// Whether the look needs the terminal's own colours: Light takes its
+    /// background, and Auto asks whether it is light.
+    pub fn needs_colours(&self, terminal: &Terminal) -> bool {
+        terminal.themed() && self.scheme != ColourScheme::Dark && terminal.colours.is_none()
+    }
+}
+
 /// What the user chose in the options (plan, section 8.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Look {
@@ -73,11 +101,26 @@ pub struct Look {
 /// light, and its text where the terminal's doesn't read on it: near
 /// white and near black, a little blue, as the playground's light looks.
 const PAPER: Lch = Lch::new(0.97, 0.006, 265.0);
+
+/// The least lightness of a terminal background the Light theme takes as
+/// its own: below it, it uses [`PAPER`], and Auto is Dark.
+const LIGHT_GROUND: f64 = 0.75;
 const INK: Lch = Lch::new(0.24, 0.02, 265.0);
 
 /// The least chroma a colour has on the Light theme's background, so it
 /// still reads as a colour once darkened.
 const LIGHT_CHROMA: f64 = 0.08;
+
+/// How far below the Light theme's background the bars' colours are, at
+/// least, and their least chroma: the bars are thin braille dots, which in
+/// a mid colour read faintly on a light background, where light dots on a
+/// dark one stand out.
+const BAR_DEPTH: f64 = 0.68;
+const BAR_CHROMA: f64 = 0.14;
+
+/// How far the Light theme's unlit braille dots are mixed towards its
+/// background: further than Dark's, so the lit dots stand out.
+const LIGHT_UNLIT: f64 = 0.92;
 
 /// How the ncdu bars are drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +173,10 @@ pub struct Theme {
     /// the file types.
     pub list_kind: Option<(Lch, Lch)>,
     pub bars: Bars,
+    /// The colour of ncdu's `#` bars.
+    pub classic_bar: Rgb,
+    /// How far a braille bar's unlit dots are mixed towards the background.
+    pub unlit: f64,
     pub palette: Palette,
     pub ascii: bool,
 }
@@ -140,7 +187,7 @@ impl Theme {
         use sonokai::*;
         let purple = look.ncdu != NcduBars::Type;
         let mut t = Theme::chosen(look, purple);
-        if look.scheme == ColourScheme::Light && terminal.themed() {
+        if look.light_on(&terminal) {
             t = t.on_light(terminal.colours);
         }
         let few = matches!(terminal.palette, Palette::Ansi16 | Palette::None);
@@ -154,6 +201,7 @@ impl Theme {
             // secondary text.
             let c = Lch::from_rgb;
             (t.panel, t.chrome, t.chrome_hi, t.dim, t.faint) = (BG0, BG0, BLACK, GREY, GREY);
+            t.classic_bar = GREY;
             t.classes = if purple {
                 [c(FG); 11]
             } else {
@@ -225,6 +273,8 @@ impl Theme {
             folder: Lch::new(0.50, bg.c.max(0.02) * 1.5, bg.h),
             list_kind: None,
             bars: Bars::Braille,
+            classic_bar: FG.mix(GREY, 0.45),
+            unlit: 0.8,
             palette: Palette::Rgb,
             ascii: false,
         }
@@ -236,11 +286,12 @@ impl Theme {
     /// on that, else [`INK`]; and every colour keeps its hue and chroma, at
     /// the lightness as far below the light background as it was above
     /// Sonokai's dark one. A pale colour, such as the lavender, darkened
-    /// that far would be grey, so a colour has at least [`LIGHT_CHROMA`].
+    /// that far would be grey, so a colour has at least [`LIGHT_CHROMA`];
+    /// the bars' colours go deeper ([`BAR_DEPTH`]).
     fn on_light(self, own: Option<Colours>) -> Theme {
         let ground = own
+            .filter(Colours::light)
             .map(|c| Lch::from_rgb(c.background))
-            .filter(|g| g.l >= 0.75)
             .unwrap_or(PAPER);
         let bg = ground.to_rgb();
         let text = own
@@ -257,6 +308,12 @@ impl Theme {
             c.with_l((ground.l - (c.l - dark)).clamp(0.2, 0.9))
         };
         let mirror_rgb = |c: Rgb| mirror(Lch::from_rgb(c)).to_rgb();
+        // The colours the bars are drawn in: deeper still.
+        let deep = |c: Lch| {
+            let c = mirror(c);
+            let c = if c.c >= 0.03 { c.with_c(c.c.max(BAR_CHROMA)) } else { c };
+            c.with_l(c.l.min(ground.l - BAR_DEPTH))
+        };
         let shade = |by: f64| ground.with_l(ground.l - by).to_rgb();
         Theme {
             bg,
@@ -271,9 +328,11 @@ impl Theme {
             error: mirror_rgb(self.error),
             good: mirror_rgb(self.good),
             warn: mirror_rgb(self.warn),
-            classes: self.classes.map(mirror),
-            folder: mirror(self.folder),
-            list_kind: self.list_kind.map(|(folders, files)| (mirror(folders), mirror(files))),
+            classes: self.classes.map(deep),
+            folder: deep(self.folder),
+            list_kind: self.list_kind.map(|(folders, files)| (deep(folders), deep(files))),
+            classic_bar: shade(BAR_DEPTH),
+            unlit: LIGHT_UNLIT,
             ..self
         }
     }

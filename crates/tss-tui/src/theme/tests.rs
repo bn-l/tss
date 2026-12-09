@@ -49,6 +49,22 @@ fn light_takes_the_terminals_background_and_text_and_every_colour_reads_on_it() 
             th.accent_text.lightness() - th.accent.lightness() >= 0.4,
             "{look:?}: the accent's text doesn't read on it"
         );
+        // The bars are thin dots, which read faintly in a mid colour on a
+        // light background: theirs are deep, but for rounding to whole RGB.
+        let bars: Vec<Lch> = match th.list_kind {
+            Some((folders, files)) => vec![folders, files],
+            None => th.classes.iter().copied().chain([th.folder]).collect(),
+        };
+        assert!(bg - th.classic_bar.lightness() >= 0.6, "{look:?}: the # bars are faint");
+        for c in bars {
+            assert!(
+                bg - c.to_rgb().lightness() >= BAR_DEPTH - 0.005,
+                "{look:?}: a bar in {c:?} is faint"
+            );
+            let unlit = c.to_rgb().mix(th.bg, th.unlit).lightness();
+            assert!(bg - unlit <= 0.06, "{look:?}: the unlit dots of {c:?} are dark");
+            assert!(c.c >= 0.03 || th.list_kind.is_none(), "{look:?}: the purple went grey");
+        }
     }
 }
 
@@ -135,4 +151,34 @@ fn the_theme_changes_nothing_with_16_colours_or_none() {
             assert_eq!(light, dark, "{look:?} in {palette:?}");
         }
     }
+}
+
+#[test]
+fn auto_is_light_on_a_light_terminal_and_dark_on_any_other() {
+    // Arrange
+    let auto = Look::default();
+    let dark = Look {
+        scheme: ColourScheme::Dark,
+        ..auto
+    };
+    let light = Look {
+        scheme: ColourScheme::Light,
+        ..auto
+    };
+    let dark_terminal = Colours {
+        text: Rgb(0xdd, 0xdd, 0xdd),
+        background: Rgb(0x1e, 0x1e, 0x1e),
+    };
+
+    // Act, assert
+    assert_eq!(auto.scheme, ColourScheme::Auto, "Auto is the default");
+    assert_eq!(
+        Theme::new(auto, truecolor(Some(SOLARIZED))),
+        Theme::new(light, truecolor(Some(SOLARIZED)))
+    );
+    assert_eq!(
+        Theme::new(auto, truecolor(Some(dark_terminal))),
+        Theme::new(dark, truecolor(Some(dark_terminal)))
+    );
+    assert_eq!(Theme::new(auto, truecolor(None)), Theme::new(dark, truecolor(None)));
 }

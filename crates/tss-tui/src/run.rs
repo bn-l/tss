@@ -72,8 +72,14 @@ pub trait Surface {
 /// # Errors
 ///
 /// If the terminal can't be set up or drawn to.
-pub fn run(app: App, messages: queue::Receiver) -> io::Result<()> {
+pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
     let screen = Screen::open(app.mouse)?;
+    // Asked before the thread reading the keyboard starts, the terminal's
+    // answer can't be read by it, so nothing waits for that thread to
+    // pause, and the first frame is drawn in the theme found.
+    if app.wants_colours() {
+        app.colours_answered(terminal_colours());
+    }
     let input = read_input(messages.waker())?;
     let events = input.events.clone();
     let mut terminal = OnTerminal { screen, input };
@@ -483,8 +489,10 @@ fn terminal_colours() -> Option<Colours> {
             info!(?colours, "the terminal said its colours");
             Some(colours)
         }
+        // Many terminals don't, which is no fault: Auto is then Dark, and
+        // Light uses its own background.
         Err(e) => {
-            warn!("the terminal didn't say its colours, so the Light theme uses its own: {e}");
+            info!("the terminal didn't say its colours: {e}");
             None
         }
     }

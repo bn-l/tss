@@ -7,7 +7,7 @@ use crate::frame;
 use crate::ncdu::Row;
 use crate::strings::STRINGS;
 use crate::testing::{AREA, frame, press, scanned, text, until, until_asking};
-use crate::theme::Palette;
+use crate::theme::{ColourScheme, Palette};
 use tss_filter::FileClass;
 
 fn app(options: Options) -> App {
@@ -306,11 +306,15 @@ fn without_colour_there_is_nothing_to_set_so_o_does_nothing() {
 }
 
 #[test]
-fn choosing_light_asks_the_terminal_its_colours_once_and_draws_on_its_background() {
-    // Arrange
+fn choosing_light_asks_the_terminal_its_colours_once_and_auto_follows_the_answer() {
+    // Arrange: Dark chosen at the start, so nothing was asked.
     let dir = tempfile::tempdir().expect("a temporary folder");
     let mut app = app(Options {
         config: Some(dir.path().join("config.json")),
+        look: Look {
+            scheme: ColourScheme::Dark,
+            ..Look::default()
+        },
         ..Options::default()
     });
     frame(&mut app);
@@ -320,7 +324,7 @@ fn choosing_light_asks_the_terminal_its_colours_once_and_draws_on_its_background
         background: crate::color::Rgb(0xfa, 0xf4, 0xe6),
     };
 
-    // Act: Light, answered; then Dark and Light again.
+    // Act: Light, answered; then Dark, Auto, and Light again.
     press(&mut app, KeyCode::Char('o'));
     press(&mut app, KeyCode::Right);
     let asked_first = asked(&app);
@@ -330,6 +334,9 @@ fn choosing_light_asks_the_terminal_its_colours_once_and_draws_on_its_background
     press(&mut app, KeyCode::Char('o'));
     press(&mut app, KeyCode::Left);
     let dark = app.theme.bg;
+    press(&mut app, KeyCode::Left);
+    let auto = (app.look.scheme, app.theme.bg);
+    press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::Right);
 
     // Assert
@@ -345,33 +352,68 @@ fn choosing_light_asks_the_terminal_its_colours_once_and_draws_on_its_background
     );
     assert_eq!(app.theme.bg, own.background);
     assert_ne!(dark, own.background, "Dark took the terminal's background");
+    assert_eq!(
+        auto,
+        (ColourScheme::Auto, own.background),
+        "Auto isn't Light on a light terminal"
+    );
     assert_eq!(saved(&app, &dir)["ui"]["theme"], "light");
+}
+
+#[test]
+fn auto_is_the_default_and_wants_the_terminals_colours_until_it_has_them() {
+    // Arrange
+    let mut app = app(Options::default());
+
+    // Act
+    let at_first = (app.look.scheme, app.wants_colours());
+    app.colours_answered(None);
+
+    // Assert: unanswered, Auto is Dark, and isn't asked again.
+    assert_eq!(at_first, (ColourScheme::Auto, true));
+    assert!(!app.wants_colours());
+    assert_eq!(
+        app.theme,
+        Theme::new(
+            Look {
+                scheme: ColourScheme::Dark,
+                ..Look::default()
+            },
+            app.terminal()
+        )
+    );
 }
 
 #[test]
 fn with_16_colours_or_none_the_theme_isnt_offered_and_nothing_is_asked() {
     for palette in [Palette::Ansi16, Palette::None] {
-        // Arrange
-        let terminal = Terminal {
-            palette,
-            ..Terminal::default()
-        };
-        let light = Look {
-            scheme: crate::theme::ColourScheme::Light,
-            ..Look::default()
-        };
+        for scheme in [ColourScheme::Auto, ColourScheme::Light] {
+            // Arrange
+            let terminal = Terminal {
+                palette,
+                ..Terminal::default()
+            };
+            let look = Look {
+                scheme,
+                ..Look::default()
+            };
 
-        // Act
-        let app = app(Options {
-            look: light,
-            terminal,
-            ..Options::default()
-        });
+            // Act
+            let app = app(Options {
+                look,
+                terminal,
+                ..Options::default()
+            });
 
-        // Assert
-        assert!(app.requests.is_empty(), "{palette:?}: asked for colours it can't use");
-        assert!(!crate::options::Choice::shown(&app).contains(&crate::options::Choice::Theme));
-        assert_eq!(app.theme, Theme::new(Look::default(), terminal), "{palette:?}");
+            // Assert
+            assert!(!app.wants_colours(), "{palette:?}: wants colours it can't use");
+            assert!(!crate::options::Choice::shown(&app).contains(&crate::options::Choice::Theme));
+            let dark = Look {
+                scheme: ColourScheme::Dark,
+                ..Look::default()
+            };
+            assert_eq!(app.theme, Theme::new(dark, terminal), "{scheme:?} in {palette:?}");
+        }
     }
 }
 

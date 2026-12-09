@@ -23,7 +23,13 @@ const NO_CACHE: &[&str] = if cfg!(target_os = "macos") {
 
 /// What the pseudo-terminal says its text and background colours are when
 /// asked: dark grey on a warm white, then its device attributes.
-const OWN_COLOURS: &[u8] = b"\x1b]10;rgb:3030/3030/3030\x1b\\\x1b]11;rgb:fafa/f4f4/e6e6\x1b\\\x1b[?62;22c";
+const OWN_COLOURS: &[u8] = b"\x1b]10;rgb:3030/3030/3030\x1b\\\x1b]11;rgb:fafa/f4f4/e6e6\x1b\\";
+
+/// What the pseudo-terminal answers a device attributes query (DA1) with,
+/// as every terminal answers one: tss's keyboard query and its colour
+/// query each end with one, so a terminal without either feature answers
+/// at once rather than leaving tss to wait.
+const DEVICE: &[u8] = b"\x1b[?62;22c";
 
 /// tss running in a pseudo-terminal, and what it has drawn.
 struct Session {
@@ -37,11 +43,12 @@ struct Session {
 impl Session {
     /// Starts tss on a small tree of its own, with `env` set.
     fn start(env: &[(&str, &str)]) -> Session {
-        Session::start_with(&[], env)
+        Session::start_with(&[], env, None)
     }
 
-    /// The same, with `args` after the tree.
-    fn start_with(args: &[&str], env: &[(&str, &str)]) -> Session {
+    /// The same, with `args` after the tree, in a terminal that says its
+    /// colours are `colours` when asked (OSC 10 and 11 answers).
+    fn start_with(args: &[&str], env: &[(&str, &str)], colours: Option<&'static [u8]>) -> Session {
         let dir = tempfile::tempdir().expect("a temporary folder");
         let tree = dir.path().join("tree");
         for d in ["music/live", "music/studio", "video", "docs"] {
@@ -55,7 +62,7 @@ impl Session {
         }
         let tree = tree.to_string_lossy().into_owned();
         let args: Vec<&str> = std::iter::once(tree.as_str()).chain(args.iter().copied()).collect();
-        Session::run(dir, &args, env)
+        Session::run_saying(dir, &args, env, colours)
     }
 
     /// Starts tss in demo mode, with `args` after `--demo`.
@@ -72,6 +79,17 @@ impl Session {
 
     /// Starts tss with `args` and `env`, its own files in `dir`.
     fn run(dir: tempfile::TempDir, args: &[&str], env: &[(&str, &str)]) -> Session {
+        Session::run_saying(dir, args, env, None)
+    }
+
+    /// The same, in a terminal that says its colours are `colours` when
+    /// asked; with none, one that doesn't say them.
+    fn run_saying(
+        dir: tempfile::TempDir,
+        args: &[&str],
+        env: &[(&str, &str)],
+        colours: Option<&'static [u8]>,
+    ) -> Session {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: ROWS,
@@ -107,7 +125,7 @@ impl Session {
         std::thread::spawn(move || {
             let _master = pair.master;
             let mut buf = [0u8; 65_536];
-            let (mut answered, mut said_colours) = (false, false);
+            let (mut answered, mut said_colours) = (0, false);
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
@@ -115,18 +133,18 @@ impl Session {
                 screen2.lock().expect("the screen").process(&buf[..n]);
                 let mut raw = raw2.lock().expect("the output");
                 raw.extend_from_slice(&buf[..n]);
-                // The keyboard protocol query, answered as a terminal
-                // without it would: with its device attributes alone.
-                if !answered && raw.windows(4).any(|w| w == b"\x1b[?u") {
-                    let _ = keys2.lock().expect("the keyboard").write_all(b"\x1b[?62;22c");
-                    answered = true;
-                }
-                // Asked its colours (OSC 10 and 11), it answers as a light
-                // terminal does, then with its device attributes.
+                // Asked its colours, it says them if it has some to say.
                 if !said_colours && raw.windows(6).any(|w| w == b"\x1b]11;?") {
-                    let _ = keys2.lock().expect("the keyboard").write_all(OWN_COLOURS);
+                    if let Some(c) = colours {
+                        let _ = keys2.lock().expect("the keyboard").write_all(c);
+                    }
                     said_colours = true;
                 }
+                let asked = raw.windows(3).filter(|w| *w == b"\x1b[c").count();
+                for _ in answered..asked {
+                    let _ = keys2.lock().expect("the keyboard").write_all(DEVICE);
+                }
+                answered = asked;
             }
         });
         Session {
@@ -229,40 +247,75 @@ impl Session {
 }
 
 #[test]
-fn the_light_theme_asks_the_terminal_its_colours_and_draws_on_its_own_background() {
-    // Arrange, act
-    let mut s = Session::start_with(&["--theme", "light"], &[]);
-    s.wait_for("items");
-    let start = Instant::now();
-    let on_own = |s: &Session| {
-        let parser = s.screen.lock().expect("the screen");
-        let screen = parser.screen();
-        (0..ROWS)
-            .flat_map(|r| (0..COLS).map(move |c| (r, c)))
-            .filter(|&(r, c)| {
-                screen
-                    .cell(r, c)
-                    .is_some_and(|cell| cell.bgcolor() == vt100::Color::Rgb(0xfa, 0xf4, 0xe6))
-            })
-            .count()
-    };
-    while on_own(&s) < usize::from(ROWS) * usize::from(COLS) / 2 && start.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(Duration::from_millis(20));
+fn the_theme_follows_what_the_terminal_says_its_colours_are() {
+    // Light forced, and Auto, the default, on a light terminal: its own
+    // background. Auto on a terminal that doesn't say: Sonokai's dark one.
+    let light = vt100::Color::Rgb(0xfa, 0xf4, 0xe6);
+    let dark = vt100::Color::Rgb(0x2c, 0x2e, 0x34);
+    /// tss's arguments, what the terminal says its colours are, the
+    /// background expected, and what the log says.
+    struct Case {
+        args: &'static [&'static str],
+        colours: Option<&'static [u8]>,
+        ground: vt100::Color,
+        logged: &'static str,
     }
-    let painted = on_own(&s);
-    s.press(b"j");
-    s.press(b"q");
-    let code = s.end();
+    let said = "the terminal said its colours";
+    let cases = [
+        Case {
+            args: &["--theme", "light"],
+            colours: Some(OWN_COLOURS),
+            ground: light,
+            logged: said,
+        },
+        Case {
+            args: &[],
+            colours: Some(OWN_COLOURS),
+            ground: light,
+            logged: said,
+        },
+        Case {
+            args: &[],
+            colours: None,
+            ground: dark,
+            logged: "the terminal didn't say its colours",
+        },
+    ];
+    for Case {
+        args,
+        colours,
+        ground,
+        logged,
+    } in cases
+    {
+        // Arrange, act
+        let mut s = Session::start_with(args, &[], colours);
+        s.wait_for("items");
+        let on_ground = |s: &Session| {
+            let parser = s.screen.lock().expect("the screen");
+            let screen = parser.screen();
+            (0..ROWS)
+                .flat_map(|r| (0..COLS).map(move |c| (r, c)))
+                .filter(|&(r, c)| screen.cell(r, c).is_some_and(|cell| cell.bgcolor() == ground))
+                .count()
+        };
+        let half = usize::from(ROWS) * usize::from(COLS) / 2;
+        let start = Instant::now();
+        while on_ground(&s) < half && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let painted = on_ground(&s);
+        s.press(b"j");
+        s.press(b"q");
+        let code = s.end();
 
-    // Assert: the keys still reach tss after the answer.
-    assert!(
-        painted >= usize::from(ROWS) * usize::from(COLS) / 2,
-        "{painted} cells on the terminal's background:\n{}",
-        s.text()
-    );
-    assert!(s.log().contains("the terminal said its colours"), "{}", s.log());
-    assert_eq!(code, 0);
-    s.assert_given_back();
+        // Assert: the keys still reach tss after the answer.
+        let what = format!("{args:?}, said {}", colours.is_some());
+        assert!(painted >= half, "{what}: {painted} cells on {ground:?}:\n{}", s.text());
+        assert!(s.log().contains(logged), "{what}:\n{}", s.log());
+        assert_eq!(code, 0, "{what}");
+        s.assert_given_back();
+    }
 }
 
 #[test]
@@ -750,7 +803,7 @@ fn a_delete_killed_part_way_is_finished_by_recover_and_no_file_is_lost_or_kept_t
         let args = [&["--tab", "ncdu", "--no-watch"], NO_CACHE, &[path.as_str()]].concat();
         let mut s = Session::run(state, &args, &[]);
         s.wait_for("f00.bin");
-        s.press(&b" j".repeat(60));
+        s.press(&b" ".repeat(60));
         s.press(b"d");
         s.wait_for("Move 60 items");
 
