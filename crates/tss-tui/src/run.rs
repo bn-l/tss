@@ -205,8 +205,8 @@ pub fn run_on(
         loop {
             match events.try_recv() {
                 Ok((read, e)) => {
-                    timings.input(read);
                     jobs::timed("input", || app.handle(&e));
+                    timings.input(read, app.dirty);
                 }
                 Err(TryRecvError::Empty) => break,
                 // Nothing more can be read from the keyboard, so nothing
@@ -303,8 +303,8 @@ pub fn run_on(
             match got {
                 Ok((read, e)) => {
                     app.now = start.elapsed().as_secs_f64();
-                    timings.input(read);
                     jobs::timed("input", || app.handle(&e));
+                    timings.input(read, app.dirty);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -403,8 +403,13 @@ struct Timings {
 }
 
 impl Timings {
-    fn input(&mut self, read: Instant) {
-        self.waiting = Some(self.waiting.map_or(read, |w| w.min(read)));
+    /// Input read at `read` was handled; `drawing` if a frame is due for
+    /// it. Only that input waits for a frame: a mouse moving over the
+    /// screen, which the terminal reports at every step, asks for none.
+    fn input(&mut self, read: Instant, drawing: bool) {
+        if drawing {
+            self.waiting = Some(self.waiting.map_or(read, |w| w.min(read)));
+        }
     }
 
     /// A frame is on the terminal.
