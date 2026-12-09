@@ -23,6 +23,9 @@ pub struct Usage {
     pub peak: u64,
     /// CPU time, user and system, every thread's, since it started.
     pub cpu: Duration,
+    /// Of `cpu`, the time the kernel spent on the process's calls: high
+    /// when the OS, not tss, does the work, as in opening many files.
+    pub system: Duration,
     /// Bytes read from the disk itself, not from the OS's cache, where the
     /// OS counts them (macOS and Linux).
     pub disk_read: Option<u64>,
@@ -33,14 +36,14 @@ pub fn now() -> Option<Usage> {
     imp()
 }
 
-/// User and system CPU time, from `getrusage`.
+/// CPU time, user and system, and system alone, from `getrusage`.
 #[cfg(unix)]
-fn cpu() -> Duration {
+fn cpu() -> (Duration, Duration) {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: `usage` has room for the `rusage` the call fills; the process
     // asked about is this one.
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
-        return Duration::ZERO;
+        return (Duration::ZERO, Duration::ZERO);
     }
     // SAFETY: the call succeeded, so it filled the whole struct.
     let usage = unsafe { usage.assume_init() };
@@ -48,7 +51,8 @@ fn cpu() -> Duration {
         Duration::from_secs(u64::try_from(t.tv_sec).unwrap_or(0))
             + Duration::from_micros(u64::try_from(t.tv_usec).unwrap_or(0))
     };
-    time(usage.ru_utime) + time(usage.ru_stime)
+    let system = time(usage.ru_stime);
+    (time(usage.ru_utime) + system, system)
 }
 
 #[cfg(target_os = "macos")]
@@ -68,11 +72,13 @@ fn imp() -> Option<Usage> {
     }
     // SAFETY: the call succeeded, so it filled the whole struct.
     let info = unsafe { info.assume_init() };
+    let (cpu, system) = cpu();
     Some(Usage {
         resident: info.ri_resident_size,
         footprint: info.ri_phys_footprint,
         peak: info.ri_lifetime_max_phys_footprint,
-        cpu: cpu(),
+        cpu,
+        system,
         disk_read: Some(info.ri_diskio_bytesread),
     })
 }
@@ -99,11 +105,13 @@ fn imp() -> Option<Usage> {
             .find_map(|l| l.strip_prefix("read_bytes:"))
             .and_then(|n| n.trim().parse().ok())
     });
+    let (cpu, system) = cpu();
     Some(Usage {
         resident,
         footprint: resident + kib("VmSwap:").unwrap_or(0),
         peak: kib("VmHWM:").unwrap_or(resident),
-        cpu: cpu(),
+        cpu,
+        system,
         disk_read,
     })
 }
@@ -128,16 +136,18 @@ fn imp() -> Option<Usage> {
     let ok = unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) };
     // FILETIMEs count 100 ns.
     let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-    let cpu = if ok == 0 {
-        Duration::ZERO
+    let time = |n: u64| Duration::from_nanos(n.saturating_mul(100));
+    let (cpu, system) = if ok == 0 {
+        (Duration::ZERO, Duration::ZERO)
     } else {
-        Duration::from_nanos((ticks(kernel) + ticks(user)).saturating_mul(100))
+        (time(ticks(kernel) + ticks(user)), time(ticks(kernel)))
     };
     Some(Usage {
         resident: counters.WorkingSetSize as u64,
         footprint: counters.PagefileUsage as u64,
         peak: counters.PeakPagefileUsage as u64,
         cpu,
+        system,
         disk_read: None,
     })
 }
@@ -173,5 +183,22 @@ mod tests {
         }
         assert!(after.peak >= after.footprint.min(after.resident), "{after:?}");
         assert!(after.cpu > before.cpu, "{before:?} then {after:?}");
+    }
+
+    #[test]
+    fn time_in_the_kernel_is_counted_apart_and_within_the_whole() {
+        // Arrange
+        let before = now().expect("the OS says");
+
+        // Act: calls into the kernel and little else.
+        let dir = std::env::temp_dir();
+        for _ in 0..20_000 {
+            let _ = std::fs::symlink_metadata(&dir);
+        }
+        let after = now().expect("the OS says");
+
+        // Assert
+        assert!(after.system > before.system, "{before:?} then {after:?}");
+        assert!(after.system <= after.cpu, "{after:?}");
     }
 }

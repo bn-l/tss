@@ -136,6 +136,9 @@ impl Report {
             waiting_for_room = done.queue.waited.saturating_sub(was.queue.waited).as_secs_f64() / secs,
             waiting_for_room_now = done.queue.senders_waiting,
             cpu_pct = usage.zip(used).map(|(u, w)| u.cpu.saturating_sub(w.cpu).as_secs_f64() / secs * 100.0),
+            sys_pct = usage
+                .zip(used)
+                .map(|(u, w)| u.system.saturating_sub(w.system).as_secs_f64() / secs * 100.0),
             disk_mb_s = usage
                 .zip(used)
                 .and_then(|(u, w)| Some(u.disk_read?.saturating_sub(w.disk_read?) as f64 / 1e6 / secs)),
@@ -173,6 +176,7 @@ impl Report {
             peak_handles,
             waited_for_room_s = done.queue.waited.saturating_sub(self.began.2.waited).as_secs_f64(),
             cpu_s = used.map(|(u, w)| u.cpu.saturating_sub(w.cpu).as_secs_f64()),
+            sys_s = used.map(|(u, w)| u.system.saturating_sub(w.system).as_secs_f64()),
             disk_read_mb = used.and_then(|(u, w)| Some(u.disk_read?.saturating_sub(w.disk_read?) / 1_000_000)),
             footprint_mib = usage.map(|u| u.footprint >> 20),
             "scan: done"
