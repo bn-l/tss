@@ -53,13 +53,93 @@ impl FolderGroup {
     }
 }
 
-/// Folders that could still have a copy, and what in them must be hashed
-/// to know.
+/// Folders that could still have a copy, and where the files that must be
+/// hashed to know are: the files below the minimum size, which the file
+/// pass didn't read, of every folder at or below one of them. Those files
+/// are listed a job at a time ([`ToRead`]), each when the readers are
+/// ready for it: on `/`, 4.8 million listed at once, with their paths,
+/// came to about a gigabyte.
 #[derive(Debug, Default)]
 pub struct Running {
     pub folders: Vec<DirId>,
-    /// Their files below the minimum size, which the file pass didn't read.
-    pub small: Vec<Candidate>,
+    /// The folders whose small files are read.
+    pub read: Vec<DirId>,
+    /// How many small files they hold, and their sizes.
+    pub small: usize,
+    pub mix: crate::Mix,
+}
+
+impl Running {
+    /// Its small files, to give the readers a job at a time.
+    pub fn to_read(&self, min_size: u64) -> ToRead {
+        ToRead {
+            dirs: self.read.iter().rev().copied().collect(),
+            min_size,
+            waiting: Vec::new(),
+        }
+    }
+}
+
+/// The small files of folders that may be copies, still to be read: listed
+/// with their paths a job at a time, from the tree as it is then, so only
+/// the jobs given out hold them.
+#[derive(Debug, Default)]
+pub struct ToRead {
+    /// Folders not yet listed, the next last.
+    dirs: Vec<DirId>,
+    min_size: u64,
+    /// Files listed but not yet given out: what a big folder had over a job.
+    waiting: Vec<Candidate>,
+}
+
+impl ToRead {
+    /// The next job's files, [`crate::runner::WHOLE_JOB`] or fewer, from the folders
+    /// next in turn in `tree`; none once all are given out. A folder no
+    /// longer in the tree is passed over.
+    pub fn next_job(&mut self, tree: &Tree) -> Option<Vec<Candidate>> {
+        while self.waiting.len() < crate::runner::WHOLE_JOB {
+            let Some(d) = self.dirs.pop() else {
+                break;
+            };
+            if tree.is_live(d) {
+                self.waiting.extend(small_files(tree, d, self.min_size));
+            }
+        }
+        if self.waiting.is_empty() {
+            return None;
+        }
+        let rest = self.waiting.split_off(self.waiting.len().min(crate::runner::WHOLE_JOB));
+        Some(std::mem::replace(&mut self.waiting, rest))
+    }
+
+    /// Whether every file has been given out.
+    pub fn is_empty(&self) -> bool {
+        self.dirs.is_empty() && self.waiting.is_empty()
+    }
+
+    /// Files listed and not yet given out: what a big folder had over a
+    /// job.
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+}
+
+/// Folder `dir`'s files below `min_size` bytes in `tree`, with their
+/// paths, but no cloud placeholder, which reading would download.
+fn small_files(tree: &Tree, dir: DirId, min_size: u64) -> Vec<Candidate> {
+    let folder = tree.path(dir);
+    tree.files_at(dir, 0..tree.file_count(dir) as u32)
+        .filter(|f| f.apparent < min_size && !f.flags.contains(FileFlags::DATALESS))
+        .map(|f| Candidate {
+            dir,
+            name: f.name.to_vec(),
+            path: PathBuf::from(names::to_os(&names::join([folder.as_slice(), &f.name]))),
+            size: f.apparent,
+            allocated: f.allocated,
+            mtime: f.mtime,
+            data: None,
+        })
+        .collect()
 }
 
 /// A file, by its folder and name.
@@ -126,10 +206,13 @@ impl Hashes {
 }
 
 /// Folders at or below `top` whose every file of at least `min_size` bytes
-/// has a copy in `groups`, read completely, holding something, and sharing
-/// their count and length of files with another such folder: those that
-/// could be copies. A folder holding a file without a copy, or an incomplete,
-/// folded, excluded, other-fs, firmlink, or dataless entry, can't be.
+/// has a copy in `groups`, read completely, holding `min_size` bytes or
+/// more, and sharing their count and length of files with another such
+/// folder: those that could be copies. A folder holding a file without a
+/// copy, or an incomplete, folded, excluded, other-fs, firmlink, or
+/// dataless entry, can't be. A smaller one isn't looked at, as a smaller
+/// file isn't: deleting a copy frees little, and knowing means reading
+/// every small file in it, which on `/` was most of the search's reads.
 pub fn running<G: std::borrow::Borrow<Group>>(tree: &Tree, top: DirId, groups: &[G], min_size: u64) -> Running {
     let copied: HashSet<Key> = groups
         .iter()
@@ -172,7 +255,7 @@ pub fn running<G: std::borrow::Borrow<Group>>(tree: &Tree, top: DirId, groups: &
         // An empty folder can be part of a copy, though not one itself.
         sig.insert(d, (files, bytes, possible));
     }
-    let reportable = |&(files, _, possible): &(u64, u64, bool)| possible && files > 0;
+    let reportable = |&(files, bytes, possible): &(u64, u64, bool)| possible && files > 0 && bytes >= min_size;
     let mut shared: HashMap<(u64, u64), usize> = HashMap::new();
     for s in sig.values().filter(|s| reportable(s)) {
         *shared.entry((s.0, s.1)).or_default() += 1;
@@ -182,34 +265,32 @@ pub fn running<G: std::borrow::Borrow<Group>>(tree: &Tree, top: DirId, groups: &
         .copied()
         .filter(|d| reportable(&sig[d]) && shared[&(sig[d].0, sig[d].1)] >= 2)
         .collect();
-    // The small files of every folder at or below one in the running.
-    let mut small = Vec::new();
+    // Every folder at or below one in the running, and how many small
+    // files they hold, from the records alone.
+    let mut out = Running {
+        folders,
+        ..Running::default()
+    };
     let mut seen: HashSet<DirId> = HashSet::new();
-    for &f in &folders {
+    for &f in &out.folders {
         let mut stack = vec![f];
         while let Some(d) = stack.pop() {
             if !seen.insert(d) {
                 continue;
             }
             stack.extend(tree.children(d));
-            let folder = tree.path(d);
-            for file in tree.files_at(d, 0..tree.file_count(d) as u32) {
-                if file.apparent < min_size && !file.flags.contains(FileFlags::DATALESS) {
-                    let path = tss_scan::names::join([folder.as_slice(), &file.name]);
-                    small.push(Candidate {
-                        dir: d,
-                        name: file.name.to_vec(),
-                        path: std::path::PathBuf::from(tss_scan::names::to_os(&path)),
-                        size: file.apparent,
-                        allocated: file.allocated,
-                        mtime: file.mtime,
-                        data: None,
-                    });
-                }
+            out.read.push(d);
+            let sizes = tree
+                .stats_at(d, 0..tree.file_count(d) as u32)
+                .filter(|f| f.apparent < min_size && !f.flags.contains(FileFlags::DATALESS))
+                .map(|f| f.apparent);
+            for size in sizes {
+                out.small += 1;
+                out.mix.add(size);
             }
         }
     }
-    Running { folders, small }
+    out
 }
 
 /// The folders of `running` with the same contents, given every file's

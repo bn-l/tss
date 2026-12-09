@@ -3,7 +3,9 @@
 //! are read, how fast, and what the readers spend their time on. So a slow
 //! search says why: readers waiting on the disk show as many reads in
 //! flight and an idle CPU; too little work for them shows as few readers
-//! busy. Nothing logged names a file.
+//! busy; the OS's own work on each file, as opening many small ones,
+//! shows as CPU time spent in the kernel (`sys_pct`) and readers waiting
+//! for a turn to open. Nothing logged names a file.
 
 use std::time::{Duration, Instant};
 
@@ -33,6 +35,13 @@ impl Default for Progress {
             took: Vec::new(),
         }
     }
+}
+
+/// The process's memory now, in MiB, for the line a stage logs as it ends:
+/// so a jump between two of the memory log's lines shows which stage it
+/// came in.
+pub fn footprint_mib() -> Option<u64> {
+    tss_os::usage::now().map(|u| u.footprint >> 20)
 }
 
 impl Progress {
@@ -72,11 +81,17 @@ impl Progress {
         let at_once = |a: Duration, b: Duration| a.saturating_sub(b).as_secs_f64() / secs;
         let each_us =
             |t: Duration, was: Duration, n: u64| (n > 0).then(|| t.saturating_sub(was).as_secs_f64() * 1e6 / n as f64);
-        let (opens, reads) = (stats.opens - was.opens, stats.reads - was.reads);
+        let (opens, looks, reads) = (
+            stats.opens - was.opens,
+            stats.looks - was.looks,
+            stats.reads - was.reads,
+        );
         let mb = |b: u64| b as f64 / 1e6;
-        let cpu_pct = usage
-            .zip(used)
-            .map(|(u, w)| u.cpu.saturating_sub(w.cpu).as_secs_f64() / secs * 100.0);
+        let pct = |t: fn(&Usage) -> Duration| {
+            usage
+                .zip(used)
+                .map(|(u, w)| t(&u).saturating_sub(t(&w)).as_secs_f64() / secs * 100.0)
+        };
         let disk_mb_s = usage
             .zip(used)
             .and_then(|(u, w)| Some(mb(u.disk_read?.saturating_sub(w.disk_read?)) / secs));
@@ -86,15 +101,22 @@ impl Progress {
             to_read_mb = mb(to_read),
             mb_s = mb(stats.read - was.read) / secs,
             disk_mb_s,
-            files_s = per_s(opens),
+            opens_s = per_s(opens),
+            looks_s = per_s(looks),
+            cache_hits_s = per_s(stats.cache_hits - was.cache_hits),
+            cache_misses_s = per_s(stats.cache_misses - was.cache_misses),
             open_us = each_us(stats.open_time, was.open_time, opens),
+            look_us = each_us(stats.look_time, was.look_time, looks),
             read_us = each_us(stats.read_time, was.read_time, reads),
             readers = stats.readers,
             readers_busy = at_once(stats.busy, was.busy),
             reads_in_flight = at_once(stats.read_time, was.read_time),
             opens_in_flight = at_once(stats.open_time, was.open_time),
+            looks_in_flight = at_once(stats.look_time, was.look_time),
+            waiting_to_open = at_once(stats.waited, was.waited),
             jobs_left = stats.queued,
-            cpu_pct,
+            cpu_pct = pct(|u| u.cpu),
+            sys_pct = pct(|u| u.system),
             footprint_mib = usage.map(|u| u.footprint >> 20),
             "duplicates: reading"
         );

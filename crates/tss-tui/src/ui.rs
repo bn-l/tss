@@ -114,6 +114,27 @@ pub fn bar(buf: &mut Buffer, x: u16, y: u16, width: u16, frac: f64, fill: Rgb, t
     }
 }
 
+/// How long each step of a spinner shows, in seconds.
+pub const SPIN_STEP: f64 = 0.25;
+
+/// A spinner at `now`, in the interface's seconds: braille dots going round,
+/// or a turning line on a terminal without them.
+pub fn spinner(now: f64, ascii: bool) -> &'static str {
+    const DOTS: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    const LINE: [&str; 4] = ["|", "/", "-", "\\"];
+    let step = spin_step(now) as usize;
+    if ascii {
+        LINE[step % LINE.len()]
+    } else {
+        DOTS[step % DOTS.len()]
+    }
+}
+
+/// The spinner's step at `now`: a frame is due each time it changes.
+pub fn spin_step(now: f64) -> u64 {
+    (now.max(0.0) / SPIN_STEP) as u64
+}
+
 /// Draws a rounded box border around `area` and fills its inside.
 pub fn panel(buf: &mut Buffer, area: Rect, title: &str, border: Rgb, bg: Rgb, title_ink: Ink) {
     if area.width < 4 || area.height < 3 {

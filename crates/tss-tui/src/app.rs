@@ -1418,9 +1418,10 @@ impl App {
         if !busy && self.rescan_all {
             due(0.0);
         }
-        // The tab bar counts what the Duplicates tab finds, whatever shows.
+        // The tab bar counts what the Duplicates tab finds, and turns its
+        // spinner, whatever shows.
         if self.dupes.as_ref().is_some_and(crate::duplicates::Dupes::busy) {
-            due(0.25);
+            due(crate::ui::SPIN_STEP - self.now.rem_euclid(crate::ui::SPIN_STEP));
         }
         // Figures out of date, waiting for their pace.
         for wake in [

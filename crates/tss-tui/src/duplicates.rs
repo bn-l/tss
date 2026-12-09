@@ -42,7 +42,7 @@ use ratatui::layout::Rect;
 use tracing::{info, warn};
 use tss_config::settings::{DUPLICATES_ORIGINAL, DUPLICATES_REFERENCE};
 use tss_config::{Original, Paths};
-use tss_duplicates::folders::{self, Running as InRunning};
+use tss_duplicates::folders::{self, Running as InRunning, ToRead};
 use tss_duplicates::replace::How;
 use tss_duplicates::{Candidate, Finder, First, FolderGroup, Found, Group, Held, Job, MIN_SIZE, Mix, SizeGroups};
 
@@ -197,8 +197,15 @@ pub struct Dupes {
     unsettled: u64,
     /// The groups of copies found, and every file's hash read.
     results: Results,
-    /// The folders that could be copies, while their small files are read.
+    /// The folders that could be copies, while their small files are read;
+    /// those files not yet given to the readers; and how many in all have
+    /// been read, of how many.
     possible: Vec<DirId>,
+    small: ToRead,
+    small_read: usize,
+    small_total: usize,
+    /// The spinner's step last drawn.
+    spun: u64,
     /// Bytes read, kept once the readers have gone.
     read: u64,
     pub cursor: usize,
@@ -233,7 +240,7 @@ pub struct Dupes {
     /// matching finds.
     while_matching: Vec<Edit>,
     sizing: Option<Running<(SizeGroups, Mix)>>,
-    finding: Option<Running<(InRunning, Mix)>>,
+    finding: Option<Running<InRunning>>,
     matching: Option<Running<Matched>>,
     listing: Option<Running<(Vec<Listed>, Lines)>>,
     /// Lists built so far: what a change has cost.
@@ -268,6 +275,10 @@ impl Dupes {
             unsettled: 0,
             results: Results::default(),
             possible: Vec::new(),
+            small: ToRead::default(),
+            small_read: 0,
+            small_total: 0,
+            spun: 0,
             read: 0,
             cursor: 0,
             scroll: 0,
@@ -298,16 +309,23 @@ impl Dupes {
         }
     }
 
-    /// What the tab holds, for the log: how far it has got, and how much
-    /// it has found and lists.
+    /// What the tab holds, for the log: how far it has got, how much it has
+    /// found and lists, the small files listed and not yet given out, and
+    /// what its readers' hash cache takes.
     pub fn summary(&self) -> String {
         let (files, folders) = self.results.counts();
+        let cache = match self.finder.as_ref().and_then(Finder::cache_in_memory) {
+            Some((entries, bytes)) => format!("{entries} remembered in {} MiB", bytes >> 20),
+            None => "none read".to_owned(),
+        };
         format!(
-            "{}: {files} file groups, {folders} folder groups, {} hashes, {} listed, {} jobs out",
+            "{}: {files} file groups, {folders} folder groups, {} hashes, {} listed, {} jobs out, \
+             {} small files waiting, hash cache {cache}",
             self.stage.name(),
             self.results.hashes.len(),
             self.shown,
             self.out,
+            self.small.waiting(),
         )
     }
 
@@ -601,6 +619,11 @@ pub fn poll(app: &mut App) -> bool {
     }
     changed |= advance(app);
     changed |= list(app);
+    // Its spinner turns while the search runs, whatever tab shows.
+    if let Some(d) = app.dupes.as_mut().filter(|d| d.busy()) {
+        let step = ui::spin_step(app.now);
+        changed |= std::mem::replace(&mut d.spun, step) != step;
+    }
     changed
 }
 
@@ -701,6 +724,7 @@ fn advance(app: &mut App) -> bool {
                     readers = d.finder.as_ref().map(|f| f.stats().readers),
                     spinning = d.finder.as_ref().is_some_and(Finder::spinning),
                     sizes = %mix,
+                    footprint_mib = progress::footprint_mib(),
                     "duplicates: files grouped by size, reading them"
                 );
                 true
@@ -714,17 +738,20 @@ fn advance(app: &mut App) -> bool {
         },
         Stage::Hashing | Stage::Folders => take_in(d, engine, waker),
         Stage::Finding => match d.finding.as_ref().map(Running::poll) {
-            Some(Polled::Done((running, mix))) => {
+            Some(Polled::Done(running)) => {
                 d.finding = None;
                 info!(
                     seconds = d.progress.ended("Finding"),
                     folders = running.folders.len(),
-                    small_files = running.small.len(),
-                    sizes = %mix,
+                    small_files = running.small,
+                    read_folders = running.read.len(),
+                    sizes = %running.mix,
+                    footprint_mib = progress::footprint_mib(),
                     "duplicates: folders that may be copies found, reading their small files"
                 );
+                d.small = running.to_read(d.min_size);
+                (d.small_read, d.small_total) = (0, running.small);
                 d.possible = running.folders;
-                d.out = d.finder.as_ref().map_or(0, |f| f.give_whole(running.small));
                 d.stage = Stage::Folders;
                 take_in(d, engine, waker);
                 true
@@ -762,6 +789,7 @@ fn advance(app: &mut App) -> bool {
                     mb_s = d.read as f64 / 1e6 / seconds.max(1e-3),
                     unreadable = d.failed,
                     stages = d.progress.stages(),
+                    footprint_mib = progress::footprint_mib(),
                     "the duplicates search finished"
                 );
                 true
@@ -825,9 +853,22 @@ fn take_in(d: &mut Dupes, engine: &mut Engine, waker: Option<Waker>) -> bool {
             }
             Found::Hashed { hashed, failed } => {
                 d.out -= 1;
+                d.small_read += hashed.len() + failed.len();
                 d.failed += failed.len();
                 d.results.add_hashes(hashed);
             }
+        }
+    }
+    // Small files are listed a few jobs ahead of the readers, from the tree
+    // as it is now.
+    if d.stage == Stage::Folders
+        && let (Some(finder), Some(tree)) = (&d.finder, engine.tree())
+    {
+        while d.out < tss_duplicates::AHEAD * finder.readers()
+            && let Some(job) = d.small.next_job(tree)
+        {
+            finder.give(Job::Whole(job));
+            d.out += 1;
         }
     }
     if d.out == 0 && d.stage == Stage::Hashing {
@@ -837,25 +878,25 @@ fn take_in(d: &mut Dupes, engine: &mut Engine, waker: Option<Waker>) -> bool {
             read_mb = read / 1_000_000,
             groups = d.results.counts().0,
             unreadable = d.failed,
+            footprint_mib = progress::footprint_mib(),
             "duplicates: files of a size read"
         );
         let (top, min, files) = (d.top, d.min_size, d.results.files());
         d.finding = background::start_on("duplicates: finding folders", engine, waker, move |t, _| {
             let groups: Vec<Arc<Group>> = files.values().cloned().collect();
-            let running = folders::running(t, top, &groups, min);
-            let mix = Mix::of(&running.small);
-            Some((running, mix))
+            Some(folders::running(t, top, &groups, min))
         });
         d.stage = Stage::Finding;
         return true;
     }
-    if d.out == 0 && d.stage == Stage::Folders {
+    if d.out == 0 && d.stage == Stage::Folders && d.small.is_empty() {
         d.read = d.finder.take().map_or(d.read, |f| f.read());
         info!(
             seconds = d.progress.ended("Folders"),
             read_mb = d.read / 1_000_000,
             hashes = d.results.hashes.len(),
             unreadable = d.failed,
+            footprint_mib = progress::footprint_mib(),
             "duplicates: small files read, matching folders"
         );
         let (possible, hashes, same_layout) = (std::mem::take(&mut d.possible), d.results.take_hashes(), d.same_layout);
@@ -1100,10 +1141,12 @@ fn lines_of<'a>(open: &HashSet<Key>, l: &'a Listed, i: usize) -> impl Iterator<I
         .chain((0..copies).map(move |c| Row::Copy(i, c)))
 }
 
-/// The figure beside the tab's name: the bound, the range, or the total.
+/// The figure beside the tab's name: the bound, the range, or the total;
+/// after a spinner while the search runs, so it never looks done before it
+/// is.
 pub fn tab_figure(app: &App) -> Option<String> {
     let d = app.dupes.as_ref()?;
-    Some(match d.stage {
+    let figure = match d.stage {
         Stage::Waiting | Stage::Sizing => format!("≤ {}", text::size(d.bound)),
         Stage::Done if d.settled() => text::size(d.low),
         _ => format!(
@@ -1111,6 +1154,11 @@ pub fn tab_figure(app: &App) -> Option<String> {
             text::size(d.low),
             text::size(d.low.saturating_add(d.unsettled))
         ),
+    };
+    Some(if d.busy() {
+        format!("{} {figure}", ui::spinner(app.now, app.theme.ascii))
+    } else {
+        figure
     })
 }
 
@@ -1333,36 +1381,50 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         n => format!("{head} · {}", strings::fill(w.failed, &[("count", &n)])),
     };
     ui::put(buf, r.x + 2, r.y, &head, r.width.saturating_sub(4), ink);
+    // While the search runs: a spinner, how far a stage reading files has
+    // got, and what it is doing; once it is done, the keys.
     let paused = d.finder.as_ref().is_some_and(Finder::paused);
-    if d.stage == Stage::Hashing {
-        ui::bar(
-            buf,
-            r.x + 2,
-            r.y + 1,
-            30.min(r.width.saturating_sub(4)),
-            read as f64 / d.to_read.max(1) as f64,
-            th.accent,
-            th.bg,
-        );
-        let note = if paused { w.paused } else { w.lockstep };
-        ui::put(
-            buf,
-            r.x + 34,
-            r.y + 1,
-            note,
-            r.width.saturating_sub(36),
-            Ink::new(th.faint, th.panel),
-        );
-    } else {
-        ui::put(
-            buf,
-            r.x + 2,
-            r.y + 1,
-            w.keys,
-            r.width.saturating_sub(4),
-            Ink::new(th.faint, th.panel),
-        );
+    let reading = |note: String| if paused { w.paused.to_owned() } else { note };
+    let (done, note) = match d.stage {
+        Stage::Waiting => (None, w.scan_first.to_owned()),
+        Stage::Sizing => (None, w.sizing.to_owned()),
+        Stage::Hashing => (
+            Some(read as f64 / d.to_read.max(1) as f64),
+            reading(w.lockstep.to_owned()),
+        ),
+        Stage::Finding => (None, w.finding.to_owned()),
+        Stage::Folders => (
+            Some(d.small_read as f64 / d.small_total.max(1) as f64),
+            reading(strings::fill(
+                w.checking,
+                &[
+                    ("folders", &text::count(d.possible.len() as u64)),
+                    ("read", &text::count(d.small_read as u64)),
+                    ("total", &text::count(d.small_total as u64)),
+                ],
+            )),
+        ),
+        Stage::Matching => (None, w.matching.to_owned()),
+        Stage::Done => (None, w.keys.to_owned()),
+    };
+    let mut x = r.x + 2;
+    if d.busy() {
+        let spin = ui::spinner(app.now, th.ascii);
+        x = ui::put(buf, x, r.y + 1, spin, 2, Ink::new(th.accent, th.panel)) + 1;
     }
+    if let Some(done) = done {
+        let width = 30.min(r.right().saturating_sub(x + 2));
+        ui::bar(buf, x, r.y + 1, width, done, th.accent, th.bg);
+        x += width + 2;
+    }
+    ui::put(
+        buf,
+        x,
+        r.y + 1,
+        &note,
+        r.right().saturating_sub(x + 2),
+        Ink::new(th.faint, th.panel),
+    );
     let body = Rect::new(r.x, r.y + 3, r.width, r.height.saturating_sub(3));
     let h = usize::from(body.height);
     d.cursor = d.cursor.min(d.rows.len().saturating_sub(1));

@@ -1,24 +1,33 @@
 //! What the readers have done, counted as they go, for the log: how many
-//! files they opened and blocks they read, how long those calls took, and
-//! how long they spent on jobs in all. Set side by side these say what
-//! holds a search back: readers waiting on the disk spend most of their
-//! time in reads; readers short of work spend little time on jobs at all.
-//! Nothing here names a file.
+//! files they opened or looked at and blocks they read, how long those
+//! calls took, how long they waited for a turn to make them, and how long
+//! they spent on jobs in all. Set side by side these say what holds a
+//! search back: readers waiting on the disk spend most of their time in
+//! reads; readers short of work spend little time on jobs at all. Nothing
+//! here names a file.
+//!
+//! The readers open and look at files [`Source::AT_ONCE`] at a time at
+//! most ([`Gate`]): where opening contends inside the OS, more at once
+//! gets through fewer.
 
 use std::fmt;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::{Candidate, Identity, Opened, Source};
+use crate::{Candidate, Identity, Looked, Opened, Source};
 
 /// The readers' counts, shared with the finder that reports them.
 #[derive(Debug)]
 pub(crate) struct Calls {
     opens: AtomicU64,
     open_ns: AtomicU64,
+    looks: AtomicU64,
+    look_ns: AtomicU64,
+    /// Time spent waiting for a turn to open or look.
+    wait_ns: AtomicU64,
     reads: AtomicU64,
     read_ns: AtomicU64,
     /// Time readers spent on jobs they finished, each reader's added up.
@@ -52,22 +61,96 @@ pub(crate) fn add_since(total: &AtomicU64, began: Instant) {
     total.fetch_add(ns, Ordering::Relaxed);
 }
 
-/// A source whose opens and reads are timed into [`Calls`].
+/// Lets so many callers through at once at most, the rest waiting their
+/// turn.
+#[derive(Debug)]
+pub(crate) struct Gate {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// A turn through a [`Gate`], until dropped.
+pub(crate) struct Turn<'a>(&'a Gate);
+
+impl Gate {
+    pub(crate) fn new(at_once: usize) -> Gate {
+        Gate {
+            free: Mutex::new(at_once),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn free(&self) -> MutexGuard<'_, usize> {
+        self.free.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for a turn.
+    pub(crate) fn enter(&self) -> Turn<'_> {
+        let mut free = self.free();
+        while *free == 0 {
+            free = self.freed.wait(free).unwrap_or_else(PoisonError::into_inner);
+        }
+        *free -= 1;
+        Turn(self)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0.free() += 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// A source whose opens, looks and reads are timed into [`Calls`], and
+/// whose opens and looks are let through [`Source::AT_ONCE`] at a time.
 #[derive(Debug)]
 pub(crate) struct Timed<S> {
     pub source: Arc<S>,
     pub calls: Arc<Calls>,
+    /// None where the source allows as many at once as there are readers.
+    pub gate: Option<Gate>,
+}
+
+impl<S: Source> Timed<S> {
+    /// `source`, timed into `calls`, for `readers` readers.
+    pub(crate) fn new(source: Arc<S>, calls: Arc<Calls>, readers: usize) -> Timed<S> {
+        Timed {
+            source,
+            calls,
+            gate: (S::AT_ONCE < readers).then(|| Gate::new(S::AT_ONCE.max(1))),
+        }
+    }
+
+    /// A turn to open or look at a file, once one is free.
+    fn turn(&self) -> Option<Turn<'_>> {
+        let gate = self.gate.as_ref()?;
+        let began = Instant::now();
+        let turn = gate.enter();
+        add_since(&self.calls.wait_ns, began);
+        Some(turn)
+    }
 }
 
 impl<S: Source + Send> Source for Timed<S> {
     type File = S::File;
 
     fn open(&self, path: &Path) -> io::Result<Opened<S::File>> {
+        let _turn = self.turn();
         let began = Instant::now();
         let opened = self.source.open(path);
         self.calls.opens.fetch_add(1, Ordering::Relaxed);
         add_since(&self.calls.open_ns, began);
         opened
+    }
+
+    fn look(&self, path: &Path) -> io::Result<Option<Looked>> {
+        let _turn = self.turn();
+        let began = Instant::now();
+        let looked = self.source.look(path);
+        self.calls.looks.fetch_add(1, Ordering::Relaxed);
+        add_since(&self.calls.look_ns, began);
+        looked
     }
 
     fn read_at(&self, file: &mut S::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -92,6 +175,15 @@ pub struct Stats {
     /// Files opened, and the time those opens took in all.
     pub opens: u64,
     pub open_time: Duration,
+    /// Files looked at without opening, and the time that took in all.
+    pub looks: u64,
+    pub look_time: Duration,
+    /// The time readers waited for a turn to open or look, in all.
+    pub waited: Duration,
+    /// Files whose hash, or what was learned of them, was remembered, and
+    /// files looked up and not.
+    pub cache_hits: u64,
+    pub cache_misses: u64,
     /// Blocks read, and the time those reads took in all.
     pub reads: u64,
     pub read_time: Duration,
@@ -108,6 +200,9 @@ impl Calls {
         Calls {
             opens: AtomicU64::new(0),
             open_ns: AtomicU64::new(0),
+            looks: AtomicU64::new(0),
+            look_ns: AtomicU64::new(0),
+            wait_ns: AtomicU64::new(0),
             reads: AtomicU64::new(0),
             read_ns: AtomicU64::new(0),
             busy_ns: AtomicU64::new(0),
@@ -130,7 +225,15 @@ impl Calls {
         }
     }
 
-    pub(crate) fn stats(&self, readers: usize, read: u64, queued: usize) -> Stats {
+    /// The counts now, of `readers` readers, with `read` bytes read,
+    /// `queued` jobs waiting, and the hash cache's hits and misses so far.
+    pub(crate) fn stats(
+        &self,
+        readers: usize,
+        read: u64,
+        queued: usize,
+        (cache_hits, cache_misses): (u64, u64),
+    ) -> Stats {
         let time = |ns: &AtomicU64| Duration::from_nanos(ns.load(Ordering::Relaxed));
         // Finished jobs first: one finishing meanwhile is missed this once,
         // never counted twice.
@@ -148,6 +251,11 @@ impl Calls {
             read,
             opens: self.opens.load(Ordering::Relaxed),
             open_time: time(&self.open_ns),
+            looks: self.looks.load(Ordering::Relaxed),
+            look_time: time(&self.look_ns),
+            waited: time(&self.wait_ns),
+            cache_hits,
+            cache_misses,
             reads: self.reads.load(Ordering::Relaxed),
             read_time: time(&self.read_ns),
             busy: finished + Duration::from_nanos(in_hand),
@@ -176,14 +284,19 @@ impl Mix {
     pub fn of<'a>(files: impl IntoIterator<Item = &'a Candidate>) -> Mix {
         let mut mix = Mix::default();
         for c in files {
-            let class = Mix::CLASSES
-                .iter()
-                .position(|&(below, _)| c.size < below)
-                .unwrap_or(Mix::CLASSES.len() - 1);
-            mix.0[class].0 += 1;
-            mix.0[class].1 += c.size;
+            mix.add(c.size);
         }
         mix
+    }
+
+    /// One more file, of `size` bytes.
+    pub fn add(&mut self, size: u64) {
+        let class = Mix::CLASSES
+            .iter()
+            .position(|&(below, _)| size < below)
+            .unwrap_or(Mix::CLASSES.len() - 1);
+        self.0[class].0 += 1;
+        self.0[class].1 += size;
     }
 }
 
@@ -217,7 +330,7 @@ mod tests {
     fn a_job_in_hand_counts_as_busy_as_it_goes_and_once_when_it_ends() {
         // Arrange
         let calls = Calls::new(2);
-        let busy = |c: &Calls| c.stats(2, 0, 0).busy;
+        let busy = |c: &Calls| c.stats(2, 0, 0, (0, 0)).busy;
 
         // Act: a job in hand for a while; then it ends.
         let job = calls.busy(1);

@@ -122,6 +122,65 @@ fn the_tab_finds_copied_files_and_folders_on_disk_lists_folders_first_and_frees_
 }
 
 #[test]
+fn once_the_search_is_done_its_hash_cache_is_saved_and_let_go_not_kept_in_memory() {
+    // Arrange: copies of a big file, and two folders alike with a small
+    // file each, read in the folder stage; the hash cache in a store, as
+    // the app keeps it.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    for d in ["x", "y"] {
+        std::fs::create_dir_all(root.join(d)).expect("a folder");
+        std::fs::write(root.join(d).join("big.dat"), bytes(3, 3 << 20)).expect("a file");
+        std::fs::write(root.join(d).join("note.txt"), b"the same small note").expect("a file");
+    }
+    std::fs::write(root.join("a.bin"), bytes(1, 2 << 20)).expect("a file");
+    std::fs::write(root.join("b.bin"), bytes(1, 2 << 20)).expect("a file");
+    let file = dir.path().join("hashes.bin");
+    let store = Arc::new(tss_duplicates::HashStore::at(file.clone()));
+    let held = Arc::clone(&store);
+    let mut app = App::new(
+        scan(&root),
+        Options {
+            tab: Tab::Duplicates,
+            ..Options::default()
+        },
+    )
+    .with_finder(Box::new(move || {
+        Finder::start(
+            Arc::new(Disk),
+            2,
+            Reading {
+                cache: Some(held.hold()),
+                ..Reading::default()
+            },
+        )
+    }));
+
+    // Act: passes of the loop until the search is done, noting whether the
+    // cache was held meanwhile; then a moment for the readers to stop.
+    let start = Instant::now();
+    let mut buf = Buffer::empty(AREA);
+    let mut held_while_searching = false;
+    while app.dupes.as_ref().is_none_or(|d| !d.settled()) && start.elapsed() < Duration::from_secs(20) {
+        pass(&mut app, &mut buf);
+        held_while_searching |= store.held();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let done = Instant::now();
+    while store.held() && done.elapsed() < Duration::from_secs(2) {
+        pass(&mut app, &mut buf);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Assert: held while it ran; let go once done, though the tab stays
+    // open; and what it learned saved.
+    assert!(app.dupes.as_ref().is_some_and(Dupes::settled));
+    assert!(held_while_searching);
+    assert!(!store.held(), "the cache is still held after the search");
+    assert!(std::fs::metadata(&file).is_ok_and(|m| m.len() > 8), "saved");
+}
+
+#[test]
 fn with_a_finished_search_ten_frames_on_either_tab_build_the_list_once_at_most() {
     // Arrange: a.bin and its copy b.bin, the search finished.
     let dir = tempfile::tempdir().expect("a temporary folder");
@@ -992,4 +1051,91 @@ fn a_folder_read_again_costs_the_tab_only_what_it_holds_however_much_was_found()
     assert_eq!(d.rows, rows(&d.open, &d.list));
     assert_eq!(d.low, d.list.iter().map(shown_waste).sum::<u64>());
     assert_eq!(d.shown, d.rows.iter().filter(|r| matches!(r, Row::Group(_))).count());
+}
+
+/// The frame in `buf`, a string a row.
+fn screen_rows(buf: &Buffer) -> Vec<String> {
+    let area = buf.area;
+    (area.top()..area.bottom())
+        .map(|y| (area.left()..area.right()).map(|x| buf[(x, y)].symbol()).collect())
+        .collect()
+}
+
+#[test]
+fn while_the_search_runs_the_tab_and_its_name_say_so_with_a_spinner_and_how_far_it_has_got() {
+    // Arrange: x/ and y/ alike, a big file and 1,500 small notes each, so
+    // checking the folders takes a while too, and more jobs than are given
+    // out at once.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    for d in ["x", "y"] {
+        std::fs::create_dir_all(root.join(d)).expect("a folder");
+        std::fs::write(root.join(d).join("big.dat"), bytes(3, 3 << 20)).expect("a file");
+        for i in 0..1_500 {
+            std::fs::write(root.join(d).join(format!("note{i}.txt")), bytes(i as u8, 100)).expect("a file");
+        }
+    }
+    let mut app = App::new(
+        scan(&root),
+        Options {
+            tab: Tab::Duplicates,
+            ..Options::default()
+        },
+    )
+    .with_finder(Box::new(|| Finder::start(Arc::new(Disk), 2, Reading::default())));
+    let spinning = |row: &str| {
+        ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+            .iter()
+            .any(|s| row.contains(s))
+    };
+
+    // Act: passes of the loop until the search is done and listed, each
+    // frame's tab bar and the line under the tab's figures kept, with the
+    // stage it was drawn in.
+    let start = Instant::now();
+    let mut buf = Buffer::empty(AREA);
+    let mut frames: Vec<(Stage, String, String)> = Vec::new();
+    let mut most_out = 0;
+    loop {
+        pass(&mut app, &mut buf);
+        let d = app.dupes.as_ref().expect("the tab");
+        let stage = d.stage;
+        if stage == Stage::Folders {
+            most_out = most_out.max(d.out);
+        }
+        let shown = screen_rows(&buf);
+        let head = shown
+            .iter()
+            .position(|r| r.contains("in duplicates") || r.contains("could be duplicates"))
+            .expect("the tab's figures");
+        frames.push((stage, shown[0].clone(), shown[head + 1].clone()));
+        if app.dupes.as_ref().is_some_and(Dupes::settled) || start.elapsed() > Duration::from_secs(20) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Assert: busy, a spinner by the tab's name and how far it has got in
+    // place of the keys; the folders checked, how many small files read;
+    // done, the keys and no spinner.
+    let busy: Vec<&(Stage, String, String)> = frames.iter().filter(|f| f.0 != Stage::Done).collect();
+    assert!(!busy.is_empty(), "the search was seen running");
+    for (stage, bar, line) in &busy {
+        assert!(spinning(bar), "{stage:?}: {bar}");
+        assert!(!line.contains("open a group"), "{stage:?}: {line}");
+    }
+    let checking: Vec<&String> = frames.iter().filter(|f| f.0 == Stage::Folders).map(|f| &f.2).collect();
+    assert!(!checking.is_empty(), "the folders were seen being checked");
+    // Their 3,000 small files, six jobs, given out at most four at a time.
+    assert!(
+        (1..=tss_duplicates::AHEAD * 2).contains(&most_out),
+        "{most_out} jobs out at once"
+    );
+    for line in checking {
+        assert!(line.contains("small files read"), "{line}");
+    }
+    let (stage, bar, line) = frames.last().expect("a frame");
+    assert_eq!(*stage, Stage::Done);
+    assert!(!spinning(bar), "{bar}");
+    assert!(line.contains("open a group"), "{line}");
 }

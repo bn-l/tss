@@ -13,7 +13,7 @@ mod progress;
 mod snapshots;
 
 use std::io::{self, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -155,7 +155,7 @@ fn run(cli: &Cli, matches: &ArgMatches) -> eyre::Result<ExitCode> {
                         Ok(())
                     }
                     (tss_ingest::Kept::Tree(tree), true, None) => {
-                        let cache = Arc::new(hash_cache(&locations));
+                        let cache = Arc::new(tss_duplicates::HashCache::at(hashes_file(&locations)));
                         let finder = tss_duplicates::Finder::start(
                             Arc::new(tss_duplicates::Disk),
                             tss_duplicates::order::readers(),
@@ -244,9 +244,10 @@ fn interact(
         ))),
         permanent: settings.get(&DELETE) == Delete::Permanent,
     };
-    let hashes = Arc::new(hash_cache(locations));
+    // Held by each search, let go when none is under way.
+    let hashes = Arc::new(tss_duplicates::HashStore::at(hashes_file(locations)));
     let reading = tss_duplicates::Reading {
-        cache: Some(Arc::clone(&hashes)),
+        cache: None,
         paranoid: settings.get(&DUPLICATES_PARANOID),
         priority: readers_priority(settings, Priority::Utility),
         spinning: tss_duplicates::order::spinning(path),
@@ -298,6 +299,7 @@ fn interact(
             );
         }
     }));
+    let held = Arc::clone(&hashes);
     let app = app
         .with_rescanner(Box::new(rescanner))
         .with_changes(changes)
@@ -305,7 +307,10 @@ fn interact(
             tss_duplicates::Finder::start(
                 Arc::new(tss_duplicates::Disk),
                 tss_duplicates::order::readers(),
-                reading.clone(),
+                tss_duplicates::Reading {
+                    cache: Some(held.hold()),
+                    ..reading.clone()
+                },
             )
         }));
     tss_tui::run(app, receive).wrap_err("running the interface")?;
@@ -313,7 +318,8 @@ fn interact(
     for save in std::mem::take(&mut *saves.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
         let _ = save.join();
     }
-    save_hashes(&hashes);
+    // So would the hashes a search was saving as it stopped.
+    hashes.settle(Duration::from_secs(10));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -325,19 +331,6 @@ fn readers_priority(settings: &Settings, usual: Priority) -> Priority {
         Priority::Background
     } else {
         usual
-    }
-}
-
-/// Waits, a while at most, for the Duplicates tab's readers to finish
-/// saving the hashes they found, each on a thread of its own as they stop,
-/// then saves whatever is left: exiting part way through would lose them.
-fn save_hashes(hashes: &Arc<tss_duplicates::HashCache>) {
-    let until = Instant::now() + Duration::from_secs(10);
-    while Arc::strong_count(hashes) > 1 && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if let Err(e) = hashes.save() {
-        warn!("can't save the hash cache: {e}");
     }
 }
 
@@ -604,9 +597,10 @@ fn result_options(settings: &Settings) -> u64 {
 /// Snapshots being saved, for tss to wait for before it exits.
 type Saves = Arc<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>>;
 
-/// The hashes the Duplicates tab remembers between runs (plan, section 9.4).
-fn hash_cache(locations: &Locations) -> tss_duplicates::HashCache {
-    tss_duplicates::HashCache::at(locations.cache.join("hashes.bin"))
+/// Where the hashes the duplicates search remembers between runs are kept
+/// (plan, section 9.4).
+fn hashes_file(locations: &Locations) -> PathBuf {
+    locations.cache.join("hashes.bin")
 }
 
 /// `--recover`: finishes or reports what a crash interrupted.

@@ -30,19 +30,25 @@ mod stats;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-pub use cache::HashCache;
+pub use cache::{HashCache, HashStore};
 pub use folders::{FolderGroup, folder_groups};
 pub use lockstep::{Lockstep, PARANOID_MEMORY, lockstep, whole};
 pub use original::{First, is_referenced, is_referenced_path, original, removable};
 pub use runner::{Finder, Found, Job, Reading};
-pub use source::{Disk, Identity, Opened, Source};
+pub use source::{Disk, Identity, Looked, Opened, Source};
 pub use stats::{Mix, Stats};
 use tss_scan::names;
 use tss_tree::{DirId, FileFlags, FileKind, Tree};
 
 /// Files smaller than this aren't candidates by default (plan, section
-/// 11.1): their waste is small, and reading many small files is slow.
+/// 11.1): their waste is small, and reading many small files is slow. Nor
+/// are folders whose files add up to less ([`folders::running`]).
 pub const MIN_SIZE: u64 = 1 << 20;
+
+/// Jobs of small files given out ahead, for each reader, while folders are
+/// checked: enough that no reader waits for the next, few enough that the
+/// files listed at once stay few.
+pub const AHEAD: usize = 2;
 
 /// A file the finder considers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,7 +331,21 @@ pub fn find(tree: &Tree, top: DirId, min_size: u64, same_layout: bool, finder: &
             hashes.insert(m.dir, m.name.clone(), g.hash);
         }
     }
-    for _ in 0..finder.give_whole(running.small) {
+    // The small files a few jobs ahead of the readers, so only those are
+    // listed at once.
+    let mut to_read = running.to_read(min_size);
+    let mut out = 0;
+    loop {
+        while out < AHEAD * finder.readers()
+            && let Some(job) = to_read.next_job(tree)
+        {
+            finder.give(Job::Whole(job));
+            out += 1;
+        }
+        if out == 0 {
+            break;
+        }
+        out -= 1;
         if let Some(Found::Hashed { hashed, failed: f }) = finder.next() {
             for (c, h) in hashed {
                 hashes.insert(c.dir, c.name, h);

@@ -120,10 +120,7 @@ impl Finder {
         let control = Arc::new(Control::default());
         let readers = if reading.spinning { 1 } else { readers.max(1) };
         let calls = Arc::new(Calls::new(readers));
-        let source = Arc::new(Timed {
-            source,
-            calls: Arc::clone(&calls),
-        });
+        let source = Arc::new(Timed::new(source, Arc::clone(&calls), readers));
         let pool = Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .thread_name(|i| format!("tss-hash-pool-{i}"))
@@ -244,6 +241,11 @@ impl Finder {
         })
     }
 
+    /// How many readers it has.
+    pub fn readers(&self) -> usize {
+        self.readers
+    }
+
     pub fn give(&self, job: Job) {
         // The readers stop only with the finder.
         let _ = self.jobs.send(job);
@@ -292,7 +294,14 @@ impl Finder {
 
     /// What the readers have done so far, for the log.
     pub fn stats(&self) -> Stats {
-        self.calls.stats(self.readers, self.read(), self.jobs.len())
+        let lookups = self.cache.as_ref().map_or((0, 0), |c| c.lookups());
+        self.calls.stats(self.readers, self.read(), self.jobs.len(), lookups)
+    }
+
+    /// How many files the hash cache remembers, and about how many bytes
+    /// it takes, once read: for the memory log.
+    pub fn cache_in_memory(&self) -> Option<(usize, usize)> {
+        self.cache.as_ref()?.in_memory()
     }
 
     /// Detaches the hash cache from the finder and starts saving it on a

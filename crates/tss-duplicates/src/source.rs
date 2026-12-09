@@ -28,10 +28,24 @@ pub struct Opened<F> {
     pub stamp: Option<Stamp>,
 }
 
+/// A file, looked at without opening it: what a remembered hash of it is
+/// filed under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Looked {
+    pub identity: Identity,
+    pub len: u64,
+    pub stamp: Stamp,
+}
+
 /// Opens files and reads their bytes.
 pub trait Source: Sync {
     /// An open file; files are read on several threads at once.
     type File: Send;
+
+    /// How many files the readers may open or look at at once: past this,
+    /// each costs the OS more than the extra one gains. No limit unless the
+    /// source says.
+    const AT_ONCE: usize = usize::MAX;
 
     /// Opens the file at `path`.
     ///
@@ -39,6 +53,19 @@ pub trait Source: Sync {
     ///
     /// If it can't be opened.
     fn open(&self, path: &Path) -> io::Result<Opened<Self::File>>;
+
+    /// What the regular file at `path` is, without opening it, where the
+    /// source can say: a file whose hash is remembered needn't be opened,
+    /// and opening costs the OS several times what looking does. `None`
+    /// where it can't, and the file is opened to find out.
+    ///
+    /// # Errors
+    ///
+    /// If it can't be looked at, or isn't a regular file.
+    fn look(&self, path: &Path) -> io::Result<Option<Looked>> {
+        let _ = path;
+        Ok(None)
+    }
 
     /// Reads from `offset` into `buf`, as much as there is up to its length.
     ///
@@ -64,41 +91,82 @@ pub trait Source: Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Disk;
 
+/// When the file `meta` describes last changed, where the OS says (Unix).
+fn stamp_of(meta: &std::fs::Metadata) -> Option<Stamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+        Some(Stamp {
+            modified: ns(meta.mtime(), meta.mtime_nsec()),
+            changed: ns(meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn not_a_file() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")
+}
+
 impl Source for Disk {
     type File = File;
+
+    /// On macOS, opening contends inside the kernel: on a 10-core Mac, 32
+    /// threads opening small files got through fewer a second than 5 did,
+    /// at four times the CPU a file; with 32 readers and 6 opens at once,
+    /// half the CPU and 10% more files a second than with none held back.
+    /// Elsewhere opening is cheap, and an open that waits on the disk is
+    /// better not held back.
+    const AT_ONCE: usize = if cfg!(target_os = "macos") { 6 } else { usize::MAX };
 
     fn open(&self, path: &Path) -> io::Result<Opened<File>> {
         let file = tss_os::fs::open_read_nofollow_nonblock(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+            return Err(not_a_file());
         }
         #[cfg(target_os = "macos")]
         if let Err(e) = rustix::fs::fcntl_nocache(&file, true) {
             tracing::debug!(path = %path.display(), "reading through the cache: F_NOCACHE refused: {e}");
         }
         let fid = tss_os::identity::from_file(&file)?;
-        let identity = Identity {
-            device: fid.device,
-            inode: fid.inode,
-        };
-        #[cfg(unix)]
-        let stamp = {
-            use std::os::unix::fs::MetadataExt;
-            let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
-            Some(Stamp {
-                modified: ns(meta.mtime(), meta.mtime_nsec()),
-                changed: ns(meta.ctime(), meta.ctime_nsec()),
-            })
-        };
-        #[cfg(not(unix))]
-        let stamp = None;
         Ok(Opened {
             file,
-            identity,
+            identity: Identity {
+                device: fid.device,
+                inode: fid.inode,
+            },
             len: Some(meta.len()),
-            stamp,
+            stamp: stamp_of(&meta),
         })
+    }
+
+    /// From the file's attributes, not following a symlink, as opening
+    /// doesn't: on Unix, where they have all a remembered hash needs.
+    fn look(&self, path: &Path) -> io::Result<Option<Looked>> {
+        if !cfg!(unix) {
+            return Ok(None);
+        }
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() {
+            return Err(not_a_file());
+        }
+        let (Some(fid), Some(stamp)) = (tss_os::identity::from_metadata(&meta), stamp_of(&meta)) else {
+            return Ok(None);
+        };
+        Ok(Some(Looked {
+            identity: Identity {
+                device: fid.device,
+                inode: fid.inode,
+            },
+            len: meta.len(),
+            stamp,
+        }))
     }
 
     fn read_at(&self, file: &mut File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {

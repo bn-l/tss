@@ -844,6 +844,9 @@ fn rest<S: Source>(
 
 /// The hash of `c`'s whole contents, read through `buf`, every byte added
 /// to `read`, or remembered in `cache`, stopping early if `go` returns false.
+/// A file whose hash is remembered is only looked at, where the source can,
+/// not opened: most of a second search's small files are, and opening them
+/// all cost most of its time.
 pub(crate) fn whole_until<S: Source>(
     source: &S,
     c: &Candidate,
@@ -855,14 +858,34 @@ pub(crate) fn whole_until<S: Source>(
     if !go() {
         return Ok(None);
     }
+    let looked = match cache {
+        Some(cache) => match source.look(&c.path)? {
+            Some(l) if l.len != c.size => return Err(length_changed(l.len, c.size)),
+            Some(l) => {
+                let key = Key {
+                    identity: l.identity,
+                    size: c.size,
+                    stamp: l.stamp,
+                };
+                if let Some(hash) = cache.get(&key) {
+                    return Ok(Some(hash));
+                }
+                true
+            }
+            None => false,
+        },
+        None => false,
+    };
     let mut opened = source.open(&c.path)?;
     if let Some(actual) = opened.len
         && actual != c.size
     {
         return Err(length_changed(actual, c.size));
     }
+    // What was read is filed under what the open file says, which a change
+    // since the look moves on.
     let key = key_of(&opened, c.size);
-    if let Some(hash) = key.zip(cache).and_then(|(k, cache)| cache.get(&k)) {
+    if !looked && let Some(hash) = key.zip(cache).and_then(|(k, cache)| cache.get(&k)) {
         return Ok(Some(hash));
     }
     let Some(hash) = rest(source, &mut opened.file, c.size, opened.len.is_some(), buf, read, go)? else {

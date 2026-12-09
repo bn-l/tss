@@ -22,13 +22,19 @@
 //! temporary name and renamed, mode 0600, via `tss_os::fs::write_atomic`.
 //! An entry unused for [`KEEP_DAYS`] is dropped. It loads on first use, on a
 //! reader thread, and saves when last dropped or asked.
+//!
+//! Held in memory, a cache of a few million files takes a GB or more, so
+//! the interface keeps it only while a search holds it ([`HashStore`]): it
+//! is saved and let go when the last search holding it lets it go, and
+//! read again by the next.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
@@ -90,33 +96,96 @@ pub fn prefix(hash: &blake3::Hash) -> Prefix {
     hash.as_bytes()[..16].try_into().expect("16 bytes")
 }
 
+type Entries = HashMap<Key, (Learned, u32)>;
+
 /// Hashes remembered between runs.
 #[derive(Debug)]
 pub struct HashCache {
     path: PathBuf,
-    entries: OnceLock<Mutex<HashMap<Key, (Learned, u32)>>>,
+    entries: OnceLock<Mutex<Entries>>,
     dirty: AtomicBool,
+    /// Files looked up and found, and not.
+    hits: AtomicU64,
+    misses: AtomicU64,
+    /// The caches of this file alive, its own among them.
+    alive: Arc<Alive>,
+}
+
+/// How many caches of one file are alive: one let go may still be saving
+/// as the next is read, which must wait for it.
+#[derive(Debug, Default)]
+struct Alive {
+    count: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl Alive {
+    fn count(&self) -> MutexGuard<'_, usize> {
+        self.count.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits, until `until` at most, while more than `others` are alive.
+    fn wait_for(&self, others: usize, until: Instant) {
+        let mut count = self.count();
+        while *count > others {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            count = self
+                .changed
+                .wait_timeout(count, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
 }
 
 impl HashCache {
     /// The cache kept in the file at `path`, read when first used.
     pub fn at(path: PathBuf) -> HashCache {
+        HashCache::counted_in(path, Arc::default())
+    }
+
+    /// The cache kept in the file at `path`, one of those `alive` counts.
+    fn counted_in(path: PathBuf, alive: Arc<Alive>) -> HashCache {
+        *alive.count() += 1;
         HashCache {
             path,
             entries: OnceLock::new(),
             dirty: AtomicBool::new(false),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            alive,
         }
     }
 
-    fn entries(&self) -> MutexGuard<'_, HashMap<Key, (Learned, u32)>> {
+    fn entries(&self) -> MutexGuard<'_, Entries> {
         self.entries
             .get_or_init(|| Mutex::new(self.load()))
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Files looked up so far that were remembered, and that weren't.
+    pub fn lookups(&self) -> (u64, u64) {
+        (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed))
+    }
+
+    /// How many files it remembers, and about how many bytes its table
+    /// takes, if it has been read.
+    pub fn in_memory(&self) -> Option<(usize, usize)> {
+        let entries = self.entries.get()?.lock().unwrap_or_else(PoisonError::into_inner);
+        Some((
+            entries.len(),
+            entries.capacity() * (size_of::<(Key, (Learned, u32))>() + 1),
+        ))
     }
 
     /// What the file holds; nothing if it is missing or not one of ours.
-    fn load(&self) -> HashMap<Key, (Learned, u32)> {
+    /// A cache of it let go and still saving is waited for, a while.
+    fn load(&self) -> Entries {
+        self.alive.wait_for(1, Instant::now() + SAVE_WAIT);
         let began = std::time::Instant::now();
         let bytes = match fs::read(&self.path) {
             Ok(b) => b,
@@ -154,7 +223,11 @@ impl HashCache {
     /// What was learned of the file `key` names, if it hasn't changed.
     pub fn learned(&self, key: &Key) -> Option<Learned> {
         let mut entries = self.entries();
-        let (learned, used) = entries.get_mut(key)?;
+        let Some((learned, used)) = entries.get_mut(key) else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        self.hits.fetch_add(1, Ordering::Relaxed);
         let today = today();
         if *used != today {
             *used = today;
@@ -228,6 +301,62 @@ impl Drop for HashCache {
     fn drop(&mut self) {
         if let Err(e) = self.save() {
             warn!(path = %self.path.display(), "can't save the hash cache: {e}");
+        }
+        *self.alive.count() -= 1;
+        self.alive.changed.notify_all();
+    }
+}
+
+/// A cache let go is waited for this long at most, to finish saving.
+const SAVE_WAIT: Duration = Duration::from_secs(10);
+
+/// The hash cache as the interface keeps it: in memory only while a search
+/// holds it, and shared by the searches holding it at once.
+#[derive(Debug)]
+pub struct HashStore {
+    path: PathBuf,
+    alive: Arc<Alive>,
+    held: Mutex<Weak<HashCache>>,
+}
+
+impl HashStore {
+    /// The cache kept in the file at `path`, none of it held yet.
+    pub fn at(path: PathBuf) -> HashStore {
+        HashStore {
+            path,
+            alive: Arc::default(),
+            held: Mutex::new(Weak::new()),
+        }
+    }
+
+    /// The cache, for a search: the one a search holds now, or one read
+    /// from the file when first used. Saved, and let go, when the last
+    /// holding it lets it go.
+    pub fn hold(&self) -> Arc<HashCache> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cache) = held.upgrade() {
+            return cache;
+        }
+        let cache = Arc::new(HashCache::counted_in(self.path.clone(), Arc::clone(&self.alive)));
+        *held = Arc::downgrade(&cache);
+        cache
+    }
+
+    /// Whether a search holds the cache.
+    pub fn held(&self) -> bool {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner).strong_count() > 0
+    }
+
+    /// Waits, `within` at most, for every search to let the cache go and
+    /// for it to be saved, as tss exits; then saves it if one still holds
+    /// it, as exiting would lose what it learned.
+    pub fn settle(&self, within: Duration) {
+        self.alive.wait_for(0, Instant::now() + within);
+        let still = self.held.lock().unwrap_or_else(PoisonError::into_inner).upgrade();
+        if let Some(cache) = still
+            && let Err(e) = cache.save()
+        {
+            warn!("can't save the hash cache: {e}");
         }
     }
 }

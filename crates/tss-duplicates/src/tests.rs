@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicU64;
 use tss_fakefs::memfs::MemFs;
 use tss_fakefs::{EntryId, PlantedKind, Shape, Tree as Sim};
 use tss_ingest::{Engine, Keep};
-use tss_scan::{Scan, ScanOptions};
+use tss_scan::{DirStatus, EntryBatch, EntryFlags, EntryKind, RawEntry, Scan, ScanOptions};
 use tss_tree::Tree;
 
 use super::*;
@@ -107,9 +107,12 @@ fn find_hashed<S: Source>(
             hashes.insert(m.dir, m.name.clone(), g.hash);
         }
     }
-    for c in running.small {
-        if let Ok(h) = whole(source, &c, &mut buf, &read, None) {
-            hashes.insert(c.dir, c.name, h);
+    let mut to_read = running.to_read(min_size);
+    while let Some(job) = to_read.next_job(tree) {
+        for c in job {
+            if let Ok(h) = whole(source, &c, &mut buf, &read, None) {
+                hashes.insert(c.dir, c.name, h);
+            }
         }
     }
     let found = folder_groups(tree, &running.folders, &hashes, false);
@@ -884,6 +887,147 @@ mod caching {
         );
     }
 
+    /// The disk, counting the files opened and looked at.
+    #[derive(Default)]
+    struct Counting {
+        opens: AtomicU64,
+        looks: AtomicU64,
+    }
+
+    impl Source for Counting {
+        type File = fs::File;
+        const AT_ONCE: usize = Disk::AT_ONCE;
+
+        fn open(&self, path: &Path) -> io::Result<Opened<fs::File>> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            Disk.open(path)
+        }
+
+        fn look(&self, path: &Path) -> io::Result<Option<crate::Looked>> {
+            self.looks.fetch_add(1, Ordering::Relaxed);
+            Disk.look(path)
+        }
+
+        fn read_at(&self, file: &mut fs::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            Disk.read_at(file, offset, buf)
+        }
+    }
+
+    /// The small files at `paths` hashed whole by readers, as a folder's are,
+    /// remembering hashes in `file`: each one's hash, and how many files
+    /// were opened and how many looked at.
+    fn hash_whole(paths: &[PathBuf], file: &Path) -> (HashMap<PathBuf, blake3::Hash>, u64, u64) {
+        let source = Arc::new(Counting::default());
+        let reading = Reading {
+            cache: Some(Arc::new(HashCache::at(file.to_owned()))),
+            ..Reading::default()
+        };
+        let mut finder = Finder::start(Arc::clone(&source), 4, reading).expect("readers");
+        let jobs = finder.give_whole(paths.iter().map(|p| seen(p)).collect());
+        let mut hashes = HashMap::new();
+        for _ in 0..jobs {
+            let Some(Found::Hashed { hashed, failed }) = finder.next() else {
+                panic!("small files hashed");
+            };
+            assert!(failed.is_empty(), "{failed:?}");
+            hashes.extend(hashed.into_iter().map(|(c, h)| (c.path, h)));
+        }
+        finder.save_cache().expect("saving").join().expect("saved");
+        let counted = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        (hashes, counted(&source.opens), counted(&source.looks))
+    }
+
+    #[test]
+    fn a_small_file_whose_hash_is_remembered_is_not_opened_again_unless_it_changed() {
+        // Arrange: 300 small files, half of them pairs of copies, hashed
+        // once; then one rewritten.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let paths: Vec<PathBuf> = (0..300).map(|i| dir.path().join(format!("f{i:03}.txt"))).collect();
+        for (i, p) in paths.iter().enumerate() {
+            let seed = if i < 150 { i / 2 } else { i };
+            fs::write(p, format!("file {seed} ").repeat(100)).expect("a file");
+        }
+        let file = dir.path().join("hashes.bin");
+        let (first, first_opens, _) = hash_whole(&paths, &file);
+        // f007 held "file 3 " a hundred times: as long, other bytes.
+        fs::write(&paths[7], "file 9 ".repeat(100)).expect("rewritten as long");
+
+        // Act
+        let (second, opens, looks) = hash_whole(&paths, &file);
+
+        // Assert: every file read the first time; the second, each looked
+        // at, and only the one rewritten opened, its hash a new one.
+        assert_eq!(first_opens, 300);
+        assert_eq!((opens, looks), (1, 300));
+        let changed = &paths[7];
+        assert_ne!(second[changed], first[changed]);
+        for p in paths.iter().filter(|&p| p != changed) {
+            assert_eq!(second[p], first[p], "{}", p.display());
+        }
+        assert_eq!(first[&paths[0]], first[&paths[1]], "a pair of copies");
+    }
+
+    /// A key for file number `i`, and its hash.
+    fn remembered(i: u64) -> (crate::cache::Key, blake3::Hash) {
+        let key = crate::cache::Key {
+            identity: Identity {
+                device: 1,
+                inode: u128::from(i),
+            },
+            size: 100,
+            stamp: crate::cache::Stamp {
+                modified: i128::from(i),
+                changed: i128::from(i),
+            },
+        };
+        (key, blake3::hash(&i.to_le_bytes()))
+    }
+
+    #[test]
+    fn the_stores_cache_is_shared_while_held_then_saved_and_let_go_and_read_again_after_its_save() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let file = dir.path().join("hashes.bin");
+        let store = Arc::new(crate::HashStore::at(file.clone()));
+        let (key, hash) = remembered(0);
+
+        // Act: two searches hold it, one learns a hash, both let go.
+        let (a, b) = (store.hold(), store.hold());
+        let shared = Arc::ptr_eq(&a, &b);
+        a.put(key, hash);
+        drop(a);
+        let held_by_one = store.held();
+        drop(b);
+
+        // Assert: one cache for both, kept while one held it; saved and let
+        // go once neither did.
+        assert!(shared && held_by_one);
+        assert!(!store.held());
+        assert_eq!(HashCache::at(file.clone()).get(&key), Some(hash));
+
+        // Act: a search learns many hashes and lets go on a thread of its
+        // own, the save taking a while; the next search starts meanwhile.
+        let c = store.hold();
+        for i in 1..=200_000 {
+            let (k, h) = remembered(i);
+            c.put(k, h);
+        }
+        let going = std::thread::spawn(move || drop(c));
+        while store.held() {
+            std::hint::spin_loop();
+        }
+        let next = store.hold();
+        let (last, last_hash) = remembered(200_000);
+
+        // Assert: it waited for the save, and read every hash learned.
+        assert_eq!(next.get(&last), Some(last_hash));
+        assert_eq!(next.in_memory().map(|(n, _)| n), Some(200_001));
+        going.join().expect("let go");
+        drop(next);
+        store.settle(std::time::Duration::from_secs(10));
+        assert!(!store.held());
+    }
+
     #[test]
     fn a_cache_file_tss_did_not_write_is_set_aside_not_trusted() {
         // Arrange
@@ -1213,10 +1357,12 @@ fn with_the_same_layout_asked_for_folders_match_only_with_the_same_names_and_a_m
     let root = dir.path().join("home");
     let big: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 251) as u8).collect();
     let inner: Vec<u8> = (0..(3u32 << 20)).map(|i| (i % 239) as u8).collect();
+    // Big enough to be looked at: a folder under the least size isn't.
+    let sub: Vec<u8> = (0..(3u32 << 19)).map(|i| (i % 233) as u8).collect();
     for (d, name) in [("x", "a.dat"), ("y", "a.dat"), ("z", "renamed.dat")] {
         std::fs::create_dir_all(root.join(d).join("sub")).expect("a folder");
         std::fs::write(root.join(d).join(name), &big).expect("a file");
-        std::fs::write(root.join(d).join("sub/b.txt"), b"small and the same").expect("a file");
+        std::fs::write(root.join(d).join("sub/b.txt"), &sub).expect("a file");
     }
     for (d, name) in [("p", "one.txt"), ("q", "two.txt")] {
         std::fs::create_dir_all(root.join(d).join("inner")).expect("a folder");
@@ -1568,10 +1714,7 @@ fn folders_running_excludes_excluded_other_fs_firmlink_folded_and_dataless() {
         !running.folders.contains(&with_dataless),
         "folder with DATALESS file must not be in running"
     );
-    assert!(
-        running.small.is_empty(),
-        "DATALESS small file must not be queued for hashing"
-    );
+    assert_eq!(running.small, 0, "DATALESS small file must not be queued for hashing");
 }
 
 #[test]
@@ -2188,6 +2331,106 @@ fn reading_ahead_reads_each_block_of_a_big_file_once_in_order() {
 }
 
 #[test]
+fn no_more_files_are_opened_or_looked_at_at_once_than_the_source_allows() {
+    // Arrange: a source letting 2 files be opened or looked at at once,
+    // each taking a while; 8 readers, 48 one-file jobs.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Slow {
+        bytes: Bytes,
+        now: AtomicUsize,
+        most: AtomicUsize,
+    }
+    impl Slow {
+        fn hold(&self) {
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            self.now.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    impl Source for Slow {
+        type File = <Bytes as Source>::File;
+        const AT_ONCE: usize = 2;
+        fn open(&self, path: &Path) -> io::Result<Opened<Self::File>> {
+            self.hold();
+            self.bytes.open(path)
+        }
+        fn look(&self, _: &Path) -> io::Result<Option<crate::Looked>> {
+            self.hold();
+            Ok(None)
+        }
+        fn read_at(&self, file: &mut Self::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.bytes.read_at(file, offset, buf)
+        }
+    }
+    let names: Vec<String> = (0..48).map(|i| format!("s{i}")).collect();
+    let source = Arc::new(Slow {
+        bytes: Bytes(
+            names
+                .iter()
+                .map(|n| (PathBuf::from(n), n.as_bytes().to_vec()))
+                .collect(),
+        ),
+        now: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+    });
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let reading = Reading {
+        cache: Some(Arc::new(crate::HashCache::at(dir.path().join("hashes.bin")))),
+        ..Reading::default()
+    };
+    let finder = Finder::start(Arc::clone(&source), 8, reading).expect("readers");
+
+    // Act
+    for n in &names {
+        finder.give(Job::Whole(vec![candidate(n, n.len() as u64)]));
+    }
+    let hashed: usize = (0..names.len())
+        .filter_map(|_| finder.next())
+        .map(|f| match f {
+            Found::Hashed { hashed, .. } => hashed.len(),
+            Found::Group { .. } => 0,
+        })
+        .sum();
+
+    // Assert: every file hashed, two at a time at most, and two at times:
+    // the readers did run together; the others' wait counted for the log.
+    assert_eq!(hashed, names.len());
+    assert_eq!(source.most.load(Ordering::SeqCst), 2);
+    let stats = finder.stats();
+    assert_eq!((stats.opens, stats.looks), (48, 48));
+    assert!(!stats.waited.is_zero(), "{stats:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn looking_at_a_file_says_what_opening_it_does_and_like_opening_follows_no_symlink() {
+    // Arrange: a file, a symlink to it, and a folder.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "some bytes").expect("a file");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&file, &link).expect("a symlink");
+    let folder = dir.path().join("folder");
+    std::fs::create_dir(&folder).expect("a folder");
+
+    // Act
+    let looked = Disk.look(&file).expect("looked at").expect("Unix says");
+    let opened = Disk.open(&file).expect("opened");
+
+    // Assert: one key either way, so a hash remembered from an open is
+    // found by a look; and neither takes a symlink or a folder.
+    assert_eq!(
+        (opened.identity, opened.len, opened.stamp),
+        (looked.identity, Some(looked.len), Some(looked.stamp))
+    );
+    for not_a_file in [&link, &folder] {
+        assert!(Disk.look(not_a_file).is_err(), "{}", not_a_file.display());
+        assert!(Disk.open(not_a_file).is_err(), "{}", not_a_file.display());
+    }
+}
+
+#[test]
 fn the_finder_counts_every_open_read_and_job_its_readers_did_for_the_log() {
     // Arrange: two copies of a 3 MiB file and a third that differs in its
     // first block, as one size group; and two small files to hash whole.
@@ -2227,4 +2470,105 @@ fn the_finder_counts_every_open_read_and_job_its_readers_did_for_the_log() {
         "{stats:?}"
     );
     assert!(stats.busy >= stats.open_time && !stats.read_time.is_zero(), "{stats:?}");
+}
+
+/// A tree of folders below the root, each with small files of the sizes
+/// given, numbered from `f0`; and the folders' ids.
+fn folders_of(spec: &[(&str, &[u64])]) -> (Tree, Vec<DirId>) {
+    let dir = RawEntry {
+        kind: EntryKind::Dir,
+        flags: EntryFlags::STATTED,
+        device: 1,
+        ..RawEntry::default()
+    };
+    let ids = tss_scan::DirIds::default();
+    let mut tree = Tree::new(b"root", &dir);
+    let dirs: Vec<DirId> = spec.iter().map(|_| ids.next()).collect();
+    let mut top = EntryBatch::default();
+    for (name, _) in spec {
+        top.push(name.as_bytes(), dir);
+    }
+    tree.apply_chunk(DirId::ROOT, &top, &dirs);
+    let mut inode = 100;
+    for ((_, sizes), &d) in spec.iter().zip(&dirs) {
+        let mut batch = EntryBatch::default();
+        for (i, &size) in sizes.iter().enumerate() {
+            inode += 1;
+            let file = RawEntry {
+                kind: EntryKind::File,
+                flags: EntryFlags::STATTED,
+                links: 1,
+                allocated: size,
+                apparent: size,
+                inode,
+                device: 1,
+                ..RawEntry::default()
+            };
+            batch.push(format!("f{i}").as_bytes(), file);
+        }
+        tree.apply_chunk(d, &batch, &[]);
+        tree.close_dir(d, DirStatus::Listed);
+    }
+    tree.close_dir(DirId::ROOT, DirStatus::Listed);
+    tree.finish();
+    (tree, dirs)
+}
+
+#[test]
+fn folders_whose_files_come_to_less_than_the_least_size_arent_looked_at_as_copies_nor_their_files_read() {
+    // Arrange: two folders alike of 1.2 MB of small files, and two alike of
+    // 300 kB, with the least size 1 MiB.
+    const K: u64 = 1_000;
+    let big: &[u64] = &[400 * K, 400 * K, 400 * K];
+    let small: &[u64] = &[100 * K, 100 * K, 100 * K];
+    let (tree, dirs) = folders_of(&[("a", big), ("b", big), ("c", small), ("d", small)]);
+
+    // Act
+    let running = folders::running(&tree, DirId::ROOT, &Vec::<Group>::new(), MIN_SIZE);
+
+    // Assert: only the big two, and only their six files to read.
+    let sorted = |mut v: Vec<DirId>| {
+        v.sort();
+        v
+    };
+    assert_eq!(sorted(running.folders), dirs[..2]);
+    assert_eq!(sorted(running.read), dirs[..2]);
+    assert_eq!(running.small, 6);
+}
+
+#[test]
+fn the_small_files_to_read_come_out_a_job_at_a_time_each_once_with_its_path_and_none_of_a_folder_gone_since() {
+    // Arrange: a folder of more small files than two jobs hold, one of a
+    // few, and one taken out of the tree after the folders were found.
+    let many = vec![10; crate::runner::WHOLE_JOB * 2 + 276];
+    let (mut tree, dirs) = folders_of(&[("x", &many), ("y", &[10; 7]), ("z", &[10; 5])]);
+    let running = folders::Running {
+        read: dirs.clone(),
+        ..folders::Running::default()
+    };
+    let mut to_read = running.to_read(MIN_SIZE);
+    tree.detach(dirs[2]);
+
+    // Act
+    let mut jobs = Vec::new();
+    while let Some(job) = to_read.next_job(&tree) {
+        jobs.push(job);
+    }
+
+    // Assert
+    assert!(to_read.is_empty());
+    assert!(
+        jobs.iter()
+            .all(|j| !j.is_empty() && j.len() <= crate::runner::WHOLE_JOB)
+    );
+    let files: Vec<&Candidate> = jobs.iter().flatten().collect();
+    let mut seen: Vec<(DirId, Vec<u8>)> = files.iter().map(|c| (c.dir, c.name.clone())).collect();
+    seen.sort();
+    seen.dedup();
+    assert_eq!((files.len(), seen.len()), (many.len() + 7, many.len() + 7));
+    assert!(files.iter().all(|c| c.dir != dirs[2]), "nothing of the folder gone");
+    for c in &files {
+        let want = names::join([tree.path(c.dir).as_slice(), &c.name]);
+        assert_eq!(names::to_bytes(c.path.as_os_str()), &want[..]);
+    }
 }
