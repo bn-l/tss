@@ -4,7 +4,7 @@
 //! Duplicates readers run on a generated tree in memory; nothing is read
 //! from or written to disk, and frames are drawn into a buffer.
 //!
-//! Five folders change a second, each with a file in it grown, through the
+//! Five folders change a second (`TSS_BUSY_FOLDERS`), each with a file in it grown, through the
 //! watch's manual feed, and a key is pressed every 50 ms on the ncdu, Smart
 //! and Duplicates tabs. The Smart tab's rules are on, the generated tree its
 //! home folder, so its worker matches the whole tree again as it changes. It runs twice: once with the Duplicates search finished
@@ -12,8 +12,9 @@
 //!
 //!   just bench-busy
 //!
-//! `TSS_BUSY_ENTRIES` (10,000,000) and `TSS_BUSY_SECONDS` (30) change the
-//! tree's size and how long each run lasts.
+//! `TSS_BUSY_ENTRIES` (10,000,000), `TSS_BUSY_SECONDS` (30) and
+//! `TSS_BUSY_FOLDERS` (5) change the tree's size, how long each run lasts
+//! and how many folders change a second: `/` on a Mac in use sees 20 to 40.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,7 +39,6 @@ const ROOT: &str = "home";
 const AREA: Rect = Rect::new(0, 0, 250, 70);
 const THREADS: usize = 8;
 const KEY_EVERY: Duration = Duration::from_millis(50);
-const FOLDERS_A_SECOND: usize = 5;
 /// The default memory limit, as on `tss /`.
 const LIMIT: u64 = 1 << 30;
 
@@ -171,7 +171,7 @@ fn one_run(sim: &Arc<Sim>, searched: bool, length: Duration) -> (Duration, u64, 
             let mut rng = Rng::new(7);
             while !done.load(Ordering::Acquire) {
                 let mut changes = Changes::default();
-                for _ in 0..FOLDERS_A_SECOND {
+                for _ in 0..setting("TSS_BUSY_FOLDERS", 5) {
                     let (dir, file) = files[rng.range(0, files.len() as u64) as usize];
                     growth.grow(file, 64 << 10);
                     let path = names::join([ROOT.as_bytes(), &sim.path(dir)]);
