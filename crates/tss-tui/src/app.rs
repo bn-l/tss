@@ -1640,12 +1640,15 @@ impl App {
                 }
             }
             Action::Delete if self.tab == Tab::Ncdu => delete::ask(self),
+            // Space marks or unmarks, then moves on to the next row, so
+            // rows are marked one after another.
             Action::Mark if self.tab == Tab::Ncdu => {
                 if let Some(item) = self.selected
                     && !self.marks.remove(&item)
                 {
                     self.marks.insert(item);
                 }
+                crate::ncdu::act(self, Action::Down);
             }
             Action::ClearMarks => self.marks.clear(),
             Action::ClearFilter => self.set_filter(tss_filter::Filter::default()),

@@ -216,14 +216,31 @@ fn space_on_a_category_ticks_its_items_and_again_unticks_them() {
         matches!(r, Row::Group(Group::Category(Level::Review, "dev.deps")))
     });
 
-    // Act
+    // Act: Space moves on, so back up to the category for the second.
     press(&mut app, KeyCode::Char(' '));
     let ticked = app.marks.clone();
+    press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::Char(' '));
 
     // Assert
     assert_eq!(ticked, [item(&app, &home, "loose/node_modules")].into());
     assert!(app.marks.is_empty());
+}
+
+#[test]
+fn space_ticks_the_chosen_item_and_moves_to_the_next_row() {
+    // Arrange
+    let home = home();
+    let mut app = app(&home, Options::default());
+    choose_item(&mut app, &home, "loose/node_modules");
+    let at = app.smart.cursor;
+
+    // Act
+    press(&mut app, KeyCode::Char(' '));
+
+    // Assert
+    assert_eq!(app.marks, [item(&app, &home, "loose/node_modules")].into());
+    assert_eq!(app.smart.cursor, at + 1, "Space didn't move to the next row");
 }
 
 #[test]

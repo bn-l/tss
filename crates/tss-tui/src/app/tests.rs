@@ -1858,6 +1858,33 @@ fn the_status_bar_shows_the_memory_in_use_and_says_when_a_scan_went_over_its_lim
 }
 
 #[test]
+fn space_marks_the_selected_item_and_moves_to_the_next_staying_on_the_last() {
+    // Arrange
+    let mut app = app(Options::default());
+    frame(&mut app);
+    let first = app.selected.expect("a first row");
+
+    // Act
+    press(&mut app, KeyCode::Char(' '));
+    let after_first = (app.marks.clone(), app.selected);
+    press(&mut app, KeyCode::Up);
+    let second = {
+        press(&mut app, KeyCode::Down);
+        app.selected
+    };
+    press(&mut app, KeyCode::End);
+    let last = app.selected.expect("a last row");
+    press(&mut app, KeyCode::Char(' '));
+
+    // Assert
+    assert_eq!(after_first.0, [first].into());
+    assert_ne!(after_first.1, Some(first), "Space stayed on the item it marked");
+    assert_eq!(after_first.1, second, "Space didn't move to the next row");
+    assert!(app.marks.contains(&last));
+    assert_eq!(app.selected, Some(last), "Space moved off the last row");
+}
+
+#[test]
 fn esc_clears_the_marks_and_x_clears_the_filter_except_where_x_is_typed() {
     // Arrange: two items marked, and a filter on.
     let mut app = app(Options::default());

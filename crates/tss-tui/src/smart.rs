@@ -555,7 +555,12 @@ pub fn act(app: &mut App, action: Action) {
             }
             None => {}
         },
-        Action::Mark => tick(app),
+        // As on the ncdu tab, Space moves on to the next row.
+        Action::Mark => {
+            tick(app);
+            let s = &mut app.smart;
+            s.choose(s.cursor + 1);
+        }
         Action::TickSuggested => tick_suggested(app),
         Action::Delete => delete(app),
         Action::Rescan => {
