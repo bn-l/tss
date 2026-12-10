@@ -336,6 +336,17 @@ impl Dupes {
         self.stage != Stage::Done
     }
 
+    /// What the readers found waits to be taken in, or jobs to be handed
+    /// out: the loop comes straight back to them.
+    pub fn behind(&self) -> bool {
+        self.finder.as_ref().is_some_and(|f| {
+            f.has_found()
+                || (self.stage == Stage::Folders
+                    && self.out < tss_duplicates::AHEAD * f.readers()
+                    && !self.small.is_empty())
+        })
+    }
+
     /// The search done, and its list built as it now stands.
     pub fn settled(&self) -> bool {
         !self.busy() && self.listing.is_none() && !self.stale
@@ -850,14 +861,23 @@ fn start(d: &mut Dupes, groups: Vec<Vec<Candidate>>, start: Option<&StartFinder>
 
 /// What the readers found since last asked; on to the folders once every
 /// size group is in, and to matching them once their small files are.
+///
+/// What they found, and the next jobs, are each taken in or handed out for
+/// at most half a slice of the interface's time: at 100,000 small files a
+/// second the rest waits for the next pass, which comes at once
+/// ([`Dupes::behind`]).
 fn take_in(d: &mut Dupes, engine: &mut Engine, waker: Option<Waker>) -> bool {
     let Some(finder) = &d.finder else {
         return false;
     };
     d.progress.reading(d.stage.name(), finder.stats(), d.to_read);
-    let found = finder.found();
-    let mut changed = !found.is_empty();
-    for f in found {
+    let slice = crate::jobs::BUDGET / 2;
+    let began = std::time::Instant::now();
+    let mut changed = false;
+    while began.elapsed() < slice
+        && let Some(f) = finder.try_found()
+    {
+        changed = true;
         match f {
             Found::Group { bound, result } => {
                 d.out -= 1;
@@ -879,7 +899,9 @@ fn take_in(d: &mut Dupes, engine: &mut Engine, waker: Option<Waker>) -> bool {
     if d.stage == Stage::Folders
         && let (Some(finder), Some(tree)) = (&d.finder, engine.tree())
     {
+        let began = std::time::Instant::now();
         while d.out < tss_duplicates::AHEAD * finder.readers()
+            && began.elapsed() < slice
             && let Some(job) = d.small.next_job(tree)
         {
             finder.give(Job::Whole(job));

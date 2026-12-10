@@ -1096,6 +1096,72 @@ fn a_change_after_the_search_is_done_keeps_the_tab_saying_done_while_its_list_is
 }
 
 #[test]
+fn the_folder_stage_takes_in_and_hands_out_a_slice_at_a_time_the_loop_coming_straight_back_while_behind() {
+    // Arrange: the tab in its folder stage over every folder of a generated
+    // tree, each file small, with 32 readers on the generated files (the
+    // user's 10 Dec run of `/`: at 100,000 small files a second, taking in
+    // what was read and handing out more held the interface up to 60 ms).
+    let (engine, sim, _) = crate::testing::scan(5, 60_000);
+    let mut app = App::new(engine, Options::default());
+    let tree = app.tree().expect("a tree");
+    let dirs: Vec<DirId> = tree
+        .top_down(DirId::ROOT)
+        .into_iter()
+        .filter(|&d| tree.file_count(d) > 0)
+        .collect();
+    // Files under 64 KiB are small, as files under the least size are; a
+    // cloud placeholder isn't read.
+    let small = 64 << 10;
+    let files: usize = dirs
+        .iter()
+        .map(|&d| {
+            tree.files(d)
+                .iter()
+                .filter(|f| f.apparent < small && !f.flags.contains(tss_tree::FileFlags::DATALESS))
+                .count()
+        })
+        .sum();
+    let settings = Settings {
+        min_size: small,
+        ..Settings::default()
+    };
+    let mut d = Dupes::new(DirId::ROOT, &settings, app.engine.feed_now());
+    let source = tss_duplicates::fakefs::FakeSource::new(sim, b"home");
+    d.finder = Some(Finder::start(Arc::new(source), 32, Reading::default()).expect("readers"));
+    d.small = ToRead::of(dirs, small);
+    d.small_total = files;
+    d.stage = Stage::Folders;
+    app.dupes = Some(d);
+
+    // Act: passes of the tab, the readers given time between to catch up
+    // as when the loop is idle, each pass timed, until every file is read.
+    let mut passes = Vec::new();
+    while app.dupes.as_ref().is_some_and(|d| d.stage == Stage::Folders) && passes.len() < 10_000 {
+        std::thread::sleep(Duration::from_millis(20));
+        let began = Instant::now();
+        poll(&mut app);
+        let took = began.elapsed();
+        let behind = app.dupes.as_ref().is_some_and(Dupes::behind);
+        passes.push((took, behind, app.wake_in()));
+    }
+
+    // Assert: every file read, each pass about the budget, and while it
+    // was behind, the loop came straight back.
+    let d = app.dupes.as_ref().expect("the tab");
+    assert!(files > 20_000, "{files} files");
+    assert_eq!(d.small_read, files);
+    let mut took: Vec<Duration> = passes.iter().map(|p| p.0).collect();
+    took.sort_unstable();
+    let middle = took[took.len() / 2];
+    assert!(middle < crate::jobs::BUDGET * 2, "the middle pass took {middle:?}");
+    assert!(passes.iter().any(|p| p.1), "never behind: the budget was never reached");
+    assert!(
+        passes.iter().filter(|p| p.1).all(|p| p.2 == Some(0.0)),
+        "the loop slept while behind"
+    );
+}
+
+#[test]
 fn while_the_search_runs_the_tab_and_its_name_say_so_with_a_spinner_and_how_far_it_has_got() {
     // Arrange: x/ and y/ alike, a big file and 1,500 small notes each, so
     // checking the folders takes a while too, and more jobs than are given

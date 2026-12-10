@@ -263,9 +263,15 @@ impl Finder {
         jobs
     }
 
-    /// What the readers have found since last asked.
-    pub fn found(&self) -> Vec<Found> {
-        self.found.try_iter().collect()
+    /// The next thing the readers have found, if one waits: taken one at a
+    /// time, as many as there is time for, the rest left for later.
+    pub fn try_found(&self) -> Option<Found> {
+        self.found.try_recv().ok()
+    }
+
+    /// Whether something the readers found waits to be taken.
+    pub fn has_found(&self) -> bool {
+        !self.found.is_empty()
     }
 
     /// The next thing the readers find, waiting for it.

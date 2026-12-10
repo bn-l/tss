@@ -1143,6 +1143,69 @@ fn while_one_folder_is_scanned_again_deleting_and_r_wait_only_for_what_is_in_it(
 }
 
 #[test]
+fn listings_that_come_back_together_are_read_in_a_slice_at_a_time_the_loop_coming_straight_back_for_the_rest() {
+    // Arrange: a generated tree, watched, every folder in it said to have
+    // changed at once, and each asked to be read again: their listings all
+    // back before the next pass (the user's 10 Dec run of `/`: listings come
+    // back together held the interface up to 312 ms in one pass).
+    let (engine, sim, ids) = crate::testing::scan(11, 20_000);
+    let rescanner = crate::testing::SimRescanner {
+        sim,
+        ids: ids.into(),
+        sent: std::sync::Arc::default(),
+        focused: std::sync::Arc::default(),
+    };
+    let (watch, feed) = tss_watch::Watch::manual(std::path::Path::new("home"), tss_watch::Reach::Whole);
+    let mut app = App::new(engine, Options::default())
+        .with_rescanner(Box::new(rescanner))
+        .with_watch(watch);
+    frame(&mut app);
+    let tree = app.tree().expect("a tree");
+    let dirs: std::collections::HashSet<std::path::PathBuf> = tree
+        .top_down(DirId::ROOT)
+        .into_iter()
+        .map(|d| std::path::PathBuf::from(tss_scan::names::to_os(&tree.path(d))))
+        .collect();
+    let count = dirs.len();
+    feed.send(tss_watch::Changes {
+        dirs,
+        ..tss_watch::Changes::default()
+    });
+    app.watch_tick();
+    app.now += 1.0;
+    app.watch_tick();
+    let asked = app.reading.len();
+
+    // Act: passes of the watch, each timed, until every listing is in.
+    let mut passes = Vec::new();
+    while !app.reading.is_empty() && passes.len() < 10_000 {
+        let due = app.wake_in();
+        let began = std::time::Instant::now();
+        app.watch_tick();
+        passes.push((began.elapsed(), due));
+    }
+
+    // Assert: every folder read in, over several passes, each about the
+    // budget; while listings wait, the loop comes straight back for them.
+    assert!(
+        asked > 1_000 && asked <= count,
+        "{asked} of {count} asked to be read again"
+    );
+    assert!(app.reading.is_empty(), "{} never read in", app.reading.len());
+    assert!(passes.len() > 1, "all {count} read in at one pass");
+    // The middle pass: one pass's wall time may include the test being
+    // put aside for others, as the whole suite runs.
+    let mut took: Vec<std::time::Duration> = passes.iter().map(|p| p.0).collect();
+    took.sort_unstable();
+    let middle = took[took.len() / 2];
+    assert!(middle < crate::jobs::BUDGET * 2, "the middle pass took {middle:?}");
+    assert!(
+        passes.iter().all(|p| p.1 == Some(0.0)),
+        "the loop slept with listings waiting"
+    );
+}
+
+#[test]
 fn with_no_watch_a_scan_of_everything_asked_for_runs_and_then_nothing_is_due() {
     // Arrange: no watch (`--no-watch`), and a file deleted in the top
     // folder that has another name, so what counts it takes a scan of

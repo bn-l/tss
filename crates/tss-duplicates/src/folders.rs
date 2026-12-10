@@ -73,11 +73,7 @@ pub struct Running {
 impl Running {
     /// Its small files, to give the readers a job at a time.
     pub fn to_read(&self, min_size: u64) -> ToRead {
-        ToRead {
-            dirs: self.read.iter().rev().copied().collect(),
-            min_size,
-            at: None,
-        }
+        ToRead::of(self.read.iter().copied(), min_size)
     }
 }
 
@@ -142,6 +138,18 @@ pub struct ToRead {
 }
 
 impl ToRead {
+    /// The files below `min_size` of folders `dirs`, to hand out a folder
+    /// at a time in this order.
+    pub fn of(dirs: impl IntoIterator<Item = DirId>, min_size: u64) -> ToRead {
+        let mut dirs: Vec<DirId> = dirs.into_iter().collect();
+        dirs.reverse();
+        ToRead {
+            dirs,
+            min_size,
+            at: None,
+        }
+    }
+
     /// The next job's files, [`crate::runner::WHOLE_JOB`] or fewer, from the
     /// folders next in turn in `tree`; none once all are given out. A folder
     /// no longer in the tree is passed over.

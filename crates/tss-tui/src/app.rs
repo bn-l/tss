@@ -737,11 +737,16 @@ impl App {
     }
 
     /// Takes in the listings of folders read again since last asked, each
-    /// in proportion to its folder, and reports one taking longer than a
-    /// stuck call would. True if the tree changed.
+    /// in proportion to its folder, as many as a slice of the interface's
+    /// time holds: those come back together after a burst of changes wait
+    /// for the next pass, which comes at once ([`App::wake_in`]). Reports
+    /// one taking longer than a stuck call would. True if the tree changed.
     fn take_listings(&mut self) -> bool {
+        let began = std::time::Instant::now();
         let mut any = false;
-        while let Ok((tree, dir, listing)) = self.listings.1.try_recv() {
+        while began.elapsed() < crate::jobs::BUDGET
+            && let Ok((tree, dir, listing)) = self.listings.1.try_recv()
+        {
             // Read for a tree since replaced: its id names another folder now.
             if tree != self.replaced {
                 debug!(?dir, "a listing read for a tree since replaced, dropped");
@@ -1453,6 +1458,11 @@ impl App {
             due((GATHER_SECS - (self.now - newest)).max(0.0));
         }
         if !busy && self.rescan_all {
+            due(0.0);
+        }
+        // Listings left for the next pass, read in a slice at a time, and
+        // the same for the Duplicates tab's readers.
+        if !self.listings.1.is_empty() || self.dupes.as_ref().is_some_and(crate::duplicates::Dupes::behind) {
             due(0.0);
         }
         // The tab bar's spinners turn, whatever shows.
