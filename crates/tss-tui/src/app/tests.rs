@@ -757,6 +757,205 @@ fn when_the_os_loses_track_of_changes_a_file_grown_deep_down_is_found_by_scannin
     assert!(!app.scanning());
 }
 
+/// Reads the disk as [`crate::testing::DiskRescanner`] does, but holds each
+/// folder's listing back until the test lets it come, as a slow folder's
+/// does.
+struct Holding {
+    disk: crate::testing::DiskRescanner,
+    held: std::sync::Arc<std::sync::Mutex<Vec<(std::path::PathBuf, Listed)>>>,
+}
+
+impl Rescanner for Holding {
+    fn fresh(&self) -> DirId {
+        self.disk.fresh()
+    }
+
+    fn start(&self, path: std::path::PathBuf, root: DirId) -> std::io::Result<()> {
+        self.disk.start(path, root)
+    }
+
+    fn focus(&self, dirs: &[DirId]) {
+        self.disk.focus(dirs);
+    }
+
+    fn list(&self, path: std::path::PathBuf, done: Listed) {
+        self.held.lock().expect("the held listings").push((path, done));
+    }
+
+    fn everything(&self, estimate: Option<u64>) -> std::io::Result<Engine> {
+        self.disk.everything(estimate)
+    }
+}
+
+/// A real folder, scanned and watched as tss does, its listings held:
+/// the interface, the watch's feed, the listings held, and what scans
+/// send.
+type Held = (
+    App,
+    tss_watch::WatchFeed,
+    std::sync::Arc<std::sync::Mutex<Vec<(std::path::PathBuf, Listed)>>>,
+    std::sync::Arc<std::sync::Mutex<Vec<tss_scan::Message>>>,
+);
+
+fn held_on_disk(root: &std::path::Path) -> Held {
+    let (engine, ids) = crate::testing::on_disk(root);
+    let sent = std::sync::Arc::default();
+    let held = std::sync::Arc::default();
+    let rescanner = Holding {
+        disk: crate::testing::DiskRescanner {
+            root: root.to_owned(),
+            ids: ids.into(),
+            sent: std::sync::Arc::clone(&sent),
+        },
+        held: std::sync::Arc::clone(&held),
+    };
+    let (watch, feed) = tss_watch::Watch::manual(root, tss_watch::Reach::Whole);
+    let app = App::new(engine, Options::default())
+        .with_rescanner(Box::new(rescanner))
+        .with_watch(watch);
+    (app, feed, held, sent)
+}
+
+/// The watch says `changes`, and the loop looks twice, a second apart.
+fn told(app: &mut App, feed: &tss_watch::WatchFeed, changes: tss_watch::Changes) {
+    feed.send(changes);
+    app.watch_tick();
+    app.now += 1.0;
+    app.watch_tick();
+}
+
+/// Lets the held listings come, read from the disk now.
+fn let_come(held: &std::sync::Mutex<Vec<(std::path::PathBuf, Listed)>>) {
+    for (path, done) in held.lock().expect("the held listings").drain(..) {
+        done(tss_scan::listing(&tss_scan::portable::Portable, &path));
+    }
+}
+
+/// Every folder of `tree` by its path below the top, with its totals: to
+/// compare a tree with a scan of the same disk.
+fn folders_of(tree: &tss_tree::Tree) -> std::collections::BTreeMap<Vec<u8>, tss_tree::Totals> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![(DirId::ROOT, Vec::new())];
+    while let Some((d, path)) = stack.pop() {
+        for c in tree.children(d) {
+            stack.push((c, tss_scan::names::join([path.as_slice(), tree.name(c)])));
+        }
+        out.insert(path, tree.totals(d));
+    }
+    out
+}
+
+#[test]
+fn a_folder_read_again_coming_back_while_everything_is_scanned_again_is_dropped_not_grafted_into_the_new_tree() {
+    // Arrange: a folder changes, gaining a folder, and its listing is slow
+    // to come.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(root.join("a/b")).expect("folders");
+    std::fs::write(root.join("a/b/f.bin"), vec![1u8; 1_000]).expect("a file");
+    let (mut app, feed, held, sent) = held_on_disk(&root);
+    std::fs::create_dir_all(root.join("a/new")).expect("a new folder");
+    std::fs::write(root.join("a/new/g.bin"), vec![2u8; 3_000]).expect("a file in it");
+    let a = vec![root.join("a")];
+    told(
+        &mut app,
+        &feed,
+        tss_watch::Changes {
+            dirs: a.into_iter().collect(),
+            ..tss_watch::Changes::default()
+        },
+    );
+    assert_eq!(
+        held.lock().expect("the held listings").len(),
+        1,
+        "a's listing asked for"
+    );
+
+    // Act: the OS loses track, so everything is scanned again; then a's
+    // listing comes, and what the scans sent is applied, as the loop does.
+    told(
+        &mut app,
+        &feed,
+        tss_watch::Changes {
+            rescan_all: true,
+            ..tss_watch::Changes::default()
+        },
+    );
+    assert!(app.incoming.is_some(), "everything being scanned again");
+    let_come(&held);
+    app.watch_tick();
+    for m in sent.lock().expect("the messages").drain(..) {
+        app.scanning_engine().apply(m);
+    }
+    app.scan_finished();
+    until(&mut app, |a| a.incoming.is_none());
+
+    // Assert: the tree is the disk as a scan of it finds it.
+    let (fresh, _) = crate::testing::on_disk(&root);
+    assert_eq!(
+        folders_of(app.tree().expect("a tree")),
+        folders_of(fresh.tree().expect("a tree"))
+    );
+}
+
+#[test]
+fn a_folder_read_again_coming_back_after_a_fresh_scan_took_the_trees_place_is_dropped_not_put_in_another_folder() {
+    // Arrange: a folder's listing is slow to come; meanwhile everything is
+    // scanned again and takes the tree's place, with a folder new at the
+    // top, so the folders' ids are no longer what they were.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    for d in ["m/x", "m/y", "z"] {
+        std::fs::create_dir_all(root.join(d)).expect("folders");
+        std::fs::write(root.join(d).join("f.bin"), vec![1u8; 1_000]).expect("a file");
+    }
+    let (mut app, feed, held, sent) = held_on_disk(&root);
+    std::fs::write(root.join("m/x/more.bin"), vec![3u8; 5_000]).expect("a file more");
+    told(
+        &mut app,
+        &feed,
+        tss_watch::Changes {
+            dirs: [root.join("m/x")].into_iter().collect(),
+            ..tss_watch::Changes::default()
+        },
+    );
+    assert_eq!(
+        held.lock().expect("the held listings").len(),
+        1,
+        "x's listing asked for"
+    );
+    for new in ["a0/p", "a1/q"] {
+        std::fs::create_dir_all(root.join(new)).expect("folders new at the top");
+    }
+    told(
+        &mut app,
+        &feed,
+        tss_watch::Changes {
+            rescan_all: true,
+            ..tss_watch::Changes::default()
+        },
+    );
+    for m in sent.lock().expect("the messages").drain(..) {
+        app.scanning_engine().apply(m);
+    }
+    app.scan_finished();
+    until(&mut app, |a| a.incoming.is_none());
+
+    // Act: x's listing, asked for of the old tree, comes now.
+    let_come(&held);
+    app.watch_tick();
+    for m in sent.lock().expect("the messages").drain(..) {
+        app.scanning_engine().apply(m);
+    }
+
+    // Assert: the tree is still the disk as a scan of it finds it.
+    let (fresh, _) = crate::testing::on_disk(&root);
+    assert_eq!(
+        folders_of(app.tree().expect("a tree")),
+        folders_of(fresh.tree().expect("a tree"))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn the_info_panel_says_what_deleting_frees_and_breaks_a_folder_down_by_type_and_extension() {

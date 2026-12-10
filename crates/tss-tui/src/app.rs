@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tss_config::settings::{NCDU_REVERSE, NCDU_SORT};
 use tss_config::{NcduSort, Setting, Value};
 use tss_ingest::{Change, Engine};
@@ -86,8 +86,10 @@ pub type Listing = std::io::Result<(tss_scan::RawEntry, tss_scan::EntryBatch)>;
 /// Who a folder's listing is given to, on the thread that read it.
 pub type Listed = Box<dyn FnOnce(Listing) + Send>;
 
-/// A folder read again, and its listing.
-type Read = (DirId, Listing);
+/// A folder read again, and its listing; and which tree it was read for,
+/// counted in trees that have taken the one before's place
+/// ([`App::replaced`]).
+type Read = (u64, DirId, Listing);
 
 /// A folder being read again, on the rescanner's threads.
 #[derive(Clone, Copy, Debug)]
@@ -304,6 +306,10 @@ pub struct App {
     /// Folders being read again, off the interface thread, and their
     /// listings as they come back (PLAN_responsive-interface.md, 3.3).
     reading: HashMap<DirId, Reading>,
+    /// How many fresh scans of everything have taken the tree's place: a
+    /// listing read for a tree since replaced names its folders by ids that
+    /// mean others now, and is dropped.
+    replaced: u64,
     /// Folders read while the OS replays what changed since a snapshot:
     /// all it replays happened before any was read, so each is read once.
     replay_read: std::collections::HashSet<DirId>,
@@ -404,6 +410,7 @@ impl App {
             changed: HashMap::new(),
             subtrees: HashMap::new(),
             reading: HashMap::new(),
+            replaced: 0,
             replay_read: std::collections::HashSet::new(),
             listings: crossbeam_channel::unbounded(),
             rescan_all: false,
@@ -731,9 +738,21 @@ impl App {
     /// stuck call would. True if the tree changed.
     fn take_listings(&mut self) -> bool {
         let mut any = false;
-        while let Ok((dir, listing)) = self.listings.1.try_recv() {
+        while let Ok((tree, dir, listing)) = self.listings.1.try_recv() {
+            // Read for a tree since replaced: its id names another folder now.
+            if tree != self.replaced {
+                debug!(?dir, "a listing read for a tree since replaced, dropped");
+                continue;
+            }
             if self.reading.remove(&dir).is_some_and(|r| r.stalled) {
                 self.engine.apply(tss_scan::Message::Resumed { dir });
+            }
+            // A scan of everything reads the folder again itself, later; and
+            // a folder new in this listing would be scanned with the fresh
+            // scan's ids, into the fresh scan's tree.
+            if self.incoming.is_some() {
+                debug!(?dir, "a listing come while everything is scanned again, dropped");
+                continue;
             }
             crate::jobs::timed("watch: read in", || self.read_in(dir, listing));
             any = true;
@@ -801,11 +820,11 @@ impl App {
         if let Some(c) = &mut self.catch_up {
             c.folders += 1;
         }
-        let (send, waker) = (self.listings.0.clone(), self.waker.clone());
+        let (send, waker, tree) = (self.listings.0.clone(), self.waker.clone(), self.replaced);
         rescanner.list(
             own_path,
             Box::new(move |listing| {
-                if send.send((dir, listing)).is_ok()
+                if send.send((tree, dir, listing)).is_ok()
                     && let Some(w) = waker
                 {
                     w.wake();
@@ -954,6 +973,10 @@ impl App {
             return;
         };
         let old = std::mem::replace(&mut self.engine, fresh);
+        // Listings still out are of the old tree: the fresh scan read their
+        // folders after they were asked for.
+        self.replaced += 1;
+        self.reading.clear();
         // Freeing a whole tree takes a while: not on this thread.
         let freeing = std::thread::Builder::new()
             .name("tss-free".into())
