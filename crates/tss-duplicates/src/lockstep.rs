@@ -31,6 +31,31 @@ pub const FIRST_BLOCK: usize = 64 << 10;
 /// (PLAN_responsive-interface.md, 6.3).
 pub const LAST_BLOCK: usize = 4 << 20;
 
+/// After the first block, each file's last bytes, this many, are read and a
+/// group splits by them, as fclones checks a suffix: files that differ only
+/// near their end are told apart without reading them whole. Copies read
+/// these bytes twice.
+pub const END: usize = 4 << 10;
+
+/// The end is checked only where at least this much is left to read past
+/// the first block: a smaller rest is about as cheap to read as to check.
+const END_FROM: u64 = 256 << 10;
+
+/// On a spinning disk reading a file's end costs a seek, as long as reading
+/// half a megabyte, so the end is checked only where this much is left.
+const END_FROM_SPINNING: u64 = 64 << 20;
+
+/// How a size group's files are compared.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Compare {
+    /// Files agree only if their bytes do too, not only their hashes
+    /// (`--duplicates-paranoid`), and nothing remembered stands in for
+    /// reading.
+    pub paranoid: bool,
+    /// The files are on a spinning disk ([`END_FROM_SPINNING`]).
+    pub spinning: bool,
+}
+
 /// Blocks at least this long are read ahead on a thread of their own while
 /// the one before is hashed: reading and hashing a big file each take about
 /// as long, and one waiting on the other wasted half of each.
@@ -134,6 +159,11 @@ fn files<F>(members: &[Member<F>]) -> usize {
 }
 
 impl<F> Member<F> {
+    /// It isn't read, its whole hash being known from what was learned.
+    fn known_whole(&self) -> bool {
+        !self.reading && self.learned.as_ref().is_some_and(|l| l.whole.is_some())
+    }
+
     /// Whether what was learned of it tells what it agrees by at the end of
     /// block `round`, the file's last if `last`.
     fn knows(&self, round: usize, last: bool) -> bool {
@@ -267,6 +297,87 @@ fn verify_eof<S: Source>(source: &S, file: &mut S::File, size: u64, known_len: b
     Ok(())
 }
 
+/// `m`, if `got` is all `len` bytes asked of it; else it goes to `failed`,
+/// and the log says why.
+fn read_all<F>(
+    m: Member<F>,
+    got: io::Result<usize>,
+    len: usize,
+    failed: &mut Vec<(PathBuf, io::Error)>,
+) -> Option<Member<F>> {
+    let e = match got {
+        Ok(n) if n == len => return Some(m),
+        Ok(n) => {
+            let e = io::Error::new(io::ErrorKind::UnexpectedEof, format!("{n} bytes where {len} were"));
+            not_read(&m.candidate.path, "a possible duplicate changed length", Some(&e));
+            e
+        }
+        Err(e) => {
+            not_read(&m.candidate.path, "can't read a possible duplicate", Some(&e));
+            e
+        }
+    };
+    failed.push((m.candidate.path, e));
+    None
+}
+
+/// Splits each of `sets`, files of `size` bytes read to `offset`, by their
+/// last [`END`] bytes, where enough is left to be worth it. A file alone,
+/// which is set apart next anyway, is left as it is, as is a set holding a
+/// file whose whole hash was learned: that file would be opened only to read
+/// its end, and isn't read at all otherwise. Files that can't be read go to
+/// `failed`.
+#[allow(clippy::too_many_arguments)]
+fn split_by_end<S: Source>(
+    source: &S,
+    sets: Vec<Vec<Member<S::File>>>,
+    size: u64,
+    offset: u64,
+    compare: Compare,
+    keep_open: bool,
+    buf: &mut Vec<u8>,
+    read: &AtomicU64,
+    failed: &mut Vec<(PathBuf, io::Error)>,
+) -> Vec<Vec<Member<S::File>>> {
+    let from = if compare.spinning { END_FROM_SPINNING } else { END_FROM };
+    if size.saturating_sub(offset) < from {
+        return sets;
+    }
+    let mut out = Vec::with_capacity(sets.len());
+    for mut set in sets {
+        if files(&set) < 2 || set.iter().any(Member::known_whole) {
+            out.push(set);
+            continue;
+        }
+        buf.resize(set.len() * END, 0);
+        let got: Vec<io::Result<usize>> = set
+            .par_iter_mut()
+            .zip(buf.par_chunks_mut(END))
+            .map(|(m, end)| {
+                if m.file.is_none() {
+                    m.file = Some(reopen_member(source, m, size)?);
+                }
+                let n = source.read_at(m.file.as_mut().expect("opened above"), size - END as u64, end)?;
+                if n == END {
+                    read.fetch_add(END as u64, Ordering::Relaxed);
+                }
+                if !keep_open {
+                    m.file = None;
+                }
+                Ok(n)
+            })
+            .collect();
+        let mut by_end: HashMap<&[u8], Vec<Member<S::File>>> = HashMap::new();
+        for ((m, end), got) in set.into_iter().zip(buf.chunks(END)).zip(got) {
+            if let Some(m) = read_all(m, got, END, failed) {
+                by_end.entry(end).or_default().push(m);
+            }
+        }
+        out.extend(by_end.into_values());
+    }
+    out
+}
+
 /// Hashes `candidates`, files of one size, in lockstep, reading through
 /// `buf` and adding every byte read to `read`, remembering in `cache` what
 /// was learned of each. A file learned of before is told apart by that, and
@@ -275,8 +386,9 @@ fn verify_eof<S: Source>(source: &S, file: &mut S::File, size: u64, known_len: b
 /// not opened, where the source can: opening costs the OS several times as
 /// much, and on `/` (10 Dec) opening files remembered took the stage 13.7 s. Before each block `go` is
 /// asked whether to go on, and may wait (a pause); if it says no, nothing is
-/// found. If `paranoid`, files agree only if their bytes do too, not only
-/// their hashes, and nothing remembered stands in for reading.
+/// found. After the first block, files are split by their last bytes
+/// ([`END`]). `compare` says whether bytes are compared as well as hashes,
+/// and whether the disk spins.
 pub fn lockstep<S: Source>(
     source: &S,
     candidates: Vec<Candidate>,
@@ -284,8 +396,9 @@ pub fn lockstep<S: Source>(
     read: &AtomicU64,
     go: &(dyn Fn() -> bool + Sync),
     cache: Option<&HashCache>,
-    paranoid: bool,
+    compare: Compare,
 ) -> Lockstep {
+    let Compare { paranoid, .. } = compare;
     let mut out = Lockstep::default();
     let Some(size) = candidates.first().map(|c| c.size) else {
         return out;
@@ -391,10 +504,7 @@ pub fn lockstep<S: Source>(
             if !go() {
                 return out;
             }
-            let (known, unknown): (Vec<_>, Vec<_>) = sets.into_iter().partition(|s| {
-                s.iter()
-                    .all(|m| !m.reading && m.learned.as_ref().is_some_and(|l| l.whole.is_some()))
-            });
+            let (known, unknown): (Vec<_>, Vec<_>) = sets.into_iter().partition(|s| s.iter().all(Member::known_whole));
             settled.extend(known);
             sets = unknown;
             if sets.is_empty() {
@@ -448,28 +558,17 @@ pub fn lockstep<S: Source>(
                         if !keep_open {
                             m.file = None;
                         }
-                        match got {
-                            Ok(n) if n == len => {
-                                let by = m.agrees_by(round, last);
-                                if let Agree::Prefix(p) = by
-                                    && m.prefixes.len() == round
-                                    && round < PREFIXES
-                                {
-                                    m.prefixes.push(p);
-                                }
-                                agreeing.entry(by).or_default().push((Vec::new(), vec![m]));
-                            }
-                            Ok(n) => {
-                                let e =
-                                    io::Error::new(io::ErrorKind::UnexpectedEof, format!("{n} bytes where {len} were"));
-                                not_read(&m.candidate.path, "a possible duplicate changed length", Some(&e));
-                                out.failed.push((m.candidate.path, e));
-                            }
-                            Err(e) => {
-                                not_read(&m.candidate.path, "can't read a possible duplicate", Some(&e));
-                                out.failed.push((m.candidate.path, e));
-                            }
+                        let Some(mut m) = read_all(m, got, len, &mut out.failed) else {
+                            continue;
+                        };
+                        let by = m.agrees_by(round, last);
+                        if let Agree::Prefix(p) = by
+                            && m.prefixes.len() == round
+                            && round < PREFIXES
+                        {
+                            m.prefixes.push(p);
                         }
+                        agreeing.entry(by).or_default().push((Vec::new(), vec![m]));
                     }
                 }
                 while !to_read.is_empty() {
@@ -500,39 +599,28 @@ pub fn lockstep<S: Source>(
                             Ok(n)
                         })
                         .collect();
-                    for ((mut m, block), got) in now.into_iter().zip(buf.chunks(len)).zip(got) {
-                        match got {
-                            Ok(n) if n == len => {
-                                let by = m.agrees_by(round, last);
-                                if let Agree::Prefix(p) = by
-                                    && m.prefixes.len() == round
-                                    && round < PREFIXES
-                                {
-                                    m.prefixes.push(p);
+                    for ((m, block), got) in now.into_iter().zip(buf.chunks(len)).zip(got) {
+                        let Some(mut m) = read_all(m, got, len, &mut out.failed) else {
+                            continue;
+                        };
+                        let by = m.agrees_by(round, last);
+                        if let Agree::Prefix(p) = by
+                            && m.prefixes.len() == round
+                            && round < PREFIXES
+                        {
+                            m.prefixes.push(p);
+                        }
+                        let kinds = agreeing.entry(by).or_default();
+                        match kinds
+                            .iter_mut()
+                            .find(|(bytes, _)| !paranoid || bytes.as_slice() == block)
+                        {
+                            Some((_, members)) => members.push(m),
+                            None => {
+                                if !kinds.is_empty() {
+                                    not_read(&m.candidate.path, "a BLAKE3 hash matched different bytes", None);
                                 }
-                                let kinds = agreeing.entry(by).or_default();
-                                match kinds
-                                    .iter_mut()
-                                    .find(|(bytes, _)| !paranoid || bytes.as_slice() == block)
-                                {
-                                    Some((_, members)) => members.push(m),
-                                    None => {
-                                        if !kinds.is_empty() {
-                                            not_read(&m.candidate.path, "a BLAKE3 hash matched different bytes", None);
-                                        }
-                                        kinds.push((if paranoid { block.to_vec() } else { Vec::new() }, vec![m]));
-                                    }
-                                }
-                            }
-                            Ok(n) => {
-                                let e =
-                                    io::Error::new(io::ErrorKind::UnexpectedEof, format!("{n} bytes where {len} were"));
-                                not_read(&m.candidate.path, "a possible duplicate changed length", Some(&e));
-                                out.failed.push((m.candidate.path, e));
-                            }
-                            Err(e) => {
-                                not_read(&m.candidate.path, "can't read a possible duplicate", Some(&e));
-                                out.failed.push((m.candidate.path, e));
+                                kinds.push((if paranoid { block.to_vec() } else { Vec::new() }, vec![m]));
                             }
                         }
                     }
@@ -549,6 +637,19 @@ pub fn lockstep<S: Source>(
             offset += len as u64;
             block = (block * 2).min(LAST_BLOCK);
             round += 1;
+            if round == 1 {
+                sets = split_by_end(
+                    source,
+                    sets,
+                    size,
+                    offset,
+                    compare,
+                    keep_open,
+                    buf,
+                    read,
+                    &mut out.failed,
+                );
+            }
         }
         // Sets read to the end agree by their whole hash; those settled by what
         // was learned are split by it.

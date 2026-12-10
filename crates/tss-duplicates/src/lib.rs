@@ -32,7 +32,7 @@ use std::path::PathBuf;
 
 pub use cache::{HashCache, HashStore};
 pub use folders::{FolderGroup, folder_groups};
-pub use lockstep::{Lockstep, PARANOID_MEMORY, lockstep, whole};
+pub use lockstep::{Compare, END, Lockstep, PARANOID_MEMORY, lockstep, whole};
 pub use original::{First, is_referenced, is_referenced_path, original, removable};
 pub use runner::{Finder, Found, Job, Reading};
 pub use source::{Disk, Identity, Looked, Opened, Source};

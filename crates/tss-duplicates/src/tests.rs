@@ -96,7 +96,7 @@ fn find_hashed<S: Source>(
     let read = AtomicU64::new(0);
     let mut buf = Vec::new();
     for g in sizes.groups {
-        let l = lockstep(source, g, &mut buf, &read, &|| true, None, false);
+        let l = lockstep(source, g, &mut buf, &read, &|| true, None, Compare::default());
         groups.extend(l.groups);
         same_file += l.same_file;
     }
@@ -247,13 +247,14 @@ fn no_file_is_read_more_than_once() {
     find(engine.tree().expect("a tree"), &source, 1);
 
     // Assert: no file's bytes were read more than its length, though some
-    // were in several groups' running (the small files inside folders).
+    // were in several groups' running (the small files inside folders),
+    // but for its end, checked once its first block agreed with another's.
     let read = source.read();
     assert!(!read.is_empty());
     for (&id, &bytes) in read.iter() {
         let size = sim.file(id).expect("a file").size.min(CAP);
         assert!(
-            bytes <= size,
+            bytes <= size + END as u64,
             "{} read {bytes} of {size} bytes",
             String::from_utf8_lossy(&sim.path(id))
         );
@@ -328,7 +329,7 @@ fn files_differing_only_in_their_last_byte_or_in_the_middle_are_not_copies() {
         &AtomicU64::new(0),
         &|| true,
         None,
-        false,
+        Compare::default(),
     );
 
     // Assert
@@ -338,6 +339,45 @@ fn files_differing_only_in_their_last_byte_or_in_the_middle_are_not_copies() {
         .map(|g| g.members.iter().map(|m| m.path.to_str().expect("a name")).collect())
         .collect();
     assert_eq!(names, [vec!["a", "b"]]);
+}
+
+#[test]
+fn files_differing_only_near_their_end_cost_their_first_block_and_end_not_their_whole_except_on_a_spinning_disk() {
+    // Arrange: 8 MiB files: two the same, and a pair differing only 100
+    // bytes from their end, as files with a trailer written last do.
+    let size = 8usize << 20;
+    let base: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let mut late = base.clone();
+    late[size - 100] ^= 1;
+    let source = Bytes(HashMap::from([
+        (PathBuf::from("a"), base.clone()),
+        (PathBuf::from("b"), base.clone()),
+        (PathBuf::from("c"), base),
+        (PathBuf::from("late"), late),
+    ]));
+    let read = |names: &[&str], compare: Compare| {
+        let read = AtomicU64::new(0);
+        let candidates = names.iter().map(|n| candidate(n, size as u64)).collect();
+        let l = lockstep(&source, candidates, &mut Vec::new(), &read, &|| true, None, compare);
+        (l.groups.len(), read.into_inner())
+    };
+    let spinning = Compare {
+        spinning: true,
+        ..Compare::default()
+    };
+    let (block, end, size) = (crate::lockstep::FIRST_BLOCK as u64, END as u64, size as u64);
+
+    // Act
+    let apart = read(&["c", "late"], Compare::default());
+    let copies = read(&["a", "b"], Compare::default());
+    let apart_spinning = read(&["c", "late"], spinning);
+
+    // Assert: told apart by their ends after the first block; copies read
+    // whole and their ends once more; on a spinning disk, where reading the
+    // end costs a seek, these files are too small for it, and read whole.
+    assert_eq!(apart, (0, 2 * (block + end)));
+    assert_eq!(copies, (1, 2 * (size + end)));
+    assert_eq!(apart_spinning, (0, 2 * size));
 }
 
 #[test]
@@ -353,7 +393,7 @@ fn two_names_of_one_file_are_not_copies() {
         &AtomicU64::new(0),
         &|| true,
         None,
-        false,
+        Compare::default(),
     );
 
     // Assert
@@ -736,7 +776,10 @@ mod caching {
             &read,
             &|| true,
             Some(&cache),
-            paranoid,
+            Compare {
+                paranoid,
+                ..Compare::default()
+            },
         );
         cache.save().expect("saved");
         let mut groups: Vec<Vec<String>> = l
@@ -777,14 +820,15 @@ mod caching {
 
         let paranoid = look_with(&paths[..2], &file, true);
 
-        // Assert: the copies read once, then not at all; c.bin, never seen
-        // whole, read whole beside them. Paranoid, nothing remembered stands
-        // in for reading.
+        // Assert: the copies read once, and their ends checked, then not at
+        // all; c.bin, never seen whole, read whole beside them, as their
+        // ends would have to be opened to check its end. Paranoid, nothing
+        // remembered stands in for reading.
         let ab = vec![vec!["a.bin".to_owned(), "b.bin".to_owned()]];
-        assert_eq!(first, (ab.clone(), 2 * size as u64));
+        assert_eq!(first, (ab.clone(), 2 * (size + END) as u64));
         assert_eq!(second, (ab.clone(), 0));
         assert_eq!(with_c, (ab.clone(), size as u64));
-        assert_eq!(paranoid, (ab, 2 * size as u64));
+        assert_eq!(paranoid, (ab, 2 * (size + END) as u64));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -824,6 +868,32 @@ mod caching {
     }
 
     #[test]
+    fn a_second_look_at_files_told_apart_by_their_end_reads_only_their_ends() {
+        // Arrange: a.bin and b.bin of one size, differing in their last
+        // byte, so the first look tells them apart by their ends.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let size = 3usize << 20;
+        let a: Vec<u8> = (0..size).map(|i| (i % 247) as u8).collect();
+        let mut b = a.clone();
+        b[size - 1] ^= 1;
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin"].iter().map(|n| dir.path().join(n)).collect();
+        fs::write(&paths[0], &a).expect("a file");
+        fs::write(&paths[1], &b).expect("a file");
+        let file = dir.path().join("hashes.bin");
+        let first = look(&paths, &file);
+
+        // Act
+        let second = look(&paths, &file);
+
+        // Assert: the first look reads their first blocks and ends; the
+        // second knows their first blocks, so reads only their ends, not
+        // both whole, as it would if what the cache can't say were read.
+        let (block, end) = (crate::lockstep::FIRST_BLOCK as u64, END as u64);
+        assert_eq!(first, (Vec::new(), 2 * (block + end)));
+        assert_eq!(second, (Vec::new(), 2 * end));
+    }
+
+    #[test]
     fn a_new_copy_of_a_file_set_apart_before_is_found_reading_that_one_again_from_the_start() {
         // Arrange: a.bin and b.bin, of one size, differing in their first
         // block, looked at; then c.bin, a copy of a.bin, comes.
@@ -842,10 +912,11 @@ mod caching {
         // Act
         let second = look(&paths, &file);
 
-        // Assert: a.bin and c.bin read whole, b.bin not at all.
+        // Assert: a.bin and c.bin read whole, and their ends checked; b.bin
+        // not at all.
         assert!(first.0.is_empty());
         let ac = vec![vec!["a.bin".to_owned(), "c.bin".to_owned()]];
-        assert_eq!(second, (ac, 2 * size as u64));
+        assert_eq!(second, (ac, 2 * (size + END) as u64));
     }
 
     #[test]
@@ -1232,7 +1303,13 @@ mod caching {
         let found = look(&paths, &file);
 
         // Assert: read as if new, and the file now one tss reads.
-        assert_eq!(found, (vec![vec!["a.bin".to_owned(), "b.bin".to_owned()]], 2 << 20));
+        assert_eq!(
+            found,
+            (
+                vec![vec!["a.bin".to_owned(), "b.bin".to_owned()]],
+                2 * ((1 << 20) + END as u64)
+            )
+        );
         assert_eq!(look(&paths, &file).1, 0);
     }
 }
@@ -1275,7 +1352,7 @@ fn clones_made_before_are_counted_once_and_a_group_of_only_clones_frees_nothing(
             &AtomicU64::new(0),
             &|| true,
             None,
-            false,
+            Compare::default(),
         );
         assert_eq!(l.groups.len(), 1, "{names:?}");
         l.groups.into_iter().next().expect("a group")
@@ -1404,7 +1481,7 @@ mod linux {
                 &AtomicU64::new(0),
                 &|| true,
                 None,
-                false,
+                Compare::default(),
             );
             let only_clones = lockstep(
                 &Disk,
@@ -1413,7 +1490,7 @@ mod linux {
                 &AtomicU64::new(0),
                 &|| true,
                 None,
-                false,
+                Compare::default(),
             );
             let shared = replacer.replace(&seen(&at("b.bin")), &seen(&at("a.bin")), How::Clone);
             let freed = free().saturating_sub(free_before);
@@ -1641,7 +1718,10 @@ fn comparing_bytes_too_keeps_a_wide_groups_blocks_small_enough_to_cap_memory() {
             &AtomicU64::new(0),
             &|| true,
             None,
-            paranoid,
+            Compare {
+                paranoid,
+                ..Compare::default()
+            },
         );
         (
             l.groups.len(),
@@ -1937,7 +2017,7 @@ fn grown_file_after_scan_is_rejected_and_does_not_match_or_poison_cache() {
         &AtomicU64::new(0),
         &|| true,
         Some(&cache),
-        false,
+        Compare::default(),
     );
 
     // Assert
@@ -2179,7 +2259,15 @@ fn lockstep_handles_500_identical_files_without_hitting_fd_limit() {
     }
 
     // Act
-    let res = lockstep(&Disk, cands, &mut Vec::new(), &AtomicU64::new(0), &|| true, None, false);
+    let res = lockstep(
+        &Disk,
+        cands,
+        &mut Vec::new(),
+        &AtomicU64::new(0),
+        &|| true,
+        None,
+        Compare::default(),
+    );
 
     // Assert
     assert!(res.failed.is_empty(), "unexpected failures: {:?}", res.failed);
@@ -2419,7 +2507,15 @@ mod clones {
                 }
             })
             .collect();
-        let l = lockstep(&Disk, candidates, &mut Vec::new(), &read, &|| true, None, false);
+        let l = lockstep(
+            &Disk,
+            candidates,
+            &mut Vec::new(),
+            &read,
+            &|| true,
+            None,
+            Compare::default(),
+        );
         (
             l.groups.iter().map(|g| g.members.len()).collect(),
             read.load(Ordering::Relaxed),
@@ -2448,9 +2544,9 @@ mod clones {
         let second = look(&all);
 
         // Assert: one group of five each time; the family read once beside
-        // the copy, then the clone written to read too.
-        assert_eq!(first, (vec![5], 2 * size as u64));
-        assert_eq!(second, (vec![5], 3 * size as u64));
+        // the copy, each end checked too, then the clone written to read.
+        assert_eq!(first, (vec![5], 2 * (size + END) as u64));
+        assert_eq!(second, (vec![5], 3 * (size + END) as u64));
     }
 }
 
@@ -2497,19 +2593,21 @@ fn reading_ahead_reads_each_block_of_a_big_file_once_in_order() {
         &AtomicU64::new(0),
         &|| true,
         None,
-        false,
+        Compare::default(),
     );
 
     // Assert: found, and each file's bytes read once, in order, then one
-    // past its end to see it ends there.
+    // past its end to see it ends there; its last END bytes are also read
+    // after its first block, to check its end.
     assert_eq!(l.groups.len(), 1);
     let notes = source.1.lock().expect("the notes").clone();
     for name in ["a", "b"] {
-        let reads: Vec<(u64, usize)> = notes
+        let mut reads: Vec<(u64, usize)> = notes
             .iter()
             .filter(|(p, ..)| p == Path::new(name))
             .map(|&(_, at, len)| (at, len))
             .collect();
+        assert_eq!(reads.remove(1), (size as u64 - END as u64, END), "{name}");
         let mut at = 0;
         for &(offset, len) in &reads[..reads.len() - 1] {
             assert_eq!(offset, at, "{name}: {reads:?}");
@@ -2663,7 +2761,7 @@ fn the_finder_counts_every_open_read_and_job_its_readers_did_for_the_log() {
     assert_eq!(stats.read, finder.read());
     assert_eq!(
         stats.read,
-        2 * size as u64 + crate::lockstep::FIRST_BLOCK as u64 + 10,
+        2 * (size + END) as u64 + crate::lockstep::FIRST_BLOCK as u64 + 10,
         "{stats:?}"
     );
     assert!(

@@ -26,7 +26,7 @@ use tracing::warn;
 
 use crate::lockstep::whole_until;
 use crate::stats::{Calls, Stats, Timed};
-use crate::{Candidate, HashCache, Lockstep, Source, lockstep};
+use crate::{Candidate, Compare, HashCache, Lockstep, Source, lockstep};
 
 /// Work for a reader.
 #[derive(Debug)]
@@ -136,7 +136,12 @@ impl Finder {
                 Arc::clone(&control),
                 Arc::clone(&calls),
             );
-            let Reading { cache, paranoid, .. } = reading.clone();
+            let Reading {
+                cache,
+                paranoid,
+                spinning,
+                ..
+            } = reading.clone();
             let pool = Arc::clone(&pool);
             let priority = reading.priority;
             std::thread::Builder::new()
@@ -168,7 +173,7 @@ impl Finder {
                                         &control.read,
                                         &|| control.go(),
                                         cache.as_deref(),
-                                        paranoid,
+                                        Compare { paranoid, spinning },
                                     )
                                 });
                                 Found::Group { bound, result }
