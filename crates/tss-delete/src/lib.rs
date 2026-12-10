@@ -102,6 +102,14 @@ pub enum Mode {
     Permanent,
 }
 
+/// How one item goes: to wherever the [`Deleter`] trashes things, or for
+/// good. An item already in the Trash can only go for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Trash,
+    ForGood,
+}
+
 /// Why an item wasn't deleted.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
@@ -140,35 +148,102 @@ impl Deleter {
     ///
     /// Why it wasn't deleted.
     pub fn delete(&self, t: &Target) -> Result<(), Refused> {
-        if let Some(why) = self.protect.refuses(&t.path) {
-            return Err(Refused::Protected(why));
-        }
-        check(t)?;
-        let abs_path = protect::journal_path(&t.path);
-        let abs = Target {
-            exact: t.exact.or_else(|| read_exact(&abs_path).ok()),
-            path: abs_path,
-            expect: t.expect,
-        };
-        let id = self
-            .journal
-            .intend(journal::deleting(&abs, &self.mode))
-            .map_err(|e| Refused::Failed(format!("can't write the journal: {e}")))?;
-        // Re-check right before acting to narrow the TOCTOU window after journal sync.
-        let outcome = check(&abs).and_then(|()| act(&abs.path, &abs.expect, &self.mode));
-        match outcome {
-            Ok(()) => self
-                .journal
-                .done(id)
-                .map_err(|e| Refused::Failed(format!("deleted, but can't write the journal: {e}"))),
-            Err(err) => {
-                // Close the intent so a clean failure is not later executed by `--recover`.
-                let _ = self.journal.failed(id);
-                Err(err)
+        self.delete_as(t, Way::Trash)
+    }
+
+    /// Deletes `t` as [`Deleter::delete`] does, the `way` asked.
+    ///
+    /// # Errors
+    ///
+    /// Why it wasn't deleted.
+    pub fn delete_as(&self, t: &Target, way: Way) -> Result<(), Refused> {
+        let mut result = Err(Refused::Failed("not deleted".into()));
+        self.delete_all(&[(t.clone(), way)], || {}, |_, r| result = r);
+        result
+    }
+
+    /// Deletes each of `items` the way it says, as [`Deleter::delete`] does
+    /// one, with one wait for the journal to reach the disk for the lot.
+    /// `before_each` is called before each item is acted on, and `each` with
+    /// each item's place in `items` and what came of it, as it comes.
+    pub fn delete_all(
+        &self,
+        items: &[(Target, Way)],
+        mut before_each: impl FnMut(),
+        mut each: impl FnMut(usize, Result<(), Refused>),
+    ) {
+        // Checked first, and written down together.
+        let mut going = Vec::with_capacity(items.len());
+        for (i, (t, way)) in items.iter().enumerate() {
+            if let Some(why) = self.protect.refuses(&t.path) {
+                each(i, Err(Refused::Protected(why)));
+                continue;
             }
+            if let Err(why) = check(t) {
+                each(i, Err(why));
+                continue;
+            }
+            let abs_path = protect::journal_path(&t.path);
+            let abs = Target {
+                exact: t.exact.or_else(|| read_exact(&abs_path).ok()),
+                path: abs_path,
+                expect: t.expect,
+            };
+            let mode = match way {
+                Way::Trash => self.mode.clone(),
+                Way::ForGood => Mode::Permanent,
+            };
+            going.push((i, abs, mode));
+        }
+        let ids = match self.journal.intend_all(
+            going
+                .iter()
+                .map(|(_, abs, mode)| journal::deleting(abs, mode))
+                .collect(),
+        ) {
+            Ok(ids) => ids,
+            Err(e) => {
+                for (i, ..) in going {
+                    each(i, Err(Refused::Failed(format!("can't write the journal: {e}"))));
+                }
+                return;
+            }
+        };
+        for ((i, abs, mode), id) in going.into_iter().zip(ids) {
+            before_each();
+            // Re-check right before acting to narrow the TOCTOU window after journal sync.
+            let outcome = check(&abs).and_then(|()| act(&abs.path, &abs.expect, &mode));
+            let result = match outcome {
+                Ok(()) => self
+                    .journal
+                    .done(id)
+                    .map_err(|e| Refused::Failed(format!("deleted, but can't write the journal: {e}"))),
+                Err(err) => {
+                    // Close the intent so a clean failure is not later executed by `--recover`.
+                    let _ = self.journal.failed(id);
+                    Err(err)
+                }
+            };
+            each(i, result);
         }
     }
 }
+
+/// The system's Trash, as moved to: on macOS by `NSFileManager`'s
+/// `trashItemAtURL`, not by asking Finder, which starts a process for
+/// each item, about a second each on 10 Dec, and asks for permission to
+/// control Finder. Finder's "Put Back" may not show for items moved this
+/// way; they can still be dragged out of the Trash.
+static TRASH: std::sync::LazyLock<trash::TrashContext> = std::sync::LazyLock::new(|| {
+    #[allow(unused_mut)]
+    let mut ctx = trash::TrashContext::default();
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    ctx
+});
 
 /// Finishes the deletions a crash interrupted, in the journal at `path`:
 /// each still what was recorded is deleted, the rest are reported. The
@@ -297,7 +372,7 @@ static TRASH_SEQ: AtomicU64 = AtomicU64::new(1);
 fn act(path: &Path, expect: &Expect, mode: &Mode) -> Result<(), Refused> {
     let failed = |e: String| Refused::Failed(e);
     match mode {
-        Mode::Trash => trash::delete(path).map_err(|e| failed(e.to_string())),
+        Mode::Trash => TRASH.delete(path).map_err(|e| failed(e.to_string())),
         Mode::Folder(folder) => {
             fs::create_dir_all(folder).map_err(|e| failed(e.to_string()))?;
             let name = path.file_name().map_or_else(|| OsString::from("item"), OsString::from);

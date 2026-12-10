@@ -522,3 +522,119 @@ fn permanent_mode_never_removes_directory_when_file_was_expected() {
     assert_eq!(result, Err(Refused::Changed("it is another kind of file")));
     assert!(s.path("scan/stuff/inner/x").exists());
 }
+
+#[test]
+fn a_batch_cut_short_by_a_crash_is_finished_by_recover_without_redoing_what_was_done() {
+    // Arrange: three files to trash in one batch, the run dying as the
+    // second is about to go.
+    let s = Setup::new();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(s.path("scan").join(name), b"more bytes").expect("a file");
+    }
+    let items: Vec<(Target, Way)> = ["scan/doomed.txt", "scan/a.txt", "scan/b.txt"]
+        .iter()
+        .map(|p| (s.seen(p), Way::Trash))
+        .collect();
+    let deleter = s.deleter();
+    let mut calls = 0;
+    let mut results = Vec::new();
+
+    // Act: the crash, then recovery on the next start.
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        deleter.delete_all(
+            &items,
+            || {
+                calls += 1;
+                assert!(calls < 2, "the crash");
+            },
+            |i, r| results.push((i, r)),
+        );
+    }));
+    let after_crash: Vec<bool> = items.iter().map(|(t, _)| t.path.exists()).collect();
+    let protect = Protect::new(Some(&s.path("home")), &s.path("scan"), &[]);
+    let recovered = recover(&s.path("journal.jsonl"), &protect).expect("recover");
+
+    // Assert: the first went before the crash, and only the other two were
+    // left to recover, which finished them.
+    assert!(crashed.is_err());
+    assert_eq!(results, [(0, Ok(()))]);
+    assert_eq!(after_crash, [false, true, true]);
+    let finished: Vec<(PathBuf, bool)> = recovered
+        .iter()
+        .map(|r| (r.target.path.clone(), r.result.is_ok()))
+        .collect();
+    assert_eq!(finished, [(s.path("scan/a.txt"), true), (s.path("scan/b.txt"), true)]);
+    assert!(items.iter().all(|(t, _)| !t.path.exists()));
+    for name in ["doomed.txt", "a.txt", "b.txt"] {
+        assert!(s.path("trash").join(name).exists(), "{name} in the trash");
+    }
+}
+
+#[test]
+fn a_batch_takes_each_item_its_own_way_and_says_each_result_in_order() {
+    // Arrange: one file to the trash, one for good, one changed since.
+    let s = Setup::new();
+    fs::write(s.path("scan/gone-for-good.txt"), b"bye").expect("a file");
+    fs::write(s.path("scan/changed.txt"), b"before").expect("a file");
+    let changed = s.seen("scan/changed.txt");
+    fs::write(&changed.path, b"after, longer").expect("changed");
+    let items = vec![
+        (s.seen("scan/doomed.txt"), Way::Trash),
+        (s.seen("scan/gone-for-good.txt"), Way::ForGood),
+        (changed, Way::Trash),
+    ];
+    let mut results = Vec::new();
+
+    // Act
+    s.deleter().delete_all(&items, || {}, |i, r| results.push((i, r)));
+
+    // Assert
+    results.sort_by_key(|(i, _)| *i);
+    assert_eq!(
+        results,
+        [
+            (0, Ok(())),
+            (1, Ok(())),
+            (2, Err(Refused::Changed("its length changed")))
+        ]
+    );
+    assert!(s.path("trash/doomed.txt").exists());
+    assert!(!s.path("scan/gone-for-good.txt").exists() && !s.path("trash/gone-for-good.txt").exists());
+    assert!(s.path("scan/changed.txt").exists());
+}
+
+/// How long moving an item to the real Trash takes, asking Finder as the
+/// `trash` crate does by default, and through `NSFileManager` as tss now
+/// does. It puts 20 small folders in your Trash, named for this.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "a measurement that fills your Trash: cargo test -p tss-delete trash_speed -- --ignored --nocapture"]
+fn trash_speed() {
+    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+    const ITEMS: usize = 5;
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let time = |method: DeleteMethod, label: &str| {
+        let paths: Vec<PathBuf> = (0..ITEMS)
+            .map(|i| {
+                let p = dir.path().join(format!("tss-trash-timing-{label}-{i}"));
+                fs::create_dir_all(p.join("inside")).expect("a folder");
+                fs::write(p.join("inside/f"), b"x").expect("a file");
+                p
+            })
+            .collect();
+        let mut ctx = trash::TrashContext::default();
+        ctx.set_delete_method(method);
+        let mut each = Vec::new();
+        for p in &paths {
+            let began = std::time::Instant::now();
+            // Finder answers only programs allowed to control it.
+            ctx.delete(p).map_err(|e| e.to_string())?;
+            each.push(began.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("{label}: each item {each:.1?} ms");
+        Ok::<f64, String>(each.iter().sum::<f64>() / each.len() as f64)
+    };
+    let finder = time(DeleteMethod::Finder, "finder");
+    let manager = time(DeleteMethod::NsFileManager, "nsfilemanager").expect("trashed");
+    println!("to the Trash, an item: Finder {finder:.1?} ms, NSFileManager {manager:.2} ms");
+}

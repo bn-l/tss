@@ -40,38 +40,62 @@ impl Journal {
         }
     }
 
-    fn append(&self, record: &Json) -> io::Result<()> {
+    /// Appends `records`, a line each, and if `sync`, waits until they are
+    /// on the disk itself. On macOS that is `F_FULLFSYNC`, which flushes
+    /// the drive's own cache: 3.6 ms a call on a 2026 Mac, against 0.03 ms
+    /// for a plain write, so it is done once for a batch, not per record.
+    fn append(&self, records: &[Json], sync: bool) -> io::Result<()> {
         let existed = fs::symlink_metadata(&self.path).is_ok();
         let mut f = tss_os::fs::open_append_nofollow(&self.path)?;
-        let mut buf = Vec::with_capacity(256);
-        serde_json::to_writer(&mut buf, record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        buf.push(b'\n');
+        let mut buf = Vec::with_capacity(256 * records.len());
+        for record in records {
+            serde_json::to_writer(&mut buf, record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            buf.push(b'\n');
+        }
         f.write_all(&buf)?;
-        f.sync_all()?;
-        if !existed {
-            sync_parent_dir(&self.path);
+        if sync {
+            f.sync_all()?;
+            if !existed {
+                sync_parent_dir(&self.path);
+            }
         }
         Ok(())
     }
 
     /// Writes down `record`, a JSON object saying what is about to be done,
-    /// and returns the id that ends it.
-    pub fn intend(&self, mut record: Json) -> io::Result<u64> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        record["intent"] = json!(id);
-        self.append(&record)?;
-        Ok(id)
+    /// on the disk before it returns, and returns the id that ends it.
+    pub fn intend(&self, record: Json) -> io::Result<u64> {
+        Ok(self.intend_all(vec![record])?[0])
     }
 
-    /// Writes down that what intent `id` said is finished.
+    /// Writes down every one of `records`, as [`Journal::intend`] does one,
+    /// with one wait for the disk: the ids that end them, in order.
+    pub fn intend_all(&self, mut records: Vec<Json>) -> io::Result<Vec<u64>> {
+        let ids: Vec<u64> = records
+            .iter_mut()
+            .map(|record| {
+                let id = self.next.fetch_add(1, Ordering::Relaxed);
+                record["intent"] = json!(id);
+                id
+            })
+            .collect();
+        self.append(&records, true)?;
+        Ok(ids)
+    }
+
+    /// Writes down that what intent `id` said is finished. Not waited for:
+    /// lost to a crash, the intent is found unfinished, checked again and
+    /// found done already, which changes nothing.
     pub fn done(&self, id: u64) -> io::Result<()> {
-        self.append(&json!({ "done": id }))
+        self.append(&[json!({ "done": id })], false)
     }
 
     /// Writes down that intent `id` failed cleanly without completing, so a
-    /// future recovery will not re-execute it.
+    /// future recovery will not re-execute it. Not waited for: lost to a
+    /// crash, the item is checked again as it was asked, and acted on only
+    /// if it is still what was asked about.
     pub fn failed(&self, id: u64) -> io::Result<()> {
-        self.append(&json!({ "failed": id }))
+        self.append(&[json!({ "failed": id })], false)
     }
 
     /// The intents written and never finished.

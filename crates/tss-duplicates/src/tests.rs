@@ -3058,3 +3058,74 @@ fn a_group_of_folders_whose_files_are_clones_frees_nothing_and_says_clones_and_a
     assert_eq!(of_clones, (1, 0, true));
     assert_eq!(with_copy, (1, BIG, false));
 }
+
+/// How long replacing small copies with clones takes a pair: one pair at a
+/// time on one thread, each pair's intent written down alone, as the
+/// interface did before 11 Dec; and as it does now, eight threads each
+/// writing down a batch of 64 intents at once.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "a measurement: cargo test --release -p tss-duplicates replacing_speed -- --ignored --nocapture"]
+fn replacing_speed() {
+    use crate::replace::{How, Replacer};
+    const PAIRS: usize = 2_000;
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let make = |round: &str| -> Vec<(Candidate, Candidate)> {
+        let (orig, copies) = (dir.path().join(round).join("orig"), dir.path().join(round).join("copy"));
+        std::fs::create_dir_all(&orig).expect("a folder");
+        std::fs::create_dir_all(&copies).expect("a folder");
+        (0..PAIRS)
+            .map(|i| {
+                let bytes = format!("file {i} ").repeat(400).into_bytes();
+                let at = |d: &Path| {
+                    let path = d.join(format!("f{i}"));
+                    std::fs::write(&path, &bytes).expect("a file");
+                    let meta = std::fs::metadata(&path).expect("there");
+                    Candidate {
+                        path,
+                        size: meta.len(),
+                        mtime: meta.modified().map(tss_os::time::unix_seconds).expect("a time"),
+                        ..candidate("f", meta.len())
+                    }
+                };
+                (at(&copies), at(&orig))
+            })
+            .collect()
+    };
+    let replacer = |round: &str| {
+        Replacer::new(
+            tss_delete::Protect::new(None, dir.path(), &[]),
+            tss_delete::Journal::at(dir.path().join(format!("{round}.journal"))),
+        )
+    };
+
+    let pairs = make("alone");
+    let r = replacer("alone");
+    let began = std::time::Instant::now();
+    for (copy, original) in &pairs {
+        r.replace(copy, original, How::Clone).expect("replaced");
+    }
+    let alone = began.elapsed();
+
+    let pairs = make("together");
+    let r = replacer("together");
+    let began = std::time::Instant::now();
+    std::thread::scope(|s| {
+        for share in pairs.chunks(PAIRS.div_ceil(8)) {
+            let r = &r;
+            s.spawn(move || {
+                for batch in share.chunks(64) {
+                    r.replace_all(batch, How::Clone, || {}, |_, res| res.expect("replaced"));
+                }
+            });
+        }
+    });
+    let together = began.elapsed();
+
+    let each = |d: std::time::Duration| d.as_secs_f64() * 1e3 / PAIRS as f64;
+    println!(
+        "{PAIRS} pairs: one at a time {:.2} ms a pair ({alone:.2?}); batched on eight threads {:.3} ms a pair ({together:.2?})",
+        each(alone),
+        each(together)
+    );
+}

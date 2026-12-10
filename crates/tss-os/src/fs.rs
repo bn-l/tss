@@ -185,18 +185,9 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 /// The first error from `make` other than `AlreadyExists`, or `AlreadyExists`
 /// after exhausting retries.
 pub fn create_beside_unique<T>(path: &Path, mut make: impl FnMut(&Path) -> io::Result<T>) -> io::Result<(PathBuf, T)> {
-    let pid = std::process::id();
-    let base = path.file_name().map_or_else(|| OsString::from("item"), OsString::from);
-    // Keep the filename well below NAME_MAX (255 bytes) even with our suffix.
-    let prefix = truncate_prefix(&base, 180);
     let mut last_err = None;
     for _ in 0..64 {
-        let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let nonce = mix(seq ^ (u64::from(pid) << 32) ^ crate::time::unix_now() as u64);
-        let mut name = OsString::from(".");
-        name.push(&prefix);
-        name.push(format!(".tss-{pid}-{nonce:08x}"));
-        let candidate = path.with_file_name(name);
+        let candidate = name_beside_unique(path);
         match make(&candidate) {
             Ok(val) => return Ok((candidate, val)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
@@ -204,6 +195,22 @@ pub fn create_beside_unique<T>(path: &Path, mut make: impl FnMut(&Path) -> io::R
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists)))
+}
+
+/// A hidden name beside `path`, its own name with this process's id and a
+/// number no other call gives: for a file made in its place and renamed
+/// over it. Nothing is made; whoever makes it must refuse a name taken.
+pub fn name_beside_unique(path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let base = path.file_name().map_or_else(|| OsString::from("item"), OsString::from);
+    // Keep the filename well below NAME_MAX (255 bytes) even with our suffix.
+    let prefix = truncate_prefix(&base, 180);
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let nonce = mix(seq ^ (u64::from(pid) << 32) ^ crate::time::unix_now() as u64);
+    let mut name = OsString::from(".");
+    name.push(&prefix);
+    name.push(format!(".tss-{pid}-{nonce:08x}"));
+    path.with_file_name(name)
 }
 
 fn truncate_prefix(name: &OsString, max_bytes: usize) -> OsString {

@@ -417,3 +417,15 @@ The large fixture's duplicate files are mostly holes, read back as zeros from me
 **The end of each file, as fclones checks it.** Before this, tss read the pairs differing in their last byte whole, 1.07 GB, which fclones' 4 KiB suffix check tells apart: tss read 5.49 GB of the tree. Now each file's last 4 KiB is read after its first block and the group splits by it (plan, section 9.2), and tss reads 4.42 GB.
 
 **A benchmark bug fixed.** hyperfine 2.0 runs commands without a shell unless asked. `bench-dupes.sh`'s fresh cache folder for each run, and both scripts' `--cold`, which runs `sync && sudo purge`, need one: without it every tss run shared one cache, and `--cold` never emptied the page cache. Both now ask for bash. No figure above came from the broken runs; the Mac's cold scans hadn't been run.
+
+## Deleting and replacing (11 Dec, `PLAN_marks-delete-progress.md`)
+
+On 10 Dec, moving 232 items (140 GB, about 2.3 million entries) to the Trash took 4 min 12 s, and cloning 18,421 small files took 4 min 18 s, about 14 ms each. Measured since, on this Mac:
+
+| What | Before | Now |
+|---|---|---|
+| A journal record, written and waited for (`sync_all`, which is `F_FULLFSYNC` on macOS) | 3.6 ms, twice an item | once a batch of 64; the record of an item done isn't waited for (a plain write: 0.03 ms) |
+| Moving an item to the Trash | about 1.1 s (Finder, asked through `osascript`, from the 10 Dec log) | 0.3–0.6 ms (`NSFileManager`), after a first call of 5.2 s |
+| Replacing 2,000 small files with clones (`cargo test --release -p tss-duplicates replacing_speed -- --ignored`) | 4.48 ms a pair, one at a time on one thread | 0.274 ms a pair, eight threads, each writing 64 intents at once |
+
+The "before" for replacing already has the record of an item done unwaited-for; the code before also waited for that, another 3.6 ms a pair. The Trash's first call took 5.2 s in the shell these were measured from, which can't ask Finder anything (macOS refused it Apple events), so it may be this environment's; the log of a run in a terminal will say. `cargo test -p tss-delete trash_speed -- --ignored` measures it, putting five small folders in your Trash.

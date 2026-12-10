@@ -111,6 +111,78 @@ impl Replacer {
         how: How,
         before_rename: impl FnOnce(),
     ) -> Result<(), Refused> {
+        let mut result = Err(Refused::Failed(io::Error::other("not replaced")));
+        let mut before_rename = Some(before_rename);
+        self.replace_each(
+            &[(copy.clone(), original.clone())],
+            how,
+            || {},
+            || {
+                if let Some(f) = before_rename.take() {
+                    f();
+                }
+            },
+            |_, r| result = r,
+        );
+        result
+    }
+
+    /// Replaces each copy of `pairs` with a clone or hard link of its
+    /// original, as [`Replacer::replace`] does one, with one wait for the
+    /// journal to reach the disk for the lot. `before_each` is called before
+    /// each pair is acted on, and `each` with each pair's place in `pairs`
+    /// and what came of it, as it comes.
+    pub fn replace_all(
+        &self,
+        pairs: &[(Candidate, Candidate)],
+        how: How,
+        before_each: impl FnMut(),
+        each: impl FnMut(usize, Result<(), Refused>),
+    ) {
+        self.replace_each(pairs, how, before_each, || {}, each);
+    }
+
+    fn replace_each(
+        &self,
+        pairs: &[(Candidate, Candidate)],
+        how: How,
+        mut before_each: impl FnMut(),
+        mut before_rename: impl FnMut(),
+        mut each: impl FnMut(usize, Result<(), Refused>),
+    ) {
+        // Checked and compared first, then written down together.
+        let mut ready = Vec::with_capacity(pairs.len());
+        for (i, (copy, original)) in pairs.iter().enumerate() {
+            match self.prepare(copy, original, how) {
+                Ok(Some(r)) => ready.push((i, r)),
+                Ok(None) => each(i, Ok(())),
+                Err(why) => each(i, Err(why)),
+            }
+        }
+        let intents = ready
+            .iter()
+            .map(|(_, r)| intent_paths(&r.copy, &r.original, &r.temp, how))
+            .collect();
+        let ids = match self.journal.intend_all(intents) {
+            Ok(ids) => ids,
+            Err(e) => {
+                for (i, _) in ready {
+                    each(i, Err(Refused::Failed(e.kind().into())));
+                }
+                return;
+            }
+        };
+        for ((i, r), id) in ready.into_iter().zip(ids) {
+            before_each();
+            each(i, self.act(r, id, how, &mut before_rename));
+        }
+    }
+
+    /// Checks `copy` and `original` are still what the finder saw and still
+    /// the same bytes, and names the temporary file to make beside the copy.
+    /// None if that did it already: on Linux a clone is made in place as it
+    /// is checked.
+    fn prepare(&self, copy: &Candidate, original: &Candidate, how: How) -> Result<Option<Ready>, Refused> {
         if let Some(why) = self.protect.refuses(&copy.path) {
             return Err(Refused::Protected(why));
         }
@@ -124,44 +196,68 @@ impl Replacer {
             check_link_metadata(&c_meta, &o_meta)?;
         }
         #[cfg(not(unix))]
-        let _ = &o_meta;
+        let _ = (&o_meta, how);
 
         #[cfg(target_os = "linux")]
         if how == How::Clone {
-            return share(copy, snap_c, original, snap_o);
+            return share(copy, snap_c, original, snap_o).map(|()| None);
         }
 
         if !same_bytes(&copy.path, snap_c, &original.path, snap_o)? {
             return Err(Refused::Changed(escaped_path(&copy.path)));
         }
+        let copy = journal_path(&copy.path);
+        Ok(Some(Ready {
+            temp: tss_os::fs::name_beside_unique(&copy),
+            copy,
+            original: journal_path(&original.path),
+            original_seen: original.clone(),
+            c_meta,
+            snap_c,
+            snap_o,
+        }))
+    }
 
-        let abs_copy = journal_path(&copy.path);
-        let abs_orig = journal_path(&original.path);
-        let (temp, id) = match tss_os::fs::create_beside_unique(&abs_copy, |candidate| {
-            if fs::symlink_metadata(candidate).is_ok() {
-                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-            }
-            let id = self
-                .journal
-                .intend(intent_paths(&abs_copy, &abs_orig, candidate, how))?;
-            match make_raw(candidate, &abs_orig, how) {
-                Ok(()) => Ok(id),
+    /// Makes `r`'s clone or link under its temporary name, its intent `id`
+    /// written down, and renames it over the copy once both are checked
+    /// again. A name taken since it was chosen gets another, written down
+    /// in its turn.
+    fn act(&self, mut r: Ready, mut id: u64, how: How, before_rename: &mut impl FnMut()) -> Result<(), Refused> {
+        let mut tries = 0;
+        loop {
+            match make_raw(&r.temp, &r.original, how) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 64 => {
+                    tries += 1;
+                    let _ = self.journal.failed(id);
+                    r.temp = tss_os::fs::name_beside_unique(&r.copy);
+                    id = self
+                        .journal
+                        .intend(intent_paths(&r.copy, &r.original, &r.temp, how))
+                        .map_err(Refused::Failed)?;
+                }
                 Err(e) => {
                     let _ = self.journal.failed(id);
-                    Err(e)
+                    return Err(classify_make_error(e, how));
                 }
             }
-        }) {
-            Ok(pair) => pair,
-            Err(e) => return Err(classify_make_error(e, how)),
-        };
+        }
+        let Ready {
+            copy: abs_copy,
+            original: abs_orig,
+            original_seen,
+            temp,
+            c_meta,
+            snap_c,
+            snap_o,
+        } = r;
 
         let result = (|| -> Result<(), Refused> {
             let snap_o_for_rename = if how == How::Link {
                 // `hard_link` bumps original's link count and therefore its `ctime`;
                 // verify identity, length, and mtime did not change during link, then
                 // lock in the post-link snapshot (including new ctime) for the rename check.
-                let (_, post_link) = still(original)?;
+                let (_, post_link) = still(&original_seen)?;
                 if post_link.identity != snap_o.identity
                     || post_link.len != snap_o.len
                     || post_link.mtime_ns != snap_o.mtime_ns
@@ -187,8 +283,7 @@ impl Replacer {
                 if let Err(e) = self.journal.done(id) {
                     warn!("replaced, but can't write the journal: {e}");
                 }
-                info!(?how, "replaced a copy");
-                debug!(copy = %copy.path.display(), original = %original.path.display(), "replaced a copy");
+                debug!(?how, copy = %abs_copy.display(), original = %abs_orig.display(), "replaced a copy");
                 Ok(())
             }
             Err(err) => {
@@ -210,6 +305,20 @@ impl Replacer {
             }
         }
     }
+}
+
+/// A pair checked and compared, ready to act on.
+struct Ready {
+    /// The copy's and original's paths as the journal keeps them.
+    copy: PathBuf,
+    original: PathBuf,
+    /// The original as the finder saw it, to check it against again.
+    original_seen: Candidate,
+    /// The temporary file's name, beside the copy.
+    temp: PathBuf,
+    c_meta: fs::Metadata,
+    snap_c: Snapshot,
+    snap_o: Snapshot,
 }
 
 #[cfg(unix)]
@@ -316,7 +425,7 @@ fn share(copy: &Candidate, snap_c: Snapshot, original: &Candidate, snap_o: Snaps
     }
     match dedupe(o.as_fd(), c.as_fd(), copy.size) {
         Ok(Deduped::All) => {
-            info!("shared a copy's data with its original");
+            debug!("shared a copy's data with its original");
             debug!(copy = %copy.path.display(), original = %original.path.display(), "shared a copy's data");
             Ok(())
         }
