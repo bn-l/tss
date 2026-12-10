@@ -429,11 +429,17 @@ pub trait Defined: Sync {
         file: Option<&ConfigFile>,
         warnings: &mut Vec<String>,
     ) -> Box<dyn Any + Send + Sync>;
+    /// `value`, one of this setting's, as the config file holds it.
+    fn json(&self, value: &(dyn Any + Send + Sync)) -> Option<serde_json::Value>;
 }
 
 impl<T: Value> Defined for Setting<T> {
     fn group(&self) -> Group {
         self.group
+    }
+
+    fn json(&self, value: &(dyn Any + Send + Sync)) -> Option<serde_json::Value> {
+        value.downcast_ref::<T>().map(Value::to_json)
     }
 
     fn key(&self) -> &'static str {
@@ -555,6 +561,17 @@ impl Settings {
     /// Sets `setting` to `value`, over what the flags and file said.
     pub fn set<T: Value>(&mut self, setting: &Setting<T>, value: T) {
         self.values.insert((setting.group, setting.key), Box::new(value));
+    }
+
+    /// Every setting's value for this run, by its group and key, as the
+    /// config file holds it: for the log.
+    pub fn in_force(&self) -> Vec<(String, serde_json::Value)> {
+        ALL.iter()
+            .filter_map(|s| {
+                let value = self.values.get(&(s.group(), s.key()))?;
+                Some((format!("{}.{}", s.group().key(), s.key()), s.json(value.as_ref())?))
+            })
+            .collect()
     }
 
     /// The value of `setting`.

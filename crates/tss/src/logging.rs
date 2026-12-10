@@ -7,8 +7,13 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use clap::ArgMatches;
+use clap::parser::ValueSource;
+use serde_json::Value as Json;
+use tracing::info;
 use tracing::level_filters::LevelFilter;
 use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
+use tss_config::Settings;
 
 /// Log lines that may wait for the log's writer thread.
 const LOG_QUEUE: usize = 1_024;
@@ -75,4 +80,57 @@ pub fn panic_hook(dir: PathBuf) {
             Err(_) => eprintln!("tss crashed: {info}"),
         }
     }));
+}
+
+/// Logs how tss was started: each flag given on the command line, and every
+/// setting in force, whether from a flag, the config file or its default.
+/// Nothing names a file or folder: any value holding one is put as
+/// `(a path)`.
+pub fn started(matches: &ArgMatches, settings: &Settings) {
+    // Arguments only: clap names groups of them among the ids too.
+    let command = crate::cli::command();
+    let flags: Vec<String> = matches
+        .ids()
+        .map(clap::Id::as_str)
+        .filter(|id| command.get_arguments().any(|a| a.get_id() == *id))
+        .filter(|id| matches.value_source(id) == Some(ValueSource::CommandLine))
+        .map(|id| {
+            let values: Vec<String> = matches
+                .try_get_raw(id)
+                .ok()
+                .flatten()
+                .map(|raw| raw.map(|v| no_path(&v.to_string_lossy())).collect())
+                .unwrap_or_default();
+            match values.as_slice() {
+                [] => id.to_owned(),
+                [one] if one == "true" => id.to_owned(),
+                _ => format!("{id}={}", values.join(",")),
+            }
+        })
+        .collect();
+    let settings: Vec<String> = settings
+        .in_force()
+        .into_iter()
+        .map(|(key, value)| format!("{key}={}", without_paths(value)))
+        .collect();
+    info!(flags = %flags.join(" "), settings = %settings.join(" "), "how tss was started");
+}
+
+/// `text`, unless it holds a path: then `(a path)`.
+fn no_path(text: &str) -> String {
+    if text.contains(['/', '\\']) {
+        "(a path)".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// `value` with each string in it that holds a path put as `(a path)`.
+fn without_paths(value: Json) -> Json {
+    match value {
+        Json::String(s) => Json::String(no_path(&s)),
+        Json::Array(items) => Json::Array(items.into_iter().map(without_paths).collect()),
+        Json::Object(fields) => Json::Object(fields.into_iter().map(|(k, v)| (k, without_paths(v))).collect()),
+        other => other,
+    }
 }

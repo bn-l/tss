@@ -91,6 +91,7 @@ fn run(cli: &Cli, matches: &ArgMatches) -> eyre::Result<ExitCode> {
         warn!("{w}");
         eprintln!("tss: {w}");
     }
+    logging::started(matches, &settings);
     // Settings tss once had: logged, never reported as a mistake.
     for note in file.as_ref().map(ConfigFile::retired_keys).unwrap_or_default() {
         info!("{note}");

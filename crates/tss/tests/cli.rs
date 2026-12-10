@@ -1503,3 +1503,50 @@ fn without_a_home_folder_tss_runs_when_every_path_of_its_own_is_given() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!stdout(&out).is_empty());
 }
+
+#[test]
+fn the_log_says_how_tss_was_started_each_flag_and_setting_and_names_no_folder() {
+    // Arrange: a config file setting the least duplicate size, and a
+    // protected folder, which is a path.
+    let s = Sandbox::new();
+    fs::write(s.tree().join("a.bin"), b"some bytes").expect("a file");
+    fs::write(
+        s.state("config.json"),
+        r#"{"duplicates": {"min-size": "2 MiB"}, "changes": {"protect": ["/somewhere/private"]}}"#,
+    )
+    .expect("a config file");
+
+    // Act: a run without the UI, with flags.
+    let out = s.tss([
+        os(b"-n"),
+        os(b"--no-watch"),
+        os(b"--log-level"),
+        os(b"debug"),
+        s.tree().as_os_str(),
+    ]);
+
+    // Assert: the flags given, the settings from the file and the defaults,
+    // and neither the scanned folder nor the protected one.
+    assert!(out.status.success(), "{}", stderr(&out));
+    let log = s.log();
+    let line = log
+        .lines()
+        .find(|l| l.contains("how tss was started"))
+        .unwrap_or_else(|| panic!("no start line in {log}"));
+    for want in [
+        "non_interactive",
+        "no_watch",
+        "log_level=debug",
+        "paths=(a path)",
+        "duplicates.min-size=",
+        r#"changes.protect=["(a path)"]"#,
+        "scan.threads=",
+    ] {
+        assert!(line.contains(want), "{want} missing from {line}");
+    }
+    assert!(
+        !line.contains("private") && !line.contains(&*s.tree().to_string_lossy()),
+        "{line}"
+    );
+    assert!(!line.contains("Cli="), "only arguments, not their groups: {line}");
+}
