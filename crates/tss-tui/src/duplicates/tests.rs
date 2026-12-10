@@ -7,6 +7,7 @@ use tss_duplicates::{Disk, Reading};
 
 use super::*;
 use crate::app::{Options, Tab};
+use crate::strings::STRINGS;
 use crate::testing::{screen_rows, spinning};
 
 const AREA: Rect = Rect {
@@ -1159,6 +1160,48 @@ fn the_folder_stage_takes_in_and_hands_out_a_slice_at_a_time_the_loop_coming_str
         passes.iter().filter(|p| p.1).all(|p| p.2 == Some(0.0)),
         "the loop slept while behind"
     );
+}
+
+#[test]
+fn a_folder_scanned_again_holding_nothing_found_leaves_the_tab_and_its_list_as_they_were() {
+    // Arrange: a finished search, its list built, on the tab; a folder
+    // holding no copies, about to be scanned again (the user's 10 Dec run
+    // of `/`: an empty folder scanned again every few seconds made the tab
+    // say it was updating and build its list afresh each time).
+    let (app, rescanner, _, free) = found_in_half();
+    let sent = Arc::clone(&rescanner.sent);
+    let mut app = app.with_rescanner(Box::new(rescanner));
+    app.tab = Tab::Duplicates;
+    let mut buf = Buffer::empty(AREA);
+    pass(&mut app, &mut buf);
+    let d = app.dupes.as_ref().expect("the tab");
+    let (builds, rows_before) = (d.builds, d.rows.clone());
+
+    // Act: it is scanned again, its scan's messages applied as the loop
+    // would, with passes of the loop between and after.
+    app.rescan(free[0]);
+    pass(&mut app, &mut buf);
+    let mut frames = vec![screen_rows(&buf)];
+    let messages: Vec<tss_scan::Message> = sent.lock().expect("the messages").drain(..).collect();
+    for m in messages {
+        app.scanning_engine().apply(m);
+    }
+    app.scan_finished();
+    for _ in 0..5 {
+        app.now += 1.0;
+        pass(&mut app, &mut buf);
+        frames.push(screen_rows(&buf));
+    }
+
+    // Assert: done all the while, never updating, and its list as it was,
+    // not built again.
+    let d = app.dupes.as_ref().expect("the tab");
+    assert_eq!((d.builds, &d.rows), (builds, &rows_before));
+    for rows in &frames {
+        let all = rows.join("\n");
+        assert!(!all.contains(STRINGS.duplicates.updating), "{all}");
+        assert!(rows[0].contains('✔'), "{}", rows[0]);
+    }
 }
 
 #[test]

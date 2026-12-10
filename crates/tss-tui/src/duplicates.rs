@@ -367,6 +367,10 @@ impl Dupes {
         }
         let mut moving = self.results.dirs_within(tree, dir);
         moving.extend([self.top, self.view].into_iter().filter(|&x| tree.is_within(x, dir)));
+        // Holding nothing the tab knows, its new id changes nothing here.
+        if moving.is_empty() {
+            return true;
+        }
         let before = self.before.get_or_insert_with(HashMap::new);
         for x in moving {
             before
