@@ -447,9 +447,11 @@ pub fn folder_groups(tree: &Tree, running: &[DirId], hashes: &Hashes, same_layou
         .into_values()
         .filter_map(|mut members| {
             // A folder whose only content is another of the group isn't a
-            // copy of it.
-            let all: Vec<DirId> = members.iter().map(|m| m.0).collect();
-            members.retain(|&(d, _)| !all.iter().any(|&o| o != d && tree.is_within(d, o)));
+            // copy of it: each is looked up from below, once a folder above.
+            let all: HashSet<DirId> = members.iter().map(|m| m.0).collect();
+            members.retain(|&(d, _)| {
+                !std::iter::successors(tree.parent(d), |&a| tree.parent(a)).any(|a| all.contains(&a))
+            });
             (members.len() >= 2).then(|| {
                 members.sort_unstable();
                 let first = members[0].0;

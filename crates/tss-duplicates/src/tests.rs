@@ -2672,3 +2672,29 @@ fn folders_alike_only_in_count_and_bytes_are_not_in_the_running_but_copies_in_an
     assert_eq!(folders, [dirs[0], dirs[2]]);
     assert_eq!(running.small, 4);
 }
+
+#[test]
+fn ten_thousand_copied_sibling_folders_are_one_group_found_without_comparing_every_pair() {
+    // Arrange: 10,000 folders side by side, each holding a copy of one file.
+    const COPIES: usize = 10_000;
+    let big = [2u64 << 20];
+    let names: Vec<String> = (0..COPIES).map(|i| format!("s{i}")).collect();
+    let spec: Vec<(&str, &[u64])> = names.iter().map(|n| (n.as_str(), &big[..])).collect();
+    let (tree, dirs) = folders_of(&spec);
+    let mut hashes = folders::Hashes::default();
+    let hash = blake3::hash(b"the one file's contents");
+    for &d in &dirs {
+        hashes.insert(d, b"f0".to_vec(), hash);
+    }
+
+    // Act
+    let began = std::time::Instant::now();
+    let groups = folders::folder_groups(&tree, &dirs, &hashes, false);
+    let took = began.elapsed();
+
+    // Assert: one group of them all, found in about the time it takes to
+    // look at each once, not 50 million pairs of them.
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].dirs.len(), COPIES);
+    assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+}
