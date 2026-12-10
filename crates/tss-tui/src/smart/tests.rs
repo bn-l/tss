@@ -12,7 +12,7 @@ use tss_smart::{Os, Places, RULES, Rule};
 use super::*;
 use crate::app::Options;
 use crate::strings::STRINGS;
-use crate::testing::{AREA, frame, on_disk, press, text, until, until_asking};
+use crate::testing::{AREA, frame, on_disk, press, screen_rows, spinning, text, until, until_asking};
 
 /// A home folder: its folder, and its path as the scan sees it.
 struct Home {
@@ -1009,6 +1009,109 @@ fn a_big_folder_read_again_and_sorted_aside_is_matched_by_what_it_holds_not_by_m
     let bound = near(&w.app, &wide, 0);
     assert!(cost <= bound, "{cost} decided, {bound} near the change");
     let (kept, fresh) = kept_and_fresh(&w.app, &home);
+    assert_eq!(kept, fresh);
+}
+
+/// The interface over the first half of the scan of `home`, on the Smart
+/// tab, the scan still running; and the rest of the scan's messages.
+fn half_scanned(home: &Home) -> (App, Vec<tss_scan::Message>) {
+    let scan = tss_scan::Scan::new(
+        tss_scan::portable::Portable,
+        home.root.clone(),
+        tss_scan::ScanOptions::default(),
+    );
+    let mut first = Vec::new();
+    tss_fakefs::run_scan(&scan, 1, 1, |m| first.push(m));
+    let second = first.split_off(first.len() / 2);
+    let mut engine = tss_ingest::Engine::new(
+        &tss_scan::names::to_bytes(home.root.as_os_str()),
+        tss_ingest::Keep::Tree,
+    );
+    for m in first {
+        engine.apply(m);
+    }
+    let app = App::new(
+        engine,
+        Options {
+            tab: Tab::Smart,
+            smart: Some(rules(&home.root)),
+            ..Options::default()
+        },
+    );
+    (app, second)
+}
+
+#[test]
+fn the_tab_spins_while_the_scan_runs_and_says_done_once_a_match_of_the_finished_tree_is_in_without_waiting_its_pace() {
+    // Arrange: the home's scan, its messages kept, and the interface over
+    // the first half of them, on the Smart tab: the scan still running (the
+    // user's 10 Dec run of `/`: the tab's figure changed 12 s after the scan
+    // ended, its header green all the while).
+    let home = home();
+    let (mut app, second) = half_scanned(&home);
+
+    // Act: passes of the loop until the half is matched, its worker taking
+    // 100 s of the interface's time each pass, as on a big disk, so the next
+    // match waits long for its pace; then the rest of the scan, and passes,
+    // the clock going on a twentieth of a second each, until the tab is done.
+    let mut during = Vec::new();
+    let start = std::time::Instant::now();
+    while app.smart.matches().is_none() {
+        during.push(screen_rows(&frame(&mut app)));
+        assert!(start.elapsed().as_secs() < 30, "the half was matched");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        app.now += 100.0;
+    }
+    during.push(screen_rows(&frame(&mut app)));
+    for m in second {
+        app.scanning_engine().apply(m);
+    }
+    app.scan_finished();
+    let mut passes = 0;
+    let after = loop {
+        let shown = screen_rows(&frame(&mut app));
+        if app.smart.found.done() || passes == 400 {
+            break shown;
+        }
+        passes += 1;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        app.now += 0.05;
+    };
+
+    // Assert: while the scan ran, a spinner by the tab's name and no tick;
+    // once it ended, done within 20 s of the interface's time, against the
+    // 1,000 s and more its pace asks: the tick by the name and in the
+    // header, and the matches those of the finished tree.
+    for shown in &during {
+        assert!(spinning(&shown[0]) && !shown[0].contains('✔'), "{}", shown[0]);
+    }
+    assert!(app.smart.found.done(), "not done after {passes} passes");
+    assert!(after[0].contains('✔') && !spinning(&after[0]), "{}", after[0]);
+    assert!(after.iter().any(|r| r.contains("✔ done")), "{}", after.join("\n"));
+    let (kept, fresh) = kept_and_fresh(&app, &home);
+    assert_eq!(kept, fresh);
+}
+
+#[test]
+fn a_match_begun_as_the_scan_ends_is_made_whole_again_before_the_tab_says_done() {
+    // Arrange: a home of nested matches, the interface over the first half
+    // of its scan, the half matched.
+    let home = busy_home(3);
+    let (mut app, second) = half_scanned(&home);
+    until(&mut app, |a| a.smart.matches().is_some());
+
+    // Act: passes until the tab starts matching the half whole again, as
+    // it does while the scan runs; the rest of the scan comes in and ends
+    // before the next look; then passes until the tab is done.
+    until(&mut app, |a| a.smart.found.matching_whole());
+    for m in second {
+        app.scanning_engine().apply(m);
+    }
+    app.scan_finished();
+    until(&mut app, |a| a.smart.found.done());
+
+    // Assert: what it holds is the finished tree's, not the half's.
+    let (kept, fresh) = kept_and_fresh(&app, &home);
     assert_eq!(kept, fresh);
 }
 

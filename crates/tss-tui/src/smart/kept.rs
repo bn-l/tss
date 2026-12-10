@@ -59,6 +59,10 @@ pub struct Kept {
     whole_at: Option<f64>,
     /// How often each kind may run: one whole takes far longer.
     paces: [Pace; 2],
+    /// The last whole match asked for began while the first scan of
+    /// everything ran: it is of part of the tree, and once the scan is over
+    /// they are worked out whole again, at once.
+    partial: bool,
 }
 
 impl Kept {
@@ -72,6 +76,12 @@ impl Kept {
     pub fn done(&self) -> bool {
         let redoing = |why: Option<Whole>| why.is_some_and(|w| w != Whole::Hourly);
         self.value.is_some() && !redoing(self.whole) && !self.running.as_ref().is_some_and(|j| redoing(j.whole))
+    }
+
+    /// Whether a job is working them out whole.
+    #[cfg(test)]
+    pub fn matching_whole(&self) -> bool {
+        self.running.as_ref().is_some_and(|j| j.whole.is_some())
     }
 
     /// Whether they are up to date with the tree as last looked at: nothing
@@ -160,10 +170,11 @@ impl Kept {
                 }
             }
         }
-        // The first scan's folders change unrecorded until it ends.
+        // The first scan's folders change unrecorded until it ends; then
+        // what was matched of part of the tree is matched whole once more.
         let why = if self.value.is_none() {
             Some(Whole::First)
-        } else if pass.scanning {
+        } else if pass.scanning || self.partial {
             Some(Whole::Scanning)
         } else if self.whole_at.is_none_or(|at| pass.now - at >= WHOLE_EVERY) {
             Some(Whole::Hourly)
@@ -174,7 +185,9 @@ impl Kept {
             self.whole.get_or_insert(why);
         }
         let waiting = self.whole.is_some() || !self.changed.is_empty();
-        let due = self.value.is_none() || self.paces[usize::from(self.whole.is_some())].due(pass.now);
+        // The scan over, the tab waits for nothing but the tree's match.
+        let scanned = self.whole == Some(Whole::Scanning) && !pass.scanning;
+        let due = self.value.is_none() || scanned || self.paces[usize::from(self.whole.is_some())].due(pass.now);
         if self.running.is_none() && waiting && due {
             let why = self.whole.take();
             let whole = why.is_some();
@@ -185,6 +198,7 @@ impl Kept {
             };
             if let Some(why) = why {
                 self.whole_at = Some(pass.now);
+                self.partial = pass.scanning;
                 // Expected at first and while everything is scanned; else
                 // it says why a change didn't cost only what it touched.
                 if matches!(why, Whole::LostTrack | Whole::Hourly | Whole::GaveUp) {
