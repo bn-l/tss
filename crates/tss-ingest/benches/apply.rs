@@ -120,7 +120,8 @@ fn wide_engine(links: u32) -> (Engine, tss_scan::DirId) {
 /// Putting a wide folder's listing, read again, into the tree: what it
 /// holds the interface thread for, its files of one name each, or each
 /// with a second name elsewhere, as a package store's and the projects
-/// using it are. Sorting its files, aside, isn't counted.
+/// using it are. Its files are staged on the thread that read the listing,
+/// and sorted aside, as tss does both: neither is counted.
 #[divan::bench(args = [1, 2], sample_count = 10)]
 fn relist_wide(bencher: Bencher, links: u32) {
     let own = tss_scan::RawEntry {
@@ -133,10 +134,10 @@ fn relist_wide(bencher: Bencher, links: u32) {
     let listing = wide_listing(1 << 20, links);
     bencher
         .counter(ItemsCount::new(WIDE as usize))
-        .with_inputs(|| wide_engine(links))
-        .bench_local_values(|(mut engine, wide)| {
+        .with_inputs(|| (wide_engine(links), tss_tree::Staged::of(&listing)))
+        .bench_local_values(|((mut engine, wide), staged)| {
             engine
-                .relist(wide, &own, &listing)
+                .relist_staged(wide, &own, staged)
                 .expect("a tree")
                 .expect("read again");
             engine

@@ -919,12 +919,29 @@ impl Engine {
         own: &RawEntry,
         batch: &tss_scan::EntryBatch,
     ) -> Result<Option<tss_tree::Relisted>, RescanError> {
+        self.relist_staged(dir, own, tss_tree::Staged::of(batch))
+    }
+
+    /// As [`Engine::relist`], the listing `staged` on the thread that read
+    /// it ([`tss_tree::Staged::of`]), so a folder of 500,000 files read
+    /// again holds the interface a few milliseconds, not 100 (10 Dec).
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::relist`].
+    pub fn relist_staged(
+        &mut self,
+        dir: DirId,
+        own: &RawEntry,
+        staged: tss_tree::Staged,
+    ) -> Result<Option<tss_tree::Relisted>, RescanError> {
         let Built::Tree(tree) = &mut self.built else {
             return Err(RescanError::NoTree);
         };
         // A very wide folder's files are sorted aside, as when its listing
         // ended, so reading it again never holds the interface up.
-        let Some((relisted, sorting)) = tree.relist_aside(dir, own, batch, RELIST_ASIDE) else {
+        let entries = staged.entries();
+        let Some((relisted, sorting)) = tree.relist_aside(dir, own, staged, RELIST_ASIDE) else {
             return Ok(None);
         };
         if let Some(sorting) = sorting {
@@ -934,7 +951,7 @@ impl Engine {
         for &gone in &relisted.gone {
             self.forget(gone)?;
         }
-        self.since_weighed = self.since_weighed.saturating_add(batch.len() as u64);
+        self.since_weighed = self.since_weighed.saturating_add(entries as u64);
         self.after_mutation_compact();
         // One a folder macOS says changed: the minute's count is logged
         // instead (tss-tui's telemetry).

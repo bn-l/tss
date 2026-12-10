@@ -1375,3 +1375,98 @@ fn a_folder_of_files_with_other_names_read_again_with_a_few_changed_costs_those_
     assert_eq!(tree.held, fresh.held);
     assert_eq!(tree.hard_linked(), fresh.hard_linked());
 }
+
+#[test]
+fn folders_read_again_changed_then_as_they_were_leave_every_file_total_and_name_as_scanned() {
+    // Arrange: a generated tree with hard links; listings of every third
+    // folder as they are, and each changed: files grown, some gone, and a
+    // new one, every other new one with a second name.
+    let sim = tss_fakefs::generate(&Shape::new(9, 12_000));
+    let (mut tree, ids) = scan(&sim, 9);
+    let entry_of: HashMap<DirId, EntryId> = ids.iter().map(|(&e, &d)| (d, e)).collect();
+    // Each folder's files in any order: one read again keeps its listing's.
+    let contents = |t: &Tree| {
+        let mut all = readable(t);
+        for folder in &mut all {
+            folder.3.sort();
+        }
+        all
+    };
+    // Each file of several names, its names' folders in any order: one
+    // taken out and put back comes last.
+    let links = |t: &Tree| {
+        let mut links = t.hard_links();
+        links.sort_by_key(|l| (l.device, l.inode));
+        for l in &mut links {
+            let mut names: Vec<(DirId, u64)> = l.dirs.iter().copied().zip(l.name_hashes.iter().copied()).collect();
+            names.sort_unstable();
+            (l.dirs, l.name_hashes) = names.into_iter().unzip();
+        }
+        links
+    };
+    let flags = |t: &Tree| -> Vec<Vec<(Vec<u8>, String)>> {
+        t.top_down(DirId::ROOT)
+            .into_iter()
+            .map(|d| {
+                let mut files: Vec<_> = t
+                    .files(d)
+                    .iter()
+                    .map(|f| (f.name.to_vec(), format!("{:?}", f.flags)))
+                    .collect();
+                files.sort();
+                files
+            })
+            .collect()
+    };
+    let scanned = (contents(&tree), links(&tree), flags(&tree));
+    let mut listings = Vec::new();
+    for (k, &d) in tree.top_down(DirId::ROOT).iter().enumerate().step_by(3) {
+        let fs = MemFs::new(Arc::new(sim.clone())).rooted_at(entry_of[&d]);
+        let (own, listed) = tss_scan::listing(&fs, std::path::Path::new("x")).expect("listed");
+        let mut changed = EntryBatch::default();
+        for (i, (name, e)) in listed.iter().enumerate() {
+            let mut e = *e;
+            if i % 7 == 3 && !e.is_dir() {
+                continue;
+            }
+            if i % 5 == 1 && !e.is_dir() {
+                e.allocated += 4_096;
+                e.apparent += 1_000;
+            }
+            changed.push(name, e);
+        }
+        let new = RawEntry {
+            kind: EntryKind::File,
+            flags: tss_scan::EntryFlags::STATTED,
+            inode: 9_000_000 + k as u64,
+            links: 1 + (k % 2) as u32,
+            device: own.device,
+            allocated: 8_192,
+            apparent: 5_000,
+            // Older than anything scanned: a folder's newest change only goes
+            // forward, and taking the file out again leaves it.
+            mtime: 1_000_000_000,
+            ..RawEntry::default()
+        };
+        changed.push(format!("new-{k}").as_bytes(), new);
+        listings.push((d, own, listed, changed));
+    }
+
+    // Act: each read again changed, then each as it was.
+    let mut read = 0;
+    for (d, own, _, changed) in &listings {
+        read += usize::from(tree.relist(*d, own, changed).is_some());
+    }
+    let changed = contents(&tree);
+    for (d, own, listed, _) in &listings {
+        tree.relist(*d, own, listed).expect("read again");
+    }
+
+    // Assert: changed in between, and then every folder's files and totals,
+    // and every file of several names, as scanned.
+    assert!(read > 100, "{read} folders read again");
+    assert_ne!(changed, scanned.0);
+    assert_eq!(contents(&tree), scanned.0);
+    assert_eq!(links(&tree), scanned.1);
+    assert_eq!(flags(&tree), scanned.2);
+}

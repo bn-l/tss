@@ -97,6 +97,75 @@ const TOP: usize = 8_192;
 /// then largest in length, then newest; the first to arrive among equals.
 type Order = (Reverse<(u64, u64, i64)>, u32);
 
+/// A folder's files from its listing, staged as [`Tree::relist_aside`]
+/// stages them, but away from the tree: on the thread the listing was read
+/// on, so reading a wide folder again costs the thread holding the tree
+/// what only the tree can say, not a record for each of its files.
+#[derive(Debug)]
+pub struct Staged {
+    staging: Staging,
+    /// Its folders, by name, as listed.
+    dirs: Vec<(Vec<u8>, RawEntry)>,
+    /// Its files of several names, as listed, in order.
+    linked: Vec<(Vec<u8>, RawEntry)>,
+    /// Each of those, by device and inode, marked as [`Marks`] says.
+    marks: HashMap<(u64, u64), Marks>,
+    /// What its files of one name hold, and how many files it has in all,
+    /// and the newest.
+    plain: Totals,
+    /// Entries in the listing.
+    entries: usize,
+}
+
+/// What a listing holds of a file of several names: how many names it has
+/// there, their hashes summed and xored (an order-free mark of the set),
+/// its sizes, and how many names it has in all.
+type Marks = (u32, u64, u64, u64, u64, u32);
+
+impl Staged {
+    /// What `batch`, a folder's whole listing, comes to.
+    pub fn of(batch: &EntryBatch) -> Staged {
+        let mut s = Staged {
+            staging: Staging::default(),
+            dirs: Vec::new(),
+            linked: Vec::new(),
+            marks: HashMap::new(),
+            plain: Totals::default(),
+            entries: batch.len(),
+        };
+        for (name, e) in batch.iter() {
+            if e.vanished() {
+                continue;
+            }
+            if e.is_dir() {
+                s.dirs.push((name.to_vec(), *e));
+                continue;
+            }
+            s.plain.items += 1;
+            s.plain.newest = s.plain.newest.max(e.mtime);
+            if e.has_other_names() {
+                let hash = tss_os::fs::fnv1a64(name);
+                let m = s
+                    .marks
+                    .entry((e.device, e.inode))
+                    .or_insert((0, 0, 0, e.allocated, e.apparent, e.links));
+                (m.0, m.1, m.2) = (m.0 + 1, m.1.wrapping_add(hash), m.2 ^ hash);
+                s.linked.push((name.to_vec(), *e));
+            } else {
+                s.plain.allocated = s.plain.allocated.saturating_add(e.allocated);
+                s.plain.apparent = s.plain.apparent.saturating_add(e.apparent);
+            }
+            s.staging.push(name, e);
+        }
+        s
+    }
+
+    /// How many entries the listing held.
+    pub fn entries(&self) -> usize {
+        self.entries
+    }
+}
+
 /// A directory's files while it is still being listed, in arrival order.
 #[derive(Debug, Default, Clone)]
 struct Staging {
@@ -119,6 +188,36 @@ struct Staging {
 }
 
 impl Staging {
+    /// Adds file `name`, `e`, after those staged.
+    fn push(&mut self, name: &[u8], e: &RawEntry) {
+        let mut flags = FileFlags::default();
+        if e.has_other_names() {
+            flags.insert(FileFlags::HARD_LINKED);
+        }
+        if e.flags.contains(EntryFlags::COMPRESSED) {
+            flags.insert(FileFlags::COMPRESSED);
+        }
+        if e.flags.contains(EntryFlags::DATALESS) {
+            flags.insert(FileFlags::DATALESS);
+        }
+        if e.error != 0 {
+            flags.insert(FileFlags::ERROR);
+        }
+        let rec = FileRec::new(FileKind::from_entry(e.kind), flags, e.allocated, e.apparent, e.mtime);
+        if rec.flags().contains(FileFlags::OVERFLOW) {
+            let big = Big {
+                allocated: e.allocated,
+                apparent: e.apparent,
+                mtime: e.mtime,
+            };
+            self.big.insert(self.recs.len() as u32, big);
+        }
+        let (_, place) = self.names.push_placed(name);
+        self.places.push(place);
+        self.recs.push(rec);
+        self.noted();
+    }
+
     /// Where file `i` goes once the folder closes.
     fn order(&self, i: usize) -> Order {
         (Reverse(self.sizes(i)), i as u32)
@@ -793,34 +892,8 @@ impl Tree {
     }
 
     fn stage(&mut self, dir: DirId, name: &[u8], e: &RawEntry) {
-        let mut flags = FileFlags::default();
-        if e.has_other_names() {
-            flags.insert(FileFlags::HARD_LINKED);
-        }
-        if e.flags.contains(EntryFlags::COMPRESSED) {
-            flags.insert(FileFlags::COMPRESSED);
-        }
-        if e.flags.contains(EntryFlags::DATALESS) {
-            flags.insert(FileFlags::DATALESS);
-        }
-        if e.error != 0 {
-            flags.insert(FileFlags::ERROR);
-        }
-        let rec = FileRec::new(FileKind::from_entry(e.kind), flags, e.allocated, e.apparent, e.mtime);
         // Copied first if a clone of the tree shares it.
-        let staging = Arc::make_mut(self.staging.entry(dir).or_default());
-        if rec.flags().contains(FileFlags::OVERFLOW) {
-            let big = Big {
-                allocated: e.allocated,
-                apparent: e.apparent,
-                mtime: e.mtime,
-            };
-            staging.big.insert(staging.recs.len() as u32, big);
-        }
-        let (_, place) = staging.names.push_placed(name);
-        staging.places.push(place);
-        staging.recs.push(rec);
-        staging.noted();
+        Arc::make_mut(self.staging.entry(dir).or_default()).push(name, e);
     }
 
     /// Adds `add` to `dir` and every directory above it.
@@ -992,32 +1065,14 @@ impl Tree {
     /// nor puts them back: its cost follows what changed, not what it holds.
     /// On `/` (9 Dec), one folder of hundreds of thousands of them, read
     /// again every few seconds, held the interface up a second each time.
-    fn unchanged_links(&self, dir: DirId, batch: &EntryBatch) -> HashSet<LinkKey> {
+    fn unchanged_links(&self, dir: DirId, marks: &HashMap<(u64, u64), Marks>) -> HashSet<LinkKey> {
         let Some(keys) = self.named_in.get(&dir) else {
             return HashSet::new();
         };
-        // Each file of several names the listing holds: how many names it
-        // has here, their hashes summed and xored (an order-free mark of the
-        // set), its sizes, and how many names it has in all.
-        type Listed = (u32, u64, u64, u64, u64, u32);
-        let mut listed: HashMap<LinkKey, Listed> = HashMap::with_capacity(keys.len());
-        for (name, e) in batch.iter() {
-            if e.vanished() || e.is_dir() || !e.has_other_names() {
-                continue;
-            }
-            let Some(device) = self.known_device(e.device) else {
-                continue;
-            };
-            let hash = tss_os::fs::fnv1a64(name);
-            let l = listed
-                .entry((device, e.inode))
-                .or_insert((0, 0, 0, e.allocated, e.apparent, e.links));
-            (l.0, l.1, l.2) = (l.0 + 1, l.1.wrapping_add(hash), l.2 ^ hash);
-        }
         let mut unchanged = HashSet::new();
         for &key in keys {
-            let (Some(link), Some(&(count, sum, xor, allocated, apparent, nlink))) =
-                (self.links.get(&key), listed.get(&key))
+            let listed = marks.get(&(self.devices[usize::from(key.0)], key.1));
+            let (Some(link), Some(&(count, sum, xor, allocated, apparent, nlink))) = (self.links.get(&key), listed)
             else {
                 continue;
             };
@@ -1144,7 +1199,7 @@ impl Tree {
     /// None, changing nothing, if the folder isn't live, is still being
     /// scanned, is folded/excluded/unreadable/other-fs/firmlink, or isn't listed.
     pub fn relist(&mut self, dir: DirId, own: &RawEntry, batch: &EntryBatch) -> Option<Relisted> {
-        self.relist_aside(dir, own, batch, usize::MAX)
+        self.relist_aside(dir, own, Staged::of(batch), usize::MAX)
             .map(|(relisted, _)| relisted)
     }
 
@@ -1152,11 +1207,13 @@ impl Tree {
     /// files are handed back to be sorted on another thread, as a big
     /// folder's are when its listing ends ([`Tree::begin_close`]), and put
     /// in with [`Tree::end_close`]; meanwhile they read as being listed.
+    /// The listing comes `staged`, made ready away from the tree: here only
+    /// its folders and its files of several names are looked at one by one.
     pub fn relist_aside(
         &mut self,
         dir: DirId,
         own: &RawEntry,
-        batch: &EntryBatch,
+        staged: Staged,
         at_least: usize,
     ) -> Option<(Relisted, Option<Sorting>)> {
         if !self.is_live(dir) {
@@ -1195,44 +1252,46 @@ impl Tree {
             }
         });
         let mut kept: HashMap<Vec<u8>, DirId> = self.children(dir).map(|c| (self.name(c).to_vec(), c)).collect();
-        let unchanged = self.unchanged_links(dir, batch);
+        let Staged {
+            staging,
+            dirs,
+            linked,
+            marks,
+            plain,
+            ..
+        } = staged;
+        let unchanged = self.unchanged_links(dir, &marks);
         self.take_up(dir, gone_files);
         self.forget_direct_links(dir, &unchanged);
         self.live_files -= u64::from(self.dirs[dir.index()].files_len);
         self.dirs[dir.index()].files_len = 0;
 
         let mut out = Relisted::default();
-        let mut add = Totals::default();
-        for (name, e) in batch.iter() {
-            if e.vanished() {
-                continue;
-            }
-            if e.is_dir() {
-                match kept.remove(name) {
-                    Some(child) if self.dirs[child.index()].inode == e.inode => {}
-                    Some(child) => {
-                        out.gone.push(child);
-                        out.new.push((name.to_vec(), *e));
-                    }
-                    None => {
-                        out.new.push((name.to_vec(), *e));
-                    }
+        for (name, e) in dirs {
+            match kept.remove(&name) {
+                Some(child) if self.dirs[child.index()].inode == e.inode => {}
+                Some(child) => {
+                    out.gone.push(child);
+                    out.new.push((name, e));
                 }
-                continue;
+                None => out.new.push((name, e)),
             }
-            add.items += 1;
-            add.newest = add.newest.max(e.mtime);
-            // A file of several names unchanged was never taken out.
-            let counted = e.has_other_names()
-                && (self
-                    .known_device(e.device)
-                    .is_some_and(|d| unchanged.contains(&(d, e.inode)))
-                    || self.another_name(dir, name, e));
+        }
+        // Its files of one name each are counted as staged; one of several
+        // names, unchanged, was never taken out.
+        let mut add = plain;
+        for (name, e) in &linked {
+            let counted = self
+                .known_device(e.device)
+                .is_some_and(|d| unchanged.contains(&(d, e.inode)))
+                || self.another_name(dir, name, e);
             if !counted {
                 add.allocated = add.allocated.saturating_add(e.allocated);
                 add.apparent = add.apparent.saturating_add(e.apparent);
             }
-            self.stage(dir, name, e);
+        }
+        if staging.recs.len() > 0 {
+            self.staging.insert(dir, Arc::new(staging));
         }
         out.gone.extend(kept.into_values());
         let mut sorting = None;

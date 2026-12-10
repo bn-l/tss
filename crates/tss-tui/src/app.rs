@@ -89,7 +89,7 @@ pub type Listed = Box<dyn FnOnce(Listing) + Send>;
 /// A folder read again, and its listing; and which tree it was read for,
 /// counted in trees that have taken the one before's place
 /// ([`App::replaced`]).
-type Read = (u64, DirId, Listing);
+type Read = (u64, DirId, std::io::Result<(tss_scan::RawEntry, tss_tree::Staged)>);
 
 /// A folder being read again, on the rescanner's threads.
 #[derive(Clone, Copy, Debug)]
@@ -832,7 +832,10 @@ impl App {
         rescanner.list(
             own_path,
             Box::new(move |listing| {
-                if send.send((tree, dir, listing)).is_ok()
+                // Made ready here, on the thread that read it: putting a wide
+                // folder in again then costs the interface a millisecond.
+                let staged = listing.map(|(own, batch)| (own, tss_tree::Staged::of(&batch)));
+                if send.send((tree, dir, staged)).is_ok()
                     && let Some(w) = waker
                 {
                     w.wake();
@@ -843,7 +846,7 @@ impl App {
 
     /// Puts in folder `dir`'s `listing`, read again: folders new in it are
     /// scanned in, those gone taken out. Gone itself, its parent is read.
-    fn read_in(&mut self, dir: DirId, listing: Listing) {
+    fn read_in(&mut self, dir: DirId, listing: std::io::Result<(tss_scan::RawEntry, tss_tree::Staged)>) {
         let (Some(rescanner), Some(tree)) = (&self.rescanner, self.engine.tree()) else {
             return;
         };
@@ -852,7 +855,7 @@ impl App {
             return;
         }
         let own_path = PathBuf::from(tss_scan::names::to_os(&tree.path(dir)));
-        let (own, batch) = match listing {
+        let (own, staged) = match listing {
             Ok(listed) => listed,
             // Gone: its parent's listing no longer has it.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -867,7 +870,7 @@ impl App {
                 return;
             }
         };
-        match self.engine.relist(dir, &own, &batch) {
+        match self.engine.relist_staged(dir, &own, staged) {
             Ok(Some(relisted)) => {
                 if let Some(tree) = self.engine.tree() {
                     let gone = &relisted.gone;
