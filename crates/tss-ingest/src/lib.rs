@@ -422,6 +422,20 @@ impl Engine {
         self.feed.since(cursor)
     }
 
+    /// Whether `cursor` is of this engine's tree, though its changes may
+    /// no longer all be kept: what was worked out from it still names this
+    /// tree's folders.
+    pub fn same_tree(&self, cursor: Cursor) -> bool {
+        self.feed.same(cursor)
+    }
+
+    /// The first scan of everything is running, or what it found still
+    /// being sorted: its folders change unrecorded until it ends. A folder
+    /// scanned or read again later comes as changes.
+    pub fn scanning_everything(&self) -> bool {
+        self.whole
+    }
+
     /// What finished since last asked, if anything did: each time nothing
     /// is left being scanned or sorted, it is reported once, however soon
     /// after it started, so whoever drives the engine never misses an end.
@@ -753,7 +767,11 @@ impl Engine {
     fn put_in(&mut self, sorted: Sorted) {
         self.sorting -= 1;
         if let Built::Tree(tree) = &mut self.built {
+            let dir = sorted.dir();
             tree.end_close(sorted);
+            // Until now its files read as being listed: whatever was worked
+            // out of it meanwhile is worked out again.
+            self.feed.record(Change::Listed(dir));
         }
         self.note_scanned();
     }

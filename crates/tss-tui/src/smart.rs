@@ -513,7 +513,7 @@ pub fn poll(app: &mut App) -> bool {
     let asked = Arc::clone(&app.smart.asked);
     let waker = app.waker();
     let mut pass = Pass {
-        scanning: app.scanning(),
+        scanning: app.engine.scanning_everything(),
         engine: &mut app.engine,
         waker,
         now: app.now,

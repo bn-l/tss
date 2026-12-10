@@ -205,6 +205,13 @@ pub struct Sorted {
     big: BigMap,
 }
 
+impl Sorted {
+    /// The folder the files are of.
+    pub fn dir(&self) -> DirId {
+        self.dir
+    }
+}
+
 impl Sorting {
     pub fn dir(&self) -> DirId {
         self.dir

@@ -88,6 +88,11 @@ impl Feed {
         }
     }
 
+    /// Whether `cursor` is of this feed.
+    pub fn same(&self, cursor: Cursor) -> bool {
+        cursor.epoch == self.epoch
+    }
+
     /// The changes since `cursor`, in order; none if they are no longer all
     /// kept, or `cursor` is another feed's: then the reader starts afresh.
     pub fn since(&self, cursor: Cursor) -> Option<impl ExactSizeIterator<Item = Change> + '_> {

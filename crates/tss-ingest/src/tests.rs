@@ -812,10 +812,14 @@ fn a_very_wide_folder_read_again_has_its_files_sorted_aside_and_put_in_largest_f
         .expect("a tree")
         .expect("read again");
     let aside = !engine.is_finished();
+    let sorting = engine.feed_now();
     engine.wait_sorted();
 
-    // Assert: sorted aside, then in, the grown file first.
+    // Assert: sorted aside, then in, the grown file first; and the folder
+    // said to be listed again once they are, as their places in it moved.
     assert!(aside, "the folder's files were sorted aside");
+    let since: Vec<Change> = engine.changes_since(sorting).expect("kept").collect();
+    assert_eq!(since, [Change::Listed(wide)]);
     let tree = engine.tree().expect("a tree");
     let files = tree.files(wide);
     assert_eq!(files.len(), RELIST_ASIDE + 10);

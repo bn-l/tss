@@ -185,7 +185,10 @@ pub struct Pass<'a> {
     pub waker: Option<Waker>,
     /// The interface's seconds.
     pub now: f64,
-    /// A scan runs, whose folders change unrecorded until it ends.
+    /// The first scan of everything runs, whose folders change unrecorded
+    /// until it ends. A folder scanned or read again later comes as
+    /// changes in the engine's feed, and a fresh scan of everything as
+    /// another engine taking the tree's place.
     pub scanning: bool,
 }
 

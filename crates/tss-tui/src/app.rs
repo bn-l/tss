@@ -1269,7 +1269,7 @@ impl App {
     /// above it that shows.
     pub fn set_filter(&mut self, conditions: tss_filter::Filter) {
         let mut pass = Pass {
-            scanning: self.scanning(),
+            scanning: self.engine.scanning_everything(),
             engine: &mut self.engine,
             waker: self.waker.clone(),
             now: self.now,
@@ -1283,7 +1283,7 @@ impl App {
     /// (PLAN_responsive-interface.md, 3.5).
     pub fn refresh_filter(&mut self) {
         let mut pass = Pass {
-            scanning: self.scanning(),
+            scanning: self.engine.scanning_everything(),
             engine: &mut self.engine,
             waker: self.waker.clone(),
             now: self.now,
@@ -1374,7 +1374,7 @@ impl App {
     /// date, while they show: the largest files, and the bytes by type.
     fn refresh_below(&mut self) {
         let mut pass = Pass {
-            scanning: self.scanning(),
+            scanning: self.engine.scanning_everything(),
             engine: &mut self.engine,
             waker: self.waker.clone(),
             now: self.now,

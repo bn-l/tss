@@ -725,8 +725,11 @@ fn watched(home: &Home) -> Watched {
 
 impl Watched {
     /// The watch says the folders at `dirs` changed: they are read again,
-    /// what is new in them scanned, and the matches brought up to date.
-    fn changed(&mut self, dirs: &[PathBuf]) {
+    /// what is new in them scanned, and the matches brought up to date. The
+    /// tab looks at the tree as the loop does, while new folders are still
+    /// being scanned and big ones sorted. Returns the most folders a job
+    /// decided meanwhile: what the change cost.
+    fn changed(&mut self, dirs: &[PathBuf]) -> usize {
         let app = &mut self.app;
         self.feed.send(tss_watch::Changes {
             dirs: dirs.iter().cloned().collect(),
@@ -736,6 +739,21 @@ impl Watched {
         app.now += 1.0;
         app.watch_tick();
         app.watch_tick();
+        // Each job's matches are a list of their own; mends keep it.
+        let before = app.smart.matches().map(|m| Arc::as_ptr(&m.found));
+        let most = std::cell::Cell::new(0);
+        let cost = |a: &App| {
+            if let Some(m) = a.smart.matches()
+                && Some(Arc::as_ptr(&m.found)) != before
+            {
+                most.set(most.get().max(m.decided));
+            }
+        };
+        for _ in 0..3 {
+            frame(app);
+            cost(app);
+            app.now += 0.6;
+        }
         let sent: Vec<tss_scan::Message> = self.sent.lock().expect("the messages").drain(..).collect();
         if !sent.is_empty() {
             for m in sent {
@@ -743,12 +761,11 @@ impl Watched {
             }
             app.scan_finished();
         }
-        until(app, |a| a.smart.found.settled());
-    }
-
-    /// The last job's cost: the folders it decided.
-    fn decided(&self) -> usize {
-        self.app.smart.matches().expect("matches").decided
+        until(app, |a| {
+            cost(a);
+            a.smart.found.settled()
+        });
+        most.get()
     }
 }
 
@@ -796,13 +813,13 @@ fn a_file_changing_in_one_folder_costs_that_folder_and_its_folders_not_the_tree(
         put(&home.root, &format!("plain/f{i}/notes.txt"), b"notes");
     }
     let mut w = watched(&home);
-    let at_first = w.decided();
+    let at_first = w.app.smart.matches().expect("matches").decided;
 
     // Act: a file written in one project folder, and the watch says so.
     let folder = home.root.join("p1").exists().then(|| home.root.join("p1"));
     let folder = folder.unwrap_or_else(|| home.root.join("plain/f7"));
     put(&folder, "more.txt", b"more");
-    w.changed(std::slice::from_ref(&folder));
+    let cost = w.changed(std::slice::from_ref(&folder));
 
     // Assert: that folder decided, the folders in it and those above it,
     // not the 300 beside them; and the matches what a whole match finds.
@@ -810,7 +827,7 @@ fn a_file_changing_in_one_folder_costs_that_folder_and_its_folders_not_the_tree(
     let here = model::dir_at(tree, &folder).expect("the folder in the tree");
     let near = 1 + tree.children(here).count() + std::iter::successors(tree.parent(here), |&p| tree.parent(p)).count();
     assert!(at_first > 300, "{at_first} decided at first");
-    assert!(w.decided() <= near, "{} decided, {near} near the change", w.decided());
+    assert!(cost <= near, "{cost} decided, {near} near the change");
     let (kept, fresh) = kept_and_fresh(&w.app, &home);
     assert_eq!(kept, fresh);
 }
@@ -924,5 +941,103 @@ fn a_folder_tss_deletes_no_longer_makes_the_folder_holding_it_a_match() {
     assert!(matched_at_first);
     let (kept, fresh) = kept_and_fresh(&w.app, &home);
     assert!(kept.iter().all(|k| k.0 != target), "the build folder still matches");
+    assert_eq!(kept, fresh);
+}
+
+/// The most folders the tab may decide for a change at folder `at`: it,
+/// the folders in it, those above it, and `new` more scanned in.
+fn near(app: &App, at: &Path, new: usize) -> usize {
+    let tree = app.tree().expect("a tree");
+    let here = model::dir_at(tree, at).expect("the folder in the tree");
+    let above = std::iter::successors(tree.parent(here), |&p| tree.parent(p)).count();
+    1 + tree.children(here).count() + above + new
+}
+
+#[test]
+fn a_folder_new_deep_down_is_matched_by_what_it_holds_not_by_matching_the_tree_again() {
+    // Arrange: a home of many folders, matched whole.
+    let home = busy_home(5);
+    for i in 0..300 {
+        put(&home.root, &format!("plain/f{i}/notes.txt"), b"notes");
+    }
+    let mut w = watched(&home);
+
+    // Act: a cache appears deep down, two folders deep, and the watch says
+    // where; the tab looks while its scan is still out.
+    let at = home.root.join("plain/f7");
+    put(&at, "fresh/inner/CACHEDIR.TAG", TAG);
+    let cost = w.changed(std::slice::from_ref(&at));
+
+    // Assert
+    let bound = near(&w.app, &at, 2);
+    assert!(cost <= bound, "{cost} decided, {bound} near the change");
+    let (kept, fresh) = kept_and_fresh(&w.app, &home);
+    assert!(
+        kept.iter().any(|k| k.0.ends_with("fresh/inner")),
+        "the new cache matched"
+    );
+    assert_eq!(kept, fresh);
+}
+
+#[test]
+fn a_big_folder_read_again_and_sorted_aside_is_matched_by_what_it_holds_not_by_matching_the_tree_again() {
+    // Arrange: a folder of more files than are sorted on the interface
+    // thread, with a cache in it, in a home of many folders.
+    let home = busy_home(6);
+    for i in 0..300 {
+        put(&home.root, &format!("plain/f{i}/notes.txt"), b"notes");
+    }
+    let wide = home.root.join("wide");
+    std::fs::create_dir_all(&wide).expect("a folder");
+    for i in 0..tss_ingest::RELIST_ASIDE + 100 {
+        std::fs::write(wide.join(format!("n{i}")), b"").expect("a file");
+    }
+    put(&wide, "cache/CACHEDIR.TAG", TAG);
+    let mut w = watched(&home);
+
+    // Act: a file more in it, and the watch says so; its files are sorted
+    // aside, and the tab looks before they are put in, then after.
+    put(&wide, "one-more", b"more");
+    let cost = w.changed(std::slice::from_ref(&wide));
+    while w.app.scanning_engine().working_aside() {
+        w.app.scanning_engine().take_aside();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    until(&mut w.app, |a| a.smart.found.settled());
+
+    // Assert
+    let bound = near(&w.app, &wide, 0);
+    assert!(cost <= bound, "{cost} decided, {bound} near the change");
+    let (kept, fresh) = kept_and_fresh(&w.app, &home);
+    assert_eq!(kept, fresh);
+}
+
+#[test]
+fn when_more_changes_than_are_kept_come_at_once_the_matches_stay_shown_while_worked_out_again() {
+    // Arrange: a folder of more files than the engine's feed keeps
+    // changes, beside the home's matches.
+    let home = busy_home(7);
+    let many = home.root.join("many");
+    std::fs::create_dir_all(&many).expect("a folder");
+    for i in 0..tss_ingest::KEPT + 50 {
+        std::fs::write(many.join(format!("n{i}")), b"x").expect("a file");
+    }
+    let mut w = watched(&home);
+    let shown_before = w.app.smart.items().len();
+
+    // Act: every one of its files taken out, one change each, as deleting
+    // them one by one does; then one look.
+    let dir = model::dir_at(w.app.tree().expect("a tree"), &many).expect("many");
+    for _ in 0..tss_ingest::KEPT + 50 {
+        assert!(w.app.engine.forget_files(dir, &[0]));
+    }
+    frame(&mut w.app);
+    let shown_meanwhile = w.app.smart.items().len();
+    until(&mut w.app, |a| a.smart.found.settled());
+
+    // Assert: shown all the while, and then what a whole match finds.
+    assert!(shown_before > 0);
+    assert_eq!(shown_meanwhile, shown_before);
+    let (kept, fresh) = kept_and_fresh(&w.app, &home);
     assert_eq!(kept, fresh);
 }

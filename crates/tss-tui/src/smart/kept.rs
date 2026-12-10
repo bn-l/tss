@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use tracing::debug;
+use tracing::{debug, info};
 use tss_ingest::{Change, Cursor};
 use tss_smart::{Changed, Found};
 use tss_tree::Tree;
@@ -22,6 +22,21 @@ use crate::background::{Cancel, Pace, Pass, Polled, Running};
 /// Worked out whole again at least this often, in seconds.
 pub const WHOLE_EVERY: f64 = 3_600.0;
 
+/// Why the matches are next worked out whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whole {
+    /// None are worked out yet, or the tree they were of is gone.
+    First,
+    /// The first scan of everything runs.
+    Scanning,
+    /// More changed than the engine's feed keeps between two looks.
+    LostTrack,
+    /// It is [`WHOLE_EVERY`] since the last.
+    Hourly,
+    /// The last job gave up, and what it was to take in with it.
+    GaveUp,
+}
+
 /// The matches, and what is under way to keep them up to date.
 #[derive(Debug, Default)]
 pub struct Kept {
@@ -31,8 +46,8 @@ pub struct Kept {
     running: Option<(Running<Matches>, bool)>,
     /// What changed since the last job began, for the next.
     changed: Changed,
-    /// The next is to be worked out whole.
-    whole: bool,
+    /// The next is to be worked out whole, and why.
+    whole: Option<Whole>,
     /// When last worked out whole, in the interface's seconds.
     whole_at: Option<f64>,
     /// How often each kind may run: one whole takes far longer.
@@ -48,7 +63,7 @@ impl Kept {
     /// under way, nor waiting to be.
     #[cfg(test)]
     pub fn settled(&self) -> bool {
-        self.value.is_some() && self.running.is_none() && !self.whole && self.changed.is_empty()
+        self.value.is_some() && self.running.is_none() && self.whole.is_none() && self.changed.is_empty()
     }
 
     /// When, from `now`, the loop must look again to work them out: what
@@ -58,8 +73,8 @@ impl Kept {
         if self.value.is_none() || self.running.is_some() {
             return None;
         }
-        let waiting = self.whole || !self.changed.is_empty();
-        let paced = waiting.then(|| self.paces[usize::from(self.whole)].due_in(now).max(0.0));
+        let waiting = self.whole.is_some() || !self.changed.is_empty();
+        let paced = waiting.then(|| self.paces[usize::from(self.whole.is_some())].due_in(now).max(0.0));
         let whole = self.whole_at.map(|at| (at + WHOLE_EVERY - now).max(0.0));
         paced.into_iter().chain(whole).reduce(f64::min)
     }
@@ -101,7 +116,7 @@ impl Kept {
                 // What it was to take in is lost with it.
                 Polled::GaveUp => {
                     self.running = None;
-                    self.whole = true;
+                    self.whole.get_or_insert(Whole::GaveUp);
                 }
                 Polled::Running => {}
             }
@@ -116,6 +131,12 @@ impl Kept {
                     }
                     *cursor = engine.feed_now();
                 }
+                // More changed than the feed keeps: still this tree's, shown
+                // until worked out whole again.
+                None if engine.same_tree(*cursor) => {
+                    self.whole.get_or_insert(Whole::LostTrack);
+                    *cursor = engine.feed_now();
+                }
                 // Another engine's tree took its place.
                 None => {
                     self.value = None;
@@ -123,20 +144,36 @@ impl Kept {
                 }
             }
         }
-        // A scan's folders change unrecorded until it ends.
-        self.whole |=
-            pass.scanning || self.value.is_none() || self.whole_at.is_none_or(|at| pass.now - at >= WHOLE_EVERY);
-        let waiting = self.whole || !self.changed.is_empty();
-        let due = self.value.is_none() || self.paces[usize::from(self.whole)].due(pass.now);
+        // The first scan's folders change unrecorded until it ends.
+        let why = if self.value.is_none() {
+            Some(Whole::First)
+        } else if pass.scanning {
+            Some(Whole::Scanning)
+        } else if self.whole_at.is_none_or(|at| pass.now - at >= WHOLE_EVERY) {
+            Some(Whole::Hourly)
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.whole.get_or_insert(why);
+        }
+        let waiting = self.whole.is_some() || !self.changed.is_empty();
+        let due = self.value.is_none() || self.paces[usize::from(self.whole.is_some())].due(pass.now);
         if self.running.is_none() && waiting && due {
-            let whole = std::mem::take(&mut self.whole);
+            let why = self.whole.take();
+            let whole = why.is_some();
             let changed = std::mem::take(&mut self.changed);
             let since = match (&self.value, whole) {
                 (Some((m, _)), false) => Some((Arc::clone(&m.found), changed)),
                 _ => None,
             };
-            if whole {
+            if let Some(why) = why {
                 self.whole_at = Some(pass.now);
+                // Expected at first and while everything is scanned; else
+                // it says why a change didn't cost only what it touched.
+                if matches!(why, Whole::LostTrack | Whole::Hourly | Whole::GaveUp) {
+                    info!(?why, "the Smart tab's matches worked out whole again");
+                }
             }
             self.paces[usize::from(whole)].started(pass.now);
             let name = if whole {
