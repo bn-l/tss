@@ -73,7 +73,12 @@ warm=()
 args=(--ignore-failure --metrics "time_wall_clock,time_user,time_system,memory_peak_resident" --style basic)
 if [[ $cold == 1 ]]; then
     out+=-cold
+    # hyperfine 2 runs commands without a shell unless asked, and these
+    # need one; asking costs every tool the same, and hyperfine subtracts it.
+    args+=(--shell=bash)
     if [[ $os == darwin ]]; then
+        # The password now, not inside a run where nothing can ask for it.
+        sudo -v
         args+=(--prepare "sync && sudo purge")
     else
         args+=(--prepare "sync && echo 3 > /proc/sys/vm/drop_caches")
