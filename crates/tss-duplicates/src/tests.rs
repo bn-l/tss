@@ -2629,3 +2629,46 @@ fn a_folder_read_again_while_its_files_are_handed_out_is_handed_out_again_from_i
     assert_eq!(rest.len(), files.len());
     assert!(names(&first).is_subset(&names(&rest)));
 }
+
+#[test]
+fn folders_alike_only_in_count_and_bytes_are_not_in_the_running_but_copies_in_any_order_are() {
+    // Arrange: `a` and `c` hold small files of the same sizes, in another
+    // order; `b` as many, as many bytes, other sizes. `e` and `f` each hold
+    // one big file of one size, of different contents, copied in `z`.
+    const K: u64 = 1_000;
+    const BIG: u64 = 2 << 20;
+    let (tree, dirs) = folders_of(&[
+        ("a", &[600 * K, 900 * K]),
+        ("b", &[700 * K, 800 * K]),
+        ("c", &[900 * K, 600 * K]),
+        ("e", &[BIG]),
+        ("f", &[BIG]),
+        ("z", &[BIG, BIG]),
+    ]);
+    let copy = |dir: DirId, name: &str| Candidate {
+        dir,
+        name: name.as_bytes().to_vec(),
+        ..candidate(name, BIG)
+    };
+    let groups = [
+        Group {
+            size: BIG,
+            hash: blake3::hash(b"e's contents"),
+            members: vec![copy(dirs[3], "f0"), copy(dirs[5], "f0")],
+        },
+        Group {
+            size: BIG,
+            hash: blake3::hash(b"f's contents"),
+            members: vec![copy(dirs[4], "f0"), copy(dirs[5], "f1")],
+        },
+    ];
+
+    // Act
+    let running = folders::running(&tree, DirId::ROOT, &groups, MIN_SIZE);
+
+    // Assert: only `a` and `c`, and only their small files to read.
+    let mut folders = running.folders;
+    folders.sort();
+    assert_eq!(folders, [dirs[0], dirs[2]]);
+    assert_eq!(running.small, 4);
+}

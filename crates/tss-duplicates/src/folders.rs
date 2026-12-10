@@ -81,6 +81,50 @@ impl Running {
     }
 }
 
+/// What can be told of a folder's files from the tree alone, without
+/// reading any: how many there are at and below it, their bytes, whether
+/// it could be a copy at all, and a fingerprint of them. Folders that are
+/// copies have equal ones. Count and bytes alone matched 29,027 folders on
+/// `/` (10 Dec), of which 2,595 were copies, and every small file of each
+/// was read to find that out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Sig {
+    files: u64,
+    bytes: u64,
+    possible: bool,
+    /// Two sums, wrapping, over every file at and below the folder, of a
+    /// mix of its size and, for a file at least the least size, of its
+    /// contents' hash: the same whatever order the files come in, and
+    /// whatever folders below hold them.
+    mark: [u64; 2],
+}
+
+impl Sig {
+    fn add_file(&mut self, size: u64, content: Option<u64>) {
+        let v = size ^ content.map_or(0, |c| c.rotate_left(17));
+        self.files += 1;
+        self.bytes = self.bytes.saturating_add(size);
+        self.mark[0] = self.mark[0].wrapping_add(mix(v));
+        self.mark[1] = self.mark[1].wrapping_add(mix(v ^ 0x9e37_79b9_7f4a_7c15));
+    }
+
+    /// A folder inside it, `inner`.
+    fn add(&mut self, inner: Sig) {
+        self.files += inner.files;
+        self.bytes = self.bytes.saturating_add(inner.bytes);
+        self.possible &= inner.possible;
+        self.mark[0] = self.mark[0].wrapping_add(inner.mark[0]);
+        self.mark[1] = self.mark[1].wrapping_add(inner.mark[1]);
+    }
+}
+
+/// SplitMix64's finaliser: each bit of `x` moves about half of the result's.
+fn mix(x: u64) -> u64 {
+    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 /// The small files of folders that may be copies, still to be read: listed
 /// with their paths a job at a time, from the tree as it is then, so only
 /// the jobs given out hold them. A folder of hundreds of thousands of them
@@ -236,24 +280,30 @@ impl Hashes {
 
 /// Folders at or below `top` whose every file of at least `min_size` bytes
 /// has a copy in `groups`, read completely, holding `min_size` bytes or
-/// more, and sharing their count and length of files with another such
-/// folder: those that could be copies. A folder holding a file without a
+/// more, and sharing their count and length of files, and the fingerprint
+/// of their files ([`Sig`]), with another such folder: those that could be
+/// copies. A folder holding a file without a
 /// copy, or an incomplete, folded, excluded, other-fs, firmlink, or
 /// dataless entry, can't be. A smaller one isn't looked at, as a smaller
 /// file isn't: deleting a copy frees little, and knowing means reading
 /// every small file in it, which on `/` was most of the search's reads.
 pub fn running<G: std::borrow::Borrow<Group>>(tree: &Tree, top: DirId, groups: &[G], min_size: u64) -> Running {
-    let copied: HashSet<Key> = groups
+    // Each file with a copy, and a word of its contents' hash.
+    let copied: HashMap<Key, u64> = groups
         .iter()
-        .flat_map(|g| g.borrow().members.iter().map(|m| (m.dir, m.name.clone())))
+        .flat_map(|g| {
+            let g = g.borrow();
+            let content = words(&g.hash)[0];
+            g.members.iter().map(move |m| ((m.dir, m.name.clone()), content))
+        })
         .collect();
     // Children after their parents; read backwards, each folder after its
     // children.
     let order = top_down(tree, top);
-    let mut sig: HashMap<DirId, (u64, u64, bool)> = HashMap::new();
+    let mut sig: HashMap<DirId, Sig> = HashMap::new();
     for &d in order.iter().rev() {
         let flags = tree.flags(d);
-        let mut possible = ![
+        let possible = ![
             DirFlags::UNREADABLE,
             DirFlags::ERROR_BELOW,
             DirFlags::SCANNING,
@@ -264,35 +314,39 @@ pub fn running<G: std::borrow::Borrow<Group>>(tree: &Tree, top: DirId, groups: &
         ]
         .into_iter()
         .any(|f| flags.contains(f));
-        let (mut files, mut bytes) = (0u64, 0u64);
+        let mut s = Sig {
+            possible,
+            ..Sig::default()
+        };
         // Sizes from the records; a name is decoded only for a file big
         // enough to need a copy, and not at all once the folder can't be one.
         for (place, f) in (0u32..).zip(tree.stats_at(d, 0..tree.file_count(d) as u32)) {
-            files += 1;
-            bytes = bytes.saturating_add(f.apparent);
-            possible = possible
+            let content = if f.apparent < min_size || !s.possible {
+                None
+            } else {
+                copied.get(&(d, tree.file(d, place).name.to_vec())).copied()
+            };
+            s.possible = s.possible
                 && f.kind == FileKind::File
                 && !f.flags.contains(FileFlags::DATALESS)
-                && (f.apparent < min_size || copied.contains(&(d, tree.file(d, place).name.to_vec())));
+                && (f.apparent < min_size || content.is_some());
+            s.add_file(f.apparent, content);
         }
         for c in tree.children(d) {
-            let (cf, cb, cp) = sig[&c];
-            files += cf;
-            bytes = bytes.saturating_add(cb);
-            possible &= cp;
+            s.add(sig[&c]);
         }
         // An empty folder can be part of a copy, though not one itself.
-        sig.insert(d, (files, bytes, possible));
+        sig.insert(d, s);
     }
-    let reportable = |&(files, bytes, possible): &(u64, u64, bool)| possible && files > 0 && bytes >= min_size;
-    let mut shared: HashMap<(u64, u64), usize> = HashMap::new();
+    let reportable = |s: &Sig| s.possible && s.files > 0 && s.bytes >= min_size;
+    let mut shared: HashMap<Sig, usize> = HashMap::new();
     for s in sig.values().filter(|s| reportable(s)) {
-        *shared.entry((s.0, s.1)).or_default() += 1;
+        *shared.entry(*s).or_default() += 1;
     }
     let folders: Vec<DirId> = order
         .iter()
         .copied()
-        .filter(|d| reportable(&sig[d]) && shared[&(sig[d].0, sig[d].1)] >= 2)
+        .filter(|d| reportable(&sig[d]) && shared[&sig[d]] >= 2)
         .collect();
     // Every folder at or below one in the running, and how many small
     // files they hold, from the records alone.
