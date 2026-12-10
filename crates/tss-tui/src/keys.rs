@@ -355,13 +355,18 @@ pub static ROWS: &[Row] = &[
     row(Scope::Duplicates, ARROWS, |w| w.keys.navigate),
     row(
         Scope::Duplicates,
-        &[
-            (Code(K::Enter), A::Expand),
-            (C(' '), A::Expand),
-            (Code(K::Right), A::Expand),
-            (C('l'), A::Expand),
-        ],
+        &[(Code(K::Enter), A::Open), (C(' '), A::Open)],
         |w| w.keys.expand,
+    ),
+    row(
+        Scope::Duplicates,
+        &[(Code(K::Right), A::Expand), (C('l'), A::Expand)],
+        |w| w.keys.open_group,
+    ),
+    row(
+        Scope::Duplicates,
+        &[(Code(K::Left), A::Parent), (C('h'), A::Parent)],
+        |w| w.keys.close_copies,
     ),
     row(Scope::Duplicates, &[(C('p'), A::Pause)], |w| w.keys.pause),
     row(Scope::Duplicates, &[(C('R'), A::Reference)], |w| w.keys.reference),

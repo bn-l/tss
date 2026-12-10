@@ -68,7 +68,9 @@ Ticks are the ncdu tab's marks, so they show there too. Protected items, and tho
 | Key | What it does |
 |---|---|
 | `↑` `↓`, `j` `k` | Navigate. |
-| `Enter` `Space`, `→`, `l` | Show or hide a group's copies. |
+| `Enter` `Space` | Show or hide a group's copies. |
+| `→`, `l` | Open the chosen group. |
+| `←`, `h` | Hide a group's copies, from its line or one of them. |
 | `p` | Pause or resume reading files. |
 | `R` | Mark the folder holding the chosen copy as a reference folder: it holds originals, so nothing in it is ever proposed for removal. |
 | `O` | Change how each group's original is chosen: the oldest, the one fewest folders deep, or the one with the shortest name. A file in a reference folder always comes first. |

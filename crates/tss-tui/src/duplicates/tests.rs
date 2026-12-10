@@ -1205,6 +1205,46 @@ fn a_folder_scanned_again_holding_nothing_found_leaves_the_tab_and_its_list_as_t
 }
 
 #[test]
+fn left_and_h_close_a_group_from_its_line_or_a_copys_and_right_and_l_only_open_it() {
+    // Arrange: a.bin and its copy b.bin, the search done; the cursor on
+    // their group, closed.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    for name in ["a.bin", "b.bin"] {
+        std::fs::write(root.join(name), bytes(1, 2 << 20)).expect("a file");
+    }
+    let mut app = settled(&root, &dir.path().join("trash"));
+    choose(&mut app, |r, _| *r == Row::Group(0));
+    let on_group = |app: &App| {
+        app.dupes
+            .as_ref()
+            .is_some_and(|d| d.rows.get(d.cursor) == Some(&Row::Group(0)))
+    };
+
+    // Act: → twice, ↓ onto a copy, ←; then l, and h on the group's line.
+    let mut seen = Vec::new();
+    for key in [
+        KeyCode::Right,
+        KeyCode::Right,
+        KeyCode::Down,
+        KeyCode::Left,
+        KeyCode::Char('l'),
+        KeyCode::Char('h'),
+    ] {
+        press(&mut app, key);
+        seen.push((copies_shown(&app), on_group(&app)));
+    }
+
+    // Assert: → opened it and left it open; ← from a copy closed it, the
+    // cursor back on its line; l opened it, h on its line closed it.
+    assert_eq!(
+        seen,
+        [(2, true), (2, true), (2, false), (0, true), (2, true), (0, true)]
+    );
+}
+
+#[test]
 fn while_the_search_runs_the_tab_and_its_name_say_so_with_a_spinner_and_how_far_it_has_got() {
     // Arrange: x/ and y/ alike, a big file and 1,500 small notes each, so
     // checking the folders takes a while too, and more jobs than are given

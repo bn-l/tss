@@ -153,6 +153,7 @@ delete_ticked = "Move the ticked items, or the chosen one when nothing is ticked
 duplicates = "Duplicates"
 duplicates_note = "A group's copies are all its files or folders except its original, which is marked ★."
 expand = "Show or hide a group's copies."
+close_copies = "Hide a group's copies, from its line or one of them."
 pause = "Pause or resume reading files."
 reference = "Mark the folder holding the chosen copy as a reference folder: it holds originals, so nothing in it is ever proposed for removal."
 clone_copies = "Replace the chosen copy, or every copy of the chosen group, with a clone of its original: a separate file that shares the original's data on disk, so changing one leaves the other alone. Where the file system has no clones, it says so and does nothing."

@@ -1216,20 +1216,27 @@ pub fn act(app: &mut App, action: Action) {
     match action {
         Action::Down => d.cursor = (d.cursor + 1).min(last),
         Action::Up => d.cursor = d.cursor.saturating_sub(1),
-        Action::Expand => {
+        // Enter and Space open or close the chosen group, → and l only
+        // open it, ← and h only close it: as on the Smart tab.
+        Action::Open | Action::Expand | Action::Parent => {
             let group = match d.rows.get(d.cursor) {
-                Some(Row::Group(i) | Row::Copy(i, _)) => Some(*i),
-                None => None,
+                Some(Row::Group(i) | Row::Copy(i, _)) => *i,
+                None => return,
             };
-            if let Some(i) = group {
-                let key = d.list[i].key;
-                if !d.open.remove(&key) {
-                    d.open.insert(key);
-                }
-                d.rows = rows(&d.open, &d.list);
-                // Closing it from one of its copies leaves the cursor on it.
-                d.cursor = d.rows.iter().position(|r| *r == Row::Group(i)).unwrap_or(0);
+            let key = d.list[group].key;
+            let open = match action {
+                Action::Expand => true,
+                Action::Parent => false,
+                _ => !d.open.contains(&key),
+            };
+            if open {
+                d.open.insert(key);
+            } else {
+                d.open.remove(&key);
             }
+            d.rows = rows(&d.open, &d.list);
+            // Closing it from one of its copies leaves the cursor on it.
+            d.cursor = d.rows.iter().position(|r| *r == Row::Group(group)).unwrap_or(0);
         }
         Action::Pause => {
             if let Some(f) = &d.finder {
