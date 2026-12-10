@@ -310,8 +310,8 @@ impl Dupes {
     }
 
     /// What the tab holds, for the log: how far it has got, how much it has
-    /// found and lists, the small files listed and not yet given out, and
-    /// what its readers' hash cache takes.
+    /// found and lists, the folders of small files still to read, and what
+    /// its readers' hash cache takes.
     pub fn summary(&self) -> String {
         let (files, folders) = self.results.counts();
         let cache = match self.finder.as_ref().and_then(Finder::cache_in_memory) {
@@ -320,12 +320,12 @@ impl Dupes {
         };
         format!(
             "{}: {files} file groups, {folders} folder groups, {} hashes, {} listed, {} jobs out, \
-             {} small files waiting, hash cache {cache}",
+             {} folders of small files to go, hash cache {cache}",
             self.stage.name(),
             self.results.hashes.len(),
             self.shown,
             self.out,
-            self.small.waiting(),
+            self.small.folders_left(),
         )
     }
 
@@ -414,6 +414,11 @@ impl Dupes {
         }
         if self.matching.is_some() {
             self.while_matching.push(edit.clone());
+        }
+        // A folder whose small files are being handed out is handed out
+        // again, so what is forgotten of it below is read again.
+        if let Edit::Changed(dir) = edit {
+            self.small.again(dir);
         }
         let taken = self.results.apply(tree, &edit);
         if taken.is_empty() {

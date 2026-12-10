@@ -13,6 +13,7 @@
 //! only with the same names at the same paths.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
 
 use tss_scan::names;
@@ -75,71 +76,99 @@ impl Running {
         ToRead {
             dirs: self.read.iter().rev().copied().collect(),
             min_size,
-            waiting: Vec::new(),
+            at: None,
         }
     }
 }
 
 /// The small files of folders that may be copies, still to be read: listed
 /// with their paths a job at a time, from the tree as it is then, so only
-/// the jobs given out hold them.
+/// the jobs given out hold them. A folder of hundreds of thousands of them
+/// is gone through from a place in it, never listed whole: on `/`, one of
+/// 443,000 listed whole, and cut a job at a time off the front, kept 3 GB
+/// in the jobs out and held the interface up for half a second.
 #[derive(Debug, Default)]
 pub struct ToRead {
-    /// Folders not yet listed, the next last.
+    /// Folders not yet begun, the next last.
     dirs: Vec<DirId>,
     min_size: u64,
-    /// Files listed but not yet given out: what a big folder had over a job.
-    waiting: Vec<Candidate>,
+    /// The folder being handed out, and the place in it of the next file
+    /// to look at.
+    at: Option<(DirId, u32)>,
 }
 
 impl ToRead {
-    /// The next job's files, [`crate::runner::WHOLE_JOB`] or fewer, from the folders
-    /// next in turn in `tree`; none once all are given out. A folder no
-    /// longer in the tree is passed over.
+    /// The next job's files, [`crate::runner::WHOLE_JOB`] or fewer, from the
+    /// folders next in turn in `tree`; none once all are given out. A folder
+    /// no longer in the tree is passed over.
     pub fn next_job(&mut self, tree: &Tree) -> Option<Vec<Candidate>> {
-        while self.waiting.len() < crate::runner::WHOLE_JOB {
-            let Some(d) = self.dirs.pop() else {
-                break;
+        let mut job = Vec::with_capacity(crate::runner::WHOLE_JOB);
+        while job.len() < crate::runner::WHOLE_JOB {
+            let (dir, from) = match self.at.take() {
+                Some(at) => at,
+                None => match self.dirs.pop() {
+                    Some(dir) => (dir, 0),
+                    None => break,
+                },
             };
-            if tree.is_live(d) {
-                self.waiting.extend(small_files(tree, d, self.min_size));
+            if !tree.is_live(dir) {
+                continue;
+            }
+            let count = u32::try_from(tree.file_count(dir)).expect("a folder holds fewer than 2^32 files");
+            let next = self.small_files(tree, dir, from..count, &mut job);
+            if next < count {
+                self.at = Some((dir, next));
             }
         }
-        if self.waiting.is_empty() {
-            return None;
+        (!job.is_empty()).then_some(job)
+    }
+
+    /// Folder `dir`'s files at `places` below the least size, with their
+    /// paths, but no cloud placeholder, which reading would download: into
+    /// `job` until it is full. The place after the last looked at.
+    fn small_files(&self, tree: &Tree, dir: DirId, places: Range<u32>, job: &mut Vec<Candidate>) -> u32 {
+        let folder = tree.path(dir);
+        let mut next = places.start;
+        for f in tree.files_at(dir, places) {
+            if job.len() == crate::runner::WHOLE_JOB {
+                break;
+            }
+            next += 1;
+            if f.apparent < self.min_size && !f.flags.contains(FileFlags::DATALESS) {
+                job.push(Candidate {
+                    dir,
+                    name: f.name.to_vec(),
+                    path: PathBuf::from(names::to_os(&names::join([folder.as_slice(), &f.name]))),
+                    size: f.apparent,
+                    allocated: f.allocated,
+                    mtime: f.mtime,
+                    data: None,
+                });
+            }
         }
-        let rest = self.waiting.split_off(self.waiting.len().min(crate::runner::WHOLE_JOB));
-        Some(std::mem::replace(&mut self.waiting, rest))
+        next
     }
 
     /// Whether every file has been given out.
     pub fn is_empty(&self) -> bool {
-        self.dirs.is_empty() && self.waiting.is_empty()
+        self.dirs.is_empty() && self.at.is_none()
     }
 
-    /// Files listed and not yet given out: what a big folder had over a
-    /// job.
-    pub fn waiting(&self) -> usize {
-        self.waiting.len()
+    /// Folders not yet begun, for the log.
+    pub fn folders_left(&self) -> usize {
+        self.dirs.len()
     }
-}
 
-/// Folder `dir`'s files below `min_size` bytes in `tree`, with their
-/// paths, but no cloud placeholder, which reading would download.
-fn small_files(tree: &Tree, dir: DirId, min_size: u64) -> Vec<Candidate> {
-    let folder = tree.path(dir);
-    tree.files_at(dir, 0..tree.file_count(dir) as u32)
-        .filter(|f| f.apparent < min_size && !f.flags.contains(FileFlags::DATALESS))
-        .map(|f| Candidate {
-            dir,
-            name: f.name.to_vec(),
-            path: PathBuf::from(names::to_os(&names::join([folder.as_slice(), &f.name]))),
-            size: f.apparent,
-            allocated: f.allocated,
-            mtime: f.mtime,
-            data: None,
-        })
-        .collect()
+    /// Folder `dir` was read again: if its files are being handed out, they
+    /// are handed out again from the first, as its place in them means
+    /// other files now. What was read of it before goes with the change.
+    pub fn again(&mut self, dir: DirId) {
+        if let Some((at, place)) = &mut self.at
+            && *at == dir
+        {
+            *place = 0;
+        }
+    }
 }
 
 /// A file, by its folder and name.

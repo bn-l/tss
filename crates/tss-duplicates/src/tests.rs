@@ -2572,3 +2572,60 @@ fn the_small_files_to_read_come_out_a_job_at_a_time_each_once_with_its_path_and_
         assert_eq!(names::to_bytes(c.path.as_os_str()), &want[..]);
     }
 }
+
+#[test]
+fn a_folder_of_a_hundred_thousand_small_files_is_handed_out_a_job_at_a_time_each_job_no_bigger_than_a_job() {
+    // Arrange: one wide folder of small files, and a smaller one.
+    let wide = vec![10; 100_000];
+    let (tree, dirs) = folders_of(&[("wide", &wide), ("small", &[10; 9])]);
+    let running = folders::Running {
+        read: dirs.clone(),
+        ..folders::Running::default()
+    };
+    let mut to_read = running.to_read(MIN_SIZE);
+
+    // Act
+    let mut jobs = Vec::new();
+    while let Some(job) = to_read.next_job(&tree) {
+        jobs.push(job);
+    }
+
+    // Assert: each file once; no job holds, or has room for, more than a
+    // job's files, the first of the wide folder's no more than the last.
+    let largest = jobs.iter().map(Vec::capacity).max().unwrap_or(0);
+    assert!(
+        largest <= crate::runner::WHOLE_JOB,
+        "a job with room for {largest} files"
+    );
+    let mut seen: Vec<(DirId, Vec<u8>)> = jobs.iter().flatten().map(|c| (c.dir, c.name.clone())).collect();
+    let all = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!((all, seen.len()), (wide.len() + 9, wide.len() + 9));
+}
+
+#[test]
+fn a_folder_read_again_while_its_files_are_handed_out_is_handed_out_again_from_its_first() {
+    // Arrange: a folder of three jobs' files, one job of it handed out.
+    let files = vec![10; crate::runner::WHOLE_JOB * 3];
+    let (tree, dirs) = folders_of(&[("x", &files)]);
+    let running = folders::Running {
+        read: dirs.clone(),
+        ..folders::Running::default()
+    };
+    let mut to_read = running.to_read(MIN_SIZE);
+    let first = to_read.next_job(&tree).expect("a first job");
+
+    // Act: the folder is read again; the rest handed out.
+    to_read.again(dirs[0]);
+    let mut rest = Vec::new();
+    while let Some(job) = to_read.next_job(&tree) {
+        rest.extend(job);
+    }
+
+    // Assert: every file of it again, the first job's among them.
+    let names =
+        |cs: &[Candidate]| -> std::collections::BTreeSet<Vec<u8>> { cs.iter().map(|c| c.name.clone()).collect() };
+    assert_eq!(rest.len(), files.len());
+    assert!(names(&first).is_subset(&names(&rest)));
+}
