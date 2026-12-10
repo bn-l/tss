@@ -912,6 +912,107 @@ mod caching {
         fn read_at(&self, file: &mut fs::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
             Disk.read_at(file, offset, buf)
         }
+
+        fn data(&self, file: &fs::File, identity: Identity) -> Option<(u64, u64)> {
+            Disk.data(file, identity)
+        }
+
+        fn data_at(&self, path: &Path, identity: Identity, len: u64) -> Option<io::Result<Option<(u64, u64)>>> {
+            let asked = Disk.data_at(path, identity, len);
+            if asked.is_some() {
+                self.looks.fetch_add(1, Ordering::Relaxed);
+            }
+            asked
+        }
+    }
+
+    /// Groups of copies, each copy by name, with which stored copy of its
+    /// bytes it is.
+    type Copies = Vec<Vec<(String, Option<(u64, u64)>)>>;
+
+    /// The files of one size at `paths` hashed in lockstep by readers, as a
+    /// size group is, remembering what was learned in `file`: the copies
+    /// found; and how many files were opened, and how many looked at.
+    fn hash_group(paths: &[PathBuf], file: &Path) -> (Copies, u64, u64) {
+        let source = Arc::new(Counting::default());
+        let reading = Reading {
+            cache: Some(Arc::new(HashCache::at(file.to_owned()))),
+            ..Reading::default()
+        };
+        let mut finder = Finder::start(Arc::clone(&source), 2, reading).expect("readers");
+        finder.give(Job::Group(paths.iter().map(|p| seen(p)).collect()));
+        let Some(Found::Group { result, .. }) = finder.next() else {
+            panic!("the size group hashed");
+        };
+        assert!(result.failed.is_empty(), "{:?}", result.failed);
+        finder.save_cache().expect("saving").join().expect("saved");
+        let mut groups: Copies = result
+            .groups
+            .into_iter()
+            .map(|g| {
+                let mut names: Vec<_> = g
+                    .members
+                    .into_iter()
+                    .map(|c| (String::from_utf8_lossy(&c.name).into_owned(), c.data))
+                    .collect();
+                names.sort();
+                names
+            })
+            .collect();
+        groups.sort();
+        let counted = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        (groups, counted(&source.opens), counted(&source.looks))
+    }
+
+    #[test]
+    fn a_size_groups_files_whose_hashes_are_remembered_are_looked_at_not_opened_and_clones_still_known() {
+        // Arrange: four files of one size: an original, a copy, a clone of
+        // it where the disk clones (APFS), else another copy, and one
+        // differing from the first block, hashed once (the user's 10 Dec
+        // run of `/`: opening files whose hashes were remembered took the
+        // size groups' stage 13.7 s).
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let at = |name: &str| dir.path().join(name);
+        fs::write(at("a.bin"), vec![7u8; 3 << 20]).expect("a file");
+        fs::write(at("b.bin"), vec![7u8; 3 << 20]).expect("a copy");
+        let cloned = cfg!(target_os = "macos")
+            && std::process::Command::new("cp")
+                .args(["-c"])
+                .arg(at("a.bin"))
+                .arg(at("c.bin"))
+                .status()
+                .is_ok_and(|s| s.success());
+        if !cloned {
+            fs::copy(at("a.bin"), at("c.bin")).expect("a copy");
+        }
+        fs::write(at("d.bin"), vec![8u8; 3 << 20]).expect("another file");
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin", "c.bin", "d.bin"].iter().map(|n| at(n)).collect();
+        let file = dir.path().join("hashes.bin");
+        let (first, first_opens, _) = hash_group(&paths, &file);
+
+        // Act
+        let (second, opens, looks) = hash_group(&paths, &file);
+
+        // Assert: the same copies, each as the same stored copy of its
+        // bytes; every file opened the first time, and the second, each
+        // looked at instead. Where the source can't say which stored copy a
+        // file is without opening it, only the copies are opened, to ask.
+        assert_eq!(second, first);
+        let names: Vec<&str> = first[0].iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["a.bin", "b.bin", "c.bin"]);
+        if cloned {
+            let data = |i: usize| first[0][i].1;
+            assert!(
+                data(0).is_some() && data(0) == data(2) && data(0) != data(1),
+                "{first:?}"
+            );
+        }
+        assert_eq!(first_opens, 4);
+        if cfg!(target_os = "macos") {
+            assert_eq!((opens, looks), (0, 4 + 3));
+        } else {
+            assert!(opens <= 3, "{opens} opened");
+        }
     }
 
     /// The small files at `paths` hashed whole by readers, as a folder's are,

@@ -430,6 +430,46 @@ fn a_buffer_too_small_for_every_entry_is_read_over_several_batches() {
 }
 
 #[test]
+fn stored_says_by_path_what_opening_the_file_says_and_doesnt_follow_a_symlink() {
+    // Arrange: an original, a clone of it, a copy, and a symlink to it.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("original"), vec![7u8; 1 << 20]).expect("a file");
+    let path = |name: &str| at(name).to_str().expect("a UTF-8 path").to_owned();
+    for args in [
+        vec!["-c", &path("original"), &path("clone")],
+        vec![&path("original"), &path("copy")],
+    ] {
+        let ok = std::process::Command::new("cp")
+            .args(&args)
+            .status()
+            .expect("cp runs")
+            .success();
+        assert!(ok, "cp {args:?}");
+    }
+    std::os::unix::fs::symlink(at("original"), at("link")).expect("a symlink");
+    let opened = |name: &str| clone_id(File::open(at(name)).expect("a file").as_fd()).expect("an answer");
+
+    // Act
+    let s = |name: &str| stored(&at(name)).expect("an answer");
+    let (original, clone, copy, link) = (s("original"), s("clone"), s("copy"), s("link"));
+
+    // Assert: the clone id opening gives, the file's id and length, and the
+    // symlink itself, not what it points to.
+    let ino = |name: &str| std::fs::metadata(at(name)).expect("a file").ino();
+    assert_eq!(original.clone_id, opened("original"));
+    assert!(original.clone_id.is_some(), "APFS has clone ids");
+    assert_eq!(clone.clone_id, original.clone_id);
+    assert_ne!(copy.clone_id, original.clone_id);
+    assert_eq!(
+        (original.file_id, original.len, original.regular, original.compressed),
+        (Some(ino("original")), Some(1 << 20), true, false)
+    );
+    assert_eq!(clone.file_id, Some(ino("clone")));
+    assert!(!link.regular, "the symlink was followed");
+}
+
+#[test]
 fn a_clone_has_its_originals_clone_id_and_a_copy_or_a_changed_clone_has_not() {
     // Arrange: on the temporary folder's APFS volume, an original, a clone
     // of it, a byte-for-byte copy, and a clone then written to.

@@ -168,6 +168,18 @@ impl<S: Source + Send> Source for Timed<S> {
     fn data(&self, file: &S::File, identity: Identity) -> Option<(u64, u64)> {
         self.source.data(file, identity)
     }
+
+    /// Asked of the file's attributes, so held back and counted as a look.
+    fn data_at(&self, path: &Path, identity: Identity, len: u64) -> Option<io::Result<Option<(u64, u64)>>> {
+        let _turn = turn(self.looks.as_ref(), &self.calls.look_wait_ns);
+        let began = Instant::now();
+        let asked = self.source.data_at(path, identity, len);
+        if asked.is_some() {
+            self.calls.looks.fetch_add(1, Ordering::Relaxed);
+            add_since(&self.calls.look_ns, began);
+        }
+        asked
+    }
 }
 
 /// What the readers have done so far.

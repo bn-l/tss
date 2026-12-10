@@ -373,6 +373,68 @@ pub fn clone_id(file: BorrowedFd<'_>) -> io::Result<Option<u64>> {
     Ok(entry.clone_id)
 }
 
+/// What [`stored`] says of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stored {
+    pub file_id: Option<u64>,
+    pub regular: bool,
+    /// Stored compressed (`UF_COMPRESSED`): its bytes on disk aren't what
+    /// reading it gives.
+    pub compressed: bool,
+    pub len: Option<u64>,
+    /// The id of its data on its volume ([`clone_id`]).
+    pub clone_id: Option<u64>,
+}
+
+/// What the file at `path` is, and which stored copy of its bytes, without
+/// opening it and not following a symlink (`getattrlist(2)`): one call
+/// where opening it to ask [`clone_id`] costs the kernel several.
+///
+/// # Errors
+///
+/// If the call fails, or returns what can't be parsed.
+pub fn stored(path: &Path) -> io::Result<Stored> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL in it"))?;
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS
+            | libc::ATTR_CMN_OBJTYPE
+            | libc::ATTR_CMN_FLAGS
+            | libc::ATTR_CMN_FILEID,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: libc::ATTR_FILE_DATALENGTH,
+        forkattr: libc::ATTR_CMNEXT_CLONEID,
+    };
+    let mut buf = [0u8; 128];
+    // SAFETY: `path` is NUL-terminated and outlives the call; `attrs` is a
+    // filled-in attrlist; `buf` is valid for writes of exactly the length
+    // passed.
+    let r = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&raw mut attrs).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED as u32,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (e, _) = record(&buf, 0).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m.what))?;
+    Ok(Stored {
+        file_id: e.file_id,
+        regular: e.kind == Some(Kind::File),
+        compressed: e.flags.is_some_and(|f| f & libc::UF_COMPRESSED != 0),
+        len: e.size,
+        clone_id: e.clone_id,
+    })
+}
+
 /// A directory opened by path and read in batches, for measuring tools and
 /// tests.
 pub struct Directory {

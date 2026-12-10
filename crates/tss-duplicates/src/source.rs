@@ -82,6 +82,20 @@ pub trait Source: Sync {
         let _ = (file, identity);
         None
     }
+
+    /// The same of the file at `path`, without opening it, and that it is
+    /// still `identity`, `len` bytes long: for a copy told apart by what
+    /// was learned of it, which nothing else opens. `None` where the source
+    /// can't say without opening it, and it is opened to ask.
+    fn data_at(&self, path: &Path, identity: Identity, len: u64) -> Option<io::Result<Option<(u64, u64)>>> {
+        let _ = (path, identity, len);
+        None
+    }
+}
+
+/// The file at a path is another than it was.
+pub(crate) fn replaced() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "file was replaced while reading")
 }
 
 /// The files on disk, read without keeping them in memory (plan, section
@@ -206,6 +220,33 @@ impl Source for Disk {
             let _ = rustix::fs::fadvise(&*file, 0, Some(len), rustix::fs::Advice::DontNeed);
         }
         Ok(filled)
+    }
+
+    /// On macOS, one `getattrlist` by path; elsewhere the file is opened,
+    /// as cheaply as looking at it.
+    fn data_at(&self, path: &Path, identity: Identity, len: u64) -> Option<io::Result<Option<(u64, u64)>>> {
+        #[cfg(target_os = "macos")]
+        return Some(tss_os::bulk::stored(path).and_then(|s| {
+            if !s.regular {
+                return Err(not_a_file());
+            }
+            if s.file_id.map(u128::from) != Some(identity.inode) {
+                return Err(replaced());
+            }
+            if s.len != Some(len) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("file length changed ({} bytes where {len} were)", s.len.unwrap_or(0)),
+                ));
+            }
+            // As for an open file: a compressed file's clone id is left out.
+            Ok(s.clone_id.filter(|_| !s.compressed).map(|id| (identity.device, id)))
+        }));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (path, identity, len);
+            None
+        }
     }
 
     fn data(&self, file: &File, identity: Identity) -> Option<(u64, u64)> {

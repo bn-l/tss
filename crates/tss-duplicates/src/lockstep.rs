@@ -20,6 +20,7 @@ use rayon::prelude::*;
 use tracing::{debug, warn};
 
 use crate::cache::{HashCache, Key, Learned, PREFIXES, Prefix, prefix};
+use crate::source::replaced;
 use crate::{Candidate, Group, Identity, Opened, Source};
 
 /// The first block read of each file; each after is twice the one before,
@@ -117,6 +118,10 @@ struct Member<F> {
     /// Which stored copy of its bytes it is ([`Candidate::data`]), read as
     /// it is opened.
     data: Option<(u64, u64)>,
+    /// Only looked at: told apart by what was learned of it, it was never
+    /// opened, and which stored copy it is is asked once it is, or at the
+    /// end if it is a copy.
+    looked: bool,
     /// Its clones: files storing the same bytes, so of the same contents,
     /// which take its result without being read (PLAN_responsive-
     /// interface.md, 6.4).
@@ -209,20 +214,45 @@ fn file_grew(expected: u64) -> io::Error {
     )
 }
 
-fn reopen_member<S: Source>(source: &S, m: &Member<S::File>, size: u64) -> io::Result<S::File> {
+/// Opens `m` again, or for the first time if it was only looked at: then
+/// which stored copy it is is asked too.
+fn reopen_member<S: Source>(source: &S, m: &mut Member<S::File>, size: u64) -> io::Result<S::File> {
     let opened = source.open(&m.candidate.path)?;
     if opened.identity != m.identity {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file was replaced while reading",
-        ));
+        return Err(replaced());
     }
     if let Some(actual) = opened.len
         && actual != size
     {
         return Err(length_changed(actual, size));
     }
+    if std::mem::take(&mut m.looked) {
+        m.data = source.data(&opened.file, m.identity);
+    }
     Ok(opened.file)
+}
+
+/// The member for `candidate`, of `size` bytes, if it can be told apart by
+/// what `cache` remembers of it without opening it: it is only looked at.
+/// `None` if it must be opened; an error if it can't be looked at.
+fn looked_at<S: Source>(
+    source: &S,
+    candidate: &Candidate,
+    size: u64,
+    cache: &HashCache,
+) -> io::Result<Option<(Key, Learned)>> {
+    let Some(looked) = source.look(&candidate.path)? else {
+        return Ok(None);
+    };
+    if looked.len != size {
+        return Err(length_changed(looked.len, size));
+    }
+    let key = Key {
+        identity: looked.identity,
+        size,
+        stamp: looked.stamp,
+    };
+    Ok(cache.learned(&key).map(|learned| (key, learned)))
 }
 
 /// Verifies that no bytes exist past `size` (for sources that know file length).
@@ -241,7 +271,9 @@ fn verify_eof<S: Source>(source: &S, file: &mut S::File, size: u64, known_len: b
 /// `buf` and adding every byte read to `read`, remembering in `cache` what
 /// was learned of each. A file learned of before is told apart by that, and
 /// read only if it still agrees with another past what was learned: then
-/// from the start, as a hash can't be resumed. Before each block `go` is
+/// from the start, as a hash can't be resumed. Such a file is looked at,
+/// not opened, where the source can: opening costs the OS several times as
+/// much, and on `/` (10 Dec) opening files remembered took the stage 13.7 s. Before each block `go` is
 /// asked whether to go on, and may wait (a pause); if it says no, nothing is
 /// found. If `paranoid`, files agree only if their bytes do too, not only
 /// their hashes, and nothing remembered stands in for reading.
@@ -263,6 +295,41 @@ pub fn lockstep<S: Source>(
     let mut seen: HashSet<Identity> = HashSet::new();
     let mut members = Vec::with_capacity(candidates.len());
     for candidate in candidates {
+        let known = match cache.map(|c| looked_at(source, &candidate, size, c)) {
+            Some(Ok(known)) => known,
+            Some(Err(e)) => {
+                let what = if e.kind() == io::ErrorKind::InvalidData {
+                    "a possible duplicate changed length"
+                } else {
+                    "can't look at a possible duplicate"
+                };
+                not_read(&candidate.path, what, Some(&e));
+                out.failed.push((candidate.path, e));
+                continue;
+            }
+            None => None,
+        };
+        if let Some((key, learned)) = known {
+            if !seen.insert(key.identity) {
+                out.same_file += 1;
+                continue;
+            }
+            members.push(Member {
+                candidate,
+                file: None,
+                identity: key.identity,
+                known_len: true,
+                hasher: blake3::Hasher::new(),
+                key: Some(key),
+                learned: Some(learned),
+                reading: false,
+                prefixes: Vec::new(),
+                data: None,
+                looked: true,
+                clones: Vec::new(),
+            });
+            continue;
+        }
         match source.open(&candidate.path) {
             Ok(opened) => {
                 if let Some(actual) = opened.len
@@ -291,6 +358,7 @@ pub fn lockstep<S: Source>(
                     learned,
                     prefixes: Vec::new(),
                     data,
+                    looked: false,
                     clones: Vec::new(),
                 });
             }
@@ -506,10 +574,26 @@ pub fn lockstep<S: Source>(
             let mut verified = Vec::with_capacity(set.len());
             let mut kept = Vec::with_capacity(set.len());
             for mut m in set {
-                let mut file = match m.file.take() {
-                    Some(f) => f,
-                    None => match reopen_member(source, &m, size) {
-                        Ok(f) => f,
+                // Never opened: which stored copy it is, and that it is still
+                // the file looked at, asked by its path where the source can;
+                // else it is opened to ask, as one closed is opened again.
+                let asked = m
+                    .looked
+                    .then(|| source.data_at(&m.candidate.path, m.identity, size))
+                    .flatten();
+                let mut file = match (asked, m.file.take()) {
+                    (Some(Ok(data)), _) => {
+                        m.data = data;
+                        None
+                    }
+                    (Some(Err(e)), _) => {
+                        not_read(&m.candidate.path, "a possible duplicate changed", Some(&e));
+                        out.failed.push((m.candidate.path, e));
+                        continue;
+                    }
+                    (None, Some(f)) => Some(f),
+                    (None, None) => match reopen_member(source, &mut m, size) {
+                        Ok(f) => Some(f),
                         Err(e) => {
                             not_read(&m.candidate.path, "a possible duplicate changed", Some(&e));
                             out.failed.push((m.candidate.path, e));
@@ -518,7 +602,8 @@ pub fn lockstep<S: Source>(
                     },
                 };
                 if m.reading
-                    && let Err(e) = verify_eof(source, &mut file, size, m.known_len)
+                    && let Some(file) = file.as_mut()
+                    && let Err(e) = verify_eof(source, file, size, m.known_len)
                 {
                     not_read(&m.candidate.path, "a possible duplicate changed length", Some(&e));
                     out.failed.push((m.candidate.path, e));
