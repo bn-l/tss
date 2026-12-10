@@ -34,8 +34,9 @@ pub struct FolderGroup {
 
 impl FolderGroup {
     /// Each folder as a copy: its path, sizes and newest time, for choosing
-    /// the original and listing them.
-    pub fn copies(&self, tree: &Tree) -> Vec<Candidate> {
+    /// the original and listing them, and which stored copy of its bytes it
+    /// is, as far as `stored` tells ([`folder_data`]).
+    pub fn copies(&self, tree: &Tree, stored: &StoredAs) -> Vec<Candidate> {
         self.dirs
             .iter()
             .map(|&dir| {
@@ -47,11 +48,63 @@ impl FolderGroup {
                     size: t.apparent,
                     allocated: t.allocated.saturating_sub(tree.shared(dir)),
                     mtime: t.newest,
-                    data: None,
+                    data: folder_data(tree, dir, stored),
                 }
             })
             .collect()
     }
+}
+
+/// Which stored copy of its bytes each file found to be a copy is
+/// ([`Candidate::data`]), by folder and name: what the file pass learned of
+/// clones, for telling folders of clones apart ([`folder_data`]).
+#[derive(Clone, Debug, Default)]
+pub struct StoredAs(HashMap<DirId, HashMap<Vec<u8>, (u64, u64)>>);
+
+impl StoredAs {
+    /// What `groups`' copies say of themselves.
+    pub fn of<'a>(groups: impl IntoIterator<Item = &'a Group>) -> StoredAs {
+        let mut out = StoredAs::default();
+        for m in groups.into_iter().flat_map(|g| &g.members) {
+            if let Some(data) = m.data {
+                out.0.entry(m.dir).or_default().insert(m.name.clone(), data);
+            }
+        }
+        out
+    }
+
+    fn get(&self, dir: DirId, name: &[u8]) -> Option<(u64, u64)> {
+        self.0.get(&dir)?.get(name).copied()
+    }
+}
+
+/// Which stored copy of its bytes folder `dir` is: the same for two
+/// folders whose files are each a clone of one of the other's, so that
+/// removing one frees nothing. None unless `stored` knows every file below
+/// it that takes space: a folder only partly made of clones counts whole.
+pub fn folder_data(tree: &Tree, dir: DirId, stored: &StoredAs) -> Option<(u64, u64)> {
+    let mut all = Vec::new();
+    let mut stack = vec![dir];
+    while let Some(d) = stack.pop() {
+        for f in tree.files_at(d, 0..tree.file_count(d) as u32) {
+            if f.allocated > 0 {
+                all.push(stored.get(d, &f.name)?);
+            }
+        }
+        stack.extend(tree.children(d));
+    }
+    if all.is_empty() {
+        return None;
+    }
+    all.sort_unstable();
+    let mut h = blake3::Hasher::new();
+    for (a, b) in all {
+        h.update(&a.to_le_bytes());
+        h.update(&b.to_le_bytes());
+    }
+    let bytes = h.finalize();
+    let half = |at: usize| u64::from_le_bytes(bytes.as_bytes()[at..at + 8].try_into().expect("eight bytes"));
+    Some((half(0), half(8)))
 }
 
 /// Folders that could still have a copy, and where the files that must be
@@ -386,8 +439,16 @@ pub fn running<G: std::borrow::Borrow<Group>>(tree: &Tree, top: DirId, groups: &
 
 /// The folders of `running` with the same contents, given every file's
 /// hash in `hashes`, and laid out alike if `same_layout`: the groups of
-/// copies, largest waste first, only the topmost of a nested set.
-pub fn folder_groups(tree: &Tree, running: &[DirId], hashes: &Hashes, same_layout: bool) -> Vec<FolderGroup> {
+/// copies, largest waste first, only the topmost of a nested set. A group
+/// of clones, which frees nothing, is kept unless it is inside another,
+/// as groups of files that are clones are listed; `stored` tells clones.
+pub fn folder_groups(
+    tree: &Tree,
+    running: &[DirId],
+    hashes: &Hashes,
+    same_layout: bool,
+    stored: &StoredAs,
+) -> Vec<FolderGroup> {
     let wanted: HashSet<DirId> = running.iter().copied().collect();
     // Each folder's (hash_sum, file_count, file_only_bytes), children first;
     // none if a file wasn't read, so it can't be shown to match. Using file-only
@@ -478,8 +539,10 @@ pub fn folder_groups(tree: &Tree, running: &[DirId], hashes: &Hashes, same_layou
     let mut kept: Vec<(u64, FolderGroup)> = Vec::new();
     let mut held = crate::Held::new(tree, &[]);
     for g in groups {
-        let waste = held.folders(&g.copies(tree));
-        if waste > 0 {
+        let copies = g.copies(tree, stored);
+        let waste = held.folders(&copies);
+        let inside = || copies.iter().any(|c| tree.parent(c.dir).is_some_and(|p| held.holds(p)));
+        if waste > 0 || (crate::clones(&copies) && !inside()) {
             held.add(kept.len(), &g);
             kept.push((waste, g));
         }

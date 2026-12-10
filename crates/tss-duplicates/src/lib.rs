@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 pub use cache::{HashCache, HashStore};
-pub use folders::{FolderGroup, folder_groups};
+pub use folders::{FolderGroup, StoredAs, folder_groups};
 pub use lockstep::{Compare, END, Lockstep, PARANOID_MEMORY, lockstep, whole};
 pub use original::{First, is_referenced, is_referenced_path, original, removable};
 pub use runner::{Finder, Found, Job, Reading};
@@ -187,6 +187,11 @@ impl<'a> Held<'a> {
     }
 
     /// The `(group, member)` one of whose folders is `dir` or above it.
+    /// Whether `dir` is, or is inside, one of the folder groups' folders.
+    pub fn holds(&self, dir: DirId) -> bool {
+        self.holding(dir).is_some()
+    }
+
     fn holding(&self, dir: DirId) -> Option<(usize, usize)> {
         std::iter::successors(Some(dir), |&d| self.tree.parent(d)).find_map(|d| self.folders.get(&d).copied())
     }
@@ -295,6 +300,9 @@ pub fn size_groups(tree: &Tree, top: DirId, min_size: u64) -> SizeGroups {
 pub struct Report {
     pub folders: Vec<FolderGroup>,
     pub files: Vec<Group>,
+    /// Which stored copy of its bytes each copy found is, from every file
+    /// group, those not listed too: for telling folders of clones.
+    pub stored: StoredAs,
     /// Bytes read.
     pub read: u64,
     /// Folders left out, folded by the memory limit.
@@ -353,7 +361,8 @@ pub fn find(tree: &Tree, top: DirId, min_size: u64, same_layout: bool, finder: &
             failed.extend(f.into_iter().map(|(p, e)| (p, e.to_string())));
         }
     }
-    let folders = folder_groups(tree, &running.folders, &hashes, same_layout);
+    let stored = StoredAs::of(&groups);
+    let folders = folder_groups(tree, &running.folders, &hashes, same_layout, &stored);
     // A file group the folder groups free all of isn't listed.
     let held = Held::new(tree, &folders);
     let mut files: Vec<(u64, Group)> = groups
@@ -366,6 +375,7 @@ pub fn find(tree: &Tree, top: DirId, min_size: u64, same_layout: bool, finder: &
     Report {
         folders,
         files,
+        stored,
         read: finder.read(),
         folded,
         failed,

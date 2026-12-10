@@ -115,7 +115,7 @@ fn find_hashed<S: Source>(
             }
         }
     }
-    let found = folder_groups(tree, &running.folders, &hashes, false);
+    let found = folder_groups(tree, &running.folders, &hashes, false, &StoredAs::of(&groups));
     (groups, found, same_file, hashes)
 }
 
@@ -1663,8 +1663,20 @@ fn with_the_same_layout_asked_for_folders_match_only_with_the_same_names_and_a_m
     };
 
     // Act
-    let any = paths(folder_groups(tree, &running.folders, &hashes, false));
-    let same = paths(folder_groups(tree, &running.folders, &hashes, true));
+    let any = paths(folder_groups(
+        tree,
+        &running.folders,
+        &hashes,
+        false,
+        &StoredAs::default(),
+    ));
+    let same = paths(folder_groups(
+        tree,
+        &running.folders,
+        &hashes,
+        true,
+        &StoredAs::default(),
+    ));
 
     // Assert
     let strings =
@@ -2988,7 +3000,7 @@ fn ten_thousand_copied_sibling_folders_are_one_group_found_without_comparing_eve
 
     // Act
     let began = std::time::Instant::now();
-    let groups = folders::folder_groups(&tree, &dirs, &hashes, false);
+    let groups = folders::folder_groups(&tree, &dirs, &hashes, false, &StoredAs::default());
     let took = began.elapsed();
 
     // Assert: one group of them all, found in about the time it takes to
@@ -2996,4 +3008,53 @@ fn ten_thousand_copied_sibling_folders_are_one_group_found_without_comparing_eve
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].dirs.len(), COPIES);
     assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+}
+
+#[test]
+fn a_group_of_folders_whose_files_are_clones_frees_nothing_and_says_clones_and_a_plain_copy_beside_them_counts() {
+    // Arrange: x, y and z each hold one file of 2 MiB, the same contents;
+    // x's and y's are clones, one stored copy of the bytes, and z's is a
+    // copy of its own, as the file pass found them.
+    const BIG: u64 = 2 << 20;
+    let (tree, dirs) = folders_of(&[("x", &[BIG]), ("y", &[BIG]), ("z", &[BIG])]);
+    let hash = blake3::hash(b"the build");
+    let mut hashes = folders::Hashes::default();
+    for &d in &dirs {
+        hashes.insert(d, b"f0".to_vec(), hash);
+    }
+    let member = |d: DirId, data: (u64, u64)| Candidate {
+        dir: d,
+        data: Some(data),
+        ..candidate("f0", BIG)
+    };
+    let group = |members: Vec<Candidate>| Group {
+        size: BIG,
+        hash,
+        members,
+    };
+    let clones = group(vec![member(dirs[0], (7, 1)), member(dirs[1], (7, 1))]);
+    let and_a_copy = group(vec![
+        member(dirs[0], (7, 1)),
+        member(dirs[1], (7, 1)),
+        member(dirs[2], (7, 2)),
+    ]);
+    let weigh = |dirs: &[DirId], files: &Group| {
+        let stored = StoredAs::of([files]);
+        let groups = folders::folder_groups(&tree, dirs, &hashes, false, &stored);
+        let copies = groups[0].copies(&tree, &stored);
+        (
+            groups.len(),
+            Held::new(&tree, &groups).folders(&copies),
+            crate::clones(&copies),
+        )
+    };
+
+    // Act
+    let of_clones = weigh(&dirs[..2], &clones);
+    let with_copy = weigh(&dirs, &and_a_copy);
+
+    // Assert: the clones' group is kept, freeing nothing, as clones; with
+    // the plain copy beside them, that copy's bytes are what it frees.
+    assert_eq!(of_clones, (1, 0, true));
+    assert_eq!(with_copy, (1, BIG, false));
 }

@@ -93,7 +93,7 @@ impl<W: Write> Printer<W> {
             .folders
             .iter()
             .map(|g| {
-                let copies = g.copies(tree);
+                let copies = g.copies(tree, &report.stored);
                 ("folder", held.folders(&copies), g.allocated, copies)
             })
             .chain(

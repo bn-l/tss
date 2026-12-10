@@ -941,8 +941,10 @@ fn take_in(d: &mut Dupes, engine: &mut Engine, waker: Option<Waker>) -> bool {
             "duplicates: small files read, matching folders"
         );
         let (possible, hashes, same_layout) = (std::mem::take(&mut d.possible), d.results.take_hashes(), d.same_layout);
+        let files = d.results.files();
         d.matching = background::start_on("duplicates: matching folders", engine, waker, move |t, _| {
-            let groups = folders::folder_groups(t, &possible, &hashes, same_layout);
+            let stored = tss_duplicates::StoredAs::of(files.values().map(|g| &**g));
+            let groups = folders::folder_groups(t, &possible, &hashes, same_layout, &stored);
             Some(Matched::new(groups, hashes))
         });
         d.stage = Stage::Matching;
@@ -1056,10 +1058,11 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
         })
         .collect();
     let held = Held::new(tree, &folders);
+    let stored = tss_duplicates::StoredAs::of(input.files.values().map(|g| &**g));
     let mut out: Vec<Listed> = folders
         .iter()
         .map(|g| {
-            let copies = Dupes::as_cloned(&input.data, g.copies(tree));
+            let copies = Dupes::as_cloned(&input.data, g.copies(tree, &stored));
             Listed {
                 key: Key::Folders(g.dirs[0]),
                 folder: true,
