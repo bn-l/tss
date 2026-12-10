@@ -114,6 +114,10 @@ test-linux: linux-image
 bench TREE *OPTIONS:
     {{guard}} scripts/bench.sh fixtures/{{TREE}} {{OPTIONS}}
 
+# Compare the duplicate finder with fclones on a Mac fixture, e.g. `just bench-dupes copies --cold` (`cargo xtask copies` writes that tree)
+bench-dupes TREE *OPTIONS:
+    {{guard}} scripts/bench-dupes.sh fixtures/{{TREE}} {{OPTIONS}}
+
 # Measure peak memory while holding a Mac fixture's whole tree (ncdu, browsing it)
 mem TREE:
     {{guard}} scripts/peak-mem.sh fixtures/{{TREE}}

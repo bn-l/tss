@@ -40,6 +40,14 @@ enum Task {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Write fixtures/copies: about 7.7 GB of real bytes in copies, near
+    /// copies and decoys, every copy written again, not cloned, for timing
+    /// duplicate finders on reads from the disk. Replaces the tree there.
+    /// macOS and Linux only.
+    Copies {
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+    },
     /// Print a tree on disk the way tss-fakefs lists a generated tree: one line
     /// per entry, by path. macOS and Linux only.
     List { path: PathBuf },
@@ -130,6 +138,16 @@ fn main() -> Result<ExitCode> {
             report(&path, &written, started);
         }
         #[cfg(unix)]
+        Task::Copies { seed } => {
+            let started = std::time::Instant::now();
+            let (path, (files, bytes)) = xtask::copies::make(seed)?;
+            println!(
+                "Wrote {files} files, {bytes} bytes, to {} in {:.1} s.",
+                path.display(),
+                started.elapsed().as_secs_f64()
+            );
+        }
+        #[cfg(unix)]
         Task::Names { seed } => {
             for collection in xtask::names::collections(&xtask::names::folder())? {
                 println!("{}", xtask::names::measure(&collection, seed)?);
@@ -140,7 +158,7 @@ fn main() -> Result<ExitCode> {
             print!("{}", tss_fakefs::listing::render(&xtask::disk::list(&path)?));
         }
         #[cfg(not(unix))]
-        Task::Fixture { .. } | Task::Gen { .. } | Task::List { .. } | Task::Names { .. } => {
+        Task::Fixture { .. } | Task::Gen { .. } | Task::Copies { .. } | Task::List { .. } | Task::Names { .. } => {
             eprintln!("This task runs on macOS and Linux only.");
             return Ok(ExitCode::from(2));
         }

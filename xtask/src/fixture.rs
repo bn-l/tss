@@ -52,6 +52,21 @@ pub fn folder() -> PathBuf {
 /// Writes the tree `shape` describes into `fixtures/<name>`, replacing any
 /// there before, and checks it against the tree it came from.
 pub fn make(name: &str, shape: &Shape, data: Data) -> Result<(PathBuf, Written)> {
+    replace(name, |partial| {
+        let tree = tss_fakefs::generate(shape);
+        let written = write(&tree, partial, data)?;
+        let want = listing::expected(&tree);
+        // A tree of millions of entries is large; it isn't needed past here.
+        drop(tree);
+        check_listing(&want, partial)?;
+        Ok(written)
+    })
+}
+
+/// Fills `fixtures/<name>` with `fill`, which writes into the folder it's
+/// given, one that doesn't exist yet. The tree is written beside the old one
+/// and swapped in only once `fill` succeeds.
+pub fn replace<T>(name: &str, fill: impl FnOnce(&Path) -> Result<T>) -> Result<(PathBuf, T)> {
     let fixtures = folder();
     fs::create_dir_all(&fixtures).wrap_err_with(|| format!("making {}", fixtures.display()))?;
     fs::write(
@@ -60,8 +75,6 @@ pub fn make(name: &str, shape: &Shape, data: Data) -> Result<(PathBuf, Written)>
          development, tss and other disk tools read only folders inside this one.\n",
     )
     .wrap_err("writing the fixture marker")?;
-    let tree = tss_fakefs::generate(shape);
-    // Write beside the old tree, and swap it in only once it checks out.
     let target = fixtures.join(name);
     let partial = target.with_file_name(format!(
         ".{}.partial",
@@ -70,16 +83,12 @@ pub fn make(name: &str, shape: &Shape, data: Data) -> Result<(PathBuf, Written)>
     if partial.exists() {
         remove(&partial)?;
     }
-    let written = write(&tree, &partial, data)?;
-    let want = listing::expected(&tree);
-    // A tree of millions of entries is large; it isn't needed past here.
-    drop(tree);
-    check_listing(&want, &partial)?;
+    let filled = fill(&partial)?;
     if target.exists() {
         remove(&target)?;
     }
     fs::rename(&partial, &target).wrap_err_with(|| format!("moving the new fixture to {}", target.display()))?;
-    Ok((target, written))
+    Ok((target, filled))
 }
 
 /// Writes `tree` into `dir`, which must not exist yet.
