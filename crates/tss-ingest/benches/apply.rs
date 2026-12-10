@@ -77,7 +77,9 @@ fn wide_listing(grown: u64, links: u32) -> tss_scan::EntryBatch {
                 inode: 10 + f,
                 links,
                 device: 1,
-                allocated: size,
+                // On disk in whole blocks, as every real file is: a size
+                // that isn't a multiple of 512 doesn't fit a file's record.
+                allocated: size.next_multiple_of(4_096),
                 apparent: size,
                 mtime: 1_700_000_000,
                 ..tss_scan::RawEntry::default()
