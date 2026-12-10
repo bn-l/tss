@@ -112,6 +112,11 @@ const REPLAY_MOST: usize = 5_000;
 /// together (plan, section 10.4).
 const GATHER_SECS: f64 = 0.5;
 
+/// A scan says so in the status bar only once it has run this long, in
+/// seconds: one of a folder that changed is often over in a moment, and
+/// saying so made the bar flash.
+pub const SCANNING_SHOWN_AFTER: f64 = 1.0;
+
 /// The most folders a focus names: the rest of a vast subtree inherits it
 /// as it is read.
 const FOCUS_MOST: usize = 10_000;
@@ -351,6 +356,8 @@ pub struct App {
     pub dirty: bool,
     /// The step the tab bar's spinners were last drawn at.
     spun: u64,
+    /// When the scan running began, in the interface's seconds.
+    scanning_since: Option<f64>,
     /// Where in the engine's feed the changes were last asked about
     /// ([`App::changes_shown`]).
     shown: Option<tss_ingest::Cursor>,
@@ -439,6 +446,7 @@ impl App {
             last_click: None,
             dirty: true,
             spun: 0,
+            scanning_since: None,
             shown: None,
             config: options.config,
             mouse: options.mouse,
@@ -1335,6 +1343,15 @@ impl App {
         !self.engine.is_finished() || self.incoming.is_some()
     }
 
+    /// Whether the status bar says a scan runs: one has run
+    /// [`SCANNING_SHOWN_AFTER`] or longer.
+    pub fn scanning_shown(&self) -> bool {
+        self.scanning()
+            && self
+                .scanning_since
+                .is_some_and(|at| self.now - at >= SCANNING_SHOWN_AFTER)
+    }
+
     /// Whether a tab's figure is still being worked out: the Smart tab's
     /// matches, or the Duplicates tab's search. Its spinner turns by its
     /// name until it is done, whatever tab shows.
@@ -1347,6 +1364,7 @@ impl App {
     /// tab's readers and workers are listened to whichever tab shows, and
     /// what they bring is drawn, as the tab bar shows it on every tab.
     pub fn tick(&mut self) {
+        self.scanning_since = self.scanning().then(|| self.scanning_since.unwrap_or(self.now));
         self.telemetry.read(self.now, || crate::telemetry::Doing {
             tree: self.engine.tree().map_or(0, |t| t.memory() as u64),
             fresh: self.incoming.as_ref().and_then(Engine::tree).map(|t| t.memory() as u64),
@@ -1467,6 +1485,12 @@ impl App {
         // the same for the Duplicates tab's readers.
         if !self.listings.1.is_empty() || self.dupes.as_ref().is_some_and(crate::duplicates::Dupes::behind) {
             due(0.0);
+        }
+        // A scan running long enough for the status bar to say so.
+        if let Some(at) = self.scanning_since.filter(|_| self.scanning())
+            && !self.scanning_shown()
+        {
+            due((at + SCANNING_SHOWN_AFTER - self.now).max(0.0));
         }
         // The tab bar's spinners turn, whatever shows.
         if self.spinning() {

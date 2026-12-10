@@ -2117,10 +2117,9 @@ fn the_status_bar_shows_the_memory_in_use_and_says_when_a_scan_went_over_its_lim
     assert!(tight.contains(STRINGS.status.over_limit), "{tight}");
 }
 
-#[test]
-fn the_status_bar_says_done_with_a_tick_once_the_scan_has_finished_and_not_before() {
-    // Arrange: a generated tree's scan, its messages kept, and the
-    // interface over the first half of them: the scan still running.
+/// The interface over the first half of a generated tree's scan, the scan
+/// still running; and the rest of its messages.
+fn half_scanned() -> (App, Vec<tss_scan::Message>) {
     let sim = std::sync::Arc::new(tss_fakefs::generate(&tss_fakefs::Shape::new(3, 3_000)));
     let scan = tss_scan::Scan::new(
         tss_fakefs::memfs::MemFs::new(sim),
@@ -2134,27 +2133,50 @@ fn the_status_bar_says_done_with_a_tick_once_the_scan_has_finished_and_not_befor
     for m in first {
         engine.apply(m);
     }
-    let mut app = App::new(engine, Options::default());
-    let status = |buf: &Buffer| {
-        let y = buf.area.bottom() - 1;
-        (buf.area.left()..buf.area.right())
-            .map(|x| buf[(x, y)].symbol())
-            .collect::<String>()
-    };
+    (App::new(engine, Options::default()), second)
+}
 
-    // Act: a frame while it runs; the rest of it, and a frame after.
-    let during = status(&frame(&mut app));
-    for m in second {
-        app.scanning_engine().apply(m);
+/// The status bar, the frame's last row.
+fn status(buf: &Buffer) -> String {
+    let y = buf.area.bottom() - 1;
+    (buf.area.left()..buf.area.right())
+        .map(|x| buf[(x, y)].symbol())
+        .collect()
+}
+
+#[test]
+fn the_status_bar_says_a_scan_runs_only_once_it_has_run_a_second_so_a_quick_one_never_flashes() {
+    // Arrange: two scans running (the user's 10 Dec run of `/`: folders
+    // scanned again in a moment made the status bar flash "scanning").
+    let (mut quick, rest) = half_scanned();
+    let (mut slow, _) = half_scanned();
+
+    // Act: one ends half a second in; the other is looked at as it runs.
+    let mut quick_seen = vec![status(&frame(&mut quick))];
+    quick.now = 0.5;
+    quick_seen.push(status(&frame(&mut quick)));
+    for m in rest {
+        quick.scanning_engine().apply(m);
     }
-    app.scan_finished();
-    let after = status(&frame(&mut app));
+    quick.scan_finished();
+    quick_seen.push(status(&frame(&mut quick)));
+    let mut slow_seen = vec![status(&frame(&mut slow))];
+    let due = slow.wake_in();
+    for at in [0.9, 1.1] {
+        slow.now = at;
+        slow_seen.push(status(&frame(&mut slow)));
+    }
 
-    // Assert: scanning, then done with its tick, in the status bar.
-    let done = STRINGS.status.done.split_once('{').expect("a count").0;
-    assert!(done.starts_with('✔'), "{done}");
-    assert!(during.contains("scanning") && !during.contains('✔'), "{during}");
-    assert!(after.contains(done), "{after}");
+    // Assert: the quick one never said it was scanning, only the count of
+    // items; the slow one did once it had run a second, and a frame was due
+    // by then to say so.
+    let items = STRINGS.status.items.split_once('}').expect("a count").1;
+    for s in &quick_seen {
+        assert!(!s.contains("scanning") && s.contains(items), "{s}");
+    }
+    assert!(!slow_seen[0].contains("scanning") && !slow_seen[1].contains("scanning"));
+    assert!(slow_seen[2].contains("scanning"), "{}", slow_seen[2]);
+    assert!(due.is_some_and(|d| d <= SCANNING_SHOWN_AFTER), "{due:?}");
 }
 
 #[test]
