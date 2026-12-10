@@ -1,20 +1,22 @@
 //! Deleting, as the interface does it (plan, section 8.6): `d` on the
-//! chosen item or the marked ones opens a dialog saying how many, how big,
-//! what deleting them really frees, and anything to know first. To the
-//! Trash it takes one key; for good, typing `delete`. Each item is then
-//! checked and deleted on a thread of its own (`tss-delete`), and the tree
-//! drops it as its result comes in. In demo mode nothing on disk is
-//! touched: the items only leave the tree.
+//! chosen item or the marked ones opens a dialog listing them, saying how
+//! many, how big, what deleting them really frees, and anything to know
+//! first. `d` moves them to the Trash with one more key; what is in the
+//! Trash already can only go for good, which the dialog says. `D` deletes
+//! for good, once pressed twice more: "Sure?", then "Really sure?". Each
+//! item is then checked and deleted on a thread of its own (`tss-delete`),
+//! and the tree drops it as its result comes in. In demo mode nothing on
+//! disk is touched: the items only leave the tree.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tracing::{info, warn};
-use tss_delete::{Deleter, Expect, Kind, Refused, Target};
+use tss_delete::{Deleter, Expect, Kind, Refused, Target, Way};
 use tss_scan::{DirId, names};
 
 use crate::app::{App, Overlay};
@@ -33,8 +35,25 @@ pub struct Changes {
     pub deleter: Option<Arc<Deleter>>,
     /// What replaces duplicates on disk; `None` in demo mode.
     pub replacer: Option<Arc<tss_duplicates::replace::Replacer>>,
-    /// Gone for good, rather than to the Trash.
-    pub permanent: bool,
+    /// Called by the deleting and replacing threads before each item: a
+    /// test holds a job part way with it. None otherwise.
+    pub between: Option<Between>,
+}
+
+/// Items written down in the journal together, with one wait for the
+/// disk: a crash leaves at most this many to finish on the next start.
+const BATCH: usize = 64;
+
+/// What [`Changes::between`] calls.
+pub type Between = Arc<dyn Fn() + Send + Sync>;
+
+/// What the dialog asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asking {
+    /// `d`: to the Trash, what is in it already for good; `y` confirms.
+    Trash,
+    /// `D`: for good, after this many presses of `D`; the third deletes.
+    ForGood(u8),
 }
 
 /// What the dialog says about the items.
@@ -50,6 +69,8 @@ pub struct Summary {
     pub hidden: bool,
     /// What else to know, as the asker says it.
     pub notes: Vec<String>,
+    /// Those in the Trash already, which can only go for good.
+    pub in_trash: BTreeSet<Item>,
     /// Each item's identity on disk, captured off the interface's thread as
     /// the dialog opened, so what is deleted is what was asked about: until
     /// it is in, nothing is.
@@ -69,7 +90,13 @@ pub struct Deleting {
     /// How many were refused, each said as it was.
     refused: usize,
     size: u64,
-    permanent: bool,
+    /// Those of them moved to the Trash, and how big.
+    moved: (usize, u64),
+    /// How many items, and how big, all told.
+    total: usize,
+    total_size: u64,
+    /// The items going for good, not to the Trash.
+    for_good: BTreeSet<Item>,
     /// When it began, for the log.
     began: std::time::Instant,
 }
@@ -88,14 +115,14 @@ enum Deleted {
     Holders(Vec<Resized>),
 }
 
-/// `d`: opens the dialog for what `app` acts on, or says why not.
-pub fn ask(app: &mut App) {
-    ask_for(app, app.acted_on(), Vec::new());
+/// `d` or `D`: opens the dialog for what `app` acts on, or says why not.
+pub fn ask(app: &mut App, asking: Asking) {
+    ask_for(app, app.acted_on(), Vec::new(), asking);
 }
 
-/// Opens the dialog for `items`, with `notes` among its warnings, or says
-/// why not.
-pub fn ask_for(app: &mut App, items: Vec<Item>, notes: Vec<String>) {
+/// Opens the dialog for `items`, with `notes` among its warnings, asking
+/// as `asking` says, or says why not.
+pub fn ask_for(app: &mut App, items: Vec<Item>, notes: Vec<String>, asking: Asking) {
     let words = &app.words.delete;
     if app.read_only {
         app.say(words.read_only);
@@ -112,6 +139,14 @@ pub fn ask_for(app: &mut App, items: Vec<Item>, notes: Vec<String>) {
         return;
     };
     summary.notes = notes;
+    if let Some(deleter) = app.changes.as_ref().and_then(|c| c.deleter.clone()) {
+        summary.in_trash = summary
+            .items
+            .iter()
+            .copied()
+            .filter(|&i| app.os_path(i).is_some_and(|p| deleter.in_trash(&p)))
+            .collect();
+    }
     let targets: Vec<(Item, Target)> = summary
         .items
         .iter()
@@ -132,10 +167,7 @@ pub fn ask_for(app: &mut App, items: Vec<Item>, notes: Vec<String>) {
         summary.captured = Some(targets.into_iter().map(|(i, t)| (i, Ok(t))).collect());
     }
     app.dialog_seen.set(false);
-    app.overlay = Some(Overlay::Delete {
-        summary,
-        typed: String::new(),
-    });
+    app.overlay = Some(Overlay::Delete { summary, asking });
 }
 
 /// Sizes and warnings for `items`, those still in the tree; one inside a
@@ -163,6 +195,7 @@ fn summarise(app: &App, items: Vec<Item>) -> Option<Summary> {
         hard_links: false,
         hidden: false,
         notes: Vec::new(),
+        in_trash: BTreeSet::new(),
         captured: None,
     };
     let filtered = app.filter.filtered().is_some();
@@ -186,63 +219,54 @@ fn summarise(app: &App, items: Vec<Item>) -> Option<Summary> {
     (!s.items.is_empty()).then_some(s)
 }
 
-/// The keys while the dialog is open: as `keys` says, except that deleting
-/// for good takes typing `delete`, so there letters are typed and only
-/// `Esc` keeps.
+/// The keys while the dialog is open: as `keys` says to the Trash; for
+/// good, only `D` goes on, a step at a time, and `y` and `Enter` do
+/// nothing. A step counts only once what it answers has been drawn whole.
 pub fn key(app: &mut App, k: KeyEvent) {
-    let Some(Overlay::Delete { summary, typed }) = app.overlay.clone() else {
+    let Some(Overlay::Delete { summary, asking }) = app.overlay.clone() else {
         return;
     };
-    let permanent = app.changes.as_ref().is_some_and(|c| c.permanent);
-    let plain = !k
-        .modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-    let confirm = if permanent {
-        match k.code {
-            KeyCode::Esc => {
-                app.overlay = None;
-                return;
-            }
-            KeyCode::Enter => typed == "delete",
-            KeyCode::Backspace | KeyCode::Char(_) if plain => {
-                let mut typed = typed;
-                match k.code {
-                    KeyCode::Char(c) => typed.push(c),
-                    _ => {
-                        typed.pop();
-                    }
-                }
-                app.overlay = Some(Overlay::Delete { summary, typed });
-                return;
-            }
-            _ => false,
-        }
-    } else {
-        match keys::action(Scope::Dialog, &k) {
-            Some(Action::Keep) => {
-                app.overlay = None;
-                return;
-            }
-            Some(Action::Confirm) => true,
-            _ => false,
-        }
-    };
+    let action = keys::action(Scope::Dialog, &k);
+    if action == Some(Action::Keep) {
+        app.overlay = None;
+        return;
+    }
     // Unseen, its items not yet checked on disk, or with the tree changing
     // under it, it waits.
-    if confirm && app.dialog_seen.get() && summary.captured.is_some() && !app.mutating_at(&summary.items) {
-        app.overlay = None;
-        start(app, summary);
+    let ready = app.dialog_seen.get() && summary.captured.is_some() && !app.mutating_at(&summary.items);
+    let again = k.code == KeyCode::Char('D');
+    match asking {
+        Asking::Trash if action == Some(Action::Confirm) && ready => {
+            app.overlay = None;
+            start(app, summary, asking);
+        }
+        Asking::ForGood(1) if again && ready => {
+            app.dialog_seen.set(false);
+            app.overlay = Some(Overlay::Delete {
+                summary,
+                asking: Asking::ForGood(2),
+            });
+        }
+        Asking::ForGood(_) if again && ready => {
+            app.overlay = None;
+            start(app, summary, asking);
+        }
+        _ => {}
     }
 }
 
 /// Deletes the items on a thread of their own, which measures the folders
 /// that hold them before and after: no disk is touched on the interface's
 /// thread (PLAN_responsive-interface.md, 3.9).
-fn start(app: &mut App, summary: Summary) {
+fn start(app: &mut App, summary: Summary, asking: Asking) {
     let Some(changes) = app.changes.clone() else {
         return;
     };
-    let targets = summary.captured.unwrap_or_default();
+    let for_good: BTreeSet<Item> = match asking {
+        Asking::ForGood(_) => summary.items.iter().copied().collect(),
+        Asking::Trash => summary.in_trash.clone(),
+    };
+    let targets = summary.captured.clone().unwrap_or_default();
     let mut holders: Vec<(DirId, std::path::PathBuf)> = Vec::new();
     if let Some(tree) = app.tree().filter(|_| changes.deleter.is_some()) {
         for &item in &summary.items {
@@ -258,12 +282,46 @@ fn start(app: &mut App, summary: Summary) {
         }
     }
     let (send, results) = std::sync::mpsc::channel();
-    let deleter = changes.deleter.clone();
+    let (deleter, between) = (changes.deleter.clone(), changes.between.clone());
+    let good = for_good.clone();
     let spawned = std::thread::Builder::new().name("tss-delete".into()).spawn(move || {
         let before: Vec<Option<(u64, u64)>> = holders.iter().map(|(_, p)| Some(own_sizes(p)?.0)).collect();
+        let pause = || {
+            if let Some(between) = &between {
+                between();
+            }
+        };
+        // Those that can't go are said at once; the rest go in batches,
+        // each written down in the journal with one wait for the disk.
+        let mut going: Vec<(Item, Target)> = Vec::new();
         for (item, t) in targets {
-            let result = t.and_then(|t| deleter.as_ref().map_or(Ok(()), |d| d.delete(&t)));
-            if send.send(Deleted::Item(item, result)).is_err() {
+            match t {
+                Ok(t) => going.push((item, t)),
+                Err(why) => {
+                    if send.send(Deleted::Item(item, Err(why))).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        for batch in going.chunks(BATCH) {
+            let Some(deleter) = &deleter else {
+                // Demo mode: nothing on disk is touched.
+                for (item, _) in batch {
+                    pause();
+                    if send.send(Deleted::Item(*item, Ok(()))).is_err() {
+                        return;
+                    }
+                }
+                continue;
+            };
+            let way = |item: &Item| if good.contains(item) { Way::ForGood } else { Way::Trash };
+            let asked: Vec<(Target, Way)> = batch.iter().map(|(i, t)| (t.clone(), way(i))).collect();
+            let mut gone = false;
+            deleter.delete_all(&asked, pause, |i, result| {
+                gone |= send.send(Deleted::Item(batch[i].0, result)).is_err();
+            });
+            if gone {
                 return;
             }
         }
@@ -282,6 +340,12 @@ fn start(app: &mut App, summary: Summary) {
         app.say(e.to_string());
         return;
     }
+    info!(
+        items = summary.items.len(),
+        mb = summary.size / 1_000_000,
+        for_good = for_good.len(),
+        "a delete started"
+    );
     app.deleting = Some(Deleting {
         results,
         left: summary.items.len(),
@@ -289,9 +353,33 @@ fn start(app: &mut App, summary: Summary) {
         done: 0,
         refused: 0,
         size: 0,
-        permanent: changes.permanent,
+        moved: (0, 0),
+        total: summary.items.len(),
+        total_size: summary.size,
+        for_good,
         began: std::time::Instant::now(),
     });
+}
+
+/// What the status bar says while a delete runs: how many of how many,
+/// and how much.
+pub fn progress(app: &App) -> Option<String> {
+    let d = app.deleting.as_ref()?;
+    let w = &app.words.status;
+    let template = if d.for_good.len() == d.total {
+        w.deleting
+    } else {
+        w.moving
+    };
+    Some(strings::fill(
+        template,
+        &[
+            ("done", &text::count((d.total - d.left) as u64)),
+            ("count", &text::count(d.total as u64)),
+            ("size", &text::size(d.size)),
+            ("total", &text::size(d.total_size)),
+        ],
+    ))
 }
 
 /// Captures each target's identity on disk on a thread of its own, waking
@@ -384,6 +472,9 @@ pub fn poll(app: &mut App) -> bool {
                             .map_or(0, |e| e.allocated);
                         d.done += 1;
                         d.size += size;
+                        if !d.for_good.contains(&item) {
+                            d.moved = (d.moved.0 + 1, d.moved.1 + size);
+                        }
                         app.marks.remove(&item);
                         app.space.refresh();
                         if let (Some(dupes), Some(tree)) = (app.dupes.as_mut(), app.engine.tree())
@@ -442,27 +533,34 @@ pub fn poll(app: &mut App) -> bool {
         app.deleting = Some(d);
         return true;
     }
+    let (moved, size) = d.moved;
+    let gone = (d.done - moved, d.size - size);
     info!(
-        deleted = d.done,
+        moved,
+        for_good = gone.0,
         refused = d.refused,
         mb = d.size / 1_000_000,
-        permanent = d.permanent,
         seconds = d.began.elapsed().as_secs_f64(),
         "a delete finished"
     );
-    if d.done > 0 {
-        let template = if d.permanent {
-            app.words.delete.deleted
-        } else {
-            app.words.delete.moved
-        };
-        let mut said = strings::fill(template, &[("count", &d.done), ("size", &text::size(d.size))]);
-        // Some refused, each said as it came: the count stays with the rest.
-        if d.refused > 0 {
-            said.push_str(" · ");
-            said.push_str(&strings::fill(app.words.delete.refused_count, &[("count", &d.refused)]));
+    let w = &app.words.delete;
+    let mut said = Vec::new();
+    for ((count, size), template) in [((moved, size), w.moved), (gone, w.deleted)] {
+        if count > 0 {
+            said.push(strings::fill(
+                template,
+                &[("count", &count), ("size", &text::size(size))],
+            ));
         }
-        app.say(said);
+    }
+    // Some refused, each said as it came: the count stays with the rest.
+    if said.is_empty() && d.refused > 0 {
+        said.push(strings::fill(w.refused_all, &[("count", &d.refused)]));
+    } else if d.refused > 0 {
+        said.push(strings::fill(w.refused_count, &[("count", &d.refused)]));
+    }
+    if !said.is_empty() {
+        app.say_done(said.join(" · "));
     }
     false
 }
@@ -489,14 +587,16 @@ fn place_of(tree: &tss_tree::Tree, dir: DirId, name: u64) -> Option<u32> {
         .map(|p| p as u32)
 }
 
-/// Draws the dialog over `area`: as tall as its warnings need, each
-/// wrapped to its width.
-pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, typed: &str) {
+/// The items the dialog lists by name, at most; the rest it counts.
+const LISTED: usize = 8;
+
+/// Draws the dialog over `area`: what it asks, the items by name, and its
+/// warnings, each wrapped to its width; for good, the step it is at.
+pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, asking: Asking) {
     let th = &app.theme;
     let w = &app.words.delete;
-    let permanent = app.changes.as_ref().is_some_and(|c| c.permanent);
-    let outer = 64.min(area.width.saturating_sub(4));
-    let width = outer.saturating_sub(6);
+    let outer = 72.min(area.width.saturating_sub(4));
+    let width = usize::from(outer.saturating_sub(6));
     let demo = app.changes.as_ref().is_some_and(|c| c.deleter.is_none());
     let warnings: Vec<String> = [
         (summary.hard_links, w.hard_links),
@@ -507,29 +607,49 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, typed: &
     .filter(|&(on, _)| on)
     .map(|(_, warning)| warning)
     .chain(summary.notes.iter().map(String::as_str))
-    .flat_map(|warning| text::wrap(warning, usize::from(width)))
+    .flat_map(|warning| text::wrap(warning, width))
     .collect();
     let (count, size) = (summary.items.len(), text::size(summary.size));
-    let question = if permanent { w.question_permanent } else { w.question };
-    let frees = if permanent { w.frees } else { w.frees_later };
-    let mut lines = vec![
-        (
-            strings::fill(question, &[("count", &count), ("size", &size)]),
-            Ink::new(th.text, th.panel).bold(),
-        ),
-        (
-            strings::fill(frees, &[("size", &text::size(summary.frees))]),
-            Ink::new(th.dim, th.panel),
-        ),
-    ];
+    let good = summary.in_trash.len();
+    let for_good = matches!(asking, Asking::ForGood(_)) || good == count;
+    let question = match asking {
+        Asking::ForGood(_) => w.question_permanent,
+        Asking::Trash if good == count => w.question_in_trash,
+        Asking::Trash if good > 0 => w.question_mixed,
+        Asking::Trash => w.question,
+    };
+    let frees = if for_good { w.frees } else { w.frees_later };
+    let question = strings::fill(question, &[("count", &count), ("size", &size), ("good", &good)]);
+    let mut lines: Vec<(String, Ink)> = text::wrap(&question, width)
+        .into_iter()
+        .map(|l| (l, Ink::new(th.text, th.panel).bold()))
+        .collect();
+    lines.push((
+        strings::fill(frees, &[("size", &text::size(summary.frees))]),
+        Ink::new(th.dim, th.panel),
+    ));
+    lines.push((String::new(), Ink::new(th.dim, th.panel)));
+    lines.extend(
+        listed(app, summary, width)
+            .into_iter()
+            .map(|l| (l, Ink::new(th.text, th.panel))),
+    );
     lines.extend(warnings.into_iter().map(|l| (l, Ink::new(th.warn, th.panel))));
-    if permanent {
+    if let Asking::ForGood(step) = asking {
         lines.push((String::new(), Ink::new(th.dim, th.panel)));
-        let line = strings::fill(w.type_delete, &[("typed", &typed)]);
-        lines.push((line, Ink::new(th.text, th.panel)));
+        let (line, ink) = if step < 2 {
+            (w.sure, Ink::new(th.text, th.panel).bold())
+        } else {
+            (w.really, Ink::new(th.warn, th.panel).bold())
+        };
+        lines.push((line.to_owned(), ink));
     }
-    let title = if permanent { w.title_permanent } else { w.title };
-    let keys = if permanent { w.keys_permanent } else { w.keys };
+    let title = if for_good { w.title_permanent } else { w.title };
+    let keys = match asking {
+        Asking::ForGood(_) => w.keys_permanent,
+        Asking::Trash if good == count => w.keys_in_trash,
+        Asking::Trash => w.keys,
+    };
     let whole = panes::Dialog {
         title,
         width: outer,
@@ -540,4 +660,34 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, typed: &
     .draw(th, buf, area);
     // Drawn whole: what it asks is on screen, so a key may confirm it.
     app.dialog_seen.set(whole);
+}
+
+/// The first [`LISTED`] items, a line each: its path, the end kept where it
+/// is too long, and its size; then how many more.
+fn listed(app: &App, summary: &Summary, width: usize) -> Vec<String> {
+    let Some(tree) = app.tree() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = summary
+        .items
+        .iter()
+        .take(LISTED)
+        .filter_map(|&item| {
+            let e = model::entry(tree, item)?;
+            let path = match item {
+                Item::Dir(d) => tree.path(d),
+                Item::File { dir, .. } => names::join([tree.path(dir).as_slice(), &e.name]),
+            };
+            let size = text::size(e.allocated);
+            let room = width.saturating_sub(text::width(&size) + 2);
+            let path = text::truncate_start(&names::escape(&path), room);
+            let gap = width.saturating_sub(text::width(&path) + text::width(&size));
+            Some(format!("{path}{}{size}", " ".repeat(gap.max(1))))
+        })
+        .collect();
+    if summary.items.len() > LISTED {
+        let more = summary.items.len() - LISTED;
+        out.push(strings::fill(app.words.delete.more, &[("count", &more)]));
+    }
+    out
 }

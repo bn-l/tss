@@ -366,7 +366,7 @@ enum Chosen {
 
 /// The ticked items, checked again before the delete dialog opens: those
 /// that pass, and a note for each that doesn't.
-type Rechecked = (Vec<Item>, Vec<String>);
+type Rechecked = (Vec<Item>, Vec<String>, crate::delete::Asking);
 
 /// The tab's state.
 #[derive(Debug)]
@@ -528,11 +528,11 @@ pub fn poll(app: &mut App) -> bool {
         Some(Polled::Running) => return changed,
     };
     s.rechecking = None;
-    if let Some((items, notes)) = rechecked {
+    if let Some((items, notes, asking)) = rechecked {
         if items.is_empty() {
             app.say(app.words.smart.all_left_out);
         } else {
-            crate::delete::ask_for(app, items, notes);
+            crate::delete::ask_for(app, items, notes, asking);
         }
         return true;
     }
@@ -608,7 +608,8 @@ pub fn act(app: &mut App, action: Action) {
             s.choose(s.cursor + 1);
         }
         Action::TickSuggested => tick_suggested(app),
-        Action::Delete => delete(app),
+        Action::Delete => delete(app, crate::delete::Asking::Trash),
+        Action::DeleteForGood => delete(app, crate::delete::Asking::ForGood(1)),
         Action::Rescan => {
             if let Some(Row::Item(i)) = s.row() {
                 let dir = s.items()[i].found.at.dir();
@@ -718,7 +719,7 @@ fn tick_suggested(app: &mut App) {
 
 /// Deletes the ticked items, or the chosen one when nothing is ticked,
 /// once the slow checks pass again for each match among them.
-fn delete(app: &mut App) {
+fn delete(app: &mut App, asking: crate::delete::Asking) {
     let w = app.words;
     if app.read_only {
         app.say(w.delete.read_only);
@@ -760,12 +761,12 @@ fn delete(app: &mut App) {
     };
     app.smart.rechecking = pass.start("smart: checking again", move |_, cancel| {
         let running = tss_os::processes::running();
-        let asking: Vec<&Path> = again
+        let under_git: Vec<&Path> = again
             .iter()
             .filter(|(_, f)| f.rule.guard.not_vcs_tracked)
             .map(|(_, f)| f.path.as_path())
             .collect();
-        let tracked = tss_smart::tracked_by_git(&asking, &|| cancel.is_cancelled())?;
+        let tracked = tss_smart::tracked_by_git(&under_git, &|| cancel.is_cancelled())?;
         let mut keep = others;
         let mut notes = Vec::new();
         for (item, found) in again {
@@ -786,7 +787,7 @@ fn delete(app: &mut App) {
             let path = names::escape(&names::to_bytes(found.path.as_os_str())).into_owned();
             notes.push(strings::fill(w.smart.left_out, &[("path", &path), ("why", &why)]));
         }
-        Some((keep, notes))
+        Some((keep, notes, asking))
     });
     app.say(w.smart.checking);
 }

@@ -75,7 +75,7 @@ fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
         Some(Overlay::Help { scroll }) => help::draw(app, buf, area, scroll),
         Some(Overlay::Options { row }) => options::draw(app, buf, area, row),
         Some(Overlay::Errors { row }) => errors::draw(app, buf, area, row),
-        Some(Overlay::Delete { summary, typed }) => delete::draw(app, buf, area, &summary, &typed),
+        Some(Overlay::Delete { summary, asking }) => delete::draw(app, buf, area, &summary, asking),
         Some(Overlay::Replace(plan)) => crate::duplicates::replacing::draw(app, buf, area, &plan),
         Some(Overlay::Filter { row }) => filter::draw(app, buf, area, row),
         None => {}
@@ -189,8 +189,9 @@ fn breadcrumb(app: &mut App, buf: &mut Buffer, r: Rect) {
     }
 }
 
-/// The scan's progress or the item count, what couldn't be read, a passing
-/// message, and the tab's main keys.
+/// A delete's or replace's progress or outcome, else the scan's progress
+/// or the item count; what couldn't be read, a passing message, and the
+/// tab's main keys.
 fn status_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
     if let Some(tree) = app.engine.tree() {
         let (cwd, waker) = (app.cwd, app.waker());
@@ -207,7 +208,10 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
     let words = app.words;
     ui::fill(buf, r, th.chrome);
     let mut x = r.x + 1;
-    if let Some(catch_up) = app.catch_up() {
+    if let Some(job) = app.job() {
+        // A delete or replace: how far it has got, or what it did.
+        x = ui::put(buf, x, r.y, &job, r.width / 2, Ink::new(th.accent, th.chrome).bold());
+    } else if let Some(catch_up) = app.catch_up() {
         let age = text::ago(tss_os::time::unix_now() - catch_up.since);
         let s = if catch_up.folders == 0 {
             strings::fill(words.status.catching_up_check, &[("age", &age)])
@@ -298,10 +302,20 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
     .iter()
     .filter_map(|h| strings::key_line(h))
     .collect();
-    let width: usize = hints.iter().map(|(k, v)| text::width(k) + text::width(v) + 3).sum();
-    if usize::from(x) + width + 4 < usize::from(r.right()) {
+    // As many as fit, most needed first.
+    let room = usize::from(r.right()).saturating_sub(usize::from(x) + 4);
+    let mut width = 0;
+    let shown: Vec<(&str, &str)> = hints
+        .into_iter()
+        .take_while(|(k, v)| {
+            width += text::width(k) + text::width(v) + 3;
+            width < room
+        })
+        .collect();
+    let width: usize = shown.iter().map(|(k, v)| text::width(k) + text::width(v) + 3).sum();
+    if !shown.is_empty() {
         let mut hx = r.right() - 1 - width as u16;
-        for (k, v) in hints {
+        for (k, v) in shown {
             hx = ui::put(buf, hx, r.y, k, 9, Ink::new(th.dim, th.chrome));
             hx = ui::put(buf, hx, r.y, &format!(" {v}  "), 12, Ink::new(th.faint, th.chrome));
         }

@@ -22,13 +22,12 @@ use clap::ArgMatches;
 use eyre::WrapErr;
 use tracing::{error, info, warn};
 use tss_config::settings::{
-    BACKGROUND, COLOR, COLOR_MODE, DELETE, DUPLICATES_MIN_SIZE, DUPLICATES_ORIGINAL, DUPLICATES_PARANOID,
-    DUPLICATES_REFERENCE, DUPLICATES_SAME_LAYOUT, EXCLUSIVE_SIZE, FOLLOW_SYMLINKS, GLYPHS, MEMORY_LIMIT, MOUSE,
-    NCDU_BARS, NCDU_FOLDERS_FIRST, NCDU_HIDDEN, NCDU_REVERSE, NCDU_SHOW_ITEMS, NCDU_SHOW_MODIFIED, NCDU_SORT,
-    ONE_FILE_SYSTEM, PROTECT, READ_ONLY, SCAN_EXCLUDE_FIRMLINKS, SCAN_EXCLUDE_KERNFS, SHOW_ONLY, STALL_TIMEOUT, TAB,
-    THEME, THREADS,
+    BACKGROUND, COLOR, COLOR_MODE, DUPLICATES_MIN_SIZE, DUPLICATES_ORIGINAL, DUPLICATES_PARANOID, DUPLICATES_REFERENCE,
+    DUPLICATES_SAME_LAYOUT, EXCLUSIVE_SIZE, FOLLOW_SYMLINKS, GLYPHS, MEMORY_LIMIT, MOUSE, NCDU_BARS,
+    NCDU_FOLDERS_FIRST, NCDU_HIDDEN, NCDU_REVERSE, NCDU_SHOW_ITEMS, NCDU_SHOW_MODIFIED, NCDU_SORT, ONE_FILE_SYSTEM,
+    PROTECT, READ_ONLY, SCAN_EXCLUDE_FIRMLINKS, SCAN_EXCLUDE_KERNFS, SHOW_ONLY, STALL_TIMEOUT, TAB, THEME, THREADS,
 };
-use tss_config::{ConfigFile, Delete, Hidden, Locations, Settings, ShowOnly, StartTab, Threads};
+use tss_config::{ConfigFile, Hidden, Locations, Settings, ShowOnly, StartTab, Threads};
 use tss_ingest::{Engine, Finished, Keep, ScanError};
 use tss_os::priority::Priority;
 use tss_scan::{Backend, DirId, Message, Native, Scan, ScanOptions, Total, error_text, names, queue};
@@ -243,7 +242,7 @@ fn interact(
             protect(settings, path),
             tss_delete::Journal::at(locations.cache.join(REPLACE_JOURNAL)),
         ))),
-        permanent: settings.get(&DELETE) == Delete::Permanent,
+        between: None,
     };
     // Held by each search, let go when none is under way.
     let hashes = Arc::new(tss_duplicates::HashStore::at(hashes_file(locations)));
@@ -392,14 +391,13 @@ fn interface_options(
     })
 }
 
-/// Deletes as the settings say (plan, section 8.6): to the Trash, or the
+/// Deletes as asked each time (plan, section 8.6): to the Trash, or the
 /// folder standing in for it during development, or for good; refusing
 /// tss's protected paths, the scan's root and the config file's.
 fn deleter(settings: &Settings, locations: &Locations, root: &Path) -> tss_delete::Deleter {
-    let mode = match (settings.get(&DELETE), &locations.trash) {
-        (Delete::Permanent, _) => tss_delete::Mode::Permanent,
-        (Delete::Trash, Some(folder)) => tss_delete::Mode::Folder(folder.clone()),
-        (Delete::Trash, None) => tss_delete::Mode::Trash,
+    let mode = match &locations.trash {
+        Some(folder) => tss_delete::Mode::Folder(folder.clone()),
+        None => tss_delete::Mode::Trash,
     };
     tss_delete::Deleter::new(mode, protect(settings, root), journal(locations))
 }

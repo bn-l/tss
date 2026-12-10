@@ -638,3 +638,35 @@ fn trash_speed() {
     let manager = time(DeleteMethod::NsFileManager, "nsfilemanager").expect("trashed");
     println!("to the Trash, an item: Finder {finder:.1?} ms, NSFileManager {manager:.2} ms");
 }
+
+#[test]
+fn what_is_inside_a_trash_folder_is_told_from_the_folder_itself_and_from_what_is_beside_it() {
+    // Arrange
+    let s = Setup::new();
+    let d = s.deleter();
+
+    // Act / Assert: the deleter's own Trash folder, during development.
+    assert!(d.in_trash(&s.path("trash/old.txt")));
+    assert!(d.in_trash(&s.path("trash/a/b")));
+    assert!(!d.in_trash(&s.path("trash")));
+    assert!(!d.in_trash(&s.path("scan/doomed.txt")));
+    // The system's.
+    #[cfg(target_os = "macos")]
+    {
+        let (uid, home) = (tss_os::user::uid(), std::env::home_dir().expect("a home folder"));
+        assert!(in_system_trash(&home.join(".Trash/old.txt")));
+        assert!(!in_system_trash(&home.join(".Trash")));
+        assert!(!in_system_trash(&home.join("Documents/.Trash-ish")));
+        assert!(in_system_trash(Path::new(&format!("/Volumes/Disk/.Trashes/{uid}/x"))));
+        assert!(!in_system_trash(Path::new(&format!("/Volumes/Disk/.Trashes/{uid}"))));
+        assert!(!in_system_trash(Path::new("/Volumes/Disk/.Trashes/99999999/x")));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let uid = tss_os::user::uid();
+        assert!(in_system_trash(Path::new(&format!("/mnt/d/.Trash-{uid}/files/x"))));
+        assert!(!in_system_trash(Path::new(&format!("/mnt/d/.Trash-{uid}"))));
+        assert!(in_system_trash(Path::new(&format!("/mnt/d/.Trash/{uid}/files/x"))));
+        assert!(!in_system_trash(Path::new("/mnt/d/data/x")));
+    }
+}

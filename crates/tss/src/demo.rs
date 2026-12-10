@@ -13,8 +13,8 @@ use std::time::Instant;
 use eyre::WrapErr;
 use tracing::info;
 use tss_config::Settings;
-use tss_config::settings::{DELETE, THREADS};
-use tss_config::{Delete, Threads};
+use tss_config::Threads;
+use tss_config::settings::THREADS;
 use tss_fakefs::memfs::{Fault, Faults, MemFs};
 use tss_fakefs::{Kind, Paced, Shape, Tree};
 use tss_ingest::Keep;
@@ -80,7 +80,7 @@ pub fn run(cli: &Cli, settings: &Settings, config: Option<PathBuf>) -> eyre::Res
     let changes = tss_tui::delete::Changes {
         deleter: None,
         replacer: None,
-        permanent: settings.get(&DELETE) == Delete::Permanent,
+        between: None,
     };
     // The Duplicates tab reads the generated files' contents.
     let generated = Arc::new(tss_duplicates::fakefs::FakeSource::new(

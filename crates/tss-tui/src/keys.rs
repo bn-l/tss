@@ -92,6 +92,11 @@ pub enum Action {
     ClearMarks,
     Copy,
     Delete,
+    /// `D`: deleting for good, once pressed twice more.
+    DeleteForGood,
+    /// `K` on the Duplicates tab: the chosen copy becomes its group's
+    /// original.
+    Original,
     Up,
     Down,
     Left,
@@ -330,6 +335,9 @@ pub static ROWS: &[Row] = &[
     row(Scope::Ncdu, &[(Code(K::Esc), A::ClearMarks)], |w| w.keys.clear_marks),
     row(Scope::Ncdu, &[(C('y'), A::Copy)], |w| w.keys.copy),
     row(Scope::Ncdu, &[(C('d'), A::Delete)], |w| w.keys.delete_open),
+    row(Scope::Ncdu, &[(C('D'), A::DeleteForGood)], |w| {
+        w.keys.delete_open_for_good
+    }),
     // The Smart tab.
     row(Scope::Smart, ARROWS, |w| w.keys.navigate),
     row(
@@ -351,13 +359,16 @@ pub static ROWS: &[Row] = &[
     row(Scope::Smart, &[(C('s'), A::TickSuggested)], |w| w.keys.tick_suggested),
     row(Scope::Smart, &[(Code(K::Esc), A::ClearMarks)], |w| w.keys.untick),
     row(Scope::Smart, &[(C('d'), A::Delete)], |w| w.keys.delete_ticked),
+    row(Scope::Smart, &[(C('D'), A::DeleteForGood)], |w| {
+        w.keys.delete_ticked_for_good
+    }),
     // The Duplicates tab.
     row(Scope::Duplicates, ARROWS, |w| w.keys.navigate),
-    row(
-        Scope::Duplicates,
-        &[(Code(K::Enter), A::Open), (C(' '), A::Open)],
-        |w| w.keys.expand,
-    ),
+    row(Scope::Duplicates, &[(Code(K::Enter), A::Open)], |w| w.keys.expand),
+    row(Scope::Duplicates, &[(C(' '), A::Mark)], |w| w.keys.mark_copies),
+    row(Scope::Duplicates, &[(Code(K::Esc), A::ClearMarks)], |w| {
+        w.keys.clear_marks
+    }),
     row(
         Scope::Duplicates,
         &[(Code(K::Right), A::Expand), (C('l'), A::Expand)],
@@ -371,6 +382,7 @@ pub static ROWS: &[Row] = &[
     row(Scope::Duplicates, &[(C('p'), A::Pause)], |w| w.keys.pause),
     row(Scope::Duplicates, &[(C('R'), A::Reference)], |w| w.keys.reference),
     row(Scope::Duplicates, &[(C('O'), A::Rank)], |w| w.keys.rank),
+    row(Scope::Duplicates, &[(C('K'), A::Original)], |w| w.keys.keep_copy),
     row(Scope::Duplicates, &[(C('c'), A::Replace(How::Clone))], |w| {
         w.keys.clone_copies
     }),
@@ -378,6 +390,9 @@ pub static ROWS: &[Row] = &[
         w.keys.link_copies
     }),
     row(Scope::Duplicates, &[(C('d'), A::Delete)], |w| w.keys.delete_copies),
+    row(Scope::Duplicates, &[(C('D'), A::DeleteForGood)], |w| {
+        w.keys.delete_copies_for_good
+    }),
     // The delete and replace dialogs.
     row(
         Scope::Dialog,

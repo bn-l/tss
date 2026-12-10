@@ -98,7 +98,7 @@ fn app(home: &Home, options: Options) -> App {
     .with_changes(crate::delete::Changes {
         deleter: Some(Arc::new(deleter)),
         replacer: None,
-        permanent: false,
+        between: None,
     });
     until(&mut app, |a| a.smart.matches().is_some());
     app
@@ -1143,4 +1143,33 @@ fn when_more_changes_than_are_kept_come_at_once_the_matches_stay_shown_while_wor
     assert_eq!(shown_meanwhile, shown_before);
     let (kept, fresh) = kept_and_fresh(&w.app, &home);
     assert_eq!(kept, fresh);
+}
+
+#[test]
+fn shift_d_deletes_the_ticked_items_for_good_once_checked_again_on_its_third_press() {
+    // Arrange: the suggestions ticked.
+    let home = home();
+    let mut app = app(&home, Options::default());
+    press(&mut app, KeyCode::Char('s'));
+
+    // Act: D, then twice more.
+    press(&mut app, KeyCode::Char('D'));
+    until_asking(&mut app);
+    let dialog = text(&frame(&mut app));
+    press(&mut app, KeyCode::Char('D'));
+    frame(&mut app);
+    press(&mut app, KeyCode::Char('D'));
+    let start = std::time::Instant::now();
+    while crate::delete::poll(&mut app) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Assert: gone, and not to the stand-in Trash.
+    assert!(
+        dialog.contains("Delete for good") && dialog.contains("Delete 2 items"),
+        "{dialog}"
+    );
+    assert!(!home.root.join("proj/node_modules").exists() && !home.root.join("cache").exists());
+    let trash = home.dir.path().join("trash");
+    assert!(!trash.exists() || std::fs::read_dir(&trash).expect("the Trash").next().is_none());
 }

@@ -299,21 +299,29 @@ fn settled(root: &Path, trash: &Path) -> App {
 
 /// The same, over `app`, the interface over the tree at `root`.
 fn settled_over(app: App, root: &Path, trash: &Path) -> App {
+    settled_with(
+        app,
+        root,
+        trash,
+        Box::new(|| Finder::start(Arc::new(Disk), 2, Reading::default())),
+    )
+}
+
+/// The same, its searches' readers started by `finder`.
+fn settled_with(app: App, root: &Path, trash: &Path, finder: crate::duplicates::StartFinder) -> App {
     let deleter = tss_delete::Deleter::new(
         tss_delete::Mode::Folder(trash.to_owned()),
         tss_delete::Protect::new(None, root, &[]),
         tss_delete::Journal::at(trash.with_extension("journal")),
     );
-    let mut app = app
-        .with_finder(Box::new(|| Finder::start(Arc::new(Disk), 2, Reading::default())))
-        .with_changes(crate::delete::Changes {
-            deleter: Some(Arc::new(deleter)),
-            replacer: Some(Arc::new(tss_duplicates::replace::Replacer::new(
-                tss_delete::Protect::new(None, root, &[]),
-                tss_delete::Journal::at(trash.with_extension("replacing")),
-            ))),
-            permanent: false,
-        });
+    let mut app = app.with_finder(finder).with_changes(crate::delete::Changes {
+        deleter: Some(Arc::new(deleter)),
+        replacer: Some(Arc::new(tss_duplicates::replace::Replacer::new(
+            tss_delete::Protect::new(None, root, &[]),
+            tss_delete::Journal::at(trash.with_extension("replacing")),
+        ))),
+        between: None,
+    });
     let start = Instant::now();
     while app.dupes.as_ref().is_none_or(|d| !d.settled()) && start.elapsed() < Duration::from_secs(20) {
         pass(&mut app, &mut Buffer::empty(AREA));
@@ -842,7 +850,7 @@ fn a_group_left_with_one_copy_leaves_the_list_and_one_left_with_more_is_weighed_
     };
 
     // Act: folder a deleted, with a/b inside it.
-    let mut touched = take_off(&mut list, &lines, &taken, &[], First::default());
+    let mut touched = take_off(&mut list, &lines, &taken, (&[], First::default(), &HashSet::new()));
     touched.sort_unstable();
 
     // Assert: the first group, left with c's copy alone, is no longer
@@ -1316,4 +1324,673 @@ fn while_the_search_runs_the_tab_and_its_name_say_so_with_a_spinner_and_how_far_
     assert_eq!(*stage, Stage::Done);
     assert!(!spinning(bar), "{bar}");
     assert!(line.contains("open a group"), "{line}");
+}
+
+/// Two builds of a program, each copied into folders of made-up names, one
+/// file a folder, the same size: as the 10 Dec run of `/` found, where the
+/// tab then showed one group mixing the two after a big delete, a scan of
+/// everything taking the tree's place, a second search and a clone.
+mod replay {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    const A: [&str; 4] = ["Sync3", "Analytics2", "Monitors6", "Helpers4"];
+    const B: [&str; 4] = ["Telemetry8", "Index8", "Background2", "Services5"];
+
+    /// `to` as a copy of `from`: a clone where the disk clones, as the
+    /// program made its copies, else a plain copy.
+    fn copy(from: &Path, to: &Path) {
+        let cloned = cfg!(target_os = "macos")
+            && std::process::Command::new("cp")
+                .arg("-c")
+                .arg(from)
+                .arg(to)
+                .status()
+                .is_ok_and(|s| s.success());
+        if !cloned {
+            std::fs::copy(from, to).expect("a copy");
+        }
+    }
+
+    /// The tree at `root`: the two builds' folders in `cache`, a folder of
+    /// many small files to delete, and two folders alike to clone.
+    fn fixture(root: &Path) {
+        let cache = root.join("cache");
+        for (names, seed) in [(A, 1), (B, 2)] {
+            let first = cache.join(names[0]);
+            std::fs::create_dir_all(&first).expect("a folder");
+            std::fs::write(first.join("w"), bytes(seed, 3 << 20)).expect("a build");
+            for name in &names[1..] {
+                std::fs::create_dir_all(cache.join(name)).expect("a folder");
+                copy(&first.join("w"), &cache.join(name).join("w"));
+            }
+        }
+        for d in 0..20u32 {
+            let at = root.join("big").join(format!("d{d:02}"));
+            std::fs::create_dir_all(&at).expect("a folder");
+            for f in 0..20u32 {
+                let seed = ((d * 20 + f) % 250) as u8;
+                std::fs::write(at.join(format!("f{f:02}")), bytes(seed, 4_000)).expect("a file");
+            }
+        }
+        for folder in ["photos", "photos-copy"] {
+            std::fs::create_dir_all(root.join(folder)).expect("a folder");
+            for (i, seed) in [7, 8, 9].into_iter().enumerate() {
+                std::fs::write(root.join(folder).join(format!("p{i}.jpg")), bytes(seed, 2 << 20)).expect("a photo");
+            }
+        }
+        older(root, &["photos/p0.jpg", "photos/p1.jpg", "photos/p2.jpg"]);
+    }
+
+    /// Every folder group listed, by its folders' names, with its original's.
+    fn folder_groups(app: &App) -> Vec<(HashSet<String>, String)> {
+        let Some(d) = app.dupes.as_ref() else {
+            return Vec::new();
+        };
+        d.list
+            .iter()
+            .filter(|l| l.folder && l.copies.len() >= 2)
+            .map(|l| {
+                let name = |c: &Candidate| String::from_utf8_lossy(&c.name).into_owned();
+                (l.copies.iter().map(name).collect(), name(&l.copies[l.original]))
+            })
+            .collect()
+    }
+
+    /// Fails, naming `step`, if a group listed mixes the two builds, lacks
+    /// a folder of its build, or has an original from the other.
+    fn check(app: &App, step: &str) {
+        let groups = folder_groups(app);
+        for (names, original) in &groups {
+            let a = names.iter().filter(|n| A.contains(&n.as_str())).count();
+            let b = names.iter().filter(|n| B.contains(&n.as_str())).count();
+            assert!(a == 0 || b == 0, "{step}: a group mixes the builds: {names:?}");
+            let build: &[&str] = if a > 0 { &A } else { &B };
+            if a > 0 || b > 0 {
+                assert_eq!(names.len(), 4, "{step}: a build's group lost folders: {names:?}");
+                assert!(
+                    build.contains(&original.as_str()),
+                    "{step}: original {original} of {names:?}"
+                );
+            }
+        }
+        let builds = groups
+            .iter()
+            .filter(|(n, _)| n.iter().any(|x| A.contains(&x.as_str()) || B.contains(&x.as_str())))
+            .count();
+        assert_eq!(builds, 2, "{step}: both builds listed: {groups:?}");
+    }
+
+    /// Passes of the loop until the tab has settled after a new search.
+    fn searched(app: &mut App) {
+        let start = Instant::now();
+        let mut buf = Buffer::empty(AREA);
+        loop {
+            pass(app, &mut buf);
+            if app.dupes.as_ref().is_some_and(Dupes::settled) || start.elapsed() > Duration::from_secs(30) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What the watch has seen, taken in as the loop does, the folders it
+    /// scans applied, and a scan of everything let take the tree's place.
+    fn take_changes(app: &mut App, sent: &Mutex<Vec<tss_scan::Message>>) {
+        app.watch_tick();
+        app.now += 1.0;
+        app.watch_tick();
+        app.watch_tick();
+        for m in sent.lock().expect("the messages").drain(..) {
+            app.scanning_engine().apply(m);
+        }
+        app.scan_finished();
+        let start = Instant::now();
+        while app.incoming.is_some() && start.elapsed() < Duration::from_secs(30) {
+            pass(app, &mut Buffer::empty(AREA));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Fails, naming `step`, if a folder group listed holds folders whose
+    /// files differ on disk: the one thing a group of copies must not do.
+    fn alike_on_disk(app: &App, root: &Path, step: &str) {
+        for (names, _) in folder_groups(app) {
+            let contents: HashSet<Vec<u8>> = names
+                .iter()
+                .filter_map(|n| std::fs::read(root.join("cache").join(n).join("w")).ok())
+                .collect();
+            assert!(contents.len() <= 1, "{step}: a group of folders that differ: {names:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_whose_contents_changed_unseen_leaves_its_group_when_the_folder_holding_it_is_scanned_again() {
+        // Arrange: the interface over the tree, its watch fed by the test.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("home");
+        fixture(&root);
+        let (engine, ids) = crate::testing::on_disk(&root);
+        let sent: Arc<Mutex<Vec<tss_scan::Message>>> = Arc::default();
+        let rescanner = crate::testing::DiskRescanner {
+            root: root.clone(),
+            ids: ids.into(),
+            sent: Arc::clone(&sent),
+        };
+        let (watch, feed) = tss_watch::Watch::manual(&root, tss_watch::Reach::Whole);
+        let app = App::new(
+            engine,
+            Options {
+                tab: Tab::Duplicates,
+                ..Options::default()
+            },
+        )
+        .with_rescanner(Box::new(rescanner))
+        .with_watch(watch);
+        let mut app = settled_over(app, &root, &dir.path().join("trash"));
+        alike_on_disk(&app, &root, "the search");
+
+        // Act: one of build A's folders now holds build B, as long, and the
+        // OS says only that something below the cache folder changed.
+        std::fs::write(root.join("cache").join(A[1]).join("w"), bytes(2, 3 << 20)).expect("rewritten");
+        feed.send(tss_watch::Changes {
+            subtrees: [root.join("cache")].into_iter().collect::<HashSet<PathBuf>>(),
+            ..tss_watch::Changes::default()
+        });
+        take_changes(&mut app, &sent);
+        rest(&mut app);
+
+        // Assert
+        alike_on_disk(&app, &root, "the cache folder scanned again");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn folders_of_clones_are_listed_as_clones_freeing_nothing() {
+        // Arrange: build A's four folders, each file a clone of the first.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("home");
+        fixture(&root);
+
+        // Act
+        let mut app = settled(&root, &dir.path().join("trash"));
+        let screen = rest(&mut app);
+
+        // Assert: the group of A's folders frees nothing, and says why.
+        let d = app.dupes.as_ref().expect("the tab");
+        let a = d
+            .list
+            .iter()
+            .find(|l| l.folder && l.copies.iter().any(|c| c.name == A[0].as_bytes()))
+            .expect("build A's folders listed");
+        assert_eq!((a.clones, a.waste), (true, 0), "{screen}");
+    }
+
+    #[test]
+    fn groups_of_two_builds_never_mix_through_a_big_delete_a_scan_of_everything_a_second_search_and_a_clone() {
+        // Arrange: the interface over the tree, its watch fed by the test.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("home");
+        fixture(&root);
+        let (engine, ids) = crate::testing::on_disk(&root);
+        let sent: Arc<Mutex<Vec<tss_scan::Message>>> = Arc::default();
+        let rescanner = crate::testing::DiskRescanner {
+            root: root.clone(),
+            ids: ids.into(),
+            sent: Arc::clone(&sent),
+        };
+        let (watch, feed) = tss_watch::Watch::manual(&root, tss_watch::Reach::Whole);
+        let app = App::new(
+            engine,
+            Options {
+                tab: Tab::Duplicates,
+                ..Options::default()
+            },
+        )
+        .with_rescanner(Box::new(rescanner))
+        .with_watch(watch);
+        // Hashes remembered from search to search, as the app does.
+        let store = Arc::new(tss_duplicates::HashStore::at(dir.path().join("hashes.bin")));
+        let finder: crate::duplicates::StartFinder = Box::new(move || {
+            let reading = Reading {
+                cache: Some(store.hold()),
+                ..Reading::default()
+            };
+            Finder::start(Arc::new(Disk), 2, reading)
+        });
+        let mut app = settled_with(app, &root, &dir.path().join("trash"), finder);
+        check(&app, "the first search");
+
+        // Act and assert, step by step.
+        // A big delete elsewhere, through the dialog.
+        let big = model::dir_at(app.tree().expect("a tree"), &root.join("big")).expect("big");
+        crate::delete::ask_for(&mut app, vec![Item::Dir(big)], Vec::new(), crate::delete::Asking::Trash);
+        let start = Instant::now();
+        while app.overlay.is_some() && start.elapsed() < Duration::from_secs(10) {
+            press(&mut app, KeyCode::Char('y'));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let start = Instant::now();
+        while crate::delete::poll(&mut app) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rest(&mut app);
+        assert!(
+            model::dir_at(app.tree().expect("a tree"), &root.join("big")).is_none(),
+            "deleted"
+        );
+        check(&app, "the delete");
+        // The OS loses track, and everything is scanned again.
+        let first = app.dupes.as_ref().and_then(|d| d.began);
+        feed.send(tss_watch::Changes {
+            rescan_all: true,
+            ..tss_watch::Changes::default()
+        });
+        take_changes(&mut app, &sent);
+        // A second search, of the fresh tree.
+        searched(&mut app);
+        let second = app.dupes.as_ref().and_then(|d| d.began);
+        assert!(second.is_some() && second != first, "a second search ran");
+        check(&app, "the second search");
+        // The photos cloned, and the watch sees their folder change.
+        choose(
+            &mut app,
+            |r, listed| matches!(r, Row::Group(g) if listed[*g].copies.iter().any(|c| c.name == b"photos-copy")),
+        );
+        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('y'));
+        let said = replaced(&mut app);
+        assert!(said.contains("with clones") || said.contains("can't clone"), "{said}");
+        check(&app, "the clone");
+        feed.send(tss_watch::Changes {
+            dirs: [root.join("photos-copy")].into_iter().collect::<HashSet<PathBuf>>(),
+            ..tss_watch::Changes::default()
+        });
+        take_changes(&mut app, &sent);
+        rest(&mut app);
+        check(&app, "the clone's changes read");
+    }
+}
+
+/// Deleting and replacing on screen while they run, held part way by the
+/// test, and what they did after.
+mod progress_shown {
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    use super::*;
+
+    /// A hook that lets one item through for each permit `Sender` sends.
+    fn gate() -> (Sender<()>, crate::delete::Between) {
+        let (permit, permits): (Sender<()>, Receiver<()>) = channel();
+        let permits = Mutex::new(permits);
+        let between: crate::delete::Between = Arc::new(move || {
+            let _ = permits.lock().expect("the permits").recv();
+        });
+        (permit, between)
+    }
+
+    /// Frames until one contains `wanted`; that frame, or the last.
+    fn until_shows(app: &mut App, wanted: &str) -> String {
+        let mut buf = Buffer::empty(AREA);
+        let start = Instant::now();
+        loop {
+            crate::delete::poll(app);
+            replacing::poll(app);
+            pass(app, &mut buf);
+            let screen = text(&buf);
+            if screen.contains(wanted) || start.elapsed() > Duration::from_secs(10) {
+                return screen;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The frame after `seconds` more have passed.
+    fn later(app: &mut App, seconds: f64) -> String {
+        app.now += seconds;
+        let mut buf = Buffer::empty(AREA);
+        pass(app, &mut buf);
+        text(&buf)
+    }
+
+    #[test]
+    fn a_delete_shows_how_far_it_has_got_and_what_it_did_until_a_key_is_pressed() {
+        // Arrange: six folders to delete, the deleting thread held.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("home");
+        for i in 0..6 {
+            std::fs::create_dir_all(root.join(format!("junk{i}"))).expect("a folder");
+            std::fs::write(root.join(format!("junk{i}/f")), bytes(i, 9_000)).expect("a file");
+        }
+        let mut app = settled(&root, &dir.path().join("trash"));
+        let (permit, between) = gate();
+        if let Some(c) = app.changes.as_mut() {
+            c.between = Some(between);
+        }
+        let tree = app.tree().expect("a tree");
+        let items: Vec<Item> = (0..6)
+            .filter_map(|i| model::dir_at(tree, &root.join(format!("junk{i}"))).map(Item::Dir))
+            .collect();
+
+        // Act: asked and confirmed; three let through, then the rest.
+        crate::delete::ask_for(&mut app, items, Vec::new(), crate::delete::Asking::Trash);
+        let start = Instant::now();
+        while app.overlay.is_some() && start.elapsed() < Duration::from_secs(10) {
+            press(&mut app, KeyCode::Char('y'));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let at_start = until_shows(&mut app, "0 of 6");
+        for _ in 0..3 {
+            permit.send(()).expect("a permit");
+        }
+        let part_way = until_shows(&mut app, "3 of 6");
+        for _ in 0..3 {
+            permit.send(()).expect("a permit");
+        }
+        let done = until_shows(&mut app, "moved 6 items");
+        let much_later = later(&mut app, 60.0);
+        press(&mut app, KeyCode::Down);
+        let after_a_key = later(&mut app, 0.0);
+
+        // Assert
+        assert!(at_start.contains("trashing · 0 of 6"), "{at_start}");
+        assert!(part_way.contains("trashing · 3 of 6"), "{part_way}");
+        assert!(done.contains("✔ moved 6 items"), "{done}");
+        assert!(much_later.contains("✔ moved 6 items"), "{much_later}");
+        assert!(!after_a_key.contains("moved 6 items"), "{after_a_key}");
+    }
+
+    #[test]
+    fn a_clone_shows_how_far_it_has_got_and_what_it_did_until_a_key_is_pressed() {
+        // Arrange: a folder and its copy of four files, the replacing
+        // thread held.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("home");
+        for folder in ["photos", "photos-copy"] {
+            std::fs::create_dir_all(root.join(folder)).expect("a folder");
+            for i in 0..4 {
+                std::fs::write(root.join(folder).join(format!("p{i}.jpg")), bytes(i, 2 << 20)).expect("a photo");
+            }
+        }
+        older(
+            &root,
+            &["photos/p0.jpg", "photos/p1.jpg", "photos/p2.jpg", "photos/p3.jpg"],
+        );
+        let mut app = settled(&root, &dir.path().join("trash"));
+        let (permit, between) = gate();
+        if let Some(c) = app.changes.as_mut() {
+            c.between = Some(between);
+        }
+
+        // Act: c on the group, confirmed; two let through, then the rest.
+        choose(&mut app, |r, listed| matches!(r, Row::Group(g) if listed[*g].folder));
+        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('y'));
+        let at_start = until_shows(&mut app, "0 of 4 files");
+        for _ in 0..2 {
+            permit.send(()).expect("a permit");
+        }
+        let part_way = until_shows(&mut app, "2 of 4 files");
+        for _ in 0..2 {
+            permit.send(()).expect("a permit");
+        }
+        let done = until_shows(&mut app, "✔ replaced");
+        let much_later = later(&mut app, 60.0);
+        press(&mut app, KeyCode::Down);
+        let after_a_key = later(&mut app, 0.0);
+
+        // Assert
+        assert!(at_start.contains("cloning · 0 of 4 files"), "{at_start}");
+        assert!(part_way.contains("cloning · 2 of 4 files"), "{part_way}");
+        assert!(done.contains("✔ replaced"), "{done}");
+        assert!(much_later.contains("✔ replaced"), "{much_later}");
+        assert!(!after_a_key.contains("✔ replaced"), "{after_a_key}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn copies_replaced_on_several_threads_each_become_their_own_original_once() {
+    // Arrange: a folder of ten files and five copies of it: fifty pairs,
+    // each original shared by five copies.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    let folders: Vec<String> = std::iter::once("orig".to_owned())
+        .chain((0..5).map(|i| format!("copy{i}")))
+        .collect();
+    for folder in &folders {
+        std::fs::create_dir_all(root.join(folder)).expect("a folder");
+        for f in 0..10 {
+            std::fs::write(root.join(folder).join(format!("f{f}")), bytes(f, (1 << 20) + 1_000)).expect("a file");
+        }
+    }
+    let originals: Vec<String> = (0..10).map(|f| format!("orig/f{f}")).collect();
+    older(&root, &originals.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut app = settled(&root, &dir.path().join("trash"));
+
+    // Act: L on the folders' group, confirmed.
+    choose(&mut app, |r, listed| matches!(r, Row::Group(g) if listed[*g].folder));
+    press(&mut app, KeyCode::Char('L'));
+    press(&mut app, KeyCode::Char('y'));
+    let said = replaced(&mut app);
+
+    // Assert: every copy is now its original, and each was done once.
+    assert!(app.job().is_some_and(|j| j.contains("replaced 50 files")), "{said}");
+    for folder in &folders[1..] {
+        for f in 0..10 {
+            let copy = root.join(folder).join(format!("f{f}"));
+            assert_eq!(
+                inode(&copy),
+                inode(&root.join(format!("orig/f{f}"))),
+                "{}",
+                copy.display()
+            );
+        }
+    }
+    let left_over = std::fs::read_dir(root.join("copy0"))
+        .expect("the folder")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+        .count();
+    assert_eq!(left_over, 0, "no temporary file left");
+}
+
+#[test]
+fn shift_d_on_a_group_deletes_its_copies_for_good_on_its_third_press_and_keeps_the_original() {
+    // Arrange: a.bin and its copy b.bin; a.bin, older, the original.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    for name in ["a.bin", "b.bin"] {
+        std::fs::write(root.join(name), bytes(3, 2 << 20)).expect("a file");
+    }
+    older(&root, &["a.bin"]);
+    let trash = dir.path().join("trash");
+    let mut app = settled(&root, &trash);
+
+    // Act: D on the group, then twice more.
+    choose(&mut app, |r, _| matches!(r, Row::Group(_)));
+    let dialog = press(&mut app, KeyCode::Char('D'));
+    crate::testing::until_asking(&mut app);
+    press(&mut app, KeyCode::Char('D'));
+    press(&mut app, KeyCode::Char('D'));
+    let start = Instant::now();
+    while crate::delete::poll(&mut app) && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Assert: the copy gone for good, the original kept.
+    assert!(dialog.contains("Delete for good"), "{dialog}");
+    assert!(root.join("a.bin").exists());
+    assert!(!root.join("b.bin").exists() && !trash.join("b.bin").exists());
+}
+
+/// Copies marked with Space, across groups.
+mod marking {
+    use super::*;
+
+    /// Three groups of two files each, the first of each older, the
+    /// original: (a, b), (c, d), (e, f).
+    fn three_groups(root: &Path) {
+        std::fs::create_dir_all(root).expect("a folder");
+        for (pair, seed, len) in [
+            (["a.bin", "b.bin"], 1, 2 << 20),
+            (["c.bin", "d.bin"], 2, 3 << 20),
+            (["e.bin", "f.bin"], 3, 4 << 20),
+        ] {
+            for name in pair {
+                std::fs::write(root.join(name), bytes(seed, len)).expect("a file");
+            }
+        }
+        older(root, &["a.bin", "c.bin", "e.bin"]);
+    }
+
+    fn group_of(name: &'static str) -> impl Fn(&Row, &[Listed]) -> bool {
+        move |r, listed| matches!(r, Row::Group(g) if listed[*g].copies.iter().any(|c| c.name == name.as_bytes()))
+    }
+
+    #[test]
+    fn copies_marked_in_several_groups_go_to_the_trash_together_and_the_rest_stay() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+        three_groups(&root);
+        let mut app = settled(&root, &trash);
+
+        // Act: Space on two groups' lines, then d.
+        choose(&mut app, group_of("a.bin"));
+        press(&mut app, KeyCode::Char(' '));
+        choose(&mut app, group_of("c.bin"));
+        press(&mut app, KeyCode::Char(' '));
+        let marked = app.marks.len();
+        press(&mut app, KeyCode::Char('d'));
+        crate::testing::until_asking(&mut app);
+        let dialog = text(&crate::testing::frame(&mut app));
+        press(&mut app, KeyCode::Char('y'));
+        let start = Instant::now();
+        while crate::delete::poll(&mut app) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Assert: the two copies marked, in one dialog, gone; the originals
+        // and the third group untouched.
+        assert_eq!(marked, 2);
+        assert!(dialog.contains("Move 2 items"), "{dialog}");
+        assert!(trash.join("b.bin").exists() && trash.join("d.bin").exists());
+        for kept in ["a.bin", "c.bin", "e.bin", "f.bin"] {
+            assert!(root.join(kept).exists(), "{kept}");
+        }
+    }
+
+    #[test]
+    fn copies_marked_in_several_groups_are_cloned_in_one_go() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("home");
+        three_groups(&root);
+        let mut app = settled(&root, &dir.path().join("trash"));
+
+        // Act: two groups marked, then c.
+        choose(&mut app, group_of("a.bin"));
+        press(&mut app, KeyCode::Char(' '));
+        choose(&mut app, group_of("e.bin"));
+        press(&mut app, KeyCode::Char(' '));
+        let dialog = press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('y'));
+        replaced(&mut app);
+
+        // Assert: one dialog for both; each copy still its contents.
+        assert!(dialog.contains("Replace 2 files"), "{dialog}");
+        assert_eq!(std::fs::read(root.join("b.bin")).expect("b.bin"), bytes(1, 2 << 20));
+        assert_eq!(std::fs::read(root.join("f.bin")).expect("f.bin"), bytes(3, 4 << 20));
+        let said = app.job().unwrap_or_default();
+        assert!(
+            said.contains("replaced 2 files") || said.contains("2 refused"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn an_original_cannot_be_marked_and_marks_hold_when_the_list_is_built_again() {
+        // Arrange: a.bin's group opened.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+        three_groups(&root);
+        let mut app = settled(&root, &trash);
+        choose(&mut app, group_of("a.bin"));
+        press(&mut app, KeyCode::Enter);
+
+        // Act: Space on the original's line; Space on the copy's; the list
+        // built again by changing how originals are chosen, and back.
+        choose(
+            &mut app,
+            |r, listed| matches!(r, Row::Copy(g, c) if listed[*g].copies[*c].name == b"a.bin"),
+        );
+        let on_original = press(&mut app, KeyCode::Char(' '));
+        let after_original = app.marks.len();
+        choose(
+            &mut app,
+            |r, listed| matches!(r, Row::Copy(g, c) if listed[*g].copies[*c].name == b"b.bin"),
+        );
+        press(&mut app, KeyCode::Char(' '));
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('O'));
+        }
+        press(&mut app, KeyCode::Char('d'));
+        crate::testing::until_asking(&mut app);
+        let dialog = text(&crate::testing::frame(&mut app));
+
+        // Assert
+        assert_eq!(after_original, 0);
+        assert!(on_original.contains("is the original"), "{on_original}");
+        assert!(dialog.contains("Move 1 item") && dialog.contains("b.bin"), "{dialog}");
+    }
+}
+
+#[test]
+fn shift_k_makes_the_chosen_copy_the_original_so_marks_and_d_leave_it_and_take_the_other() {
+    // Arrange: a.bin, older, the original of a.bin and b.bin; the group
+    // opened.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+    std::fs::create_dir_all(&root).expect("a folder");
+    for name in ["a.bin", "b.bin"] {
+        std::fs::write(root.join(name), bytes(5, 2 << 20)).expect("a file");
+    }
+    older(&root, &["a.bin"]);
+    let mut app = settled(&root, &trash);
+    choose(&mut app, |r, _| matches!(r, Row::Group(_)));
+    press(&mut app, KeyCode::Enter);
+    let copy_line = |name: &'static [u8]| move |r: &Row, listed: &[Listed]| matches!(r, Row::Copy(g, c) if listed[*g].copies[*c].name == name);
+
+    // Act: K on b.bin; Space on it; d on the group.
+    choose(&mut app, copy_line(b"b.bin"));
+    let kept = press(&mut app, KeyCode::Char('K'));
+    let original = {
+        let d = app.dupes.as_ref().expect("the tab");
+        let l = &d.list[0];
+        String::from_utf8_lossy(&l.copies[l.original].name).into_owned()
+    };
+    choose(&mut app, copy_line(b"b.bin"));
+    press(&mut app, KeyCode::Char(' '));
+    let marked = app.marks.len();
+    choose(&mut app, |r, _| matches!(r, Row::Group(_)));
+    press(&mut app, KeyCode::Char('d'));
+    crate::testing::until_asking(&mut app);
+    press(&mut app, KeyCode::Char('y'));
+    let start = Instant::now();
+    while crate::delete::poll(&mut app) && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Assert: b.bin the original, unmarkable; a.bin the one that went.
+    assert!(kept.contains("b.bin is its group's original now"), "{kept}");
+    assert_eq!(original, "b.bin");
+    assert_eq!(marked, 0);
+    assert!(root.join("b.bin").exists());
+    assert!(!root.join("a.bin").exists() && trash.join("a.bin").exists());
 }

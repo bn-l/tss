@@ -44,7 +44,8 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | `Space` | Mark or unmark the selected item, and move to the next. |
 | `Esc` | Clear all marks. |
 | `y` | Copy the paths of the marked items, or of the selected item when nothing is marked. |
-| `d` | Move the marked items, or the selected item when nothing is marked, to the Trash. |
+| `d` | Move the marked items, or the selected item when nothing is marked, to the Trash; what is in the Trash already is deleted for good. |
+| `D` | Delete the marked items, or the selected item when nothing is marked, for good: press D twice more to be sure. |
 
 ## Smart
 
@@ -60,6 +61,7 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | `s` | Tick every suggested item. |
 | `Esc` | Untick everything. |
 | `d` | Move the ticked items, or the chosen one when nothing is ticked, to the Trash, once each is checked again: still not tracked by git, and its program not running. |
+| `D` | Delete the ticked items, or the chosen one when nothing is ticked, for good, once each is checked again: press D twice more to be sure. |
 
 Ticks are the ncdu tab's marks, so they show there too. Protected items, and those only their own tool can clean, can't be ticked.
 
@@ -68,15 +70,19 @@ Ticks are the ncdu tab's marks, so they show there too. Protected items, and tho
 | Key | What it does |
 |---|---|
 | `↑` `↓`, `j` `k` | Navigate. |
-| `Enter` `Space` | Show or hide a group's copies. |
+| `Enter` | Show or hide a group's copies. |
+| `Space` | Mark or unmark the chosen copy, or every copy of the chosen group that may go, and move to the next row: d, D, c and L then act on everything marked. |
+| `Esc` | Clear all marks. |
 | `→`, `l` | Open the chosen group. |
 | `←`, `h` | Hide a group's copies, from its line or one of them. |
 | `p` | Pause or resume reading files. |
 | `R` | Mark the folder holding the chosen copy as a reference folder: it holds originals, so nothing in it is ever proposed for removal. |
 | `O` | Change how each group's original is chosen: the oldest, the one fewest folders deep, or the one with the shortest name. A file in a reference folder always comes first. |
+| `K` | Make the chosen copy its group's original, which stays, for this session: a copy in a reference folder still comes first. |
 | `c` | Replace the chosen copy, or every copy of the chosen group, with a clone of its original: a separate file that shares the original's data on disk, so changing one leaves the other alone. Where the file system has no clones, it says so and does nothing. |
 | `L` | Replace the chosen copy, or every copy of the chosen group, with a hard link to its original: both paths become one file, so changing either changes both. |
 | `d` | Move the chosen copy, or every copy of the chosen group, to the Trash. |
+| `D` | Delete the chosen copy, or every copy of the chosen group, for good: press D twice more to be sure. |
 
 A group's copies are all its files or folders except its original, which is marked ★.
 

@@ -24,32 +24,43 @@ catching_up_check = "⟳ catching up on the last {age}"
 live = "● live"
 live_here = "● live: the folders on screen"
 items = "{count} items"
+moving = "trashing · {done} of {count} · {size} of {total}"
+deleting = "deleting · {done} of {count} · {size} of {total}"
+cloning = "cloning · {done} of {count} files"
+linking = "linking · {done} of {count} files"
 hashing = "hashing duplicates"
 unreadable = "! {count} unreadable"
 free = "{size} free"
 memory = "{size} MEM"
 over_limit = "! over the memory limit: a folder being listed holds more"
 
+# Each tab's main keys, most needed first: where the status bar is too
+# narrow for all, those at the end are left out.
 [hints]
 ncdu = [
     "`↵` open",
+    "`Space` mark",
+    "`d` trash",
+    "`D` delete",
+    "`?` help",
     "`←` up",
     "`s n C M` sort",
-    "`F` largest",
-    "`?` help",
 ]
 smart = [
     "`Space` tick",
+    "`d` trash",
+    "`D` delete",
     "`s` suggested",
     "`↵` show",
-    "`d` delete",
     "`?` help",
 ]
 duplicates = [
-    "`↵` expand",
+    "`Space` mark",
+    "`d` trash",
+    "`D` delete",
     "`c` clone",
     "`L` link",
-    "`d` delete",
+    "`↵` expand",
     "`?` help",
 ]
 
@@ -111,7 +122,8 @@ double_click = "double-click"
 mark = "Mark or unmark the selected item, and move to the next."
 clear_marks = "Clear all marks."
 copy = "Copy the paths of the marked items, or of the selected item when nothing is marked."
-delete_open = "Move the marked items, or the selected item when nothing is marked, to the Trash."
+delete_open = "Move the marked items, or the selected item when nothing is marked, to the Trash; what is in the Trash already is deleted for good."
+delete_open_for_good = "Delete the marked items, or the selected item when nothing is marked, for good: press D twice more to be sure."
 navigate = "Navigate."
 page = "Move a page up or down."
 first_last = "Go to the first or last row."
@@ -149,16 +161,20 @@ tick = "Tick or untick the chosen item, or every item of the chosen group, and m
 tick_suggested = "Tick every suggested item."
 untick = "Untick everything."
 delete_ticked = "Move the ticked items, or the chosen one when nothing is ticked, to the Trash, once each is checked again: still not tracked by git, and its program not running."
+delete_ticked_for_good = "Delete the ticked items, or the chosen one when nothing is ticked, for good, once each is checked again: press D twice more to be sure."
 duplicates = "Duplicates"
 duplicates_note = "A group's copies are all its files or folders except its original, which is marked ★."
 expand = "Show or hide a group's copies."
+mark_copies = "Mark or unmark the chosen copy, or every copy of the chosen group that may go, and move to the next row: d, D, c and L then act on everything marked."
 close_copies = "Hide a group's copies, from its line or one of them."
 pause = "Pause or resume reading files."
 reference = "Mark the folder holding the chosen copy as a reference folder: it holds originals, so nothing in it is ever proposed for removal."
 clone_copies = "Replace the chosen copy, or every copy of the chosen group, with a clone of its original: a separate file that shares the original's data on disk, so changing one leaves the other alone. Where the file system has no clones, it says so and does nothing."
 link_copies = "Replace the chosen copy, or every copy of the chosen group, with a hard link to its original: both paths become one file, so changing either changes both."
 delete_copies = "Move the chosen copy, or every copy of the chosen group, to the Trash."
+delete_copies_for_good = "Delete the chosen copy, or every copy of the chosen group, for good: press D twice more to be sure."
 rank = "Change how each group's original is chosen: the oldest, the one fewest folders deep, or the one with the shortest name. A file in a reference folder always comes first."
+keep_copy = "Make the chosen copy its group's original, which stays, for this session: a copy in a reference folder still comes first."
 scroll_line = "Scroll a line."
 scroll_page = "Scroll a page."
 top_bottom = "Go to the top or bottom."
@@ -198,18 +214,26 @@ scanning = "still being scanned"
 [delete]
 title = "Move to Trash"
 question = "Move {count} item{s} ({size}) to the Trash?"
+question_mixed = "Move {count} item{s} ({size}) to the Trash? {good} of them, in the Trash already, will be deleted for good."
+question_in_trash = "Delete {count} item{s} ({size}) for good? They are in the Trash already."
 demo = "Demo mode: this only changes memory."
 keys = [
     "`y` move",
     "`n` keep",
 ]
+keys_in_trash = [
+    "`y` delete",
+    "`n` keep",
+]
 title_permanent = "Delete for good"
 question_permanent = "Delete {count} item{s} ({size}) for good?"
-type_delete = "Type delete and press enter: {typed}"
+sure = "Sure? Press D again."
+really = "Really sure? Press D again: there is no Trash to get them back from."
 keys_permanent = [
-    "`enter` delete",
+    "`D` again",
     "`esc` keep",
 ]
+more = "and {count} more"
 frees = "This frees {size}"
 frees_later = "This frees {size} once the Trash is emptied"
 hard_links = "Some of these files have other names elsewhere, so their space isn't freed."
@@ -220,6 +244,7 @@ moved = "moved {count} item{s} ({size}) to the Trash"
 deleted = "deleted {count} item{s} ({size}) for good"
 refused = "not deleted: {name}: {why}"
 refused_count = "{count} refused"
+refused_all = "deleted nothing: {count} refused"
 
 [options]
 title = "Options"
@@ -326,6 +351,10 @@ shortest_name = "the shortest name"
 folders = "{low}–{high} in duplicates · looking for copies of folders · {read} read · each file read once"
 updating = "Updating after the change…"
 original = "★ is the original, which stays: choose a copy, or change the original with R or O"
+not_copies = "left out: {count} marked item{s} that aren't copies that may go here"
+keep_a_copy = "choose a copy's line to make it the original"
+kept = "{name} is its group's original now"
+kept_but_referenced = "{name} is kept, but a copy in a reference folder comes first"
 layout = "these folders' files aren't all at the same paths, so c and L can't pair them; d still deletes"
 only_here = "{folder} holds names its original lacks: {names}"
 more = " and {count} more"
@@ -413,6 +442,7 @@ nothing = "nothing to replace: these are clones already"
 cloned = "replaced {count} file{s} with clones · frees {size}"
 linked = "replaced {count} file{s} with hard links · frees {size}"
 refused = "not replaced: {name}: {why}"
+refused_all = "replaced nothing: {count} refused"
 
 [class]
 video = "video"

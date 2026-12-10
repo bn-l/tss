@@ -145,8 +145,11 @@ pub enum Overlay {
     Options { row: usize },
     /// What couldn't be read, the cursor on this problem.
     Errors { row: usize },
-    /// The delete dialog, and what has been typed in it.
-    Delete { summary: delete::Summary, typed: String },
+    /// The delete dialog, and what it asks.
+    Delete {
+        summary: delete::Summary,
+        asking: delete::Asking,
+    },
     /// The filter, the cursor on this row.
     Filter { row: usize },
     /// The dialog replacing duplicates with clones or hard links.
@@ -349,6 +352,9 @@ pub struct App {
     /// The room left on the volume of the folder on screen.
     pub space: crate::space::Space,
     message: Option<(String, f64)>,
+    /// What a delete or replace ended with, on the status bar until the
+    /// next key: after minutes of it, a few seconds is easily missed.
+    outcome: Option<String>,
     pub quit: bool,
     pub regions: Regions,
     last_click: Option<(f64, u16, u16)>,
@@ -441,6 +447,7 @@ impl App {
             telemetry: crate::telemetry::Telemetry::default(),
             space: crate::space::Space::default(),
             message: None,
+            outcome: None,
             quit: false,
             regions: Regions::default(),
             last_click: None,
@@ -1356,7 +1363,10 @@ impl App {
     /// matches, or the Duplicates tab's search. Its spinner turns by its
     /// name until it is done, whatever tab shows.
     pub fn spinning(&self) -> bool {
-        self.dupes.as_ref().is_some_and(|d| !d.done()) || crate::smart::spinning(self)
+        self.dupes.as_ref().is_some_and(|d| !d.done())
+            || crate::smart::spinning(self)
+            || self.deleting.is_some()
+            || self.replacing.is_some()
     }
 
     /// Each pass of the loop: what has run its time goes. A message past
@@ -1447,6 +1457,22 @@ impl App {
     pub fn say(&mut self, message: impl Into<String>) {
         self.message = Some((message.into(), self.now));
         self.dirty = true;
+    }
+
+    /// What a delete or replace did, marked done, on the status bar until
+    /// the next key.
+    pub fn say_done(&mut self, outcome: impl Into<String>) {
+        self.outcome = Some(format!("{} {}", crate::ui::done_mark(self.theme.ascii), outcome.into()));
+        self.dirty = true;
+    }
+
+    /// What the status bar says of a delete or replace: under way, how far
+    /// it has got; ended, what it did, until a key is pressed.
+    pub fn job(&self) -> Option<String> {
+        crate::delete::progress(self)
+            .or_else(|| crate::duplicates::replacing::progress(self))
+            .map(|p| format!("{} {p}", crate::ui::spinner(self.now, self.theme.ascii)))
+            .or_else(|| self.outcome.clone())
     }
 
     /// The status bar's message, while it lasts.
@@ -1640,6 +1666,7 @@ impl App {
     /// whatever is open over the tabs, then on the tab, then on every tab.
     fn key(&mut self, k: KeyEvent) {
         self.dirty = true;
+        self.outcome = None;
         // Ctrl-c quits whatever is open.
         if Key::Ctrl('c').matches(&k) {
             self.quit = true;
@@ -1729,7 +1756,8 @@ impl App {
                     self.requests.push(Request::Shell(path));
                 }
             }
-            Action::Delete if self.tab == Tab::Ncdu => delete::ask(self),
+            Action::Delete if self.tab == Tab::Ncdu => delete::ask(self, delete::Asking::Trash),
+            Action::DeleteForGood if self.tab == Tab::Ncdu => delete::ask(self, delete::Asking::ForGood(1)),
             // Space marks or unmarks, then moves on to the next row, so
             // rows are marked one after another.
             Action::Mark if self.tab == Tab::Ncdu => {

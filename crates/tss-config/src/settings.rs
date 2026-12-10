@@ -15,8 +15,8 @@ use clap::{Arg, ArgAction, ArgMatches};
 
 use crate::file::ConfigFile;
 use crate::value::{
-    Colour, ColourMode, ColourScheme, Delete, Glyphs, Hidden, MemoryLimit, NcduBars, NcduSort, Original, Paths,
-    ShowOnly, Size, StartTab, Threads, Value,
+    Colour, ColourMode, ColourScheme, Glyphs, Hidden, MemoryLimit, NcduBars, NcduSort, Original, Paths, ShowOnly, Size,
+    StartTab, Threads, Value,
 };
 
 /// The groups settings come in: a heading in `--help`, and an object in the
@@ -297,15 +297,6 @@ pub static READ_ONLY: Setting<bool> = Setting {
     default: false,
 };
 
-pub static DELETE: Setting<Delete> = Setting {
-    group: Group::Changes,
-    key: "delete",
-    long: "delete",
-    short: None,
-    help: "Where deleted items go [default: trash]",
-    default: Delete::Trash,
-};
-
 pub static DUPLICATES_MIN_SIZE: Setting<Size> = Setting {
     group: Group::Duplicates,
     key: "min-size",
@@ -399,14 +390,15 @@ pub static ALL: &[&dyn Defined] = &[
     &DUPLICATES_REFERENCE,
     &DUPLICATES_ORIGINAL,
     &READ_ONLY,
-    &DELETE,
     &PROTECT,
 ];
 
 /// Settings tss once had, by group and key: the Tree tab's, and the mode,
-/// which went with it. A config file naming one still loads; the key is
+/// which went with it; and where deleted items went, now chosen with `d`
+/// or `D` each time. A config file naming one still loads; the key is
 /// ignored, and logged rather than reported as a mistake.
 pub static RETIRED: &[(&str, &str)] = &[
+    ("changes", "delete"),
     ("ui", "mode"),
     ("ui", "fps"),
     ("tree", "colors"),

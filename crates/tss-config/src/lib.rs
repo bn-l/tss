@@ -17,6 +17,6 @@ pub use file::{ConfigError, ConfigFile, save};
 pub use locations::{LocationError, Locations, Platform};
 pub use settings::{Setting, Settings};
 pub use value::{
-    Colour, ColourMode, ColourScheme, Delete, Glyphs, Hidden, MemoryLimit, NcduBars, NcduSort, Original, Paths,
-    ShowOnly, Size, StartTab, Threads, Value,
+    Colour, ColourMode, ColourScheme, Glyphs, Hidden, MemoryLimit, NcduBars, NcduSort, Original, Paths, ShowOnly, Size,
+    StartTab, Threads, Value,
 };

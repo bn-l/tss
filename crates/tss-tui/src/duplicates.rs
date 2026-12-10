@@ -33,7 +33,7 @@ mod progress;
 pub mod replacing;
 mod results;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -215,6 +215,9 @@ pub struct Dupes {
     open: HashSet<Key>,
     pub references: Vec<PathBuf>,
     pub first: First,
+    /// Copies made their group's original with `K`, by path, for the
+    /// session: a reference folder still comes first.
+    kept: HashSet<PathBuf>,
     /// Which stored copy of their bytes files and folders are, by path,
     /// as cloning them here made them: over what the finder saw.
     data: HashMap<PathBuf, (u64, u64)>,
@@ -287,6 +290,7 @@ impl Dupes {
             open: HashSet::new(),
             references: settings.references.clone(),
             first: settings.first,
+            kept: HashSet::new(),
             data: HashMap::new(),
             before: None,
             seen,
@@ -459,7 +463,8 @@ impl Dupes {
     /// weighed as it stands, one left with a copy alone no longer shown.
     fn take_off(&mut self, taken: &Taken) {
         self.results.examined += (taken.files.len() + taken.folders.len()) as u64;
-        for (i, was, shown) in take_off(&mut self.list, &self.lines, taken, &self.references, self.first) {
+        let choosing = (&self.references[..], self.first, &self.kept);
+        for (i, was, shown) in take_off(&mut self.list, &self.lines, taken, choosing) {
             let l = &self.list[i];
             self.low = self.low - was + shown_waste(l);
             if shown && l.copies.len() < 2 {
@@ -540,7 +545,7 @@ impl Dupes {
     /// off it what has been taken off since it was started.
     fn put_list(&mut self, mut list: Vec<Listed>, lines: Lines) {
         for taken in std::mem::take(&mut self.edits) {
-            take_off(&mut list, &lines, &taken, &self.references, self.first);
+            take_off(&mut list, &lines, &taken, (&self.references, self.first, &self.kept));
         }
         self.rows = rows(&self.open, &list);
         self.low = list.iter().map(shown_waste).sum();
@@ -569,13 +574,7 @@ fn shown_waste(l: &Listed) -> u64 {
 /// group touched is weighed as it stands until the list is built again, the
 /// largest copy kept. Each group touched, with what it freed before and
 /// whether it was shown.
-fn take_off(
-    list: &mut [Listed],
-    lines: &Lines,
-    taken: &Taken,
-    references: &[PathBuf],
-    first: First,
-) -> Vec<(usize, u64, bool)> {
+fn take_off(list: &mut [Listed], lines: &Lines, taken: &Taken, choosing: Choosing<'_>) -> Vec<(usize, u64, bool)> {
     let mut touched: HashMap<usize, (u64, bool)> = HashMap::new();
     let files = taken
         .files
@@ -596,8 +595,7 @@ fn take_off(
     for &i in touched.keys() {
         let l = &mut list[i];
         if l.copies.len() >= 2 {
-            l.original = tss_duplicates::original(&l.copies, references, first);
-            l.removable = tss_duplicates::removable(&l.copies, references, first);
+            (l.original, l.removable) = chosen(&l.copies, choosing);
             l.waste = tss_duplicates::waste(&l.copies);
         }
     }
@@ -996,6 +994,7 @@ fn list(app: &mut App) -> bool {
         folders: d.results.folders(),
         references: d.references.clone(),
         first: d.first,
+        kept: d.kept.clone(),
         data: d.data.clone(),
         view: d.view,
         filter: matcher.cloned(),
@@ -1012,6 +1011,7 @@ struct ListInput {
     folders: results::Folders,
     references: Vec<PathBuf>,
     first: First,
+    kept: HashSet<PathBuf>,
     data: HashMap<PathBuf, (u64, u64)>,
     /// Only copies at or below this folder are listed.
     view: DirId,
@@ -1066,8 +1066,8 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
             Listed {
                 key: Key::Folders(g.dirs[0]),
                 folder: true,
-                original: tss_duplicates::original(&copies, &input.references, input.first),
-                removable: tss_duplicates::removable(&copies, &input.references, input.first),
+                original: 0,
+                removable: Vec::new(),
                 waste: held.folders(&copies),
                 clones: tss_duplicates::clones(&copies),
                 copies,
@@ -1088,8 +1088,8 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
         let l = Listed {
             key: Key::Files(g.hash),
             folder: false,
-            original: tss_duplicates::original(&copies, &input.references, input.first),
-            removable: tss_duplicates::removable(&copies, &input.references, input.first),
+            original: 0,
+            removable: Vec::new(),
             waste: held.files(&copies),
             clones: tss_duplicates::clones(&copies),
             copies,
@@ -1103,6 +1103,9 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
     files.sort_by_cached_key(|l| (std::cmp::Reverse((l.waste, l.size)), l.copies[0].path.clone()));
     out.sort_by_cached_key(|l| (std::cmp::Reverse((l.waste, l.size)), l.copies[0].path.clone()));
     out.extend(files);
+    for l in &mut out {
+        (l.original, l.removable) = chosen(&l.copies, (&input.references, input.first, &input.kept));
+    }
     let lines = Lines::of(&out);
     Some((out, lines))
 }
@@ -1153,12 +1156,96 @@ fn plan(d: &Dupes, tree: &Tree, l: &Listed, chosen: &[usize], how: How) -> Resul
         frees: pairs.iter().map(|(c, _)| c.allocated).sum(),
         pairs,
         folders: if l.folder {
-            todo.into_iter().cloned().collect()
+            todo.into_iter().map(|c| (c.clone(), original.clone())).collect()
         } else {
             Vec::new()
         },
-        original: l.folder.then(|| original.clone()),
     })
+}
+
+/// One plan of several groups' plans, or why none can be: groups whose
+/// folders aren't laid out alike are left out of it.
+fn plan_all(d: &Dupes, tree: &Tree, picked: &[(usize, Vec<usize>)], how: How) -> Result<replacing::Plan, Cannot> {
+    let mut all = replacing::Plan {
+        how,
+        pairs: Vec::new(),
+        folders: Vec::new(),
+        frees: 0,
+    };
+    let mut why = Cannot::Original;
+    for (g, chosen) in picked {
+        match plan(d, tree, &d.list[*g], chosen, how) {
+            Ok(p) => {
+                all.pairs.extend(p.pairs);
+                all.folders.extend(p.folders);
+                all.frees += p.frees;
+            }
+            Err(e) => why = e,
+        }
+    }
+    if all.pairs.is_empty() { Err(why) } else { Ok(all) }
+}
+
+/// How a group's original is chosen: its reference folders, the rule
+/// that ranks the rest, and the copies kept with `K`.
+type Choosing<'a> = (&'a [PathBuf], First, &'a HashSet<PathBuf>);
+
+/// The original of `copies`, and the copies that may go: as the reference
+/// folders and the rule choose, unless one of them was kept with `K` and
+/// no reference folder holds the one they choose.
+fn chosen(copies: &[Candidate], (references, first, kept): Choosing<'_>) -> (usize, Vec<usize>) {
+    let ranked = tss_duplicates::original(copies, references, first);
+    let by_hand = copies
+        .iter()
+        .position(|c| kept.contains(&c.path))
+        .filter(|_| !tss_duplicates::is_referenced(&copies[ranked], references));
+    match by_hand {
+        Some(k) => (
+            k,
+            (0..copies.len())
+                .filter(|&i| i != k && !tss_duplicates::is_referenced(&copies[i], references))
+                .collect(),
+        ),
+        None => (ranked, tss_duplicates::removable(copies, references, first)),
+    }
+}
+
+/// The item copy `c` of group `l` is, as marks keep it.
+fn copy_item(l: &Listed, c: usize) -> Item {
+    let copy = &l.copies[c];
+    if l.folder {
+        Item::Dir(copy.dir)
+    } else {
+        Item::file(copy.dir, &copy.name)
+    }
+}
+
+/// What `d`, `D`, `c` and `L` act on: the copies marked, by group, that
+/// may go, if any are marked; else what the chosen line takes. With how
+/// many marked items aren't such a copy here, and are left out.
+fn picked(d: &Dupes, marks: &BTreeSet<Item>) -> (Vec<(usize, Vec<usize>)>, usize) {
+    if marks.is_empty() {
+        return (acted_on(&d.rows, d.cursor, &d.list).into_iter().collect(), 0);
+    }
+    let mut found = 0;
+    let picked: Vec<(usize, Vec<usize>)> = d
+        .list
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.copies.len() >= 2)
+        .map(|(g, l)| {
+            let chosen: Vec<usize> = l
+                .removable
+                .iter()
+                .copied()
+                .filter(|&c| marks.contains(&copy_item(l, c)))
+                .collect();
+            found += chosen.len();
+            (g, chosen)
+        })
+        .filter(|(_, chosen)| !chosen.is_empty())
+        .collect();
+    (picked, marks.len().saturating_sub(found))
 }
 
 /// The lines of the list: each group, and the copies of those `open`.
@@ -1219,8 +1306,8 @@ pub fn act(app: &mut App, action: Action) {
     match action {
         Action::Down => d.cursor = (d.cursor + 1).min(last),
         Action::Up => d.cursor = d.cursor.saturating_sub(1),
-        // Enter and Space open or close the chosen group, → and l only
-        // open it, ← and h only close it: as on the Smart tab.
+        // Enter opens or closes the chosen group, → and l only open it, ←
+        // and h only close it: as on the Smart tab.
         Action::Open | Action::Expand | Action::Parent => {
             let group = match d.rows.get(d.cursor) {
                 Some(Row::Group(i) | Row::Copy(i, _)) => *i,
@@ -1281,30 +1368,92 @@ pub fn act(app: &mut App, action: Action) {
             let said = strings::fill(w.ranked, &[("how", &how)]);
             app.say(said);
         }
-        Action::Replace(how) => {
-            let Some((g, chosen)) = acted_on(&d.rows, d.cursor, &d.list) else {
+        // Space marks a copy, or every copy of a group that may go; marked
+        // already, they are unmarked.
+        Action::Mark => {
+            let items: Vec<Item> = match d.rows.get(d.cursor) {
+                Some(Row::Copy(g, c)) if d.list[*g].removable.contains(c) => vec![copy_item(&d.list[*g], *c)],
+                Some(Row::Copy(..)) => {
+                    app.say(app.words.duplicates.original);
+                    return;
+                }
+                Some(Row::Group(g)) => {
+                    let l = &d.list[*g];
+                    l.removable.iter().map(|&c| copy_item(l, c)).collect()
+                }
+                None => return,
+            };
+            if items.iter().all(|i| app.marks.contains(i)) {
+                for i in &items {
+                    app.marks.remove(i);
+                }
+            } else {
+                app.marks.extend(items);
+            }
+            d.cursor = (d.cursor + 1).min(last);
+        }
+        Action::ClearMarks => app.marks.clear(),
+        // K makes the chosen copy its group's original.
+        Action::Original => {
+            let Some(&Row::Copy(g, c)) = d.rows.get(d.cursor) else {
+                app.say(app.words.duplicates.keep_a_copy);
                 return;
             };
-            match plan(d, tree, &d.list[g], &chosen, how) {
-                Ok(plan) => replacing::ask(app, Some(plan)),
+            let l = &d.list[g];
+            for other in &l.copies {
+                d.kept.remove(&other.path);
+            }
+            let copy = &l.copies[c];
+            d.kept.insert(copy.path.clone());
+            app.marks.remove(&copy_item(l, c));
+            let name = names::escape(&copy.name).into_owned();
+            let referenced = tss_duplicates::is_referenced(&l.copies[l.original], &d.references) && l.original != c;
+            d.relist();
+            let said = if referenced {
+                app.words.duplicates.kept_but_referenced
+            } else {
+                app.words.duplicates.kept
+            };
+            app.say(strings::fill(said, &[("name", &name)]));
+        }
+        Action::Replace(how) => {
+            let (picked, left_out) = picked(d, &app.marks);
+            if picked.is_empty() {
+                app.say(app.words.duplicates.original);
+                return;
+            }
+            match plan_all(d, tree, &picked, how) {
+                Ok(plan) => {
+                    replacing::ask(app, Some(plan));
+                    if left_out > 0 {
+                        app.say(strings::fill(app.words.duplicates.not_copies, &[("count", &left_out)]));
+                    }
+                }
                 Err(Cannot::Original) => app.say(app.words.duplicates.original),
                 Err(Cannot::Layout) => app.say(app.words.duplicates.layout),
             }
         }
-        Action::Delete => {
-            let Some((g, chosen)) = acted_on(&d.rows, d.cursor, &d.list) else {
-                return;
+        Action::Delete | Action::DeleteForGood => {
+            let asking = if action == Action::Delete {
+                crate::delete::Asking::Trash
+            } else {
+                crate::delete::Asking::ForGood(1)
             };
-            if chosen.is_empty() {
+            let (picked, left_out) = picked(d, &app.marks);
+            if picked.iter().all(|(_, chosen)| chosen.is_empty()) {
                 app.say(app.words.duplicates.original);
                 return;
             }
-            let l = &d.list[g];
-            let original = &l.copies[l.original];
             let mut notes = Vec::new();
-            let items = chosen
+            if left_out > 0 {
+                notes.push(strings::fill(app.words.duplicates.not_copies, &[("count", &left_out)]));
+            }
+            let items: Vec<Item> = picked
                 .iter()
-                .map(|&c| {
+                .flat_map(|(g, chosen)| chosen.iter().map(move |&c| (*g, c)))
+                .map(|(g, c)| {
+                    let l = &d.list[g];
+                    let original = &l.copies[l.original];
                     let copy = &l.copies[c];
                     if !l.folder {
                         return Item::file(copy.dir, &copy.name);
@@ -1330,7 +1479,7 @@ pub fn act(app: &mut App, action: Action) {
                     Item::Dir(copy.dir)
                 })
                 .collect();
-            crate::delete::ask_for(app, items, notes);
+            crate::delete::ask_for(app, items, notes, asking);
         }
         _ => {}
     }
@@ -1498,8 +1647,12 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let now = tss_os::time::unix_now();
     for (i, row) in d.rows.iter().enumerate().skip(d.scroll).take(h) {
         let y = body.y + (i - d.scroll) as u16;
-        let bg = th.row(i == d.cursor, false).bg;
+        let marked = matches!(*row, Row::Copy(g, c) if app.marks.contains(&copy_item(&d.list[g], c)));
+        let bg = th.row(i == d.cursor, marked).bg;
         ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
+        if marked && !th.inverts_marks() {
+            ui::put(buf, r.x + 6, y, "●", 1, Ink::new(th.accent, bg));
+        }
         match *row {
             Row::Group(g) => {
                 let l = &d.list[g];

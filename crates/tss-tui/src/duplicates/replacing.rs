@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use crossterm::event::KeyEvent;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use tss_duplicates::Candidate;
 use tss_duplicates::replace::{How, Refused};
 use tss_scan::{DirId, names};
@@ -35,9 +35,9 @@ pub struct Plan {
     pub how: How,
     /// Each copy with the file it becomes a clone or link of.
     pub pairs: Vec<(Candidate, Candidate)>,
-    /// For a folder group: the folders replaced, and their original.
-    pub folders: Vec<Candidate>,
-    pub original: Option<Candidate>,
+    /// Folders replaced, each with its original: for a folder group, or
+    /// several.
+    pub folders: Vec<(Candidate, Candidate)>,
     /// What replacing them frees.
     pub frees: u64,
 }
@@ -52,7 +52,7 @@ impl Plan {
         self.pairs
             .iter()
             .flat_map(|(copy, original)| [file(copy), file(original)])
-            .chain(self.folders.iter().map(|f| Item::Dir(f.dir)))
+            .chain(self.folders.iter().map(|(f, _)| Item::Dir(f.dir)))
             .collect()
     }
 }
@@ -63,6 +63,9 @@ pub struct Replacing {
     results: Receiver<(usize, Result<(), Refused>)>,
     ok: Vec<bool>,
     left: usize,
+    refused: usize,
+    /// When it began, for the log.
+    began: std::time::Instant,
 }
 
 /// `c` or `l`: opens the dialog for `pairs`, or says why not.
@@ -108,30 +111,112 @@ pub fn key(app: &mut App, k: KeyEvent) {
     }
 }
 
-/// Replaces the copies on a thread of their own.
+/// Pairs a thread replaces with one wait for the journal to reach the
+/// disk: on macOS each wait took 3.6 ms, two a pair, before.
+const BATCH: usize = 64;
+
+/// Threads replacing at most: each pair is read whole twice to compare it,
+/// then cloned or linked, and the disk serves several at once.
+const THREADS: usize = 8;
+
+/// Replaces the copies on threads of their own, a core each at most. Pairs
+/// that share an original stay on one thread, in order.
 fn start(app: &mut App, plan: Plan) {
     let replacer = app.changes.as_ref().and_then(|c| c.replacer.clone());
+    let between = app.changes.as_ref().and_then(|c| c.between.clone());
     let (send, results) = std::sync::mpsc::channel();
     let (pairs, how) = (plan.pairs.clone(), plan.how);
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, THREADS);
+    let mut shares: Vec<Vec<usize>> = vec![Vec::new(); threads];
+    let mut thread_of: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+    for (i, (_, original)) in pairs.iter().enumerate() {
+        let next = thread_of.len() % threads;
+        shares[*thread_of.entry(original.path.clone()).or_insert(next)].push(i);
+    }
     let spawned = std::thread::Builder::new().name("tss-replace".into()).spawn(move || {
-        for (i, (copy, original)) in pairs.iter().enumerate() {
-            let result = replacer.as_ref().map_or(Ok(()), |r| r.replace(copy, original, how));
-            if send.send((i, result)).is_err() {
-                return;
+        std::thread::scope(|scope| {
+            for share in shares.into_iter().filter(|s| !s.is_empty()) {
+                // Kept to say why, should the thread not start.
+                let (unstarted, said) = (share.clone(), send.clone());
+                let (send, replacer, between, pairs) = (send.clone(), replacer.clone(), between.clone(), &pairs);
+                let worker = std::thread::Builder::new()
+                    .name("tss-replace-pair".into())
+                    .spawn_scoped(scope, move || {
+                        let pause = || {
+                            if let Some(between) = &between {
+                                between();
+                            }
+                        };
+                        for chunk in share.chunks(BATCH) {
+                            let Some(replacer) = &replacer else {
+                                // Demo mode: nothing on disk is touched.
+                                for &i in chunk {
+                                    pause();
+                                    if send.send((i, Ok(()))).is_err() {
+                                        return;
+                                    }
+                                }
+                                continue;
+                            };
+                            let batch: Vec<(Candidate, Candidate)> = chunk.iter().map(|&i| pairs[i].clone()).collect();
+                            let mut gone = false;
+                            replacer.replace_all(&batch, how, pause, |j, result| {
+                                gone |= send.send((chunk[j], result)).is_err();
+                            });
+                            if gone {
+                                return;
+                            }
+                        }
+                    });
+                if let Err(e) = worker {
+                    warn!("can't start a thread to replace copies: {e}");
+                    for i in unstarted {
+                        let _ = said.send((i, Err(Refused::Failed(std::io::Error::other(e.to_string())))));
+                    }
+                }
             }
-        }
+        });
     });
     if let Err(e) = spawned {
         warn!("can't start replacing: {e}");
         app.say(e.to_string());
         return;
     }
+    info!(
+        files = plan.pairs.len(),
+        mb = plan.pairs.iter().map(|(c, _)| c.allocated).sum::<u64>() / 1_000_000,
+        how = ?plan.how,
+        "replacing started"
+    );
     app.replacing = Some(Replacing {
         ok: vec![false; plan.pairs.len()],
         left: plan.pairs.len(),
+        refused: 0,
+        began: std::time::Instant::now(),
         plan,
         results,
     });
+}
+
+/// What the status bar says while copies are replaced: how many of how
+/// many files.
+pub fn progress(app: &App) -> Option<String> {
+    let r = app.replacing.as_ref()?;
+    let w = &app.words.status;
+    let template = match r.plan.how {
+        How::Clone => w.cloning,
+        How::Link => w.linking,
+    };
+    let count = r.plan.pairs.len();
+    Some(strings::fill(
+        template,
+        &[
+            ("done", &text::count((count - r.left) as u64)),
+            ("count", &text::count(count as u64)),
+        ],
+    ))
 }
 
 /// Takes in what the thread has done; once it is all done, shows it on the
@@ -148,6 +233,7 @@ pub fn poll(app: &mut App) -> bool {
                 match result {
                     Ok(()) => r.ok[i] = true,
                     Err(why) => {
+                        r.refused += 1;
                         let name = names::escape(&r.plan.pairs[i].0.name).into_owned();
                         warn!("not replaced: {why}");
                         debug!(path = %r.plan.pairs[i].0.path.display(), "not replaced");
@@ -182,16 +268,26 @@ fn finish(app: &mut App, r: &Replacing) {
         .filter(|(_, ok)| **ok)
         .map(|(p, _)| p)
         .collect();
+    let freed: u64 = done.iter().map(|(copy, _)| copy.allocated).sum();
+    info!(
+        replaced = done.len(),
+        refused = r.refused,
+        mb = freed / 1_000_000,
+        how = ?r.plan.how,
+        seconds = r.began.elapsed().as_secs_f64(),
+        "replacing finished"
+    );
     if done.is_empty() {
+        app.say_done(strings::fill(app.words.replace.refused_all, &[("count", &r.refused)]));
         return;
     }
     app.space.refresh();
     // A folder counts once every one of its files is replaced.
-    let whole: Vec<&Candidate> = r
+    let whole: Vec<&(Candidate, Candidate)> = r
         .plan
         .folders
         .iter()
-        .filter(|f| {
+        .filter(|(f, _)| {
             r.plan
                 .pairs
                 .iter()
@@ -199,17 +295,18 @@ fn finish(app: &mut App, r: &Replacing) {
                 .all(|((copy, _), ok)| *ok || !copy.path.starts_with(&f.path))
         })
         .collect();
-    let freed: u64 = done.iter().map(|(copy, _)| copy.allocated).sum();
     if let (Some(d), Some(tree)) = (app.dupes.as_mut(), app.engine.tree()) {
         match r.plan.how {
             How::Link => {
-                d.unlist(tree, done.iter().map(|(copy, _)| copy), whole.iter().map(|f| f.dir));
+                d.unlist(
+                    tree,
+                    done.iter().map(|(copy, _)| copy),
+                    whole.iter().map(|(f, _)| f.dir),
+                );
             }
             How::Clone => {
                 d.cloned(done.iter().map(|(c, o)| (c, o)));
-                if let Some(original) = &r.plan.original {
-                    d.cloned(whole.iter().map(|&f| (f, original)));
-                }
+                d.cloned(whole.iter().map(|(f, o)| (f, o)));
             }
         }
     }
@@ -217,8 +314,12 @@ fn finish(app: &mut App, r: &Replacing) {
         How::Clone => app.words.replace.cloned,
         How::Link => app.words.replace.linked,
     };
-    let said = strings::fill(template, &[("count", &done.len()), ("size", &text::size(freed))]);
-    app.say(said);
+    let mut said = strings::fill(template, &[("count", &done.len()), ("size", &text::size(freed))]);
+    if r.refused > 0 {
+        said.push_str(" · ");
+        said.push_str(&strings::fill(app.words.delete.refused_count, &[("count", &r.refused)]));
+    }
+    app.say_done(said);
     if r.plan.how == How::Link {
         // Both ends of each new link: the original's folder didn't count a
         // file with other names when it was scanned, so it is read again

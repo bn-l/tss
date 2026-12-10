@@ -270,7 +270,7 @@ fn esc_closes_every_drawer_dialog_and_panel_one_at_a_time_before_it_clears_the_m
     let mut app = app(Options::default()).with_changes(crate::delete::Changes {
         deleter: None,
         replacer: None,
-        permanent: false,
+        between: None,
     });
     frame(&mut app);
     press(&mut app, KeyCode::Char(' '));
@@ -1109,7 +1109,7 @@ fn while_one_folder_is_scanned_again_deleting_and_r_wait_only_for_what_is_in_it(
         .with_changes(crate::delete::Changes {
             deleter: None,
             replacer: None,
-            permanent: false,
+            between: None,
         });
     frame(&mut app);
     let tree = app.tree().expect("a tree");
@@ -1128,9 +1128,19 @@ fn while_one_folder_is_scanned_again_deleting_and_r_wait_only_for_what_is_in_it(
         .expect("the folder scanned again, back in");
 
     // Act
-    crate::delete::ask_for(&mut app, vec![Item::Dir(beside)], Vec::new());
+    crate::delete::ask_for(
+        &mut app,
+        vec![Item::Dir(beside)],
+        Vec::new(),
+        crate::delete::Asking::Trash,
+    );
     let beside_asked = app.overlay.take().is_some();
-    crate::delete::ask_for(&mut app, vec![Item::Dir(again)], Vec::new());
+    crate::delete::ask_for(
+        &mut app,
+        vec![Item::Dir(again)],
+        Vec::new(),
+        crate::delete::Asking::Trash,
+    );
     let inside_asked = app.overlay.take().is_some();
     app.rescan(again);
     let rescanned_again = app.tree().expect("a tree").is_live(again);
@@ -1323,7 +1333,7 @@ fn while_a_delete_dialog_asks_a_click_behind_it_does_nothing_and_a_change_on_dis
     let mut app = app.with_changes(crate::delete::Changes {
         deleter: None,
         replacer: None,
-        permanent: false,
+        between: None,
     });
     frame(&mut app);
     let tree = app.tree().expect("a tree");
@@ -1434,7 +1444,7 @@ fn d_and_y_move_the_marked_file_and_folder_to_the_trash_and_the_tree_is_left_as_
     .with_changes(crate::delete::Changes {
         deleter: Some(std::sync::Arc::new(deleter)),
         replacer: None,
-        permanent: false,
+        between: None,
     });
     frame(&mut app);
     let tree = app.tree().expect("a tree");
@@ -1466,9 +1476,9 @@ fn d_and_y_move_the_marked_file_and_folder_to_the_trash_and_the_tree_is_left_as_
     assert_eq!(tree.children(DirId::ROOT).count(), 0);
     assert!(app.marks.is_empty());
     assert!(
-        app.message().is_some_and(|m| m.starts_with("moved 2 items")),
+        app.job().is_some_and(|m| m.starts_with("✔ moved 2 items")),
         "{:?}",
-        app.message()
+        app.job()
     );
 }
 
@@ -1723,7 +1733,7 @@ fn with_a_filter_on_deleting_a_folder_warns_that_it_holds_files_the_filter_hides
     .with_changes(crate::delete::Changes {
         deleter: Some(std::sync::Arc::new(deleter)),
         replacer: None,
-        permanent: false,
+        between: None,
     });
     frame(&mut app);
     let folder = app
@@ -2361,7 +2371,7 @@ fn batched_delete_confirm_before_draw_and_ncdu_rapid_delete_and_help_end_down_ar
     .with_changes(crate::delete::Changes {
         deleter: Some(std::sync::Arc::new(deleter)),
         replacer: None,
-        permanent: false,
+        between: None,
     });
     frame(&mut app);
 
@@ -2637,7 +2647,7 @@ fn deleting_on_disk(dir: &tempfile::TempDir, files: &[&str]) -> (App, std::path:
     let mut app = App::new(real_scan(&root), Options::default()).with_changes(crate::delete::Changes {
         deleter: Some(std::sync::Arc::new(deleter)),
         replacer: None,
-        permanent: false,
+        between: None,
     });
     frame(&mut app);
     (app, root)
@@ -2669,10 +2679,10 @@ fn a_marked_folder_and_a_file_marked_inside_it_are_counted_once_and_deleted_once
     assert_eq!((summary.items.clone(), summary.size), (vec![Item::Dir(folder)], size));
     assert!(!root.join("box").exists());
     assert!(
-        app.message()
-            .is_some_and(|m| m.starts_with("moved 1 item") && !m.contains("refused")),
+        app.job()
+            .is_some_and(|m| m.starts_with("✔ moved 1 item") && !m.contains("refused")),
         "{:?}",
-        app.message()
+        app.job()
     );
 }
 
@@ -2716,7 +2726,12 @@ fn the_delete_dialog_on_a_short_terminal_draws_nothing_below_its_box() {
     let dir = tempfile::tempdir().expect("a temporary folder");
     let (mut app, _root) = deleting_on_disk(&dir, &["a.bin"]);
     let notes: Vec<String> = (0..12).map(|i| format!("note number {i}")).collect();
-    crate::delete::ask_for(&mut app, vec![Item::file(DirId::ROOT, b"a.bin")], notes);
+    crate::delete::ask_for(
+        &mut app,
+        vec![Item::file(DirId::ROOT, b"a.bin")],
+        notes,
+        crate::delete::Asking::Trash,
+    );
     let area = Rect::new(0, 0, 100, 14);
 
     // Act
@@ -2729,4 +2744,201 @@ fn the_delete_dialog_on_a_short_terminal_draws_nothing_below_its_box() {
         .collect();
     assert!(!last.contains("note number"), "{last}");
     assert!(!app.dialog_seen.get(), "not drawn whole, so not seen");
+}
+
+/// The interface on the ncdu tab over `root`, deleting to a stand-in Trash
+/// at `trash`: files `names` at the top, each of 9,000 bytes.
+fn deleting_over(root: &std::path::Path, trash: &std::path::Path, names: &[&str]) -> App {
+    std::fs::create_dir_all(root).expect("a folder");
+    for name in names {
+        if let Some(parent) = root.join(name).parent() {
+            std::fs::create_dir_all(parent).expect("a folder");
+        }
+        std::fs::write(root.join(name), vec![7u8; 9_000]).expect("a file");
+    }
+    let deleter = tss_delete::Deleter::new(
+        tss_delete::Mode::Folder(trash.to_owned()),
+        tss_delete::Protect::new(None, root, &[]),
+        tss_delete::Journal::at(trash.with_extension("journal")),
+    );
+    let mut app = App::new(
+        real_scan(root),
+        Options {
+            tab: Tab::Ncdu,
+            ..Options::default()
+        },
+    )
+    .with_changes(crate::delete::Changes {
+        deleter: Some(std::sync::Arc::new(deleter)),
+        replacer: None,
+        between: None,
+    });
+    frame(&mut app);
+    app
+}
+
+/// Passes of the loop until the delete under way has ended.
+fn deleted(app: &mut App) {
+    let start = std::time::Instant::now();
+    while crate::delete::poll(app) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    frame(app);
+}
+
+#[test]
+fn shift_d_deletes_for_good_only_on_its_third_press_and_y_and_enter_do_nothing_there() {
+    // Arrange: two files marked.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+    let mut app = deleting_over(&root, &trash, &["a.bin", "b.bin"]);
+    app.marks.insert(Item::file(DirId::ROOT, b"a.bin"));
+    app.marks.insert(Item::file(DirId::ROOT, b"b.bin"));
+
+    // Act: D; y and Enter; D; D.
+    press(&mut app, KeyCode::Char('D'));
+    until_asking(&mut app);
+    let first = text(&frame(&mut app));
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Enter);
+    let after_y_and_enter = (app.overlay.is_some(), root.join("a.bin").exists());
+    press(&mut app, KeyCode::Char('D'));
+    let second = text(&frame(&mut app));
+    let after_second = root.join("a.bin").exists();
+    press(&mut app, KeyCode::Char('D'));
+    deleted(&mut app);
+
+    // Assert: listed by name and asked twice, then gone for good, not to
+    // the stand-in Trash.
+    assert!(
+        first.contains("Delete for good") && first.contains("Delete 2 items"),
+        "{first}"
+    );
+    assert!(first.contains("a.bin") && first.contains("b.bin"), "{first}");
+    assert!(first.contains("Sure? Press D again"), "{first}");
+    assert_eq!(after_y_and_enter, (true, true));
+    assert!(second.contains("Really sure? Press D again"), "{second}");
+    assert!(after_second);
+    assert!(!root.join("a.bin").exists() && !root.join("b.bin").exists());
+    assert!(!trash.join("a.bin").exists() && !trash.join("b.bin").exists());
+    assert!(
+        app.job().is_some_and(|j| j.contains("deleted 2 items")),
+        "{:?}",
+        app.job()
+    );
+}
+
+#[test]
+fn escape_at_either_step_of_shift_d_keeps_everything() {
+    // Arrange
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+    let mut app = deleting_over(&root, &trash, &["a.bin"]);
+    app.selected = Some(Item::file(DirId::ROOT, b"a.bin"));
+
+    // Act: Esc at the first step; then at the second.
+    press(&mut app, KeyCode::Char('D'));
+    until_asking(&mut app);
+    press(&mut app, KeyCode::Esc);
+    let first = (app.overlay.is_none(), root.join("a.bin").exists());
+    press(&mut app, KeyCode::Char('D'));
+    until_asking(&mut app);
+    press(&mut app, KeyCode::Char('D'));
+    frame(&mut app);
+    press(&mut app, KeyCode::Esc);
+    deleted(&mut app);
+    let second = (app.overlay.is_none(), root.join("a.bin").exists());
+
+    // Assert
+    assert_eq!(first, (true, true));
+    assert_eq!(second, (true, true));
+    assert!(app.deleting.is_none());
+}
+
+#[test]
+fn d_on_what_is_in_the_trash_deletes_it_for_good_and_moves_what_is_beside_it() {
+    // Arrange: the stand-in Trash inside the folder scanned, holding an old
+    // file, and a file beside it.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    let trash = root.join("Trash");
+    let mut app = deleting_over(&root, &trash, &["Trash/old.bin", "new.bin"]);
+    let in_trash = app
+        .tree()
+        .and_then(|t| crate::model::dir_at(t, &trash))
+        .expect("the Trash folder");
+    app.marks.insert(Item::file(in_trash, b"old.bin"));
+    app.marks.insert(Item::file(DirId::ROOT, b"new.bin"));
+
+    // Act
+    press(&mut app, KeyCode::Char('d'));
+    until_asking(&mut app);
+    let dialog = text(&frame(&mut app));
+    press(&mut app, KeyCode::Char('y'));
+    deleted(&mut app);
+
+    // Assert: the old file gone for good, the new one in the Trash.
+    assert!(
+        dialog.contains("1 of them, in the Trash") && dialog.contains("will be deleted for good"),
+        "{dialog}"
+    );
+    let left: Vec<String> = std::fs::read_dir(&trash)
+        .expect("the Trash")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!left.iter().any(|n| n.starts_with("old.bin")), "{left:?}");
+    assert!(trash.join("new.bin").exists());
+    let said = app.job().unwrap_or_default();
+    assert!(
+        said.contains("moved 1 item") && said.contains("deleted 1 item"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_dialog_lists_the_first_items_by_name_and_counts_the_rest() {
+    // Arrange: ten files marked.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+    let names: Vec<String> = (0..10).map(|i| format!("file{i}.bin")).collect();
+    let paths: Vec<String> = names.iter().map(|n| format!("sub/{n}")).collect();
+    let mut app = deleting_over(&root, &trash, &paths.iter().map(String::as_str).collect::<Vec<_>>());
+    let sub = app.tree().and_then(|t| t.children(DirId::ROOT).next()).expect("sub");
+    for n in &names {
+        app.marks.insert(Item::file(sub, n.as_bytes()));
+    }
+
+    // Act
+    press(&mut app, KeyCode::Char('d'));
+    until_asking(&mut app);
+    let dialog = text(&frame(&mut app));
+
+    // Assert: eight by name, then the two more; the list behind shows only
+    // the folder holding them.
+    let named = names.iter().filter(|n| dialog.contains(n.as_str())).count();
+    assert_eq!(named, 8, "{dialog}");
+    assert!(dialog.contains("and 2 more"), "{dialog}");
+}
+
+#[test]
+fn every_tab_names_mark_trash_and_delete_at_the_bottom() {
+    // Arrange: a screen wide enough for every hint.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+    let mut app = deleting_over(&root, &trash, &["a.bin"]);
+    let wide = Rect::new(0, 0, 220, 30);
+
+    // Act / Assert
+    for tab in [Tab::Ncdu, Tab::Smart, Tab::Duplicates] {
+        app.tab = tab;
+        app.tick();
+        let mut buf = Buffer::empty(wide);
+        crate::frame::render(&mut app, &mut buf, wide);
+        let bottom = crate::testing::screen_rows(&buf).pop().expect("a last row");
+        assert!(
+            bottom.contains("trash") && bottom.contains("D delete"),
+            "{tab:?}: {bottom}"
+        );
+    }
 }

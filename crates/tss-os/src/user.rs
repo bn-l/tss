@@ -16,6 +16,13 @@ pub fn is_root() -> bool {
     }
 }
 
+/// The process's real user id (Unix only): whose per-volume Trash is
+/// `.Trashes/<uid>` on macOS and `.Trash-<uid>` on Linux.
+#[cfg(unix)]
+pub fn uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
 /// Home directory of UID `uid` from the OS user database (`getpwuid_r`).
 #[cfg(unix)]
 pub fn passwd_home(uid: u32) -> Option<PathBuf> {

@@ -249,11 +249,6 @@ choices! {
     NcduSort("size|name|items|modified") { Size = "size", Name = "name", Items = "items", Modified = "modified" } default Size
 }
 
-choices! {
-    /// Where deleted items go: the Trash, or nowhere (plan, section 8.6).
-    Delete("trash|permanent") { Trash = "trash", Permanent = "permanent" } default Trash
-}
-
 /// Paths, from the config file, each with `~` standing for the home folder.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Paths(pub Vec<std::path::PathBuf>);

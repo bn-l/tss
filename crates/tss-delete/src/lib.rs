@@ -151,6 +151,16 @@ impl Deleter {
         self.delete_as(t, Way::Trash)
     }
 
+    /// Whether `path` is inside the Trash this deleter moves things to, or
+    /// one of the system's, not the Trash folder itself: there it can only
+    /// go for good.
+    pub fn in_trash(&self, path: &Path) -> bool {
+        match &self.mode {
+            Mode::Folder(folder) => path != folder && path.starts_with(folder),
+            _ => in_system_trash(path),
+        }
+    }
+
     /// Deletes `t` as [`Deleter::delete`] does, the `way` asked.
     ///
     /// # Errors
@@ -226,6 +236,50 @@ impl Deleter {
             };
             each(i, result);
         }
+    }
+}
+
+/// Whether `path` is inside one of the system's Trash folders, not the
+/// folder itself:
+/// - macOS: `~/.Trash`, and each volume's `.Trashes/<uid>`;
+/// - Linux: `$XDG_DATA_HOME/Trash` (by default `~/.local/share/Trash`),
+///   and each mount's `.Trash/<uid>` and `.Trash-<uid>`.
+pub fn in_system_trash(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let uid = tss_os::user::uid().to_string();
+        let names: Vec<&std::ffi::OsStr> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        // A folder's own Trash: something below `.Trashes/<uid>` on macOS,
+        // `.Trash/<uid>` or `.Trash-<uid>` on Linux.
+        let per_volume = |name: &str| -> bool { names.windows(3).any(|w| w[0] == name && w[1] == uid.as_str()) };
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::home_dir().map(|h| h.join(".Trash"));
+            home.is_some_and(|t| path != t && path.starts_with(&t)) || per_volume(".Trashes")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let data = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|d| d.is_absolute())
+                .or_else(|| std::env::home_dir().map(|h| h.join(".local/share")));
+            let home = data.map(|d| d.join("Trash"));
+            let own = format!(".Trash-{uid}");
+            home.is_some_and(|t| path != t && path.starts_with(&t))
+                || per_volume(".Trash")
+                || names.windows(2).any(|w| w[0] == own.as_str())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
     }
 }
 
