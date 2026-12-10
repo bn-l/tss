@@ -30,9 +30,9 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -96,19 +96,112 @@ pub fn prefix(hash: &blake3::Hash) -> Prefix {
     hash.as_bytes()[..16].try_into().expect("16 bytes")
 }
 
-type Entries = HashMap<Key, (Learned, u32)>;
+/// What a search learned of files: new ones, and more of those read from
+/// the file.
+type Learning = HashMap<Key, (Learned, u32)>;
 
 /// Hashes remembered between runs.
 #[derive(Debug)]
 pub struct HashCache {
     path: PathBuf,
-    entries: OnceLock<Mutex<Entries>>,
+    store: OnceLock<Store>,
     dirty: AtomicBool,
     /// Files looked up and found, and not.
     hits: AtomicU64,
     misses: AtomicU64,
     /// The caches of this file alive, its own among them.
     alive: Arc<Alive>,
+}
+
+/// The cache in memory. What the file held is one sorted array of packed
+/// entries, looked up without a lock: a map of 3.9 million took 1.1 GB on
+/// `/` (10 Dec), most of it room the table kept free. What a search learns
+/// goes into a small map beside it.
+#[derive(Debug, Default)]
+struct Store {
+    packed: Vec<Packed>,
+    /// Each packed entry's prefixes, apart: few files have any.
+    prefixes: Vec<Prefix>,
+    learning: Mutex<Learning>,
+}
+
+/// One file read from the cache, packed: what it is filed under, the day
+/// it was last used, and its whole hash if known.
+#[derive(Debug)]
+struct Packed {
+    key: PackedKey,
+    whole: [u8; 32],
+    has_whole: bool,
+    /// Its prefixes in [`Store::prefixes`]: where they start, how many.
+    prefixes_at: u32,
+    prefix_count: u8,
+    used: AtomicU32,
+    /// Learned more of since: what is known of it is in the map.
+    newer: AtomicBool,
+}
+
+/// A [`Key`] in 40 bytes: an inode of 64 bits, as Unix has, and times in
+/// nanoseconds to 2262. A key that doesn't fit stays in the map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PackedKey {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: i64,
+    changed: i64,
+}
+
+impl PackedKey {
+    fn of(key: &Key) -> Option<PackedKey> {
+        Some(PackedKey {
+            device: key.identity.device,
+            inode: u64::try_from(key.identity.inode).ok()?,
+            size: key.size,
+            modified: i64::try_from(key.stamp.modified).ok()?,
+            changed: i64::try_from(key.stamp.changed).ok()?,
+        })
+    }
+
+    fn key(self) -> Key {
+        Key {
+            identity: Identity {
+                device: self.device,
+                inode: u128::from(self.inode),
+            },
+            size: self.size,
+            stamp: Stamp {
+                modified: i128::from(self.modified),
+                changed: i128::from(self.changed),
+            },
+        }
+    }
+}
+
+impl Store {
+    fn learning(&self) -> MutexGuard<'_, Learning> {
+        self.learning.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The packed entry `key` names, if the file held it.
+    fn packed(&self, key: &Key) -> Option<&Packed> {
+        let k = PackedKey::of(key)?;
+        self.packed
+            .binary_search_by(|p| p.key.cmp(&k))
+            .ok()
+            .map(|i| &self.packed[i])
+    }
+
+    fn prefixes_of(&self, p: &Packed) -> &[Prefix] {
+        let at = p.prefixes_at as usize;
+        &self.prefixes[at..at + usize::from(p.prefix_count)]
+    }
+
+    fn learned_of(&self, p: &Packed) -> Learned {
+        Learned {
+            prefixes: self.prefixes_of(p).to_vec(),
+            whole: p.has_whole.then(|| blake3::Hash::from_bytes(p.whole)),
+        }
+    }
 }
 
 /// How many caches of one file are alive: one let go may still be saving
@@ -152,7 +245,7 @@ impl HashCache {
         *alive.count() += 1;
         HashCache {
             path,
-            entries: OnceLock::new(),
+            store: OnceLock::new(),
             dirty: AtomicBool::new(false),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -160,11 +253,8 @@ impl HashCache {
         }
     }
 
-    fn entries(&self) -> MutexGuard<'_, Entries> {
-        self.entries
-            .get_or_init(|| Mutex::new(self.load()))
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn store(&self) -> &Store {
+        self.store.get_or_init(|| self.load())
     }
 
     /// Files looked up so far that were remembered, and that weren't.
@@ -172,85 +262,138 @@ impl HashCache {
         (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed))
     }
 
-    /// How many files it remembers, and about how many bytes its table
-    /// takes, if it has been read.
+    /// How many files it remembers, and about how many bytes it takes, if
+    /// it has been read.
     pub fn in_memory(&self) -> Option<(usize, usize)> {
-        let entries = self.entries.get()?.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = self.store.get()?;
+        let learning = store.learning();
         Some((
-            entries.len(),
-            entries.capacity() * (size_of::<(Key, (Learned, u32))>() + 1),
+            store.packed.len() + learning.len(),
+            store.packed.capacity() * size_of::<Packed>()
+                + store.prefixes.capacity() * size_of::<Prefix>()
+                + learning.capacity() * (size_of::<(Key, (Learned, u32))>() + 1),
         ))
     }
 
-    /// What the file holds; nothing if it is missing or not one of ours.
-    /// A cache of it let go and still saving is waited for, a while.
-    fn load(&self) -> Entries {
+    /// What the file holds, read a buffer at a time; nothing if it is
+    /// missing or not one of ours. A cache of it let go and still saving is
+    /// waited for, a while.
+    fn load(&self) -> Store {
         self.alive.wait_for(1, Instant::now() + SAVE_WAIT);
         let began = std::time::Instant::now();
-        let bytes = match fs::read(&self.path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return HashMap::new(),
+        let file = match fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Store::default(),
             Err(e) => {
                 warn!(path = %self.path.display(), "can't read the hash cache, so starting without it: {e}");
-                return HashMap::new();
+                return Store::default();
             }
         };
-        let Some(records) = bytes.strip_prefix(MAGIC.as_slice()) else {
+        let len = file.metadata().map_or(0, |m| m.len());
+        let mut r = io::BufReader::with_capacity(1 << 16, file);
+        let mut magic = [0u8; MAGIC.len()];
+        if r.read_exact(&mut magic).is_err() || magic != *MAGIC {
             warn!(path = %self.path.display(), "the hash cache isn't one tss wrote, so starting without it");
-            return HashMap::new();
-        };
-        let mut out = HashMap::new();
-        let mut rest = records;
-        while !rest.is_empty() {
-            let Some((key, entry, after)) = decode(rest) else {
-                warn!(path = %self.path.display(), "the hash cache ends part way through an entry; keeping those before it");
-                break;
-            };
-            out.insert(key, entry);
-            rest = after;
+            return Store::default();
         }
-        // The file is read whole, then decoded: both held at once, a peak
-        // the memory log should be able to tell apart.
+        // Most entries hold a whole hash and no prefixes: room for that
+        // many, so the array isn't grown, and copied, as it fills.
+        let likely = usize::try_from(len / (HEAD + 32) as u64).unwrap_or(0);
+        let mut store = Store {
+            packed: Vec::with_capacity(likely + likely / 32),
+            ..Store::default()
+        };
+        loop {
+            match read_entry(&mut r) {
+                Ok(Some((key, learned, used))) => store.put_read(key, learned, used),
+                Ok(None) => break,
+                Err(e) => {
+                    warn!(path = %self.path.display(), "the hash cache ends part way through an entry; keeping those before it: {e}");
+                    break;
+                }
+            }
+        }
+        store.packed.sort_unstable_by_key(|p| p.key);
+        store.packed.dedup_by(|a, b| a.key == b.key);
         info!(
-            entries = out.len(),
-            file_mb = bytes.len() / 1_000_000,
+            entries = store.packed.len() + store.learning().len(),
+            file_mb = len / 1_000_000,
+            memory_mb = (store.packed.capacity() * size_of::<Packed>()
+                + store.prefixes.capacity() * size_of::<Prefix>())
+                / 1_000_000,
             seconds = began.elapsed().as_secs_f64(),
             "hash cache loaded"
         );
-        out
+        store
     }
 
     /// What was learned of the file `key` names, if it hasn't changed.
     pub fn learned(&self, key: &Key) -> Option<Learned> {
-        let mut entries = self.entries();
-        let Some((learned, used)) = entries.get_mut(key) else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        };
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        let today = today();
-        if *used != today {
-            *used = today;
-            self.dirty.store(true, Ordering::Relaxed);
-        }
-        Some(learned.clone())
+        self.find(key, Store::learned_of, Learned::clone)
     }
 
     /// The whole hash remembered for the file `key` names, if it hasn't
     /// changed.
     pub fn get(&self, key: &Key) -> Option<blake3::Hash> {
-        self.learned(key)?.whole
+        self.find(
+            key,
+            |_, p| p.has_whole.then(|| blake3::Hash::from_bytes(p.whole)),
+            |l| l.whole,
+        )
+        .flatten()
+    }
+
+    /// What is known of the file `key` names, as `packed` or `learning` says
+    /// of what is there; noting it used today.
+    fn find<T>(
+        &self,
+        key: &Key,
+        packed: impl FnOnce(&Store, &Packed) -> T,
+        learning: impl FnOnce(&Learned) -> T,
+    ) -> Option<T> {
+        let store = self.store();
+        let today = today();
+        if let Some(p) = store.packed(key)
+            && !p.newer.load(Ordering::Acquire)
+        {
+            if p.used.swap(today, Ordering::Relaxed) != today {
+                self.dirty.store(true, Ordering::Relaxed);
+            }
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(packed(store, p));
+        }
+        let mut map = store.learning();
+        let Some((learned, used)) = map.get_mut(key) else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        if *used != today {
+            *used = today;
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(learning(learned))
     }
 
     /// Remembers `learned` of the file `key` names, beside what was.
     pub fn learn(&self, key: Key, learned: Learned) {
-        self.entries()
-            .entry(key)
-            .and_modify(|(old, used)| {
-                old.merge(learned.clone());
+        let store = self.store();
+        let mut map = store.learning();
+        match map.get_mut(&key) {
+            Some((old, used)) => {
+                old.merge(learned);
                 *used = today();
-            })
-            .or_insert_with(|| (learned, today()));
+            }
+            None => {
+                // What the file held of it, from now on looked up here.
+                let mut merged = store.packed(&key).map_or_else(Learned::default, |p| {
+                    p.newer.store(true, Ordering::Release);
+                    store.learned_of(p)
+                });
+                merged.merge(learned);
+                map.insert(key, (merged, today()));
+            }
+        }
         self.dirty.store(true, Ordering::Relaxed);
     }
 
@@ -265,7 +408,8 @@ impl HashCache {
         );
     }
 
-    /// Writes what changed to the file, leaving out what has gone unused.
+    /// Writes what changed to the file, a buffer at a time, leaving out what
+    /// has gone unused.
     ///
     /// # Errors
     ///
@@ -274,26 +418,74 @@ impl HashCache {
         if !self.dirty.swap(false, Ordering::Relaxed) {
             return Ok(());
         }
+        let Some(store) = self.store.get() else {
+            return Ok(());
+        };
         let began = std::time::Instant::now();
         let oldest = today().saturating_sub(KEEP_DAYS);
-        let mut out = MAGIC.to_vec();
-        let entries = self.entries();
-        for (key, (learned, used)) in entries.iter().filter(|(_, (_, used))| *used >= oldest) {
-            encode(&mut out, key, learned, *used);
-        }
-        let held = entries.len();
-        drop(entries);
-        if let Err(e) = tss_os::fs::write_atomic(&self.path, |w| w.write_all(&out)) {
-            self.dirty.store(true, Ordering::Relaxed);
-            return Err(e);
-        }
+        // What is learned meanwhile waits: a search saves as it ends.
+        let map = store.learning();
+        let mut held = 0;
+        let written = tss_os::fs::write_atomic(&self.path, |w| {
+            w.write_all(MAGIC)?;
+            for p in &store.packed {
+                let used = p.used.load(Ordering::Relaxed);
+                if p.newer.load(Ordering::Acquire) || used < oldest {
+                    continue;
+                }
+                let whole = p.has_whole.then_some(&p.whole);
+                encode(w, &p.key.key(), whole, store.prefixes_of(p), used)?;
+                held += 1;
+            }
+            for (key, (learned, used)) in map.iter().filter(|(_, (_, used))| *used >= oldest) {
+                let whole = learned.whole.as_ref().map(blake3::Hash::as_bytes);
+                encode(w, key, whole, &learned.prefixes, *used)?;
+                held += 1;
+            }
+            Ok(())
+        });
+        drop(map);
+        let written = match written {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.dirty.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
         info!(
             entries = held,
-            file_mb = out.len() / 1_000_000,
+            file_mb = written / 1_000_000,
             seconds = began.elapsed().as_secs_f64(),
             "hash cache saved"
         );
         Ok(())
+    }
+}
+
+impl Store {
+    /// An entry read from the file: packed, or in the map if its key won't
+    /// pack.
+    fn put_read(&mut self, key: Key, learned: Learned, used: u32) {
+        let Some(k) = PackedKey::of(&key) else {
+            self.learning
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, (learned, used));
+            return;
+        };
+        let prefixes_at = u32::try_from(self.prefixes.len()).expect("fewer than 2^32 prefixes");
+        let prefix_count = u8::try_from(learned.prefixes.len().min(PREFIXES)).expect("PREFIXES fits a byte");
+        self.prefixes
+            .extend_from_slice(&learned.prefixes[..usize::from(prefix_count)]);
+        self.packed.push(Packed {
+            key: k,
+            whole: learned.whole.map_or([0; 32], |h| *h.as_bytes()),
+            has_whole: learned.whole.is_some(),
+            prefixes_at,
+            prefix_count,
+            used: AtomicU32::new(used),
+            newer: AtomicBool::new(false),
+        });
     }
 }
 
@@ -366,31 +558,46 @@ fn today() -> u32 {
     u32::try_from(tss_os::time::unix_now().max(0) / 86_400).unwrap_or(u32::MAX)
 }
 
-fn encode(out: &mut Vec<u8>, key: &Key, learned: &Learned, used: u32) {
-    let prefixes = &learned.prefixes[..learned.prefixes.len().min(PREFIXES)];
-    out.extend_from_slice(&key.identity.device.to_le_bytes());
-    out.extend_from_slice(&key.identity.inode.to_le_bytes());
-    out.extend_from_slice(&key.size.to_le_bytes());
-    out.extend_from_slice(&key.stamp.modified.to_le_bytes());
-    out.extend_from_slice(&key.stamp.changed.to_le_bytes());
-    out.extend_from_slice(&used.to_le_bytes());
-    out.push(u8::from(learned.whole.is_some()));
-    out.push(prefixes.len() as u8);
-    if let Some(whole) = &learned.whole {
-        out.extend_from_slice(whole.as_bytes());
+/// Writes one entry: its key, the day it was last used, whether a whole
+/// hash follows and how many prefixes do, then those.
+fn encode(w: &mut impl Write, key: &Key, whole: Option<&[u8; 32]>, prefixes: &[Prefix], used: u32) -> io::Result<()> {
+    let prefixes = &prefixes[..prefixes.len().min(PREFIXES)];
+    let mut head = [0u8; HEAD];
+    head[0..8].copy_from_slice(&key.identity.device.to_le_bytes());
+    head[8..24].copy_from_slice(&key.identity.inode.to_le_bytes());
+    head[24..32].copy_from_slice(&key.size.to_le_bytes());
+    head[32..48].copy_from_slice(&key.stamp.modified.to_le_bytes());
+    head[48..64].copy_from_slice(&key.stamp.changed.to_le_bytes());
+    head[64..68].copy_from_slice(&used.to_le_bytes());
+    head[68] = u8::from(whole.is_some());
+    head[69] = prefixes.len() as u8;
+    w.write_all(&head)?;
+    if let Some(whole) = whole {
+        w.write_all(whole)?;
     }
     for p in prefixes {
-        out.extend_from_slice(p);
+        w.write_all(p)?;
     }
+    Ok(())
 }
 
-/// The entry at the start of `bytes`, and what follows it; none if it is
-/// cut short or says more than it may.
-fn decode(bytes: &[u8]) -> Option<(Key, (Learned, u32), &[u8])> {
-    let (r, rest) = bytes.split_at_checked(HEAD)?;
-    let u64_at = |i: usize| u64::from_le_bytes(r[i..i + 8].try_into().expect("8 bytes"));
-    let u128_at = |i: usize| u128::from_le_bytes(r[i..i + 16].try_into().expect("16 bytes"));
-    let i128_at = |i: usize| i128::from_le_bytes(r[i..i + 16].try_into().expect("16 bytes"));
+/// The next entry `r` holds; none at its end. An error if it ends part way
+/// through one, or one says more than it may.
+fn read_entry(r: &mut impl Read) -> io::Result<Option<(Key, Learned, u32)>> {
+    let mut head = [0u8; HEAD];
+    let mut got = 0;
+    while got < HEAD {
+        match r.read(&mut head[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let u64_at = |i: usize| u64::from_le_bytes(head[i..i + 8].try_into().expect("8 bytes"));
+    let u128_at = |i: usize| u128::from_le_bytes(head[i..i + 16].try_into().expect("16 bytes"));
+    let i128_at = |i: usize| i128::from_le_bytes(head[i..i + 16].try_into().expect("16 bytes"));
     let key = Key {
         identity: Identity {
             device: u64_at(0),
@@ -402,19 +609,24 @@ fn decode(bytes: &[u8]) -> Option<(Key, (Learned, u32), &[u8])> {
             changed: i128_at(48),
         },
     };
-    let used = u32::from_le_bytes(r[64..68].try_into().expect("4 bytes"));
-    let (has_whole, count) = (r[68], usize::from(r[69]));
+    let used = u32::from_le_bytes(head[64..68].try_into().expect("4 bytes"));
+    let (has_whole, count) = (head[68], usize::from(head[69]));
     if has_whole > 1 || count > PREFIXES {
-        return None;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "an entry says more than it may",
+        ));
     }
-    let (whole, rest) = match has_whole {
-        1 => {
-            let (w, rest) = rest.split_at_checked(32)?;
-            (Some(blake3::Hash::from_bytes(w.try_into().expect("32 bytes"))), rest)
-        }
-        _ => (None, rest),
+    let whole = if has_whole == 1 {
+        let mut w = [0u8; 32];
+        r.read_exact(&mut w)?;
+        Some(blake3::Hash::from_bytes(w))
+    } else {
+        None
     };
-    let (p, rest) = rest.split_at_checked(16 * count)?;
-    let prefixes = p.as_chunks::<16>().0.to_vec();
-    Some((key, (Learned { prefixes, whole }, used), rest))
+    let mut prefixes = vec![[0u8; 16]; count];
+    for p in &mut prefixes {
+        r.read_exact(p)?;
+    }
+    Ok(Some((key, Learned { prefixes, whole }, used)))
 }

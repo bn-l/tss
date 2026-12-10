@@ -1029,6 +1029,93 @@ mod caching {
         assert!(!store.held());
     }
 
+    /// What is learned of file number `i` of the round trip: most a whole
+    /// hash, one in ten only prefixes, one in ten both.
+    fn learned_of(i: u64) -> crate::cache::Learned {
+        let prefixes = |n: u64| {
+            (0..n)
+                .map(|b| crate::cache::prefix(&blake3::hash(&[i, b].map(u64::to_le_bytes).concat())))
+                .collect()
+        };
+        let whole = Some(remembered(i).1);
+        match i % 10 {
+            0 => crate::cache::Learned {
+                prefixes: prefixes(3),
+                whole: None,
+            },
+            1 => crate::cache::Learned {
+                prefixes: prefixes(2),
+                whole,
+            },
+            _ => crate::cache::Learned {
+                prefixes: Vec::new(),
+                whole,
+            },
+        }
+    }
+
+    #[test]
+    fn remembered_files_read_back_exactly_after_learning_more_and_take_far_less_room_than_a_table() {
+        // Arrange: a cache of 300,000 files, saved.
+        const FILES: u64 = 300_000;
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let file = dir.path().join("hashes.bin");
+        let first = HashCache::at(file.clone());
+        for i in 0..FILES {
+            first.learn(remembered(i).0, learned_of(i));
+        }
+        first.save().expect("saved");
+        drop(first);
+
+        // Act: read back; more learned of a file in a thousand, and of a
+        // thousand new ones; saved, and read back again.
+        let cache = HashCache::at(file.clone());
+        let read_back = (0..FILES).all(|i| cache.learned(&remembered(i).0) == Some(learned_of(i)));
+        let (entries, bytes) = cache.in_memory().expect("read");
+        let more = |i: u64| crate::cache::Learned {
+            prefixes: learned_of(i ^ 1).prefixes,
+            whole: Some(blake3::hash(&i.to_be_bytes())),
+        };
+        for i in (0..FILES).step_by(1_000).chain(FILES..FILES + 1_000) {
+            cache.learn(remembered(i).0, more(i));
+        }
+        let learned_now = cache.learned(&remembered(2_000).0);
+        cache.save().expect("saved");
+        drop(cache);
+        let again = HashCache::at(file);
+
+        // Assert: exactly what went in, each time; under 120 bytes a file,
+        // where a table of them took about 290.
+        assert!(read_back);
+        assert_eq!(
+            learned_now.and_then(|l| l.whole),
+            more(2_000).whole,
+            "what was learned since, at once"
+        );
+        assert_eq!(entries, FILES as usize);
+        assert!(bytes / entries < 120, "{} bytes a file", bytes / entries);
+        for i in 0..FILES + 1_000 {
+            let want = match (i % 1_000 == 0 || i >= FILES, i < FILES) {
+                (true, true) => {
+                    let mut l = learned_of(i);
+                    let m = more(i);
+                    if m.prefixes.len() > l.prefixes.len() {
+                        l.prefixes = m.prefixes;
+                    }
+                    l.whole = m.whole;
+                    l
+                }
+                (true, false) => more(i),
+                (false, _) => learned_of(i),
+            };
+            assert_eq!(again.learned(&remembered(i).0), Some(want), "file {i}");
+        }
+        assert_eq!(
+            again.get(&remembered(FILES + 5).0),
+            Some(more(FILES + 5).whole.expect("whole"))
+        );
+    }
+
     #[test]
     fn a_cache_file_tss_did_not_write_is_set_aside_not_trusted() {
         // Arrange
