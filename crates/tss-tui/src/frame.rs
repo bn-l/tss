@@ -235,9 +235,10 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
         );
         x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.warn, th.chrome).bold());
     } else {
+        // Done, and plainly so: the tick, bold, in the colour things go well in.
         let items = app.engine.tree().map_or(0, |t| t.totals(DirId::ROOT).items);
-        let s = strings::fill(words.status.items, &[("count", &text::count(items))]);
-        x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.dim, th.chrome));
+        let s = strings::fill(words.status.done, &[("count", &text::count(items))]);
+        x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.good, th.chrome).bold());
     }
     let free = app.tree().and_then(|t| app.space.free(t.dir_device(app.cwd)));
     if let Some(bytes) = free {

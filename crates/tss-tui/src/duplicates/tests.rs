@@ -7,6 +7,7 @@ use tss_duplicates::{Disk, Reading};
 
 use super::*;
 use crate::app::{Options, Tab};
+use crate::testing::{screen_rows, spinning};
 
 const AREA: Rect = Rect {
     x: 0,
@@ -116,7 +117,7 @@ fn the_tab_finds_copied_files_and_folders_on_disk_lists_folders_first_and_frees_
     #[cfg(not(unix))]
     let a_allocated = a.len();
     let total = tree.totals(x).allocated + a_allocated;
-    assert_eq!(tab_figure(&app), Some(text::size(total)));
+    assert_eq!(tab_figure(&app), Some(format!("✔ {}", text::size(total))));
     assert!(closed.contains("folder ×2") && closed.contains("file ×2"), "{closed}");
     assert!(open.contains('★'), "{open}");
 }
@@ -452,7 +453,7 @@ fn shift_l_and_c_on_a_group_replace_its_copies_after_the_dialog_and_the_tab_show
         #[cfg(unix)]
         assert_ne!(inode(&root.join("d.bin")), inode(&root.join("c.bin")));
         assert!(after_clone.contains("already clones, frees nothing"), "{after_clone}");
-        assert_eq!(tab_figure(&app).as_deref(), Some("0 B"));
+        assert_eq!(tab_figure(&app).as_deref(), Some("✔ 0 B"));
     } else {
         assert!(after_clone.contains("can't clone"), "{after_clone}");
     }
@@ -616,7 +617,7 @@ fn the_tab_follows_the_filter_listing_only_the_copies_it_keeps_without_searching
     });
     assert_eq!(
         bins_figure,
-        a.map(text::size),
+        a.map(|a| format!("✔ {}", text::size(a))),
         "the figure is what the filtered list frees"
     );
     assert_eq!(
@@ -1053,12 +1054,45 @@ fn a_folder_read_again_costs_the_tab_only_what_it_holds_however_much_was_found()
     assert_eq!(d.shown, d.rows.iter().filter(|r| matches!(r, Row::Group(_))).count());
 }
 
-/// The frame in `buf`, a string a row.
-fn screen_rows(buf: &Buffer) -> Vec<String> {
-    let area = buf.area;
-    (area.top()..area.bottom())
-        .map(|y| (area.left()..area.right()).map(|x| buf[(x, y)].symbol()).collect())
-        .collect()
+#[test]
+fn a_change_after_the_search_is_done_keeps_the_tab_saying_done_while_its_list_is_built_again() {
+    // Arrange: a finished search, its list built, on the tab; a folder
+    // holding copies about to be read again, as the watch reads one that
+    // changed (the user's 10 Dec run of `/`: after the search was done, the
+    // tab's figure and header flickered back to searching 63 times).
+    let (mut app, rescanner, holding, _) = found_in_half();
+    app.tab = Tab::Duplicates;
+    let mut buf = Buffer::empty(AREA);
+    pass(&mut app, &mut buf);
+    let mut frames = vec![screen_rows(&buf)];
+    let builds = app.dupes.as_ref().expect("the tab").builds;
+
+    // Act: the folder read again, then passes of the loop until the list
+    // is built again as it now stands, each frame kept.
+    read_again(&mut app, &rescanner, holding[0]);
+    let start = Instant::now();
+    loop {
+        pass(&mut app, &mut buf);
+        frames.push(screen_rows(&buf));
+        let d = app.dupes.as_ref().expect("the tab");
+        if (d.builds > builds && d.settled()) || start.elapsed() > Duration::from_secs(20) {
+            break;
+        }
+        app.now += 0.1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Assert: built again, and every frame meanwhile said done: the tick
+    // and one figure by the tab's name, no spinner, and done in the header.
+    assert!(
+        app.dupes.as_ref().expect("the tab").builds > builds,
+        "the list was built again"
+    );
+    for rows in &frames {
+        let bar = &rows[0];
+        assert!(bar.contains('✔') && !spinning(bar) && !bar.contains('–'), "{bar}");
+        assert!(rows.iter().any(|r| r.contains("✔ done")), "{}", rows.join("\n"));
+    }
 }
 
 #[test]
@@ -1083,11 +1117,6 @@ fn while_the_search_runs_the_tab_and_its_name_say_so_with_a_spinner_and_how_far_
         },
     )
     .with_finder(Box::new(|| Finder::start(Arc::new(Disk), 2, Reading::default())));
-    let spinning = |row: &str| {
-        ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-            .iter()
-            .any(|s| row.contains(s))
-    };
 
     // Act: passes of the loop until the search is done and listed, each
     // frame's tab bar and the line under the tab's figures kept, with the

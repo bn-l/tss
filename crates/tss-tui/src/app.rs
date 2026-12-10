@@ -349,6 +349,8 @@ pub struct App {
     last_click: Option<(f64, u16, u16)>,
     /// Something changed that the next frame must show.
     pub dirty: bool,
+    /// The step the tab bar's spinners were last drawn at.
+    spun: u64,
     /// Where in the engine's feed the changes were last asked about
     /// ([`App::changes_shown`]).
     shown: Option<tss_ingest::Cursor>,
@@ -436,6 +438,7 @@ impl App {
             regions: Regions::default(),
             last_click: None,
             dirty: true,
+            spun: 0,
             shown: None,
             config: options.config,
             mouse: options.mouse,
@@ -1324,6 +1327,13 @@ impl App {
         !self.engine.is_finished() || self.incoming.is_some()
     }
 
+    /// Whether a tab's figure is still being worked out: the Smart tab's
+    /// matches, or the Duplicates tab's search. Its spinner turns by its
+    /// name until it is done, whatever tab shows.
+    pub fn spinning(&self) -> bool {
+        self.dupes.as_ref().is_some_and(|d| !d.done()) || crate::smart::spinning(self)
+    }
+
     /// Each pass of the loop: what has run its time goes. A message past
     /// its few seconds clears, with a frame to show it gone; the Duplicates
     /// tab's readers and workers are listened to whichever tab shows, and
@@ -1353,6 +1363,10 @@ impl App {
         }
         if crate::jobs::timed("tick: smart", || crate::smart::poll(self)) {
             self.dirty = true;
+        }
+        if self.spinning() {
+            let step = crate::ui::spin_step(self.now);
+            self.dirty |= std::mem::replace(&mut self.spun, step) != step;
         }
         let failed = self
             .saver
@@ -1441,9 +1455,8 @@ impl App {
         if !busy && self.rescan_all {
             due(0.0);
         }
-        // The tab bar counts what the Duplicates tab finds, and turns its
-        // spinner, whatever shows.
-        if self.dupes.as_ref().is_some_and(crate::duplicates::Dupes::busy) {
+        // The tab bar's spinners turn, whatever shows.
+        if self.spinning() {
             due(crate::ui::SPIN_STEP - self.now.rem_euclid(crate::ui::SPIN_STEP));
         }
         // Figures out of date, waiting for their pace.

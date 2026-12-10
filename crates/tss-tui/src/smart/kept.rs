@@ -37,13 +37,20 @@ enum Whole {
     GaveUp,
 }
 
+/// A job working the matches out.
+#[derive(Debug)]
+struct Job {
+    job: Running<Matches>,
+    /// Why it works them out whole; none, only where the tree changed.
+    whole: Option<Whole>,
+}
+
 /// The matches, and what is under way to keep them up to date.
 #[derive(Debug, Default)]
 pub struct Kept {
     /// The matches, and where in the engine's feed they are up to date to.
     value: Option<(Matches, Cursor)>,
-    /// A job working them out, and whether whole.
-    running: Option<(Running<Matches>, bool)>,
+    running: Option<Job>,
     /// What changed since the last job began, for the next.
     changed: Changed,
     /// The next is to be worked out whole, and why.
@@ -57,6 +64,14 @@ pub struct Kept {
 impl Kept {
     pub fn get(&self) -> Option<&Matches> {
         self.value.as_ref().map(|(m, _)| m)
+    }
+
+    /// Whether they are the whole tree's, its first scan over: what the tab
+    /// says is done. Matching only what changed, or the hourly match, leaves
+    /// them so; matching whole for any other reason doesn't.
+    pub fn done(&self) -> bool {
+        let redoing = |why: Option<Whole>| why.is_some_and(|w| w != Whole::Hourly);
+        self.value.is_some() && !redoing(self.whole) && !self.running.as_ref().is_some_and(|j| redoing(j.whole))
     }
 
     /// Whether they are up to date with the tree as last looked at: nothing
@@ -99,17 +114,18 @@ impl Kept {
             return had;
         }
         let mut changed = false;
-        if let Some((job, whole)) = &self.running {
+        if let Some(Job { job, whole }) = &self.running {
+            let whole = whole.is_some();
             match job.poll() {
                 Polled::Done(m) => {
                     debug!(
-                        whole = *whole,
+                        whole,
                         decided = m.decided,
                         matches = m.items.len(),
                         "the Smart tab's matches worked out"
                     );
                     self.value = Some((m, job.cursor));
-                    self.paces[usize::from(*whole)].ended(pass.now);
+                    self.paces[usize::from(whole)].ended(pass.now);
                     self.running = None;
                     changed = true;
                 }
@@ -181,7 +197,7 @@ impl Kept {
             } else {
                 "smart: matching changes"
             };
-            self.running = pass.start(name, work(since)).map(|job| (job, whole));
+            self.running = pass.start(name, work(since)).map(|job| Job { job, whole: why });
         }
         changed
     }

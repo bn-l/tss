@@ -204,7 +204,7 @@ fn s_ticks_exactly_the_suggested_items_and_the_label_shows_what_they_free() {
 
     // Assert
     assert_eq!(app.marks, suggested.into_iter().collect());
-    assert!(bar.contains(&format!("Smart  {}", text::size(frees))), "{bar}");
+    assert!(bar.contains(&format!("Smart  ✔ {}", text::size(frees))), "{bar}");
     assert_eq!(app.smart.matches().map(|m| m.suggested), Some(frees));
 }
 

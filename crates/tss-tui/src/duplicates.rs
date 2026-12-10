@@ -204,8 +204,10 @@ pub struct Dupes {
     small: ToRead,
     small_read: usize,
     small_total: usize,
-    /// The spinner's step last drawn.
-    spun: u64,
+    /// The tab says the search is done: from when it first settled, while
+    /// its list is built again as the tree changes, since what a change
+    /// takes off comes off the list at once; until the list is cleared.
+    done: bool,
     /// Bytes read, kept once the readers have gone.
     read: u64,
     pub cursor: usize,
@@ -278,7 +280,7 @@ impl Dupes {
             small: ToRead::default(),
             small_read: 0,
             small_total: 0,
-            spun: 0,
+            done: false,
             read: 0,
             cursor: 0,
             scroll: 0,
@@ -334,10 +336,15 @@ impl Dupes {
         self.stage != Stage::Done
     }
 
-    /// The search done, and its list built as it now stands: only then
-    /// does the tab say it is done, so what it says and what it lists agree.
+    /// The search done, and its list built as it now stands.
     pub fn settled(&self) -> bool {
         !self.busy() && self.listing.is_none() && !self.stale
+    }
+
+    /// Whether the tab says it is done: only once it has settled, so what
+    /// it says and what it lists agree, and then until its list is cleared.
+    pub fn done(&self) -> bool {
+        self.done
     }
 
     /// Before folder `dir` is scanned again: notes where each folder the
@@ -505,6 +512,7 @@ impl Dupes {
 
     /// The list goes, to be built afresh: what it held no longer stands.
     fn clear_list(&mut self) {
+        self.done = false;
         self.list.clear();
         self.lines = Lines::default();
         self.rows.clear();
@@ -624,10 +632,12 @@ pub fn poll(app: &mut App) -> bool {
     }
     changed |= advance(app);
     changed |= list(app);
-    // Its spinner turns while the search runs, whatever tab shows.
-    if let Some(d) = app.dupes.as_mut().filter(|d| d.busy()) {
-        let step = ui::spin_step(app.now);
-        changed |= std::mem::replace(&mut d.spun, step) != step;
+    if let Some(d) = app.dupes.as_mut()
+        && !d.done
+        && d.settled()
+    {
+        d.done = true;
+        changed = true;
     }
     changed
 }
@@ -1147,24 +1157,22 @@ fn lines_of<'a>(open: &HashSet<Key>, l: &'a Listed, i: usize) -> impl Iterator<I
 }
 
 /// The figure beside the tab's name: the bound, the range, or the total;
-/// after a spinner while the search runs, so it never looks done before it
-/// is.
+/// after a spinner until the search is done, so it never looks done before
+/// it is, and a tick once it is.
 pub fn tab_figure(app: &App) -> Option<String> {
     let d = app.dupes.as_ref()?;
+    if d.done() {
+        return Some(format!("{} {}", ui::done_mark(app.theme.ascii), text::size(d.low)));
+    }
     let figure = match d.stage {
         Stage::Waiting | Stage::Sizing => format!("≤ {}", text::size(d.bound)),
-        Stage::Done if d.settled() => text::size(d.low),
         _ => format!(
             "{}–{}",
             text::size(d.low),
             text::size(d.low.saturating_add(d.unsettled))
         ),
     };
-    Some(if d.busy() {
-        format!("{} {figure}", ui::spinner(app.now, app.theme.ascii))
-    } else {
-        figure
-    })
+    Some(format!("{} {figure}", ui::spinner(app.now, app.theme.ascii)))
 }
 
 /// What a key does on the tab.
@@ -1354,7 +1362,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             ),
             Ink::new(th.text, th.panel).bold(),
         ),
-        Stage::Done if d.settled() => (
+        Stage::Done if d.done() => (
             strings::fill(
                 w.done,
                 &[
@@ -1413,7 +1421,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         Stage::Done => (None, w.keys.to_owned()),
     };
     let mut x = r.x + 2;
-    if d.busy() {
+    if !d.done() {
         let spin = ui::spinner(app.now, th.ascii);
         x = ui::put(buf, x, r.y + 1, spin, 2, Ink::new(th.accent, th.panel)) + 1;
     }

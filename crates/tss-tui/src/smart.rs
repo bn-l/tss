@@ -539,9 +539,26 @@ pub fn poll(app: &mut App) -> bool {
     changed
 }
 
-/// The figure beside the tab's name: what the suggested items would free.
+/// The figure beside the tab's name: what the suggested items would free,
+/// after a spinner until the matches are the whole tree's, and a tick once
+/// they are, so it never looks done before it is.
 pub fn tab_figure(app: &App) -> Option<String> {
-    app.smart.matches().map(|m| text::size(m.suggested))
+    app.smart.rules.as_ref()?;
+    let mark = if app.smart.found.done() {
+        ui::done_mark(app.theme.ascii)
+    } else {
+        ui::spinner(app.now, app.theme.ascii)
+    };
+    Some(match app.smart.matches() {
+        Some(m) => format!("{mark} {}", text::size(m.suggested)),
+        None => mark.to_owned(),
+    })
+}
+
+/// Whether the tab's spinner turns: it has rules, and its matches aren't
+/// yet the whole tree's.
+pub fn spinning(app: &App) -> bool {
+    app.smart.rules.is_some() && app.tabs().contains(&Tab::Smart) && !app.smart.found.done()
 }
 
 /// What a key does on the tab.
@@ -844,6 +861,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         return;
     }
     let scanning = app.scanning();
+    let spin = ui::spinner(app.now, th.ascii);
     let marks = app.marks.clone();
     let (Some(tree), s) = (app.engine.tree(), &mut app.smart) else {
         return;
@@ -876,13 +894,19 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             ("count", &text::count(m.items.len() as u64)),
         ],
     );
-    if scanning {
-        head = format!("{head} · {}", w.smart.matching);
-    }
-    let ink = if scanning {
-        Ink::new(th.text, th.panel).bold()
-    } else {
+    // Done once the matches are the whole tree's; till then a spinner, and
+    // what it is matching.
+    let ink = if s.found.done() {
+        head = strings::fill(w.smart.done, &[("head", &head)]);
         Ink::new(th.good, th.panel).bold()
+    } else {
+        let doing = if scanning {
+            w.smart.matching
+        } else {
+            w.smart.matching_all
+        };
+        head = format!("{spin} {head} · {doing}");
+        Ink::new(th.text, th.panel).bold()
     };
     ui::put(buf, r.x + 2, r.y, &head, r.width.saturating_sub(4), ink);
     ui::put(

@@ -70,6 +70,21 @@ pub fn text(buf: &Buffer) -> String {
     buf.content().iter().map(|c| c.symbol()).collect()
 }
 
+/// What a frame shows, a string a row.
+pub fn screen_rows(buf: &Buffer) -> Vec<String> {
+    let area = buf.area;
+    (area.top()..area.bottom())
+        .map(|y| (area.left()..area.right()).map(|x| buf[(x, y)].symbol()).collect())
+        .collect()
+}
+
+/// Whether `row` shows a spinner.
+pub fn spinning(row: &str) -> bool {
+    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        .iter()
+        .any(|s| row.contains(s))
+}
+
 /// An engine holding the whole scan of the tree generated from `seed`,
 /// about `entries` entries.
 pub fn scanned(seed: u64, entries: u64) -> Engine {

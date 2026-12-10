@@ -2055,6 +2055,46 @@ fn the_status_bar_shows_the_memory_in_use_and_says_when_a_scan_went_over_its_lim
 }
 
 #[test]
+fn the_status_bar_says_done_with_a_tick_once_the_scan_has_finished_and_not_before() {
+    // Arrange: a generated tree's scan, its messages kept, and the
+    // interface over the first half of them: the scan still running.
+    let sim = std::sync::Arc::new(tss_fakefs::generate(&tss_fakefs::Shape::new(3, 3_000)));
+    let scan = tss_scan::Scan::new(
+        tss_fakefs::memfs::MemFs::new(sim),
+        std::path::PathBuf::from("/"),
+        tss_scan::ScanOptions::default(),
+    );
+    let mut first = Vec::new();
+    tss_fakefs::run_scan(&scan, 2, 3, |m| first.push(m));
+    let second = first.split_off(first.len() / 2);
+    let mut engine = tss_ingest::Engine::new(b"home", tss_ingest::Keep::Tree);
+    for m in first {
+        engine.apply(m);
+    }
+    let mut app = App::new(engine, Options::default());
+    let status = |buf: &Buffer| {
+        let y = buf.area.bottom() - 1;
+        (buf.area.left()..buf.area.right())
+            .map(|x| buf[(x, y)].symbol())
+            .collect::<String>()
+    };
+
+    // Act: a frame while it runs; the rest of it, and a frame after.
+    let during = status(&frame(&mut app));
+    for m in second {
+        app.scanning_engine().apply(m);
+    }
+    app.scan_finished();
+    let after = status(&frame(&mut app));
+
+    // Assert: scanning, then done with its tick, in the status bar.
+    let done = STRINGS.status.done.split_once('{').expect("a count").0;
+    assert!(done.starts_with('✔'), "{done}");
+    assert!(during.contains("scanning") && !during.contains('✔'), "{during}");
+    assert!(after.contains(done), "{after}");
+}
+
+#[test]
 fn the_status_bar_says_how_much_room_is_left_on_the_volume_of_the_folder_on_screen() {
     // Arrange: a folder on disk, scanned.
     let dir = tempfile::tempdir().expect("a temporary folder");
