@@ -1296,3 +1296,82 @@ fn a_file_named_in_thousands_of_folders_costs_each_name_the_folders_above_it_not
     assert_eq!(tree.held, fresh.held);
     assert_eq!(tree.hard_linked(), (1, NAMES));
 }
+
+#[test]
+fn a_folder_of_files_with_other_names_read_again_with_a_few_changed_costs_those_and_keeps_every_total_exact() {
+    // Arrange: `w` holds 2,000 files each with a second name in `t`, and
+    // 50 files of one name; the listing read again has one name renamed,
+    // one gone, one file new with another name, a second name here for
+    // one, and a file of one name grown.
+    const TWINS: u64 = 2_000;
+    let dir = RawEntry {
+        kind: EntryKind::Dir,
+        flags: EntryFlags::STATTED,
+        device: 1,
+        ..RawEntry::default()
+    };
+    let file = |inode: u64, links: u32, size: u64| RawEntry {
+        kind: EntryKind::File,
+        flags: EntryFlags::STATTED,
+        allocated: size,
+        apparent: size,
+        inode,
+        links,
+        device: 1,
+        ..RawEntry::default()
+    };
+    let twins = |skip: &[u64]| {
+        let mut batch = EntryBatch::default();
+        for i in (0..TWINS).filter(|i| !skip.contains(i)) {
+            batch.push(format!("twin-{i}").as_bytes(), file(1_000 + i, 2, 4_096));
+        }
+        batch
+    };
+    let mut before = twins(&[]);
+    for i in 0..50 {
+        before.push(format!("one-{i}").as_bytes(), file(9_000 + i, 1, 512));
+    }
+    let mut after = twins(&[6, 7]);
+    after.push(b"renamed-6", file(1_006, 2, 4_096));
+    after.push(b"twin-5-again", file(1_005, 2, 4_096));
+    after.push(b"new-twin", file(50_000, 2, 8_192));
+    for i in 0..50 {
+        after.push(
+            format!("one-{i}").as_bytes(),
+            file(9_000 + i, 1, if i == 3 { 9_999 } else { 512 }),
+        );
+    }
+    let build = |w_listing: &EntryBatch| {
+        let ids = DirIds::default();
+        let mut tree = Tree::new(b"root", &dir);
+        let (t, w) = (ids.next(), ids.next());
+        let mut top = EntryBatch::default();
+        top.push(b"t", dir);
+        top.push(b"w", dir);
+        tree.apply_chunk(DirId::ROOT, &top, &[t, w]);
+        tree.apply_chunk(t, &twins(&[]), &[]);
+        tree.close_dir(t, DirStatus::Listed);
+        tree.apply_chunk(w, w_listing, &[]);
+        tree.close_dir(w, DirStatus::Listed);
+        tree.close_dir(DirId::ROOT, DirStatus::Listed);
+        tree.finish();
+        (tree, w)
+    };
+    let (mut tree, w) = build(&before);
+
+    // Act
+    count::reset();
+    tree.relist(w, &dir, &after).expect("read again");
+    let visits = count::visits();
+
+    // Assert: the work was the folder's names looked up once, and the few
+    // changed; every total, share and count of names is a fresh build's.
+    assert!(visits <= TWINS + 200, "{visits} records visited");
+    let (fresh, _) = build(&after);
+    for d in fresh.top_down(DirId::ROOT) {
+        assert_eq!(tree.totals(d), fresh.totals(d), "{d:?}");
+        assert_eq!(tree.shared(d), fresh.shared(d), "{d:?}");
+    }
+    assert_eq!(tree.held, fresh.held);
+    assert_eq!(tree.hard_linked(), fresh.hard_linked());
+}

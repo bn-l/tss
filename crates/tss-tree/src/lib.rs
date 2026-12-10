@@ -19,7 +19,7 @@ mod records;
 pub mod snapshot;
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use fold::Compacted;
@@ -488,11 +488,7 @@ impl Tree {
     /// The interned index of a device, or `None` if 65,536 distinct devices
     /// have already been recorded.
     pub fn try_device(&mut self, device: u64) -> Option<u16> {
-        if self.devices.len() <= 16 {
-            if let Some(i) = self.devices.iter().position(|&d| d == device) {
-                return Some(i as u16);
-            }
-        } else if let Some(&i) = self.device_map.get(&device) {
+        if let Some(i) = self.known_device(device) {
             return Some(i);
         }
         let idx = u16::try_from(self.devices.len()).ok()?;
@@ -503,6 +499,15 @@ impl Tree {
             self.device_map.insert(device, idx);
         }
         Some(idx)
+    }
+
+    /// The interned index of a device already recorded.
+    fn known_device(&self, device: u64) -> Option<u16> {
+        if self.devices.len() <= 16 {
+            self.devices.iter().position(|&d| d == device).map(|i| i as u16)
+        } else {
+            self.device_map.get(&device).copied()
+        }
     }
 
     /// The interned index of a device.
@@ -932,8 +937,11 @@ impl Tree {
     /// Removes only the hard-link entries directly inside `dir` (keeping any in
     /// its subdirectories or outside `dir`), subtracting each link's size from
     /// `dir` and its ancestors up to the lowest ancestor still holding a name.
-    fn forget_direct_links(&mut self, dir: DirId) {
+    fn forget_direct_links(&mut self, dir: DirId, unchanged: &HashSet<LinkKey>) {
         for key in self.named_in_any(&[dir]) {
+            if unchanged.contains(&key) {
+                continue;
+            }
             self.weigh_link(key, false);
             let link = &self.links[&key];
             let (here, kept): (Vec<LinkEntry>, Vec<LinkEntry>) =
@@ -961,7 +969,63 @@ impl Tree {
                 self.weigh_link(key, true);
             }
         }
-        self.named_in.remove(&dir);
+        // The names here of files unchanged stay indexed, as they stay.
+        match self.named_in.get_mut(&dir) {
+            Some(keys) if !unchanged.is_empty() => keys.retain(|k| unchanged.contains(k)),
+            _ => {
+                self.named_in.remove(&dir);
+            }
+        }
+    }
+
+    /// The files of several names that `batch`, folder `dir`'s listing read
+    /// again, holds as the tree does: each with the same names here, the
+    /// same sizes, and as many names in all. What they count here and above
+    /// stands as it is, so reading the folder again neither takes them out
+    /// nor puts them back: its cost follows what changed, not what it holds.
+    /// On `/` (9 Dec), one folder of hundreds of thousands of them, read
+    /// again every few seconds, held the interface up a second each time.
+    fn unchanged_links(&self, dir: DirId, batch: &EntryBatch) -> HashSet<LinkKey> {
+        let Some(keys) = self.named_in.get(&dir) else {
+            return HashSet::new();
+        };
+        // Each file of several names the listing holds: how many names it
+        // has here, their hashes summed and xored (an order-free mark of the
+        // set), its sizes, and how many names it has in all.
+        type Listed = (u32, u64, u64, u64, u64, u32);
+        let mut listed: HashMap<LinkKey, Listed> = HashMap::with_capacity(keys.len());
+        for (name, e) in batch.iter() {
+            if e.vanished() || e.is_dir() || !e.has_other_names() {
+                continue;
+            }
+            let Some(device) = self.known_device(e.device) else {
+                continue;
+            };
+            let hash = tss_os::fs::fnv1a64(name);
+            let l = listed
+                .entry((device, e.inode))
+                .or_insert((0, 0, 0, e.allocated, e.apparent, e.links));
+            (l.0, l.1, l.2) = (l.0 + 1, l.1.wrapping_add(hash), l.2 ^ hash);
+        }
+        let mut unchanged = HashSet::new();
+        for &key in keys {
+            let (Some(link), Some(&(count, sum, xor, allocated, apparent, nlink))) =
+                (self.links.get(&key), listed.get(&key))
+            else {
+                continue;
+            };
+            if (link.allocated, link.apparent, link.nlink) != (allocated, apparent, nlink) {
+                continue;
+            }
+            let here = self
+                .link_entries(&key, link)
+                .filter(|&(d, _)| d == dir)
+                .fold((0, 0u64, 0u64), |(n, s, x), (_, h)| (n + 1, s.wrapping_add(h), x ^ h));
+            if here == (count, sum, xor) {
+                unchanged.insert(key);
+            }
+        }
+        unchanged
     }
 
     /// Marks `parent` and its ancestors as having one more unfinished piece so
@@ -1124,8 +1188,9 @@ impl Tree {
             }
         });
         let mut kept: HashMap<Vec<u8>, DirId> = self.children(dir).map(|c| (self.name(c).to_vec(), c)).collect();
+        let unchanged = self.unchanged_links(dir, batch);
         self.take_up(dir, gone_files);
-        self.forget_direct_links(dir);
+        self.forget_direct_links(dir, &unchanged);
         self.live_files -= u64::from(self.dirs[dir.index()].files_len);
         self.dirs[dir.index()].files_len = 0;
 
@@ -1150,7 +1215,13 @@ impl Tree {
             }
             add.items += 1;
             add.newest = add.newest.max(e.mtime);
-            if !(e.has_other_names() && self.another_name(dir, name, e)) {
+            // A file of several names unchanged was never taken out.
+            let counted = e.has_other_names()
+                && (self
+                    .known_device(e.device)
+                    .is_some_and(|d| unchanged.contains(&(d, e.inode)))
+                    || self.another_name(dir, name, e));
+            if !counted {
                 add.allocated = add.allocated.saturating_add(e.allocated);
                 add.apparent = add.apparent.saturating_add(e.apparent);
             }

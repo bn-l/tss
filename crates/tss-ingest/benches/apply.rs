@@ -58,3 +58,85 @@ fn whole_tree(bencher: Bencher) {
 fn totals_only(bencher: Bencher) {
     apply(bencher, Keep::Totals);
 }
+
+/// Files in the wide folder read again: about the 443,000 small files of
+/// one folder on `/` (10 Dec), read again every 10 s or so as it changed.
+const WIDE: u64 = 500_000;
+
+/// The wide folder's listing, its file `grown` that much larger, each
+/// file of `links` names.
+fn wide_listing(grown: u64, links: u32) -> tss_scan::EntryBatch {
+    let mut batch = tss_scan::EntryBatch::default();
+    for f in 0..WIDE {
+        let size = 4_096 + (f * 7_919) % 60_000 + if f == 3 { grown } else { 0 };
+        batch.push(
+            format!("cache-entry-{f:012}.dat").as_bytes(),
+            tss_scan::RawEntry {
+                kind: tss_scan::EntryKind::File,
+                flags: tss_scan::EntryFlags::STATTED,
+                inode: 10 + f,
+                links,
+                device: 1,
+                allocated: size,
+                apparent: size,
+                mtime: 1_700_000_000,
+                ..tss_scan::RawEntry::default()
+            },
+        );
+    }
+    batch
+}
+
+/// An engine over a tree whose one folder holds [`WIDE`] files, each of
+/// `links` names, their others in a folder beside it; and that folder.
+fn wide_engine(links: u32) -> (Engine, tss_scan::DirId) {
+    let dir = |inode| tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        flags: tss_scan::EntryFlags::STATTED,
+        inode,
+        device: 1,
+        ..tss_scan::RawEntry::default()
+    };
+    let ids = tss_scan::DirIds::default();
+    let mut tree = tss_tree::Tree::new(b"top", &dir(1));
+    let (wide, twins) = (ids.next(), ids.next());
+    let mut top = tss_scan::EntryBatch::default();
+    top.push(b"wide", dir(2));
+    top.push(b"twins", dir(3));
+    tree.apply_chunk(tss_scan::DirId::ROOT, &top, &[wide, twins]);
+    tree.apply_chunk(wide, &wide_listing(0, links), &[]);
+    tree.close_dir(wide, tss_tree::DirStatus::Listed);
+    if links > 1 {
+        tree.apply_chunk(twins, &wide_listing(0, links), &[]);
+    }
+    tree.close_dir(twins, tss_tree::DirStatus::Listed);
+    tree.close_dir(tss_scan::DirId::ROOT, tss_tree::DirStatus::Listed);
+    tree.finish();
+    (Engine::loaded(b"top", tree), wide)
+}
+
+/// Putting a wide folder's listing, read again, into the tree: what it
+/// holds the interface thread for, its files of one name each, or each
+/// with a second name elsewhere, as a package store's and the projects
+/// using it are. Sorting its files, aside, isn't counted.
+#[divan::bench(args = [1, 2], sample_count = 10)]
+fn relist_wide(bencher: Bencher, links: u32) {
+    let own = tss_scan::RawEntry {
+        kind: tss_scan::EntryKind::Dir,
+        flags: tss_scan::EntryFlags::STATTED,
+        inode: 2,
+        device: 1,
+        ..tss_scan::RawEntry::default()
+    };
+    let listing = wide_listing(1 << 20, links);
+    bencher
+        .counter(ItemsCount::new(WIDE as usize))
+        .with_inputs(|| wide_engine(links))
+        .bench_local_values(|(mut engine, wide)| {
+            engine
+                .relist(wide, &own, &listing)
+                .expect("a tree")
+                .expect("read again");
+            engine
+        });
+}
