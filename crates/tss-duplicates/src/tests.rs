@@ -896,7 +896,8 @@ mod caching {
 
     impl Source for Counting {
         type File = fs::File;
-        const AT_ONCE: usize = Disk::AT_ONCE;
+        const OPENS_AT_ONCE: usize = Disk::OPENS_AT_ONCE;
+        const LOOKS_AT_ONCE: usize = Disk::LOOKS_AT_ONCE;
 
         fn open(&self, path: &Path) -> io::Result<Opened<fs::File>> {
             self.opens.fetch_add(1, Ordering::Relaxed);
@@ -2331,16 +2332,17 @@ fn reading_ahead_reads_each_block_of_a_big_file_once_in_order() {
 }
 
 #[test]
-fn no_more_files_are_opened_or_looked_at_at_once_than_the_source_allows() {
-    // Arrange: a source letting 2 files be opened or looked at at once,
+fn no_more_files_are_opened_nor_looked_at_at_once_than_the_source_allows_each() {
+    // Arrange: a source letting 2 files be opened at once and 3 looked at,
     // each taking a while; 8 readers, 48 one-file jobs.
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Slow {
-        bytes: Bytes,
+    /// Calls of one kind under way, and the most at once.
+    #[derive(Default)]
+    struct AtOnce {
         now: AtomicUsize,
         most: AtomicUsize,
     }
-    impl Slow {
+    impl AtOnce {
         fn hold(&self) {
             let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
@@ -2348,15 +2350,21 @@ fn no_more_files_are_opened_or_looked_at_at_once_than_the_source_allows() {
             self.now.fetch_sub(1, Ordering::SeqCst);
         }
     }
+    struct Slow {
+        bytes: Bytes,
+        opens: AtOnce,
+        looks: AtOnce,
+    }
     impl Source for Slow {
         type File = <Bytes as Source>::File;
-        const AT_ONCE: usize = 2;
+        const OPENS_AT_ONCE: usize = 2;
+        const LOOKS_AT_ONCE: usize = 3;
         fn open(&self, path: &Path) -> io::Result<Opened<Self::File>> {
-            self.hold();
+            self.opens.hold();
             self.bytes.open(path)
         }
         fn look(&self, _: &Path) -> io::Result<Option<crate::Looked>> {
-            self.hold();
+            self.looks.hold();
             Ok(None)
         }
         fn read_at(&self, file: &mut Self::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -2371,8 +2379,8 @@ fn no_more_files_are_opened_or_looked_at_at_once_than_the_source_allows() {
                 .map(|n| (PathBuf::from(n), n.as_bytes().to_vec()))
                 .collect(),
         ),
-        now: AtomicUsize::new(0),
-        most: AtomicUsize::new(0),
+        opens: AtOnce::default(),
+        looks: AtOnce::default(),
     });
     let dir = tempfile::tempdir().expect("a temporary folder");
     let reading = Reading {
@@ -2393,13 +2401,18 @@ fn no_more_files_are_opened_or_looked_at_at_once_than_the_source_allows() {
         })
         .sum();
 
-    // Assert: every file hashed, two at a time at most, and two at times:
-    // the readers did run together; the others' wait counted for the log.
+    // Assert: every file hashed; opened two at a time at most and looked at
+    // three, and as many at times: the readers did run together; the
+    // others' waits counted for the log.
     assert_eq!(hashed, names.len());
-    assert_eq!(source.most.load(Ordering::SeqCst), 2);
+    let most = |a: &AtOnce| a.most.load(Ordering::SeqCst);
+    assert_eq!((most(&source.opens), most(&source.looks)), (2, 3));
     let stats = finder.stats();
     assert_eq!((stats.opens, stats.looks), (48, 48));
-    assert!(!stats.waited.is_zero(), "{stats:?}");
+    assert!(
+        !stats.waited_to_open.is_zero() && !stats.waited_to_look.is_zero(),
+        "{stats:?}"
+    );
 }
 
 #[cfg(unix)]

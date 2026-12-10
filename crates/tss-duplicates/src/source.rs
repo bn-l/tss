@@ -42,10 +42,11 @@ pub trait Source: Sync {
     /// An open file; files are read on several threads at once.
     type File: Send;
 
-    /// How many files the readers may open or look at at once: past this,
-    /// each costs the OS more than the extra one gains. No limit unless the
-    /// source says.
-    const AT_ONCE: usize = usize::MAX;
+    /// How many files the readers may open at once, and look at at once:
+    /// past these, each costs the OS more than the extra one gains. No limit
+    /// unless the source says.
+    const OPENS_AT_ONCE: usize = usize::MAX;
+    const LOOKS_AT_ONCE: usize = usize::MAX;
 
     /// Opens the file at `path`.
     ///
@@ -120,9 +121,13 @@ impl Source for Disk {
     /// threads opening small files got through fewer a second than 5 did,
     /// at four times the CPU a file; with 32 readers and 6 opens at once,
     /// half the CPU and 10% more files a second than with none held back.
+    /// Looking at a file contends far less: 16 at once looked at 1.5 times
+    /// as many a second as 6, and 32 little more, at more CPU a file. On
+    /// `/` (10 Dec) 22 readers at a time waited on a limit of 6 to look.
     /// Elsewhere opening is cheap, and an open that waits on the disk is
     /// better not held back.
-    const AT_ONCE: usize = if cfg!(target_os = "macos") { 6 } else { usize::MAX };
+    const OPENS_AT_ONCE: usize = if cfg!(target_os = "macos") { 6 } else { usize::MAX };
+    const LOOKS_AT_ONCE: usize = if cfg!(target_os = "macos") { 16 } else { usize::MAX };
 
     fn open(&self, path: &Path) -> io::Result<Opened<File>> {
         let file = tss_os::fs::open_read_nofollow_nonblock(path)?;

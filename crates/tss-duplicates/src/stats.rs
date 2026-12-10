@@ -6,9 +6,9 @@
 //! reads; readers short of work spend little time on jobs at all. Nothing
 //! here names a file.
 //!
-//! The readers open and look at files [`Source::AT_ONCE`] at a time at
-//! most ([`Gate`]): where opening contends inside the OS, more at once
-//! gets through fewer.
+//! The readers open files [`Source::OPENS_AT_ONCE`] at a time at most, and
+//! look at them [`Source::LOOKS_AT_ONCE`] at a time ([`Gate`]): where
+//! these contend inside the OS, more at once gets through fewer.
 
 use std::fmt;
 use std::io;
@@ -26,8 +26,9 @@ pub(crate) struct Calls {
     open_ns: AtomicU64,
     looks: AtomicU64,
     look_ns: AtomicU64,
-    /// Time spent waiting for a turn to open or look.
-    wait_ns: AtomicU64,
+    /// Time spent waiting for a turn to open, and to look.
+    open_wait_ns: AtomicU64,
+    look_wait_ns: AtomicU64,
     reads: AtomicU64,
     read_ns: AtomicU64,
     /// Time readers spent on jobs they finished, each reader's added up.
@@ -103,13 +104,14 @@ impl Drop for Turn<'_> {
 }
 
 /// A source whose opens, looks and reads are timed into [`Calls`], and
-/// whose opens and looks are let through [`Source::AT_ONCE`] at a time.
+/// whose opens and looks are each let through so many at a time.
 #[derive(Debug)]
 pub(crate) struct Timed<S> {
     pub source: Arc<S>,
     pub calls: Arc<Calls>,
     /// None where the source allows as many at once as there are readers.
-    pub gate: Option<Gate>,
+    pub opens: Option<Gate>,
+    pub looks: Option<Gate>,
 }
 
 impl<S: Source> Timed<S> {
@@ -118,25 +120,27 @@ impl<S: Source> Timed<S> {
         Timed {
             source,
             calls,
-            gate: (S::AT_ONCE < readers).then(|| Gate::new(S::AT_ONCE.max(1))),
+            opens: (S::OPENS_AT_ONCE < readers).then(|| Gate::new(S::OPENS_AT_ONCE.max(1))),
+            looks: (S::LOOKS_AT_ONCE < readers).then(|| Gate::new(S::LOOKS_AT_ONCE.max(1))),
         }
     }
+}
 
-    /// A turn to open or look at a file, once one is free.
-    fn turn(&self) -> Option<Turn<'_>> {
-        let gate = self.gate.as_ref()?;
-        let began = Instant::now();
-        let turn = gate.enter();
-        add_since(&self.calls.wait_ns, began);
-        Some(turn)
-    }
+/// A turn through `gate`, if there is one, once one is free; the wait
+/// added to `waited`.
+fn turn<'a>(gate: Option<&'a Gate>, waited: &AtomicU64) -> Option<Turn<'a>> {
+    let gate = gate?;
+    let began = Instant::now();
+    let turn = gate.enter();
+    add_since(waited, began);
+    Some(turn)
 }
 
 impl<S: Source + Send> Source for Timed<S> {
     type File = S::File;
 
     fn open(&self, path: &Path) -> io::Result<Opened<S::File>> {
-        let _turn = self.turn();
+        let _turn = turn(self.opens.as_ref(), &self.calls.open_wait_ns);
         let began = Instant::now();
         let opened = self.source.open(path);
         self.calls.opens.fetch_add(1, Ordering::Relaxed);
@@ -145,7 +149,7 @@ impl<S: Source + Send> Source for Timed<S> {
     }
 
     fn look(&self, path: &Path) -> io::Result<Option<Looked>> {
-        let _turn = self.turn();
+        let _turn = turn(self.looks.as_ref(), &self.calls.look_wait_ns);
         let began = Instant::now();
         let looked = self.source.look(path);
         self.calls.looks.fetch_add(1, Ordering::Relaxed);
@@ -178,8 +182,9 @@ pub struct Stats {
     /// Files looked at without opening, and the time that took in all.
     pub looks: u64,
     pub look_time: Duration,
-    /// The time readers waited for a turn to open or look, in all.
-    pub waited: Duration,
+    /// The time readers waited for a turn to open, and to look, in all.
+    pub waited_to_open: Duration,
+    pub waited_to_look: Duration,
     /// Files whose hash, or what was learned of them, was remembered, and
     /// files looked up and not.
     pub cache_hits: u64,
@@ -202,7 +207,8 @@ impl Calls {
             open_ns: AtomicU64::new(0),
             looks: AtomicU64::new(0),
             look_ns: AtomicU64::new(0),
-            wait_ns: AtomicU64::new(0),
+            open_wait_ns: AtomicU64::new(0),
+            look_wait_ns: AtomicU64::new(0),
             reads: AtomicU64::new(0),
             read_ns: AtomicU64::new(0),
             busy_ns: AtomicU64::new(0),
@@ -253,7 +259,8 @@ impl Calls {
             open_time: time(&self.open_ns),
             looks: self.looks.load(Ordering::Relaxed),
             look_time: time(&self.look_ns),
-            waited: time(&self.wait_ns),
+            waited_to_open: time(&self.open_wait_ns),
+            waited_to_look: time(&self.look_wait_ns),
             cache_hits,
             cache_misses,
             reads: self.reads.load(Ordering::Relaxed),
