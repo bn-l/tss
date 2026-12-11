@@ -72,7 +72,7 @@ fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
         panes::dim(buf, tab, th.bg, 0.5);
     }
     match app.overlay.clone() {
-        Some(Overlay::Help { scroll }) => help::draw(app, buf, area, scroll),
+        Some(Overlay::Help { scroll, search }) => help::draw(app, buf, area, scroll, &search),
         Some(Overlay::Options { row }) => options::draw(app, buf, area, row),
         Some(Overlay::Errors { row }) => errors::draw(app, buf, area, row),
         Some(Overlay::Delete { summary, asking }) => delete::draw(app, buf, area, &summary, asking),

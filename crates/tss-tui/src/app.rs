@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
-use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use tracing::{debug, info, warn};
 use tss_config::settings::{NCDU_REVERSE, NCDU_SORT};
@@ -140,7 +140,9 @@ pub enum Request {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Overlay {
     /// The keys, scrolled down this many lines.
-    Help { scroll: usize },
+    /// The help, scrolled down `scroll` lines, listing only the keys that
+    /// match `search`.
+    Help { scroll: usize, search: String },
     /// The options, the cursor on this row.
     Options { row: usize },
     /// What couldn't be read, the cursor on this problem.
@@ -1720,6 +1722,17 @@ impl App {
         {
             return;
         }
+        if let Some(Overlay::Help { scroll, search }) = &mut self.overlay {
+            search.extend(
+                text.lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(|c| !c.is_control()),
+            );
+            *scroll = 0;
+            return;
+        }
         info!(chars = text.chars().count(), "a paste, let be");
         self.say(self.words.message.paste_ignored);
     }
@@ -1748,7 +1761,7 @@ impl App {
             Some(Overlay::Filter { row }) => filter::key(self, row, k),
             Some(Overlay::Delete { .. }) => delete::key(self, k),
             Some(Overlay::Replace(_)) => crate::duplicates::replacing::key(self, k),
-            Some(Overlay::Help { scroll }) => self.help_key(scroll, keys::action(Scope::Help, &k)),
+            Some(Overlay::Help { scroll, search }) => self.help_key(scroll, search, k),
             None => {
                 let on_tab = match self.tab {
                     Tab::Ncdu => keys::action(Scope::Ncdu, &k),
@@ -1776,7 +1789,12 @@ impl App {
     fn act(&mut self, action: Action) {
         match action {
             Action::Quit => crate::quitting::ask(self),
-            Action::Help => self.overlay = Some(Overlay::Help { scroll: 0 }),
+            Action::Help => {
+                self.overlay = Some(Overlay::Help {
+                    scroll: 0,
+                    search: String::new(),
+                });
+            }
             Action::Info => self.info = !self.info,
             Action::Dismiss if self.info => self.info = false,
             Action::Dismiss => self.marks.clear(),
@@ -1857,22 +1875,33 @@ impl App {
     }
 
     /// The help's keys, scrolled down `scroll` lines.
-    fn help_key(&mut self, scroll: usize, action: Option<Action>) {
+    /// A key in the help: typed into its search, which starts the list
+    /// again from its top, or as the help's keys say. Esc clears the search
+    /// first, and closes the help only with nothing searched for.
+    fn help_key(&mut self, scroll: usize, mut search: String, k: KeyEvent) {
         let page = usize::from(self.regions.help_rows.max(1));
-        let scroll = match action {
-            Some(Action::Down) => scroll.saturating_add(1),
-            Some(Action::Up) => scroll.saturating_sub(1),
-            Some(Action::PageDown) => scroll.saturating_add(page),
-            Some(Action::PageUp) => scroll.saturating_sub(page),
-            Some(Action::Home) => 0,
-            Some(Action::End) => usize::MAX,
-            Some(Action::Close) => {
-                self.overlay = None;
-                return;
+        let scroll = if keys::typed(&mut search, &k) {
+            0
+        } else {
+            match keys::action(Scope::Help, &k) {
+                Some(Action::Close) if k.code == KeyCode::Esc && !search.is_empty() => {
+                    search.clear();
+                    0
+                }
+                Some(Action::Close) => {
+                    self.overlay = None;
+                    return;
+                }
+                Some(Action::Down) => scroll.saturating_add(1),
+                Some(Action::Up) => scroll.saturating_sub(1),
+                Some(Action::PageDown) => scroll.saturating_add(page),
+                Some(Action::PageUp) => scroll.saturating_sub(page),
+                Some(Action::Home) => 0,
+                Some(Action::End) => usize::MAX,
+                _ => scroll,
             }
-            _ => scroll,
         };
-        self.overlay = Some(Overlay::Help { scroll });
+        self.overlay = Some(Overlay::Help { scroll, search });
     }
 
     fn mouse(&mut self, m: MouseEvent) {

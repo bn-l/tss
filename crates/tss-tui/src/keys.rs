@@ -71,6 +71,7 @@ impl Scope {
             Scope::Dialog => k.dialogs_note,
             Scope::Options => k.options_note,
             Scope::Filter => k.filter_note,
+            Scope::Help => k.help_note,
             _ => "",
         }
     }
@@ -472,33 +473,42 @@ pub static ROWS: &[Row] = &[
         &[(C('q'), A::Close), (C('!'), A::Close), (Code(K::Esc), A::Close)],
         |w| w.keys.close,
     ),
-    // The help.
-    row(Scope::Help, ARROWS, |w| w.keys.scroll_line),
+    // The help. What is typed goes into its search, so no letter is a key
+    // here.
+    row(Scope::Help, &[(Code(K::Up), A::Up), (Code(K::Down), A::Down)], |w| {
+        w.keys.scroll_line
+    }),
     row(
         Scope::Help,
-        &[
-            (C(' '), A::PageDown),
-            (Code(K::PageUp), A::PageUp),
-            (Code(K::PageDown), A::PageDown),
-        ],
+        &[(Code(K::PageUp), A::PageUp), (Code(K::PageDown), A::PageDown)],
         |w| w.keys.scroll_page,
     ),
     row(Scope::Help, &[(Code(K::Home), A::Home), (Code(K::End), A::End)], |w| {
         w.keys.top_bottom
     }),
-    row(
-        Scope::Help,
-        &[
-            (C('?'), A::Close),
-            (C('q'), A::Close),
-            (Code(K::Esc), A::Close),
-            (Code(K::Enter), A::Close),
-        ],
-        |w| w.keys.close,
-    ),
+    row(Scope::Help, &[(Code(K::Esc), A::Close)], |w| w.keys.help_esc),
+    row(Scope::Help, &[(Code(K::Enter), A::Close)], |w| w.keys.close),
 ];
 
 /// What `k` does in `scope`, if anything.
+/// `k` typed into the line of text `line`, as in the help's search and the
+/// filter's patterns: a letter added; Backspace deletes one; with Ctrl or
+/// ⌘, or as Ctrl-u, it clears the line. False if `k` is none of those, for
+/// the keys to say what it does.
+pub fn typed(line: &mut String, k: &KeyEvent) -> bool {
+    let held = k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+    match k.code {
+        KeyCode::Backspace if held => line.clear(),
+        KeyCode::Backspace => {
+            line.pop();
+        }
+        KeyCode::Char('u') if k.modifiers == KeyModifiers::CONTROL => line.clear(),
+        KeyCode::Char(c) if !held && !k.modifiers.contains(KeyModifiers::ALT) => line.push(c),
+        _ => return false,
+    }
+    true
+}
+
 pub fn action(scope: Scope, k: &KeyEvent) -> Option<Action> {
     ROWS.iter()
         .filter(|r| r.scope == scope)

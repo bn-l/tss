@@ -89,6 +89,9 @@ folder_contents = "folder contents"
 
 [help]
 title = "Keys"
+search = "Search: "
+search_hint = "type to search"
+no_match = "No key matches “{query}”."
 position = "lines {from}–{to} of {total}, ↑↓ to scroll"
 
 [keys]
@@ -106,7 +109,7 @@ errors = "Errors and warnings"
 help = "Help"
 dialogs_note = "When deleting for good (`D`), press `D` twice more, each time once the dialog shows; `y` and `Enter` do nothing there."
 options_note = "Every change is saved as it's made. `Space` does nothing."
-filter_note = "On Include and Exclude, letters, numbers and `Space` are typed, and `Backspace` deletes a letter. `Enter` does nothing."
+filter_note = "On Include and Exclude, letters, numbers and `Space` are typed, `Backspace` deletes a letter, and `Ctrl-Backspace`, `⌘Backspace` or `Ctrl-u` clears the pattern. `Enter` does nothing."
 tabs = "Switch to the ncdu, Smart or Duplicates tab. With `--show-only`, they do nothing."
 options_open = "Open the options. Without colour or braille there's nothing to set, so it does nothing."
 filter_open = "Open the filter."
@@ -186,6 +189,8 @@ keep_copy = "Make the chosen copy its group's original, which stays, for this se
 scroll_line = "Scroll a line."
 scroll_page = "Scroll a page."
 top_bottom = "Go to the top or bottom."
+help_esc = "Clear the search; with nothing searched for, close the help."
+help_note = "Type to search: only the keys whose keys or description hold what you type are listed. Backspace deletes a letter, and Ctrl-Backspace, ⌘Backspace or Ctrl-u clears the search."
 
 [ncdu]
 size = "Size"

@@ -166,7 +166,13 @@ fn the_help_opens_scrolls_and_closes() {
 
     // Assert
     assert!(shown.contains(app.words.help.title), "no help on screen");
-    assert_eq!(scrolled, Some(Overlay::Help { scroll: 1 }));
+    assert_eq!(
+        scrolled,
+        Some(Overlay::Help {
+            scroll: 1,
+            search: String::new()
+        })
+    );
     assert_eq!(app.overlay, None);
 }
 
@@ -3082,6 +3088,115 @@ fn every_tab_names_mark_trash_and_delete_at_the_bottom() {
     }
 }
 
+/// A line of the help: the keys at its start, drawn bold in the accent;
+/// the columns from their end to the text after them; that text; the
+/// line's ground; and the column its first letter is in, inside the box.
+type HelpLine = (String, usize, String, ratatui::style::Color, usize);
+
+/// The help as `area` shows it, searched for `search`, scrolled from its
+/// top to its end: each line inside its box.
+fn help_lines(area: ratatui::layout::Rect, search: &str) -> Vec<HelpLine> {
+    let mut app = app(Options::default());
+    frame(&mut app);
+    let accent = app.theme.accent.to_color();
+    let mut seen: Vec<Vec<HelpLine>> = Vec::new();
+    for scroll in 0.. {
+        app.overlay = Some(Overlay::Help {
+            scroll,
+            search: search.to_owned(),
+        });
+        let mut buf = Buffer::empty(area);
+        crate::frame::render(&mut app, &mut buf, area);
+        let row = |y: u16| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<Vec<_>>();
+        let top = (0..area.height)
+            .find(|&y| row(y).concat().contains(&format!("╭─ {}", app.words.help.title)))
+            .expect("the help's box");
+        let left = row(top).iter().position(|s| *s == "╭").expect("its corner") as u16;
+        let right = row(top).iter().rposition(|s| *s == "╮").expect("its corner") as u16;
+        let bottom = (top + 1..area.height)
+            .find(|&y| buf[(left, y)].symbol() == "╰")
+            .expect("its foot");
+        // Inside its border a line is left blank above and below.
+        let lines: Vec<_> = (top + 2..bottom - 1)
+            .map(|y| {
+                let cells: Vec<_> = (left + 1..right).map(|x| &buf[(x, y)]).collect();
+                let key = |c: &ratatui::buffer::Cell| c.fg == accent;
+                let start = cells.iter().position(|c| c.symbol() != " ");
+                let keys: String = match start {
+                    Some(s) if key(cells[s]) => cells[s..].iter().take_while(|c| key(c)).map(|c| c.symbol()).collect(),
+                    _ => String::new(),
+                };
+                let after = start.map_or(0, |s| s + keys.chars().count());
+                let gap = cells[after..].iter().take_while(|c| c.symbol() == " ").count();
+                let what: String = cells[after + gap..].iter().map(|c| c.symbol()).collect();
+                let what = what.trim_end().to_owned();
+                (keys.trim_end().to_owned(), gap, what, cells[1].bg, start.unwrap_or(0))
+            })
+            .collect();
+        if seen.last() == Some(&lines) {
+            break;
+        }
+        seen.push(lines);
+    }
+    // Each screen is one line further down: its last line is new.
+    let mut out = seen[0].clone();
+    out.extend(seen[1..].iter().filter_map(|s| s.last().cloned()));
+    out
+}
+
+#[test]
+fn the_help_shows_every_key_whole_close_beside_what_it_does_entries_told_apart() {
+    for (width, height) in [(141, 42), (80, 24)] {
+        // Arrange
+        let area = ratatui::layout::Rect::new(0, 0, width, height);
+        let w = app(Options::default()).words;
+
+        // Act
+        let lines = help_lines(area, "");
+
+        // Assert: each key of the table shown whole as an entry's keys.
+        let shown: Vec<&str> = lines.iter().map(|l| l.0.as_str()).filter(|k| !k.is_empty()).collect();
+        for row in crate::keys::ROWS.iter() {
+            let label = row.label(w).replace('`', "");
+            assert!(
+                shown.contains(&label.as_str()),
+                "{width}×{height}: {label:?} isn't shown whole: {shown:?}"
+            );
+        }
+        for (keys, gap, what, ..) in &lines {
+            if !keys.is_empty() && !what.is_empty() {
+                assert!(*gap <= 15, "{width}×{height}: {keys:?} is {gap} columns from {what:?}");
+            }
+        }
+        // An entry's lines on one ground; the next entry's on another. A
+        // line of an entry has keys, or text further in than the keys.
+        let of_entry = |l: &HelpLine| !l.0.is_empty() || (!l.2.is_empty() && l.4 > 2);
+        for pair in lines.windows(2) {
+            let (above, line) = (&pair[0], &pair[1]);
+            if !of_entry(above) || !of_entry(line) {
+                continue;
+            }
+            if line.0.is_empty() {
+                assert_eq!(line.3, above.3, "{width}×{height}: {:?} split from its entry", line.2);
+            } else {
+                assert_ne!(
+                    line.3, above.3,
+                    "{width}×{height}: {:?} runs on from the entry above",
+                    line.0
+                );
+            }
+        }
+        let esc = lines.iter().position(|l| l.0 == "Esc").expect("Esc listed");
+        let said: String = lines[esc..]
+            .iter()
+            .take_while(|l| l.0 == "Esc" || l.0.is_empty())
+            .map(|l| l.2.clone())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(said.contains("clear all marks"), "{width}×{height}: Esc says {said:?}");
+    }
+}
+
 #[test]
 fn esc_on_every_tab_closes_the_info_panel_first_then_clears_the_marks() {
     for tab in [Tab::Ncdu, Tab::Smart, Tab::Duplicates] {
@@ -3103,5 +3218,135 @@ fn esc_on_every_tab_closes_the_info_panel_first_then_clears_the_marks() {
         // Assert
         assert_eq!(first, (false, 2), "{tab:?}: the first Esc");
         assert!(app.marks.is_empty(), "{tab:?}: the marks stayed");
+    }
+}
+
+/// The help's entries among `lines`: each one's keys and what it does, its
+/// lines joined.
+fn help_entries(lines: &[HelpLine]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (keys, _, what, _, start) in lines {
+        if !keys.is_empty() {
+            out.push((keys.clone(), what.clone()));
+        } else if !what.is_empty()
+            && *start > 2
+            && let Some(last) = out.last_mut()
+        {
+            last.1 = format!("{} {what}", last.1).trim().to_owned();
+        }
+    }
+    out
+}
+
+#[test]
+fn the_help_lists_only_what_its_search_finds_whatever_the_case_and_shows_it_all_again_once_cleared() {
+    for (width, height) in [(141, 42), (80, 24)] {
+        for search in ["mark", "MARK", "esc", "trash"] {
+            // Arrange
+            let area = ratatui::layout::Rect::new(0, 0, width, height);
+
+            // Act
+            let found = help_entries(&help_lines(area, search));
+            let all = help_entries(&help_lines(area, ""));
+
+            // Assert: what is listed holds the search; nothing that holds it
+            // is left out.
+            let holds = |(k, v): &(String, String)| format!("{k} {v}").to_lowercase().contains(&search.to_lowercase());
+            assert!(!found.is_empty(), "{width}×{height}: {search:?} found nothing");
+            for e in &found {
+                assert!(holds(e), "{width}×{height}: {search:?} lists {e:?}");
+            }
+            let wanted = all.iter().filter(|e| holds(e)).count();
+            assert_eq!(found.len(), wanted, "{width}×{height}: {search:?} left some out");
+        }
+    }
+}
+
+#[test]
+fn in_the_help_letters_are_typed_into_its_search_esc_clears_it_and_then_closes_the_help() {
+    // Arrange
+    let mut app = app(Options::default());
+    frame(&mut app);
+    press(&mut app, KeyCode::Char('?'));
+    let search = |app: &App| match &app.overlay {
+        Some(Overlay::Help { search, .. }) => Some(search.clone()),
+        _ => None,
+    };
+
+    // Act: letters that are keys elsewhere, q and ? among them; a paste;
+    // then Esc, Esc.
+    for c in "q?jk mark".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    let typed = search(&app);
+    press(&mut app, KeyCode::Backspace);
+    app.handle(&Event::Paste("s and more\nlines".to_owned()));
+    let pasted = search(&app);
+    let shown = text(&frame(&mut app));
+    press(&mut app, KeyCode::Esc);
+    let cleared = search(&app);
+    press(&mut app, KeyCode::Esc);
+
+    // Assert
+    assert_eq!(typed.as_deref(), Some("q?jk mark"));
+    assert_eq!(pasted.as_deref(), Some("q?jk mars and more"));
+    assert!(shown.contains("No key matches"), "{shown}");
+    assert_eq!(cleared.as_deref(), Some(""), "the first Esc closed the help");
+    assert_eq!(app.overlay, None, "the second Esc left the help open");
+    assert!(!app.quit);
+}
+
+#[test]
+fn ctrl_or_cmd_backspace_and_ctrl_u_clear_the_help_search_and_a_filter_pattern_backspace_a_letter() {
+    let clearing = [
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER),
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+    ];
+    for clear in clearing {
+        // Arrange: the help open; "mark" typed in its search.
+        let mut app = app(Options::default());
+        frame(&mut app);
+        press(&mut app, KeyCode::Char('?'));
+        for c in "mark".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let search = |app: &App| match &app.overlay {
+            Some(Overlay::Help { search, .. }) => Some(search.clone()),
+            _ => None,
+        };
+
+        // Act: Backspace, then the clearing key; then the same in the
+        // filter's Include.
+        press(&mut app, KeyCode::Backspace);
+        let one_less = search(&app);
+        app.handle(&Event::Key(clear));
+        frame(&mut app);
+        let in_help = search(&app);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Down);
+        for c in "*.rs".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        app.handle(&Event::Key(clear));
+        frame(&mut app);
+
+        // Assert: cleared, and the box still open.
+        assert_eq!(one_less.as_deref(), Some("mar"), "{clear:?}");
+        assert_eq!(
+            in_help.as_deref(),
+            Some(""),
+            "{clear:?}: the search wasn't cleared, or the help closed"
+        );
+        assert_eq!(
+            app.filter.conditions().include,
+            "",
+            "{clear:?}: the pattern wasn't cleared"
+        );
+        assert!(
+            matches!(app.overlay, Some(Overlay::Filter { .. })),
+            "{clear:?}: the filter closed"
+        );
     }
 }

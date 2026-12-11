@@ -71,7 +71,6 @@ Marks are the same on every tab, so what is marked here shows marked on the othe
 | `↑` `↓`, `j` `k` | Navigate. |
 | `Enter` | Show or hide a group's copies. |
 | `Space` | Mark or unmark the chosen copy, or every copy of the chosen group that may go, and move to the next row: d, D, c and L then act on everything marked. |
-| `Esc` | Clear all marks. |
 | `→`, `l` | Open the chosen group. |
 | `←`, `h` | Hide a group's copies, from its line or one of them. |
 | `p` | Pause or resume reading files. |
@@ -123,7 +122,7 @@ Every change is saved as it's made. `Space` does nothing.
 | `1` `2` `3` | Switch tab, with the filter still open, except on Include and Exclude. |
 | `q` `f`, `Esc` | Close; on Include and Exclude, `q` and `f` are typed. |
 
-On Include and Exclude, letters, numbers and `Space` are typed, and `Backspace` deletes a letter. `Enter` does nothing.
+On Include and Exclude, letters, numbers and `Space` are typed, `Backspace` deletes a letter, and `Ctrl-Backspace`, `⌘Backspace` or `Ctrl-u` clears the pattern. `Enter` does nothing.
 
 ## Errors and warnings
 
@@ -138,7 +137,10 @@ On Include and Exclude, letters, numbers and `Space` are typed, and `Backspace` 
 
 | Key | What it does |
 |---|---|
-| `↑` `↓`, `j` `k` | Scroll a line. |
-| `Space` `Page Up` `Page Down` | Scroll a page. |
+| `↑` `↓` | Scroll a line. |
+| `Page Up` `Page Down` | Scroll a page. |
 | `Home` `End` | Go to the top or bottom. |
-| `?` `q`, `Esc` `Enter` | Close. |
+| `Esc` | Clear the search; with nothing searched for, close the help. |
+| `Enter` | Close. |
+
+Type to search: only the keys whose keys or description hold what you type are listed. Backspace deletes a letter, and Ctrl-Backspace, ⌘Backspace or Ctrl-u clears the search.

@@ -13,7 +13,7 @@
 
 use std::time::Instant;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyEvent;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tracing::debug;
@@ -447,14 +447,8 @@ pub fn key(app: &mut App, row: usize, k: KeyEvent) {
     let mut row = row.min(last);
     let r = ROWS[row];
     let mut c = app.filter.conditions.clone();
-    let plain = !k
-        .modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-    match (k.code, r.field()) {
-        (KeyCode::Char(ch), Some(field)) if plain => c.field_mut(field).push(ch),
-        (KeyCode::Backspace, Some(field)) => {
-            c.field_mut(field).pop();
-        }
+    match r.field() {
+        Some(field) if keys::typed(c.field_mut(field), &k) => {}
         _ => match keys::action(Scope::Filter, &k) {
             Some(Action::Close) => {
                 app.overlay = None;
