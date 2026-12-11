@@ -33,6 +33,22 @@ pub fn unix_now() -> i64 {
     unix_seconds(SystemTime::now())
 }
 
+/// When `meta`'s file last changed, its contents or its attributes, in
+/// nanoseconds since 1970: Unix's change time, which no program can set
+/// back. None where there is none.
+pub fn changed_nanos(meta: &std::fs::Metadata) -> Option<i128> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

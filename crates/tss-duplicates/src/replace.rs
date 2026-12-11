@@ -23,15 +23,15 @@
 //! or doesn't; so all a crash can leave is the temporary file, and
 //! [`recover`] removes it.
 
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::json;
 use tracing::{debug, info, warn};
 use tss_delete::{Journal, Protect, hex, unhex};
-use tss_os::identity::FileIdentity;
+use tss_os::snapshot::{Compared, Snapshot, same_bytes};
 use tss_scan::names;
 
 use crate::Candidate;
@@ -69,16 +69,6 @@ pub enum Refused {
     Permissions,
     #[error("{0}")]
     Failed(#[from] io::Error),
-}
-
-/// Exact disk snapshot captured at the start of `replace` and re-verified
-/// before reading, after reading, and right before `rename`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Snapshot {
-    identity: FileIdentity,
-    len: u64,
-    mtime_ns: Option<i128>,
-    ctime_ns: Option<i128>,
 }
 
 /// Replaces copies, safely: the replacing counterpart of
@@ -253,8 +243,10 @@ impl Replacer {
             return share(copy, snap_c, original, snap_o).map(|()| None);
         }
 
-        if !same_bytes(&copy.path, snap_c, &original.path, snap_o)? {
-            return Err(Refused::Changed(escaped_path(&copy.path)));
+        match same_bytes((&copy.path, snap_c), (&original.path, snap_o))? {
+            Compared::Same => {}
+            Compared::Differ => return Err(Refused::Changed(escaped_path(&copy.path))),
+            Compared::Changed(path) => return Err(Refused::Changed(escaped_path(path))),
         }
         let copy = journal_path(&copy.path);
         Ok(Some(Ready {
@@ -467,10 +459,10 @@ fn share(copy: &Candidate, snap_c: Snapshot, original: &Candidate, snap_o: Snaps
     // Linux FIDEDUPERANGE requires FMODE_WRITE on dest_fd for non-root users
     // (unless CAP_SYS_ADMIN).
     let c = tss_os::fs::open_read_write_nofollow(&copy.path)?;
-    if file_snapshot(&o)? != snap_o {
+    if Snapshot::of_file(&o)? != Some(snap_o) {
         return Err(Refused::Changed(escaped_path(&original.path)));
     }
-    if file_snapshot(&c)? != snap_c {
+    if Snapshot::of_file(&c)? != Some(snap_c) {
         return Err(Refused::Changed(escaped_path(&copy.path)));
     }
     match dedupe(o.as_fd(), c.as_fd(), copy.size) {
@@ -550,125 +542,21 @@ pub fn recover(path: &Path) -> io::Result<Vec<Recovered>> {
 fn still(c: &Candidate) -> Result<(fs::Metadata, Snapshot), Refused> {
     let meta = fs::symlink_metadata(&c.path)?;
     let modified = meta.modified().ok().map(tss_os::time::unix_seconds);
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.len() != c.size
-        || modified.is_some_and(|m| m != c.mtime)
-    {
-        return Err(Refused::Changed(escaped_path(&c.path)));
-    }
-    let identity = match tss_os::identity::from_metadata(&meta) {
-        Some(id) => id,
-        None => tss_os::identity::from_path_nofollow(&c.path)?,
-    };
-    let snap = Snapshot {
-        identity,
-        len: meta.len(),
-        mtime_ns: meta.modified().ok().map(tss_os::time::unix_nanos),
-        ctime_ns: ctime_nanos(&meta),
-    };
+    let snap = Snapshot::of(&c.path, &meta)?
+        .filter(|s| s.len == c.size && modified.is_none_or(|m| m == c.mtime))
+        .ok_or_else(|| Refused::Changed(escaped_path(&c.path)))?;
     Ok((meta, snap))
 }
 
 fn matches_snapshot(path: &Path, expected: Snapshot) -> Result<(), Refused> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(Refused::Changed(escaped_path(path)));
-    }
-    let identity = match tss_os::identity::from_metadata(&meta) {
-        Some(id) => id,
-        None => tss_os::identity::from_path_nofollow(path)?,
-    };
-    let actual = Snapshot {
-        identity,
-        len: meta.len(),
-        mtime_ns: meta.modified().ok().map(tss_os::time::unix_nanos),
-        ctime_ns: ctime_nanos(&meta),
-    };
-    if actual != expected {
+    if Snapshot::at(path)? != Some(expected) {
         return Err(Refused::Changed(escaped_path(path)));
     }
     Ok(())
 }
 
-fn file_snapshot(file: &File) -> io::Result<Snapshot> {
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
-    }
-    let identity = tss_os::identity::from_file(file)?;
-    Ok(Snapshot {
-        identity,
-        len: meta.len(),
-        mtime_ns: meta.modified().ok().map(tss_os::time::unix_nanos),
-        ctime_ns: ctime_nanos(&meta),
-    })
-}
-
-#[cfg(unix)]
-fn ctime_nanos(meta: &fs::Metadata) -> Option<i128> {
-    use std::os::unix::fs::MetadataExt;
-    Some(i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()))
-}
-
-#[cfg(not(unix))]
-fn ctime_nanos(_meta: &fs::Metadata) -> Option<i128> {
-    None
-}
-
 fn escaped_path(path: &Path) -> String {
     names::escape(&names::to_bytes(path.as_os_str())).into_owned()
-}
-
-/// True when the files at `a` and `b` hold the same bytes and still match
-/// their initial snapshots before and after reading (opening with `O_NOFOLLOW`).
-fn same_bytes(a: &Path, snap_a: Snapshot, b: &Path, snap_b: Snapshot) -> Result<bool, Refused> {
-    let mut fa = tss_os::fs::open_read_nofollow(a)?;
-    let mut fb = tss_os::fs::open_read_nofollow(b)?;
-    if file_snapshot(&fa)? != snap_a {
-        return Err(Refused::Changed(escaped_path(a)));
-    }
-    if file_snapshot(&fb)? != snap_b {
-        return Err(Refused::Changed(escaped_path(b)));
-    }
-    let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
-    loop {
-        let n = read_retry(&mut fa, &mut x)?;
-        let mut m = 0;
-        while m < n {
-            let k = read_retry(&mut fb, &mut y[m..n])?;
-            if k == 0 {
-                return Ok(false);
-            }
-            m += k;
-        }
-        if n == 0 {
-            if read_retry(&mut fb, &mut y[..1])? != 0 {
-                return Ok(false);
-            }
-            break;
-        }
-        if x[..n] != y[..n] {
-            return Ok(false);
-        }
-    }
-    if file_snapshot(&fa)? != snap_a {
-        return Err(Refused::Changed(escaped_path(a)));
-    }
-    if file_snapshot(&fb)? != snap_b {
-        return Err(Refused::Changed(escaped_path(b)));
-    }
-    Ok(true)
-}
-
-fn read_retry(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
-    loop {
-        match file.read(buf) {
-            Ok(n) => return Ok(n),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 /// A name beside `path`, used by tests that simulate an interrupted
@@ -734,7 +622,7 @@ fn take_on(path: &Path, (copy_path, copy): (&Path, &fs::Metadata)) -> Result<(),
     if (made.uid(), made.gid()) != (copy.uid(), copy.gid()) {
         std::os::unix::fs::chown(path, Some(copy.uid()), Some(copy.gid())).map_err(|_| Refused::Owner)?;
     }
-    let file = File::open(path)?;
+    let file = fs::File::open(path)?;
     let mut times = fs::FileTimes::new().set_modified(copy.modified()?);
     if let Ok(accessed) = copy.accessed() {
         times = times.set_accessed(accessed);

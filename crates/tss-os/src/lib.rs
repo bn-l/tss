@@ -13,7 +13,8 @@
 //! file's data lies, and sharing one file's data with another.
 //! [`bulk::clone_id`] says which files are clones on macOS. [`windir`] reads
 //! Windows directories a buffer at a time; its parser is built and tested
-//! everywhere, its calls on Windows alone.
+//! everywhere, its calls on Windows alone. [`snapshot`]: what a file is at
+//! a moment, and comparing two files byte for byte.
 
 pub mod alloc;
 #[cfg(target_os = "macos")]
@@ -29,6 +30,7 @@ pub mod fsevents;
 pub mod identity;
 pub mod priority;
 pub mod processes;
+pub mod snapshot;
 pub mod space;
 pub mod time;
 pub mod usage;

@@ -440,7 +440,7 @@ fn check(t: &Target) -> Result<(), Refused> {
                 if ex.mtime_ns.is_some() && now_mtime_ns != ex.mtime_ns {
                     return Err(Refused::Changed("it was modified"));
                 }
-                let now_ctime_ns = ctime_nanos(&meta);
+                let now_ctime_ns = tss_os::time::changed_nanos(&meta);
                 if ex.ctime_ns.is_some() && now_ctime_ns != ex.ctime_ns {
                     return Err(Refused::Changed("it was modified"));
                 }
@@ -460,23 +460,12 @@ fn read_exact(path: &Path) -> io::Result<Exact> {
         device: id.device,
         inode: id.inode,
         mtime_ns: meta.modified().ok().map(tss_os::time::unix_nanos),
-        ctime_ns: ctime_nanos(&meta),
+        ctime_ns: tss_os::time::changed_nanos(&meta),
     })
 }
 
 fn fold_inode(inode: u128) -> u64 {
     (inode as u64) ^ ((inode >> 64) as u64)
-}
-
-#[cfg(unix)]
-fn ctime_nanos(meta: &fs::Metadata) -> Option<i128> {
-    use std::os::unix::fs::MetadataExt;
-    Some(i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()))
-}
-
-#[cfg(not(unix))]
-fn ctime_nanos(_meta: &fs::Metadata) -> Option<i128> {
-    None
 }
 
 /// The space `meta`'s file takes on the disk.
