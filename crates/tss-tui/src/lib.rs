@@ -37,6 +37,8 @@ pub mod text;
 pub mod theme;
 pub mod ui;
 
+#[cfg(all(test, unix))]
+mod fuzz;
 #[cfg(test)]
 mod testing;
 
