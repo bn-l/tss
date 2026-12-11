@@ -360,6 +360,10 @@ pub struct App {
     /// next key: after minutes of it, a few seconds is easily missed.
     outcome: Option<String>,
     pub quit: bool,
+    /// Told to end by a signal (SIGTERM, or SIGHUP as the terminal
+    /// closes): tss quits as `q` confirmed does, a delete or replace under
+    /// way stopping after the item in hand, and gives the terminal back.
+    pub signalled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Asked to quit while a delete or replace ran: it is stopping after
     /// the item in hand, and tss quits once it has.
     pub stopping: bool,
@@ -456,6 +460,7 @@ impl App {
             message: None,
             outcome: None,
             quit: false,
+            signalled: std::sync::Arc::default(),
             stopping: false,
             regions: Regions::default(),
             last_click: None,

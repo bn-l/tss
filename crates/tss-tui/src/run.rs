@@ -149,15 +149,23 @@ pub trait Surface {
 ///
 /// If the terminal can't be set up or drawn to.
 pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
-    let screen = Screen::open(app.mouse)?;
     // Asked before the thread reading the keyboard starts, the terminal's
     // answer can't be read by it, so nothing waits for that thread to
-    // pause, and the first frame is drawn in the theme found.
+    // pause, and the first frame is drawn in the theme found. A terminal
+    // that says nothing at all in the wait, not even that it can't say
+    // its colours, won't answer the keyboard query either: that one isn't
+    // asked, rather than waited on too.
+    let mut silent = false;
     if app.wants_colours() {
-        app.colours_answered(terminal_colours());
+        let (colours, timed_out) = terminal_colours();
+        app.colours_answered(colours);
+        silent = timed_out;
     }
+    let screen = Screen::open(app.mouse, !silent)?;
     let input = read_input(messages.waker())?;
     let events = input.events.clone();
+    #[cfg(unix)]
+    told_to_end(&app.signalled, messages.waker())?;
     let mut terminal = OnTerminal { screen, input };
     let ran = run_on(app, messages, &events, &mut terminal);
     summarise();
@@ -217,6 +225,10 @@ pub fn run_on(
                     break;
                 }
             }
+        }
+        if app.signalled.swap(false, Ordering::Relaxed) {
+            info!("told to end by a signal: quitting, as q confirmed does");
+            app.quit = true;
         }
         if app.quit {
             app.quitting();
@@ -527,6 +539,25 @@ impl Input {
     }
 }
 
+/// Sets `signalled` and wakes the loop when tss is told to end: SIGTERM, as
+/// `kill` or a shutdown sends, or SIGHUP, as the terminal closes. Left to
+/// itself, either ends tss at once, the terminal left as tss had set it,
+/// and a delete or replace cut off part way.
+#[cfg(unix)]
+fn told_to_end(signalled: &Arc<AtomicBool>, waker: queue::Waker) -> io::Result<()> {
+    use signal_hook::consts::{SIGHUP, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP])?;
+    let signalled = Arc::clone(signalled);
+    std::thread::Builder::new().name("tss-signals".into()).spawn(move || {
+        for signal in signals.forever() {
+            info!(signal, "told to end");
+            signalled.store(true, Ordering::Relaxed);
+            waker.wake();
+        }
+    })?;
+    Ok(())
+}
+
 /// Puts `text` on the pasteboard with `pbcopy`, on a thread of its own so
 /// the interface never waits for it: whatever the terminal does with OSC 52,
 /// the paths are there to paste.
@@ -587,7 +618,7 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
                 // The answer comes back on the keyboard, so its thread
                 // must not read it first.
                 input.pause();
-                let colours = terminal_colours();
+                let (colours, _) = terminal_colours();
                 input.resume();
                 app.colours_answered(colours);
             }
@@ -613,8 +644,9 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
 }
 
 /// The terminal's own text and background colours, asked for with OSC 10
-/// and 11 (plan, section 6.4); none if it doesn't answer.
-fn terminal_colours() -> Option<Colours> {
+/// and 11 (plan, section 6.4); none if it doesn't answer. And whether it
+/// said nothing at all in the wait.
+fn terminal_colours() -> (Option<Colours>, bool) {
     match terminal_colorsaurus::color_palette(terminal_colorsaurus::QueryOptions::default()) {
         Ok(palette) => {
             let rgb = |c: terminal_colorsaurus::Color| {
@@ -626,13 +658,13 @@ fn terminal_colours() -> Option<Colours> {
                 background: rgb(palette.background),
             };
             info!(?colours, "the terminal said its colours");
-            Some(colours)
+            (Some(colours), false)
         }
         // Many terminals don't, which is no fault: Auto is then Dark, and
         // Light uses its own background.
         Err(e) => {
             info!("the terminal didn't say its colours: {e}");
-            None
+            (None, matches!(e, terminal_colorsaurus::Error::Timeout(_)))
         }
     }
 }
@@ -647,7 +679,9 @@ struct Screen {
 }
 
 impl Screen {
-    fn open(mouse: bool) -> io::Result<Screen> {
+    /// Takes the terminal; asks whether it has the kitty keyboard protocol
+    /// only if `ask_keys`.
+    fn open(mouse: bool, ask_keys: bool) -> io::Result<Screen> {
         terminal::enable_raw_mode()?;
         // From here, a step that fails gives back what the ones before it
         // took, as dropping a `Screen` does.
@@ -667,7 +701,7 @@ impl Screen {
         }
         // The kitty keyboard protocol, where the terminal has it, is how
         // ⌘-keys reach tss: other terminals keep them (section 8.7).
-        let kitty_keys = terminal::supports_keyboard_enhancement().unwrap_or(false);
+        let kitty_keys = ask_keys && terminal::supports_keyboard_enhancement().unwrap_or(false);
         if kitty_keys {
             execute!(
                 stdout(),

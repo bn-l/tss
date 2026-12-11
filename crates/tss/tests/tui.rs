@@ -90,6 +90,18 @@ impl Session {
         env: &[(&str, &str)],
         colours: Option<&'static [u8]>,
     ) -> Session {
+        Session::run_answering(dir, args, env, colours, true)
+    }
+
+    /// The same, in a terminal that answers a device attributes query only
+    /// if `answers`: with not, one that answers nothing it is asked.
+    fn run_answering(
+        dir: tempfile::TempDir,
+        args: &[&str],
+        env: &[(&str, &str)],
+        colours: Option<&'static [u8]>,
+        answers: bool,
+    ) -> Session {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: ROWS,
@@ -140,7 +152,11 @@ impl Session {
                     }
                     said_colours = true;
                 }
-                let asked = raw.windows(3).filter(|w| *w == b"\x1b[c").count();
+                let asked = if answers {
+                    raw.windows(3).filter(|w| *w == b"\x1b[c").count()
+                } else {
+                    0
+                };
                 for _ in answered..asked {
                     let _ = keys2.lock().expect("the keyboard").write_all(DEVICE);
                 }
@@ -341,6 +357,52 @@ fn a_session_browses_every_tab_and_the_help_and_quits_leaving_the_terminal_as_it
 
     // Assert
     assert_eq!(code, 0, "{}", s.text());
+    s.assert_given_back();
+}
+
+#[test]
+fn with_no_color_or_a_dumb_terminal_nothing_on_screen_is_coloured_and_tss_still_works() {
+    for env in [[("NO_COLOR", "1")], [("TERM", "dumb")]] {
+        // Arrange
+        let mut s = Session::start(&env);
+        s.wait_for("music");
+
+        // Act: about the tabs and back, then quit.
+        s.press(b"3");
+        s.wait_for("No duplicates");
+        s.press(b"1");
+        let coloured = s.coloured();
+        s.press(b"q");
+        let code = s.end();
+
+        // Assert
+        assert!(!coloured, "{env:?}: coloured:\n{}", s.text());
+        assert_eq!(code, 0, "{env:?}");
+        s.assert_given_back();
+    }
+}
+
+#[test]
+fn a_terminal_that_answers_nothing_it_is_asked_still_gets_the_interface_within_moments() {
+    // Arrange: the theme Auto, so tss asks the terminal its colours, which
+    // never says them, nor answers what it is.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let tree = dir.path().join("tree");
+    fs::create_dir_all(tree.join("docs")).expect("a folder");
+    fs::write(tree.join("docs/a.pdf"), [1u8; 4_000]).expect("a file");
+    let tree = tree.to_string_lossy().into_owned();
+    let started = Instant::now();
+
+    // Act
+    let mut s = Session::run_answering(dir, &[tree.as_str()], &[], None, false);
+    s.wait_for("docs");
+    let took = started.elapsed();
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert
+    assert!(took < Duration::from_millis(2_500), "the interface took {took:?}");
+    assert_eq!(code, 0);
     s.assert_given_back();
 }
 
@@ -936,6 +998,67 @@ fn a_delete_killed_part_way_is_finished_by_recover_and_no_file_is_lost_or_kept_t
         assert!(first.status.success(), "round {round}: {said}");
         assert_eq!(
             String::from_utf8_lossy(&second.stdout),
+            "Nothing was interrupted.\n",
+            "round {round}"
+        );
+    }
+}
+
+#[test]
+fn told_to_end_by_a_signal_mid_delete_tss_stops_after_the_item_in_hand_gives_the_terminal_back_and_leaves_nothing_to_recover()
+ {
+    for (round, signal) in ["TERM", "HUP"].into_iter().enumerate() {
+        // Arrange: 60 files marked, their move to the Trash confirmed.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(tree.join("big")).expect("a folder");
+        let names: Vec<String> = (0..60).map(|i| format!("f{i:02}.bin")).collect();
+        for n in &names {
+            fs::write(tree.join("big").join(n), vec![7u8; 10_000]).expect("a file");
+        }
+        let path = tree.join("big").to_string_lossy().into_owned();
+        let state = tempfile::tempdir().expect("state");
+        let state_path = state.path().to_owned();
+        let args = [&["--tab", "ncdu", "--no-watch"], NO_CACHE, &[path.as_str()]].concat();
+        let mut s = Session::run(state, &args, &[]);
+        s.wait_for("f00.bin");
+        s.press(&b" ".repeat(60));
+        s.press(b"d");
+        s.wait_for("Move 60 items");
+        s.keys.lock().expect("the keyboard").write_all(b"y").expect("a key");
+        std::thread::sleep(Duration::from_millis(5));
+
+        // Act: the signal, as `kill` or the terminal closing sends it.
+        let pid = s.child.process_id().expect("its id");
+        let sent = std::process::Command::new("sh")
+            .args(["-c", &format!("kill -{signal} {pid}")])
+            .status()
+            .expect("sh runs");
+        assert!(sent.success(), "round {round}: no signal sent");
+        let code = s.end();
+
+        // Assert: it ended by itself, the terminal as it was; each file in
+        // the folder or the Trash, once; nothing for --recover.
+        assert_eq!(code, 0, "round {round}: {}", s.text());
+        if signal == "TERM" {
+            s.assert_given_back();
+        }
+        for n in &names {
+            let kept = tree.join("big").join(n).exists();
+            let trashed = state_path.join("trash").join(n).exists();
+            assert!(kept != trashed, "round {round}: {n} kept {kept}, trashed {trashed}");
+        }
+        let recovered = std::process::Command::new(env!("CARGO_BIN_EXE_tss"))
+            .args(["--progress", "none", "--recover"])
+            .arg(&tree)
+            .env("TSS_CACHE_DIR", state_path.join("cache"))
+            .env("TSS_TRASH_DIR", state_path.join("trash"))
+            .env("TSS_LOG", state_path.join("recover.log"))
+            .env("TSS_CONFIG_PATH", state_path.join("config.json"))
+            .output()
+            .expect("tss runs");
+        assert_eq!(
+            String::from_utf8_lossy(&recovered.stdout),
             "Nothing was interrupted.\n",
             "round {round}"
         );
