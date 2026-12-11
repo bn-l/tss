@@ -51,6 +51,7 @@ globset = "0.4.22"
 # Filtered totals, computed across every core (plan, section 5.7).
 rayon = "1.12"
 cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
 rustix = "1.1"
 crossbeam-channel = "0.5"
 crossbeam-deque = "0.8"
