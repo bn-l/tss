@@ -159,6 +159,10 @@ pub struct Engine {
     over: bool,
     /// Compaction was deferred because a big folder was being sorted aside.
     needs_compact: bool,
+    /// Once the compacting aside under way is taken in, weigh again: the
+    /// round before it folded something, or compacting came first, and the
+    /// scan may have added more meanwhile.
+    reweigh: bool,
     /// Weighing against the memory limit, and compacting, done aside when
     /// an interface drives the engine (PLAN_responsive-interface.md, 3.7).
     aside: Aside,
@@ -399,6 +403,7 @@ impl Engine {
             since_weighed: 0,
             over: false,
             needs_compact: false,
+            reweigh: false,
             aside: Aside::Idle,
             interactive: false,
             in_view: Vec::new(),
@@ -507,6 +512,7 @@ impl Engine {
             }
             // Holes left by folders read again, deleted or folded go first.
             if tree.dead_files() > tree.file_arena_len() / 8 {
+                self.reweigh = true;
                 self.compact();
                 return;
             }
@@ -610,6 +616,7 @@ impl Engine {
                 let done = plan.fold(tree, &mut self.feed, &self.in_view, FOLD_STEP);
                 let changed = plan.folded > 0;
                 if done {
+                    self.reweigh = plan.folded > 0;
                     self.weighed(&plan, false);
                     self.compact();
                 } else {
@@ -626,6 +633,11 @@ impl Engine {
                         if let Some(limit) = self.limit {
                             self.over = tree.memory() as u64 > limit;
                         }
+                    }
+                    // At once, not at the next entries: once a scan has
+                    // ended, none come, and the tree would stay over.
+                    if std::mem::take(&mut self.reweigh) {
+                        self.weigh();
                     }
                     false
                 }

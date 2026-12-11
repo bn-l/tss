@@ -475,19 +475,15 @@ fn driven_by_an_interface_the_engine_weighs_and_compacts_aside_and_folds_in_step
     }
 
     // Assert: folded, a step at a time, each recorded, within the limit
-    // give or take what a scan adds while it is weighed; and every folder
-    // left with the totals of the whole scan.
+    // however the work aside kept up; and every folder left with the
+    // totals of the whole scan.
     let tree = engine.tree().expect("a tree");
     let want = whole.tree().expect("a tree");
     let folds = engine
         .changes_since(cursor)
         .map_or(0, |c| c.filter(|c| matches!(c, Change::Folded(_))).count());
     assert!(folds > 0 && steps > 0, "{folds} folds in {steps} steps");
-    assert!(
-        (tree.memory() as u64) < limit + limit / 4,
-        "{} against {limit}",
-        tree.memory()
-    );
+    assert!((tree.memory() as u64) <= limit, "{} against {limit}", tree.memory());
     assert_eq!(tree.dead_files(), tree.dead_files_counted());
     let mut stack = vec![(DirId::ROOT, DirId::ROOT)];
     while let Some((d, w)) = stack.pop() {
@@ -500,6 +496,38 @@ fn driven_by_an_interface_the_engine_weighs_and_compacts_aside_and_folds_in_step
             stack.push((c, other));
         }
     }
+}
+
+#[test]
+fn however_far_folding_falls_behind_a_scan_once_it_ends_the_tree_is_brought_within_the_limit() {
+    // Arrange: as above, but the interface busy all through the scan:
+    // nothing done aside is taken in until it has ended, the most a loop
+    // under load could fall behind.
+    let sim = Arc::new(tss_fakefs::generate(&Shape::new(2, 60_000)));
+    let whole = scan(MemFs::new(Arc::clone(&sim)), Keep::Tree, 2);
+    let limit = whole.tree().expect("a tree").memory() as u64 / 2;
+    let (_send, queue) = tss_scan::queue::bounded(8);
+    let mut engine = Engine::new(b"top", Keep::Tree).with_limit(Some(limit));
+    engine.interactive(queue.waker());
+
+    // Act
+    let scan_it = Scan::new(MemFs::new(Arc::clone(&sim)), PathBuf::from("/"), ScanOptions::default());
+    run_scan(&scan_it, 2, 2, |m| engine.apply(m));
+    let start = Instant::now();
+    while engine.working_aside() {
+        assert!(start.elapsed() < Duration::from_secs(30), "the work aside ended");
+        std::thread::sleep(Duration::from_millis(1));
+        engine.take_aside();
+    }
+
+    // Assert: within the limit, every total as the whole scan's.
+    let tree = engine.tree().expect("a tree");
+    assert!((tree.memory() as u64) <= limit, "{} against {limit}", tree.memory());
+    assert!(!engine.over_limit());
+    assert_eq!(
+        tree.totals(DirId::ROOT),
+        whole.tree().expect("a tree").totals(DirId::ROOT)
+    );
 }
 
 #[test]
