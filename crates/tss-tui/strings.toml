@@ -80,6 +80,7 @@ moved = "moved {count} item{s} ({size}) to the Trash · demo: nothing on disk wa
 showing = "showing {what}"
 copied = "copied {count} path{s}"
 interrupted = "! an earlier run left {count} item{s} unfinished: tss --recover"
+paste_ignored = "pasted text ignored: only the filter's name rows take text"
 shell = "back from the shell"
 shell_failed = "can't start a shell: {error}"
 reveal_failed = "can't show it in the file manager: {error}"

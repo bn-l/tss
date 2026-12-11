@@ -1699,6 +1699,41 @@ fn a_pattern_typed_in_the_filter_shows_only_what_it_keeps_in_the_list_and_the_br
 }
 
 #[test]
+fn a_pattern_pasted_into_the_filter_is_typed_there_and_a_paste_anywhere_else_is_let_be() {
+    // Arrange
+    let mut app = app(Options {
+        tab: Tab::Ncdu,
+        ..Options::default()
+    });
+    frame(&mut app);
+    let ext = common_extension(app.tree().expect("a tree"));
+    let pattern = format!("*.{ext}");
+    let paste = |app: &mut App, text: &str| {
+        app.handle(&Event::Paste(text.to_owned()));
+        frame(app);
+    };
+
+    // Act: a paste on the list, of keys that would act; then f, down to
+    // Include, a pattern pasted with a second line; then up to the type,
+    // which takes no typing, and a paste there.
+    paste(&mut app, "dyo");
+    let on_the_list = (app.overlay.clone(), app.message().map(str::to_owned));
+    press(&mut app, KeyCode::Char('f'));
+    press(&mut app, KeyCode::Down);
+    paste(&mut app, &format!("{pattern}\nrm -rf everything"));
+    let typed = app.filter.conditions().include.clone();
+    press(&mut app, KeyCode::Up);
+    paste(&mut app, "video");
+
+    // Assert
+    assert_eq!(on_the_list.0, None, "the paste was taken as keys");
+    assert!(on_the_list.1.is_some_and(|m| m.contains("pasted text ignored")));
+    assert_eq!(typed, pattern, "only the first line is typed");
+    assert_eq!(app.filter.conditions().class, None, "a paste picked a type");
+    assert_eq!(app.filter.conditions().include, pattern);
+}
+
+#[test]
 fn the_type_steps_with_the_arrows_backspace_sets_it_back_and_the_tab_keys_switch_tabs() {
     // Arrange
     let mut app = app(Options::default());

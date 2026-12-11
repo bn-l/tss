@@ -508,6 +508,97 @@ fn a_folder_that_never_answers_is_skipped_the_rest_is_read_and_q_still_quits_at_
 }
 
 #[test]
+fn pasted_text_is_never_taken_as_keys_so_a_paste_full_of_them_deletes_changes_and_quits_nothing() {
+    // Arrange: tss on its tree, the terminal asked to mark pastes as such.
+    let mut s = Session::start(&[]);
+    s.wait_for("music");
+    let asked = s.raw().contains("\x1b[?2004h");
+
+    // Act: a paste of keys that would trash the chosen folder (d, y),
+    // delete it for good (D three times), open the options (o) and quit
+    // (q), sent as a terminal sends a paste once asked to mark them.
+    s.press(b"\x1b[200~dy DDD o q\n\x1b[201~");
+    std::thread::sleep(Duration::from_millis(400));
+    let after = s.text();
+    let trash = s._dir.path().join("trash");
+    let still_running = s.child.try_wait().expect("its status").is_none();
+    let files = ["music/live/a.flac", "music/studio/b.flac", "video/c.mkv", "docs/d.pdf"];
+    let kept = files.iter().all(|f| s._dir.path().join("tree").join(f).exists());
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert
+    assert!(asked, "the terminal was never asked to mark pastes");
+    assert!(still_running, "the paste's q quit tss:\n{after}");
+    assert!(kept, "a file is gone:\n{after}");
+    assert!(!trash.exists() || fs::read_dir(&trash).expect("the trash").next().is_none());
+    for opened in ["Move to Trash", "Delete for good", "Options"] {
+        assert!(!after.contains(opened), "{opened} opened:\n{after}");
+    }
+    assert!(after.contains("pasted text ignored"), "{after}");
+    assert_eq!(code, 0);
+    assert!(
+        s.raw().contains("\x1b[?2004l"),
+        "pastes are still marked after tss quit"
+    );
+    s.assert_given_back();
+}
+
+#[test]
+fn keys_arriving_in_one_burst_as_an_unmarked_paste_does_never_confirm_a_delete() {
+    // Arrange: tss on its tree, the scan done, the cursor on its first
+    // folder.
+    let mut s = Session::start(&[]);
+    s.wait_for("music");
+    s.wait_for("items");
+    let tree = s._dir.path().join("tree");
+    let trash = s._dir.path().join("trash");
+    let folders = ["music", "video", "docs"];
+    let trashed = |trash: &std::path::Path| trash.exists() && fs::read_dir(trash).expect("the trash").next().is_some();
+
+    // Act: d and y in one write, as a terminal that doesn't mark pastes
+    // sends a paste; then D three times in one; then, as typed, d, and y
+    // once the dialog shows.
+    s.press(b"dy");
+    std::thread::sleep(Duration::from_millis(600));
+    let after_trash = (s.text(), trashed(&trash));
+    s.press(b"\x1b");
+    s.press(b"DDD");
+    std::thread::sleep(Duration::from_millis(600));
+    let after_delete = (s.text(), folders.iter().all(|f| tree.join(f).exists()));
+    s.press(b"\x1b");
+    s.press(b"d");
+    s.wait_for("Move to Trash");
+    std::thread::sleep(Duration::from_millis(300));
+    s.press(b"y");
+    std::thread::sleep(Duration::from_millis(600));
+    let typed = trashed(&trash);
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert: each burst opened its dialog and went no further; typed, it
+    // works.
+    assert!(
+        after_trash.0.contains("Move to Trash"),
+        "d didn't open the dialog:\n{}",
+        after_trash.0
+    );
+    assert!(
+        !after_trash.1,
+        "the burst's y moved something to the Trash:\n{}",
+        after_trash.0
+    );
+    assert!(
+        after_delete.0.contains("Delete for good"),
+        "D didn't open the dialog:\n{}",
+        after_delete.0
+    );
+    assert!(after_delete.1, "the burst's D deleted a folder:\n{}", after_delete.0);
+    assert!(typed, "typed with a pause, d and y moved nothing");
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn on_the_duplicates_tab_shift_l_and_c_replace_copies_on_disk_through_the_dialog_and_the_hashes_are_kept() {
     // Arrange: sub/c.bin and its copy sub/d.bin, the largest group; a.bin
     // and its copy b.bin. The older of each is the original. Written twice,

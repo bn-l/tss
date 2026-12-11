@@ -1704,9 +1704,24 @@ impl App {
         match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(*k),
             Event::Mouse(m) => self.mouse(*m),
+            Event::Paste(text) => self.paste(text),
             Event::Resize(..) => self.dirty = true,
             _ => {}
         }
+    }
+
+    /// Text pasted, which the terminal marks as such: typed into the filter
+    /// drawer's row if the cursor is on one that takes typing, else let be.
+    /// Never taken as keys, whatever letters it holds.
+    fn paste(&mut self, text: &str) {
+        self.dirty = true;
+        if let Some(Overlay::Filter { row }) = self.overlay
+            && crate::filter::paste(self, row, text)
+        {
+            return;
+        }
+        info!(chars = text.chars().count(), "a paste, let be");
+        self.say(self.words.message.paste_ignored);
     }
 
     /// One key, looked up in the table of bindings (`keys`): first in

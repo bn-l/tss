@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{self, BeginSynchronizedUpdate, EndSynchronizedUpdate};
@@ -638,7 +638,7 @@ fn terminal_colours() -> Option<Colours> {
 }
 
 /// The terminal while the interface owns it: raw, on the alternate
-/// screen, with the mouse reported. It is given back as it was when this is
+/// screen, pastes marked, with the mouse reported. It is given back as it was when this is
 /// dropped, and on a panic.
 struct Screen {
     terminal: Terminal<CrosstermBackend<Stdout>>,
@@ -657,6 +657,9 @@ impl Screen {
             armed: true,
         };
         execute!(stdout(), terminal::EnterAlternateScreen)?;
+        // Pasted text comes marked as such, so its letters are never taken
+        // as keys: unmarked, a paste with `d` and `y` in it would trash.
+        execute!(stdout(), EnableBracketedPaste)?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
         if mouse {
             execute!(stdout(), EnableMouseCapture)?;
@@ -708,7 +711,7 @@ impl Screen {
     /// Takes the terminal again after `suspend`, and redraws all of it.
     fn resume(&mut self) -> io::Result<()> {
         terminal::enable_raw_mode()?;
-        execute!(stdout(), terminal::EnterAlternateScreen)?;
+        execute!(stdout(), terminal::EnterAlternateScreen, EnableBracketedPaste)?;
         if self.mouse {
             execute!(stdout(), EnableMouseCapture)?;
         }
@@ -762,7 +765,7 @@ impl Drop for Screen {
 /// Turns off what `Screen::open` turned on, so the shell gets back the
 /// terminal it had: a frame cut off part way is ended too.
 fn give_back(kitty_keys: bool, mouse: bool) {
-    let _ = execute!(stdout(), EndSynchronizedUpdate);
+    let _ = execute!(stdout(), EndSynchronizedUpdate, DisableBracketedPaste);
     if kitty_keys {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }

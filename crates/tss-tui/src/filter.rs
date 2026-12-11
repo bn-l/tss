@@ -476,6 +476,21 @@ pub fn key(app: &mut App, row: usize, k: KeyEvent) {
     app.overlay = Some(Overlay::Filter { row });
 }
 
+/// Text pasted with the cursor on `row`: its first line typed into the row,
+/// control characters left out, if the row takes typing. Whether it did.
+pub fn paste(app: &mut App, row: usize, text: &str) -> bool {
+    let Some(field) = ROWS.get(row).and_then(|r| r.field()) else {
+        return false;
+    };
+    let mut c = app.filter.conditions.clone();
+    let line = text.lines().next().unwrap_or_default();
+    c.field_mut(field).extend(line.chars().filter(|ch| !ch.is_control()));
+    if c != app.filter.conditions {
+        app.set_filter(c);
+    }
+    true
+}
+
 /// Draws the drawer over `area`, the cursor on `row`.
 pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
     let th = &app.theme;
