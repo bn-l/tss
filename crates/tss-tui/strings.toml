@@ -372,6 +372,7 @@ folders = "{low}–{high} in duplicates · looking for copies of folders · {rea
 updating = "Updating after the change…"
 original = "★ is the original, which stays: choose a copy, or change the original with R or O"
 not_copies = "left out: {count} marked item{s} that aren't copies that may go here"
+unpaired = "left out: {count} folder{s} with a file that couldn't be matched with one of its original's"
 keep_a_copy = "choose a copy's line to make it the original"
 kept = "{name} is its group's original now"
 kept_but_referenced = "{name} is kept, but a copy in a reference folder comes first"

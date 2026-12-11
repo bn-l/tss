@@ -1210,6 +1210,26 @@ fn chosen(copies: &[Candidate], (references, first, kept): Choosing<'_>) -> (usi
     }
 }
 
+/// What holds a copy's bytes besides: `files`, each of the copy's files
+/// by its path below it, with the file of its original holding the same
+/// bytes, as the search saw it.
+fn backing(files: impl IntoIterator<Item = (Vec<u8>, Candidate)>) -> tss_delete::Backing {
+    let seen = |o: Candidate| {
+        let expect = tss_delete::Expect::File {
+            kind: tss_delete::Kind::File,
+            size: o.size,
+            mtime: o.mtime,
+        };
+        tss_delete::Target::new(o.path, expect)
+    };
+    tss_delete::Backing {
+        files: files
+            .into_iter()
+            .map(|(place, o)| (PathBuf::from(names::to_os(&place)), seen(o)))
+            .collect(),
+    }
+}
+
 /// The chosen line's items: its copy, or every copy of its group, the
 /// original among them.
 pub fn under_cursor(app: &App) -> Vec<Item> {
@@ -1458,41 +1478,61 @@ pub fn act(app: &mut App, action: Action) {
                 return;
             }
             let mut notes = Vec::new();
-            if left_out > 0 {
-                notes.push(strings::fill(app.words.duplicates.not_copies, &[("count", &left_out)]));
-            }
-            let items: Vec<Item> = picked
+            // Each copy with the files of its original holding its bytes,
+            // which must still hold them as it goes.
+            let (mut copies, mut unpaired) = (Vec::new(), 0);
+            for (g, c) in picked
                 .iter()
                 .flat_map(|(g, chosen)| chosen.iter().map(move |&c| (*g, c)))
-                .map(|(g, c)| {
-                    let l = &d.list[g];
-                    let original = &l.copies[l.original];
-                    let copy = &l.copies[c];
-                    if !l.folder {
-                        return Item::file(copy.dir, &copy.name);
-                    }
-                    // A folder may hold names its original lacks: deleting
-                    // it loses those, though no contents.
-                    let only = tss_duplicates::folders::only_in(tree, copy.dir, original.dir);
-                    if !only.is_empty() {
-                        let shown: Vec<String> = only.iter().take(3).map(|n| names::escape(n).into_owned()).collect();
-                        let mut names = shown.join(", ");
-                        if only.len() > shown.len() {
-                            names.push_str(&strings::fill(
-                                app.words.duplicates.more,
-                                &[("count", &(only.len() - shown.len()))],
-                            ));
-                        }
-                        let folder = names::escape(&copy.name).into_owned();
-                        notes.push(strings::fill(
-                            app.words.duplicates.only_here,
-                            &[("folder", &folder), ("names", &names)],
+            {
+                let l = &d.list[g];
+                let original = &l.copies[l.original];
+                let copy = &l.copies[c];
+                if !l.folder {
+                    copies.push((
+                        Item::file(copy.dir, &copy.name),
+                        backing([(Vec::new(), original.clone())]),
+                    ));
+                    continue;
+                }
+                // Not every file shown to have its bytes below the original:
+                // not a copy as far as can be told.
+                let Some(files) = folders::backing(tree, copy.dir, original.dir, &d.results.hashes) else {
+                    unpaired += 1;
+                    continue;
+                };
+                // A folder may hold names its original lacks: deleting it
+                // loses those, though no contents.
+                let only = folders::only_in(tree, copy.dir, original.dir);
+                if !only.is_empty() {
+                    let shown: Vec<String> = only.iter().take(3).map(|n| names::escape(n).into_owned()).collect();
+                    let mut names = shown.join(", ");
+                    if only.len() > shown.len() {
+                        names.push_str(&strings::fill(
+                            app.words.duplicates.more,
+                            &[("count", &(only.len() - shown.len()))],
                         ));
                     }
-                    Item::Dir(copy.dir)
-                })
+                    let folder = names::escape(&copy.name).into_owned();
+                    notes.push(strings::fill(
+                        app.words.duplicates.only_here,
+                        &[("folder", &folder), ("names", &names)],
+                    ));
+                }
+                copies.push((Item::Dir(copy.dir), backing(files)));
+            }
+            let w = &app.words.duplicates;
+            let left: Vec<String> = [(left_out, w.not_copies), (unpaired, w.unpaired)]
+                .into_iter()
+                .filter(|&(count, _)| count > 0)
+                .map(|(count, template)| strings::fill(template, &[("count", &count)]))
                 .collect();
-            crate::delete::ask_for(app, items, notes, asking);
+            if copies.is_empty() {
+                app.say(left.join(" · "));
+                return;
+            }
+            notes.splice(0..0, left);
+            crate::delete::ask_for_copies(app, copies, notes, asking);
         }
         _ => {}
     }

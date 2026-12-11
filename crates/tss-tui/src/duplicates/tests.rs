@@ -1959,6 +1959,249 @@ fn shift_d_on_a_group_deletes_its_copies_for_good_on_its_third_press_and_keeps_t
     assert!(!root.join("b.bin").exists() && !trash.join("b.bin").exists());
 }
 
+/// A copy goes only while its original still holds its bytes: the search's
+/// groups can be out of date, as when the disk changes where tss isn't
+/// watching, and deleting the last copy of something must never follow.
+/// Here the disk changes after the search, which the tab can't see.
+mod original_checked {
+    use std::io::Write;
+
+    use super::*;
+
+    /// `d` on the chosen line, then `y`, and the delete waited for.
+    fn trash_chosen(app: &mut App) {
+        press(app, KeyCode::Char('d'));
+        crate::testing::until_asking(app);
+        press(app, KeyCode::Char('y'));
+        wait(app);
+    }
+
+    /// `D` on the chosen line, twice more, and the delete waited for.
+    fn delete_chosen(app: &mut App) {
+        press(app, KeyCode::Char('D'));
+        crate::testing::until_asking(app);
+        press(app, KeyCode::Char('D'));
+        crate::testing::until_asking(app);
+        press(app, KeyCode::Char('D'));
+        wait(app);
+    }
+
+    fn wait(app: &mut App) {
+        let start = Instant::now();
+        while crate::delete::poll(app) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What the status bar said last, besides the outcome.
+    fn said(app: &App) -> String {
+        app.message().unwrap_or_default().to_owned()
+    }
+
+    /// Writes other bytes over `path`, its length and modification time as
+    /// they were: a change only its bytes show.
+    fn change_without_a_trace(path: &Path, seed: u8) {
+        let meta = std::fs::metadata(path).expect("the file");
+        let mut f = std::fs::OpenOptions::new().write(true).open(path).expect("open");
+        f.write_all(&bytes(seed, meta.len() as usize)).expect("written");
+        f.set_modified(meta.modified().expect("a time")).expect("its time back");
+    }
+
+    /// x/ the original, y/ alike, z/ the same contents, one file renamed.
+    fn three_folders(root: &Path) {
+        for (d, name) in [("x", "a.dat"), ("y", "a.dat"), ("z", "renamed.dat")] {
+            std::fs::create_dir_all(root.join(d).join("sub")).expect("a folder");
+            std::fs::write(root.join(d).join(name), bytes(7, 2 << 20)).expect("a file");
+            std::fs::write(root.join(d).join("sub/b.txt"), b"small and the same").expect("a file");
+        }
+        older(root, &["x/a.dat", "x/sub/b.txt", "x/sub", "x"]);
+    }
+
+    fn copy_named(name: &'static str) -> impl Fn(&Row, &[Listed]) -> bool {
+        move |r, listed| matches!(r, Row::Copy(g, c) if listed[*g].copies[*c].name == name.as_bytes())
+    }
+
+    /// a.bin, older, the original of b.bin, found; then a.bin deleted. The
+    /// folder holding them, the Trash, and the tab.
+    fn orphaned() -> (tempfile::TempDir, PathBuf, PathBuf, App) {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+        std::fs::create_dir_all(&root).expect("a folder");
+        for name in ["a.bin", "b.bin"] {
+            std::fs::write(root.join(name), bytes(3, 2 << 20)).expect("a file");
+        }
+        older(&root, &["a.bin"]);
+        let app = settled(&root, &trash);
+        std::fs::remove_file(root.join("a.bin")).expect("the original deleted");
+        (dir, root, trash, app)
+    }
+
+    #[test]
+    fn a_copy_whose_original_is_gone_is_not_moved_to_the_trash_and_says_why() {
+        // Arrange
+        let (_dir, root, trash, mut app) = orphaned();
+
+        // Act
+        choose(&mut app, |r, _| matches!(r, Row::Group(_)));
+        trash_chosen(&mut app);
+
+        // Assert: the last copy where it was.
+        assert!(root.join("b.bin").exists(), "{}", said(&app));
+        assert!(!trash.join("b.bin").exists());
+        assert!(said(&app).contains("its original is gone"), "{}", said(&app));
+    }
+
+    #[test]
+    fn a_copy_whose_original_is_gone_is_not_deleted_for_good_and_says_why() {
+        // Arrange
+        let (_dir, root, _trash, mut app) = orphaned();
+
+        // Act
+        choose(&mut app, |r, _| matches!(r, Row::Group(_)));
+        delete_chosen(&mut app);
+
+        // Assert
+        assert!(root.join("b.bin").exists(), "{}", said(&app));
+        assert!(said(&app).contains("its original is gone"), "{}", said(&app));
+    }
+
+    #[test]
+    fn deleting_for_good_compares_the_bytes_so_an_original_changed_without_a_trace_keeps_its_copy() {
+        // Arrange: a.bin the original of b.bin; then other bytes written
+        // over a.bin, its length and time as they were.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+        std::fs::create_dir_all(&root).expect("a folder");
+        for name in ["a.bin", "b.bin"] {
+            std::fs::write(root.join(name), bytes(3, 2 << 20)).expect("a file");
+        }
+        older(&root, &["a.bin"]);
+        let mut app = settled(&root, &trash);
+        change_without_a_trace(&root.join("a.bin"), 9);
+
+        // Act
+        choose(&mut app, |r, _| matches!(r, Row::Group(_)));
+        delete_chosen(&mut app);
+
+        // Assert: b.bin, now the only one of its bytes, kept.
+        assert_eq!(
+            std::fs::read(root.join("b.bin")).ok(),
+            Some(bytes(3, 2 << 20)),
+            "{}",
+            said(&app)
+        );
+        assert!(said(&app).contains("differs from its original"), "{}", said(&app));
+    }
+
+    #[test]
+    fn trashing_a_folder_copy_is_refused_once_a_file_of_its_original_is_gone() {
+        // Arrange: x/, y/ and z/ alike; then x/a.dat deleted.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+        three_folders(&root);
+        let mut app = settled(&root, &trash);
+        std::fs::remove_file(root.join("x/a.dat")).expect("deleted");
+
+        // Act: d on the group: y and z.
+        choose(&mut app, |r, _| *r == Row::Group(0));
+        trash_chosen(&mut app);
+
+        // Assert
+        for kept in ["y/a.dat", "z/renamed.dat"] {
+            assert!(root.join(kept).exists(), "{kept}: {}", said(&app));
+        }
+        assert!(!trash.join("y").exists() && !trash.join("z").exists());
+        assert!(said(&app).contains("its original is gone"), "{}", said(&app));
+    }
+
+    #[test]
+    fn folder_copies_are_kept_when_a_file_of_their_original_changed_without_a_trace() {
+        // Arrange: x/, y/ and z/ alike; then x/a.dat changed, its length
+        // and time as they were.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+        three_folders(&root);
+        let mut app = settled(&root, &trash);
+        change_without_a_trace(&root.join("x/a.dat"), 9);
+
+        // Act: D on the group: y and z.
+        choose(&mut app, |r, _| *r == Row::Group(0));
+        delete_chosen(&mut app);
+
+        // Assert: neither touched, not even in part.
+        for kept in ["y/a.dat", "y/sub/b.txt", "z/renamed.dat", "z/sub/b.txt"] {
+            assert!(root.join(kept).exists(), "{kept}: {}", said(&app));
+        }
+        assert!(said(&app).contains("differs from its original"), "{}", said(&app));
+    }
+
+    #[test]
+    fn a_folder_copy_whose_files_cant_all_be_matched_with_its_originals_is_left_out_and_says_so() {
+        // Arrange: x/, y/ and z/ alike; then the hashes of y/sub's files
+        // forgotten, so y/sub/b.txt can't be matched.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+        three_folders(&root);
+        let mut app = settled(&root, &trash);
+        let tree = app.tree().expect("a tree");
+        let y = tree.children(DirId::ROOT).find(|&c| tree.name(c) == b"y").expect("y");
+        let y_sub = tree.children(y).next().expect("y/sub");
+        app.dupes.as_mut().expect("the tab").results.hashes.forget(y_sub);
+
+        // Act: d on y alone; then on the group, y and z.
+        press(&mut app, KeyCode::Enter);
+        choose(&mut app, copy_named("y"));
+        press(&mut app, KeyCode::Char('d'));
+        let on_y = (app.overlay.is_some(), said(&app));
+        choose(&mut app, |r, _| *r == Row::Group(0));
+        press(&mut app, KeyCode::Char('d'));
+        crate::testing::until_asking(&mut app);
+        let dialog = text(&crate::testing::frame(&mut app));
+
+        // Assert: y alone opens nothing and says why; the group's dialog
+        // has z alone, and says y was left out.
+        assert!(!on_y.0, "a dialog opened for y");
+        assert!(on_y.1.contains("couldn't be matched"), "{}", on_y.1);
+        let Some(crate::app::Overlay::Delete { summary, .. }) = &app.overlay else {
+            panic!("no dialog: {dialog}");
+        };
+        assert_eq!(summary.items, [Item::Dir(tree_dir(&app, "z"))]);
+        assert!(dialog.contains("left out: 1 folder"), "{dialog}");
+    }
+
+    fn tree_dir(app: &App, name: &str) -> DirId {
+        let tree = app.tree().expect("a tree");
+        tree.children(DirId::ROOT)
+            .find(|&c| tree.name(c) == name.as_bytes())
+            .expect("the folder")
+    }
+
+    #[test]
+    fn a_folder_copy_given_a_file_since_the_search_is_kept_and_one_laid_out_otherwise_still_goes() {
+        // Arrange: x/, y/ and z/ alike; then a file written into y.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+        three_folders(&root);
+        let mut app = settled(&root, &trash);
+        std::fs::write(root.join("y/new.txt"), b"written after the search").expect("a file");
+
+        // Act: D on y; then D on z, whose file is under another name.
+        press(&mut app, KeyCode::Enter);
+        choose(&mut app, copy_named("y"));
+        delete_chosen(&mut app);
+        let after_y = said(&app);
+        choose(&mut app, copy_named("z"));
+        delete_chosen(&mut app);
+
+        // Assert: y whole, with the file only it has; z gone; x untouched.
+        for kept in ["y/new.txt", "y/a.dat", "y/sub/b.txt", "x/a.dat", "x/sub/b.txt"] {
+            assert!(root.join(kept).exists(), "{kept}: {after_y}");
+        }
+        assert!(after_y.contains("holds a file its original lacks"), "{after_y}");
+        assert!(!root.join("z").exists(), "{}", said(&app));
+    }
+}
+
 /// Copies marked with Space, across groups.
 mod marking {
     use super::*;

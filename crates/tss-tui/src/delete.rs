@@ -17,7 +17,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tracing::{info, warn};
-use tss_delete::{Deleter, Expect, Kind, Progress, Refused, Target, Way};
+use tss_delete::{Backing, Deleter, Expect, Kind, Progress, Refused, Target, Way};
 use tss_scan::{DirId, names};
 
 use crate::app::{App, Overlay};
@@ -155,6 +155,18 @@ pub fn ask(app: &mut App, asking: Asking) {
 /// Opens the dialog for `items`, with `notes` among its warnings, asking
 /// as `asking` says, or says why not.
 pub fn ask_for(app: &mut App, items: Vec<Item>, notes: Vec<String>, asking: Asking) {
+    open(app, items, BTreeMap::new(), notes, asking);
+}
+
+/// Opens the dialog for copies the duplicates search found, as
+/// [`ask_for`] does, each going only while what its [`Backing`] names
+/// still holds its bytes.
+pub fn ask_for_copies(app: &mut App, copies: Vec<(Item, Backing)>, notes: Vec<String>, asking: Asking) {
+    let items = copies.iter().map(|(item, _)| *item).collect();
+    open(app, items, copies.into_iter().collect(), notes, asking);
+}
+
+fn open(app: &mut App, items: Vec<Item>, mut backed: BTreeMap<Item, Backing>, notes: Vec<String>, asking: Asking) {
     let words = &app.words.delete;
     if app.read_only {
         app.say(words.read_only);
@@ -182,7 +194,16 @@ pub fn ask_for(app: &mut App, items: Vec<Item>, notes: Vec<String>, asking: Aski
     let targets: Vec<(Item, Target)> = summary
         .items
         .iter()
-        .filter_map(|&item| Some((item, target(app, item)?)))
+        .filter_map(|&item| {
+            let t = target(app, item)?;
+            Some((
+                item,
+                Target {
+                    backing: backed.remove(&item),
+                    ..t
+                },
+            ))
+        })
         .collect();
     let on_disk = app.changes.as_ref().is_some_and(|c| c.deleter.is_some());
     if on_disk {
@@ -435,10 +456,7 @@ fn capture(
 ) -> std::io::Result<Receiver<Vec<Captured>>> {
     let (send, captured) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("tss-capture".into()).spawn(move || {
-        let all = targets
-            .into_iter()
-            .map(|(item, t)| (item, Target::capture(t.path, t.expect)))
-            .collect();
+        let all = targets.into_iter().map(|(item, t)| (item, t.capture())).collect();
         if send.send(all).is_ok()
             && let Some(w) = waker
         {

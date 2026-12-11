@@ -607,6 +607,31 @@ pub fn pairs(tree: &Tree, copy: DirId, original: DirId, hashes: &Hashes) -> Opti
     Some(out)
 }
 
+/// Each file below folder `copy` with any bytes, by its path below it,
+/// with a file below `original` holding the same bytes, by `hashes`: the
+/// one at the same path if it does, else any. None if a file has no such
+/// file, or no hash: deleting `copy` then could lose bytes.
+pub fn backing(tree: &Tree, copy: DirId, original: DirId, hashes: &Hashes) -> Option<Vec<(Vec<u8>, Candidate)>> {
+    let originals = layout(tree, original);
+    let hash = |c: &Candidate| hashes.get(c.dir, &c.name);
+    let mut by_bytes: HashMap<(u64, &blake3::Hash), &Candidate> = HashMap::new();
+    for o in originals.values() {
+        if let Some(h) = hash(o) {
+            by_bytes.entry((o.size, h)).or_insert(o);
+        }
+    }
+    layout(tree, copy)
+        .into_iter()
+        .filter(|(_, c)| c.size > 0)
+        .map(|(rel, c)| {
+            let h = hash(&c)?;
+            let here = originals.get(&rel).filter(|o| o.size == c.size && hash(o) == Some(h));
+            let o = here.or_else(|| by_bytes.get(&(c.size, h)).copied())?;
+            Some((rel, o.clone()))
+        })
+        .collect()
+}
+
 /// Paths of files below folder `copy` that nothing below `original` has:
 /// names deleting `copy` loses, though no contents.
 pub fn only_in(tree: &Tree, copy: DirId, original: DirId) -> Vec<Vec<u8>> {

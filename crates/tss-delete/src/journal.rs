@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Value as Json, json};
 
 use crate::protect::journal_path;
-use crate::{Exact, Expect, Kind, Mode, Refused, Target};
+use crate::{Backing, Exact, Expect, Kind, Mode, Refused, Target};
 
 /// What recovery did with an interrupted deletion.
 #[derive(Debug, PartialEq, Eq)]
@@ -217,6 +217,11 @@ pub(crate) fn deleting(t: &Target, mode: &Mode) -> Json {
             "ctime_ns": ex.ctime_ns.map(|n| n.to_string()),
         });
     }
+    // A copy's files and its original's can run to many thousands, too
+    // many to write down: only that it is one, which recovery then leaves.
+    if t.backing.is_some() {
+        obj["copy"] = json!(true);
+    }
     obj
 }
 
@@ -245,7 +250,17 @@ pub(crate) fn read_deleting(r: &Json) -> Option<(Target, Mode)> {
         m => Mode::Folder(unhex(m["folder"].as_str()?)?),
     };
     let exact = r.get("exact").and_then(read_exact);
-    Some((Target { path, expect, exact }, mode))
+    // A copy's backing isn't written down: what held its bytes is unknown.
+    let backing = r["copy"].as_bool().unwrap_or(false).then(Backing::default);
+    Some((
+        Target {
+            path,
+            expect,
+            exact,
+            backing,
+        },
+        mode,
+    ))
 }
 
 fn read_exact(v: &Json) -> Option<Exact> {

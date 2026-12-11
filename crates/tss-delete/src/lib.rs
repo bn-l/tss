@@ -5,6 +5,12 @@
 //!   is touched: a folder by its inode; a file by its kind, length and
 //!   modification time (plus exact identity and sub-second timestamps when
 //!   captured). An item that changed since is refused.
+//! - A copy the duplicates search found goes only while its original still
+//!   holds its bytes ([`Backing`]): each of the original's files still as
+//!   the search saw it, checked again right before the copy goes; deleted
+//!   for good, every file of the copy compared with the original's byte for
+//!   byte first. Deleting the last of anything that way can't follow from a
+//!   search out of date.
 //! - Protected paths are refused whatever is asked: `/`, the home folder,
 //!   the scan's root, system folders, cloud-synced folders, credentials and
 //!   tool configuration, any ancestor containing one, and what the config
@@ -25,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tracing::{info, warn};
+use tss_os::snapshot::{Compared, Snapshot, same_bytes};
 
 pub use journal::{Journal, Recovered, hex, unhex};
 pub use protect::Protect;
@@ -66,6 +73,19 @@ pub struct Target {
     pub expect: Expect,
     /// Optional exact identity and sub-second timestamps captured from disk.
     pub exact: Option<Exact>,
+    /// What holds its bytes besides, if it is a copy: it goes only while
+    /// that still does.
+    pub backing: Option<Backing>,
+}
+
+/// The files holding a copy's bytes besides: each of the copy's files
+/// with any bytes, by its path below the copy (empty for the copy itself,
+/// a file), with the file holding the same bytes, as the search saw it.
+/// A file of the copy not among them, or one holding other bytes, keeps
+/// the copy from going for good.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Backing {
+    pub files: Vec<(PathBuf, Target)>,
 }
 
 impl Target {
@@ -75,6 +95,7 @@ impl Target {
             path,
             expect,
             exact: None,
+            backing: None,
         }
     }
 
@@ -85,11 +106,10 @@ impl Target {
     /// # Errors
     ///
     /// If `path` is gone, unreadable, or already differs from `expect`.
-    pub fn capture(path: PathBuf, expect: Expect) -> Result<Target, Refused> {
-        let mut target = Target::new(path, expect);
-        check(&target)?;
-        target.exact = read_exact(&target.path).ok();
-        Ok(target)
+    pub fn capture(mut self) -> Result<Target, Refused> {
+        check(&self)?;
+        self.exact = read_exact(&self.path).ok();
+        Ok(self)
     }
 }
 
@@ -128,6 +148,10 @@ pub enum Refused {
     /// the rest stayed, for the reason given.
     #[error("only partly deleted: {why}")]
     Partly { freed: u64, why: String },
+    /// A copy whose bytes nothing else may still hold, so deleting it
+    /// could lose them: why.
+    #[error("{0}")]
+    Unbacked(&'static str),
 }
 
 /// What a batch of deletes shares with whoever watches it.
@@ -229,9 +253,13 @@ impl Deleter {
         before_each: &mut impl FnMut(),
         each: &mut impl FnMut(usize, Result<(), Refused>),
     ) {
-        // Checked first, and written down together.
+        // Checked first, and written down together; a copy's original
+        // too, which can be many files, so a stop is heeded between items.
         let mut going = Vec::with_capacity(items.len());
         for (i, (t, way)) in items.iter().enumerate() {
+            if progress.stop.load(Ordering::Relaxed) {
+                return;
+            }
             if let Some(why) = self.protect.refuses(&t.path) {
                 each(i, Err(Refused::Protected(why)));
                 continue;
@@ -240,17 +268,25 @@ impl Deleter {
                 each(i, Err(why));
                 continue;
             }
+            let mode = match way {
+                Way::Trash => self.mode.clone(),
+                Way::ForGood => Mode::Permanent,
+            };
+            let held = match backed(t) {
+                Ok(held) => held,
+                Err(why) => {
+                    each(i, Err(why));
+                    continue;
+                }
+            };
             let abs_path = protect::journal_path(&t.path);
             let abs = Target {
                 exact: t.exact.or_else(|| read_exact(&abs_path).ok()),
                 path: abs_path,
                 expect: t.expect,
+                backing: t.backing.clone(),
             };
-            let mode = match way {
-                Way::Trash => self.mode.clone(),
-                Way::ForGood => Mode::Permanent,
-            };
-            going.push((i, abs, mode));
+            going.push((i, abs, mode, held));
         }
         if progress.stop.load(Ordering::Relaxed) {
             return;
@@ -258,7 +294,7 @@ impl Deleter {
         let ids = match self.journal.intend_all(
             going
                 .iter()
-                .map(|(_, abs, mode)| journal::deleting(abs, mode))
+                .map(|(_, abs, mode, _)| journal::deleting(abs, mode))
                 .collect(),
         ) {
             Ok(ids) => ids,
@@ -270,18 +306,23 @@ impl Deleter {
             }
         };
         let mut pending = going.into_iter().zip(ids);
-        while let Some(((i, abs, mode), id)) = pending.next() {
+        while let Some(((i, abs, mode, held), id)) = pending.next() {
             before_each();
             if progress.stop.load(Ordering::Relaxed) {
-                let called_off: Vec<u64> = std::iter::once(id).chain(pending.map(|(_, id)| id)).collect();
-                info!(items = called_off.len(), "deleting stopped: the rest left alone");
-                if let Err(e) = self.journal.cancelled(&called_off) {
-                    warn!("can't write down the deletions called off, so --recover would carry them out: {e}");
-                }
-                return;
+                return self.call_off(std::iter::once(id).chain(pending.map(|(_, id)| id)));
             }
-            // Re-check right before acting to narrow the TOCTOU window after journal sync.
-            let outcome = check(&abs).and_then(|()| act(&abs.path, &abs.expect, &mode, progress));
+            // Re-check right before acting to narrow the TOCTOU window after
+            // journal sync; a copy's original too, which an item before it
+            // may have been; and going for good, a copy is compared with it
+            // byte for byte, here, so the count moves copy by copy.
+            let ready = check(&abs)
+                .and_then(|()| still_backed(&held))
+                .and_then(|()| compare(&abs, &mode, &held, &progress.stop));
+            // Stopped while comparing: it stays, as the rest do.
+            if ready.is_err() && progress.stop.load(Ordering::Relaxed) {
+                return self.call_off(std::iter::once(id).chain(pending.map(|(_, id)| id)));
+            }
+            let outcome = ready.and_then(|()| act(&abs.path, &abs.expect, &mode, progress));
             let result = match outcome {
                 Ok(()) => self
                     .journal
@@ -294,6 +335,18 @@ impl Deleter {
                 }
             };
             each(i, result);
+        }
+    }
+}
+
+impl Deleter {
+    /// Writes down the deletions `ids` as called off, so `--recover` never
+    /// carries them out.
+    fn call_off(&self, ids: impl Iterator<Item = u64>) {
+        let called_off: Vec<u64> = ids.collect();
+        info!(items = called_off.len(), "deleting stopped: the rest left alone");
+        if let Err(e) = self.journal.cancelled(&called_off) {
+            warn!("can't write down the deletions called off, so --recover would carry them out: {e}");
         }
     }
 }
@@ -378,6 +431,10 @@ pub fn recover(path: &Path, protect: &Protect) -> io::Result<Vec<Recovered>> {
                 Ok(_) => {
                     if let Some(why) = protect.refuses(&target.path) {
                         Err(Refused::Protected(why))
+                    } else if target.backing.is_some() {
+                        // What held its bytes wasn't written down, so it
+                        // can't be checked: it stays.
+                        Err(Refused::Unbacked("a copy, whose original recovery can't check"))
                     } else {
                         check(&target).and_then(|()| act(&target.path, &target.expect, &mode, &Progress::default()))
                     }
@@ -448,6 +505,111 @@ fn check(t: &Target) -> Result<(), Refused> {
         }
     }
     Ok(())
+}
+
+const ORIGINAL_GONE: &str = "its original is gone";
+const ORIGINAL_CHANGED: &str = "its original has changed";
+
+/// The snapshots of the files holding `t`'s bytes besides, each checked to
+/// be as the search saw it. None if `t` isn't a copy.
+///
+/// # Errors
+///
+/// [`Refused::Unbacked`] if they may not hold its bytes; anything else if
+/// they can't be looked at.
+fn backed(t: &Target) -> Result<Vec<(PathBuf, Snapshot)>, Refused> {
+    let Some(backing) = &t.backing else {
+        return Ok(Vec::new());
+    };
+    backing
+        .files
+        .iter()
+        .map(|(_, original)| {
+            check(original).map_err(|why| match why {
+                Refused::Gone => Refused::Unbacked(ORIGINAL_GONE),
+                Refused::Changed(_) => Refused::Unbacked(ORIGINAL_CHANGED),
+                other => other,
+            })?;
+            Ok((original.path.clone(), snapshot(&original.path)?))
+        })
+        .collect()
+}
+
+/// Going for good, compares each file of copy `t` with any bytes, as found
+/// on disk now, with the file its backing says holds the same, as `held`
+/// snapshotted it; anything else isn't compared.
+///
+/// # Errors
+///
+/// [`Refused::Unbacked`] if a file's bytes may be held nowhere else;
+/// anything else if a file can't be read, or `stop` was set.
+fn compare(t: &Target, mode: &Mode, held: &[(PathBuf, Snapshot)], stop: &AtomicBool) -> Result<(), Refused> {
+    let (Some(backing), Mode::Permanent) = (&t.backing, mode) else {
+        return Ok(());
+    };
+    let copy = &t.path;
+    let failed = |e: io::Error| Refused::Failed(e.to_string());
+    let by_place: std::collections::HashMap<&Path, &(PathBuf, Snapshot)> = backing
+        .files
+        .iter()
+        .zip(held)
+        .map(|((place, _), original)| (place.as_path(), original))
+        .collect();
+    let mut stack = vec![copy.to_owned()];
+    while let Some(at) = stack.pop() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Refused::Failed("stopped".into()));
+        }
+        let meta = match fs::symlink_metadata(&at) {
+            Ok(meta) => meta,
+            // Gone since it was listed: nothing of it to lose.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(failed(e)),
+        };
+        if meta.is_dir() {
+            for entry in fs::read_dir(&at).map_err(failed)? {
+                stack.push(entry.map_err(failed)?.path());
+            }
+            continue;
+        }
+        // A link, or a special file, holds no bytes of its own.
+        let Some(now) = Snapshot::of(&at, &meta).map_err(failed)?.filter(|s| s.len > 0) else {
+            continue;
+        };
+        let place = at.strip_prefix(copy).expect("listed below the copy");
+        let Some((original, then)) = by_place.get(place) else {
+            return Err(Refused::Unbacked("it holds a file its original lacks"));
+        };
+        match same_bytes((&at, now), (original, *then)).map_err(failed)? {
+            Compared::Same => {}
+            Compared::Differ => return Err(Refused::Unbacked("it differs from its original")),
+            Compared::Changed(path) if path == original => return Err(Refused::Unbacked(ORIGINAL_CHANGED)),
+            Compared::Changed(_) => return Err(Refused::Changed("it was modified")),
+        }
+    }
+    Ok(())
+}
+
+/// `Ok` if each file `held` is as it was snapshotted, right before the
+/// copy it holds the bytes of goes.
+fn still_backed(held: &[(PathBuf, Snapshot)]) -> Result<(), Refused> {
+    for (path, then) in held {
+        if snapshot(path)? != *then {
+            return Err(Refused::Unbacked(ORIGINAL_CHANGED));
+        }
+    }
+    Ok(())
+}
+
+/// The snapshot of a copy's original at `path`, or why it can't hold the
+/// copy's bytes.
+fn snapshot(path: &Path) -> Result<Snapshot, Refused> {
+    match Snapshot::at(path) {
+        Ok(Some(s)) => Ok(s),
+        Ok(None) => Err(Refused::Unbacked(ORIGINAL_CHANGED)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Refused::Unbacked(ORIGINAL_GONE)),
+        Err(e) => Err(Refused::Failed(e.to_string())),
+    }
 }
 
 fn read_exact(path: &Path) -> io::Result<Exact> {

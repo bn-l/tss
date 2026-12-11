@@ -484,7 +484,7 @@ fn same_second_same_size_rewrite_is_caught_by_exact_snapshot() {
     // Arrange: capture exact disk identity + sub-second timestamps at dialog open time.
     let s = Setup::new();
     let seen = s.seen("scan/doomed.txt");
-    let captured = Target::capture(seen.path.clone(), seen.expect).expect("capture");
+    let captured = seen.capture().expect("capture");
     assert!(captured.exact.is_some());
 
     // Rewrite with the exact same 12-byte length via atomic swap (changes inode & ctime
@@ -865,6 +865,136 @@ fn a_folder_put_in_the_place_of_the_one_checked_is_not_deleted() {
     #[cfg(not(unix))]
     let _ = result;
     assert!(s.path("scan/stuff/new.txt").exists());
+}
+
+/// Two files alike, `scan/one.bin` and `scan/two.bin`, each a copy backed
+/// by the other, as seen.
+fn each_backing_the_other(s: &Setup) -> (Target, Target) {
+    for name in ["one.bin", "two.bin"] {
+        fs::write(s.path("scan").join(name), [7u8; 4096]).expect("a file");
+    }
+    let backed_by = |copy: &str, original: &str| Target {
+        backing: Some(Backing {
+            files: vec![(PathBuf::new(), s.seen(original))],
+        }),
+        ..s.seen(copy)
+    };
+    (
+        backed_by("scan/one.bin", "scan/two.bin"),
+        backed_by("scan/two.bin", "scan/one.bin"),
+    )
+}
+
+#[test]
+fn of_two_copies_each_holding_the_others_bytes_one_goes_and_the_last_stays_either_way() {
+    for way in [Way::Trash, Way::ForGood] {
+        // Arrange
+        let s = Setup::new();
+        let (one, two) = each_backing_the_other(&s);
+        let mut results = Vec::new();
+
+        // Act: both in one batch.
+        s.deleter().delete_all(
+            &[(one, way), (two, way)],
+            &Progress::default(),
+            || {},
+            |i, r| {
+                results.push((i, r));
+            },
+        );
+
+        // Assert: the first went; the second's original with it, so it stayed.
+        assert_eq!(
+            results,
+            [(0, Ok(())), (1, Err(Refused::Unbacked("its original is gone")))],
+            "{way:?}"
+        );
+        assert!(!s.path("scan/one.bin").exists() && s.path("scan/two.bin").exists());
+    }
+}
+
+#[test]
+fn a_copy_is_compared_byte_for_byte_only_when_deleted_for_good() {
+    // Arrange: one.bin backed by two.bin, which then gets other bytes, its
+    // length and time as they were.
+    let s = Setup::new();
+    let (one, _) = each_backing_the_other(&s);
+    let two = s.path("scan/two.bin");
+    let then = fs::metadata(&two).and_then(|m| m.modified()).expect("a time");
+    fs::write(&two, [8u8; 4096]).expect("other bytes");
+    fs::File::options()
+        .write(true)
+        .open(&two)
+        .and_then(|f| f.set_modified(then))
+        .expect("its time back");
+
+    // Act
+    let for_good = s.deleter().delete_as(&one, Way::ForGood);
+    let to_trash = s.deleter().delete_as(&one, Way::Trash);
+
+    // Assert: for good, its bytes tell it from its original, and it stays;
+    // to the Trash, where it can be got back, its original's name, length
+    // and time are as the search saw them, so it goes.
+    assert_eq!(for_good, Err(Refused::Unbacked("it differs from its original")));
+    assert_eq!(to_trash, Ok(()));
+    assert!(s.path("trash/one.bin").exists());
+}
+
+#[test]
+fn a_copy_cut_short_by_a_crash_is_left_by_recover_as_what_held_its_bytes_was_not_written_down() {
+    // Arrange: a copy's intent written, as before a crash; and a plain
+    // file's.
+    let s = Setup::new();
+    let (one, _) = each_backing_the_other(&s);
+    let plain = s.seen("scan/doomed.txt");
+    let journal = Journal::at(s.path("journal.jsonl"));
+    let mode = Mode::Permanent;
+    journal.intend(journal::deleting(&one, &mode)).expect("written");
+    journal.intend(journal::deleting(&plain, &mode)).expect("written");
+
+    // Act
+    let recovered = recover(&s.path("journal.jsonl"), &Protect::new(None, &s.path("scan"), &[])).expect("recovered");
+
+    // Assert
+    let results: Vec<_> = recovered.into_iter().map(|r| r.result).collect();
+    assert_eq!(
+        results,
+        [
+            Err(Refused::Unbacked("a copy, whose original recovery can't check")),
+            Ok(())
+        ]
+    );
+    assert!(one.path.exists() && !plain.path.exists());
+}
+
+#[test]
+fn a_stop_while_copies_are_compared_leaves_every_one_of_them_and_nothing_for_recover() {
+    // Arrange: asked to stop before anything is compared.
+    let s = Setup::new();
+    let (one, two) = each_backing_the_other(&s);
+    let progress = Progress::default();
+    progress.stop.store(true, Ordering::Relaxed);
+    let mut said = 0;
+
+    // Act
+    s.deleter().delete_all(
+        &[(one, Way::ForGood), (two, Way::ForGood)],
+        &progress,
+        || {},
+        |_, _| {
+            said += 1;
+        },
+    );
+
+    // Assert
+    assert_eq!(said, 0);
+    assert!(s.path("scan/one.bin").exists() && s.path("scan/two.bin").exists());
+    assert!(
+        Journal::at(s.path("journal.jsonl"))
+            .interrupted()
+            .expect("readable")
+            .is_empty()
+    );
 }
 
 /// How long deleting a folder for good takes, file by file as tss does,
