@@ -10,16 +10,19 @@ use serde_json::{Map, Value as Json};
 use crate::settings::{ALL, RETIRED, Setting};
 use crate::value::Value;
 
+/// What went wrong with the config file. Each says what caused it itself,
+/// so none has it as a source too: a report of the chain would say it
+/// twice.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("can't read {}: {source}", .path.display())]
-    Read { path: PathBuf, source: io::Error },
-    #[error("{} isn't valid JSON: {source}", .path.display())]
-    Json { path: PathBuf, source: serde_json::Error },
+    #[error("can't read {}: {error}", .path.display())]
+    Read { path: PathBuf, error: io::Error },
+    #[error("{} isn't valid JSON: {error}", .path.display())]
+    Json { path: PathBuf, error: serde_json::Error },
     #[error("{} must hold a JSON object, with one object inside it for each group of settings", .path.display())]
     NotAnObject { path: PathBuf },
-    #[error("can't write {}: {source}", .path.display())]
-    Write { path: PathBuf, source: io::Error },
+    #[error("can't write {}: {error}", .path.display())]
+    Write { path: PathBuf, error: io::Error },
 }
 
 /// A config file, as read.
@@ -39,16 +42,16 @@ impl ConfigFile {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => {
+            Err(error) => {
                 return Err(ConfigError::Read {
                     path: path.to_owned(),
-                    source,
+                    error,
                 });
             }
         };
-        let json = serde_json::from_slice(&bytes).map_err(|source| ConfigError::Json {
+        let json = serde_json::from_slice(&bytes).map_err(|error| ConfigError::Json {
             path: path.to_owned(),
-            source,
+            error,
         })?;
         let Json::Object(groups) = json else {
             return Err(ConfigError::NotAnObject { path: path.to_owned() });
@@ -148,18 +151,24 @@ pub fn save<T: Value>(path: &Path, setting: &Setting<T>, value: &T) -> Result<()
         return Err(ConfigError::NotAnObject { path: path.to_owned() });
     };
     keys.insert(setting.key.to_owned(), value.to_json());
-    // Whole or not at all, never through a link planted where it goes.
+    // Whole or not at all. A config file that is a link, as dotfile
+    // managers make it, is written where it leads, so it stays a link: put
+    // in its place, a file would leave the one it led to unused.
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()),
+        _ => path.to_owned(),
+    };
     let written = serde_json::to_string_pretty(&Json::Object(groups))
         .map_err(io::Error::other)
         .and_then(|text| {
-            tss_os::fs::write_atomic(path, |out| {
+            tss_os::fs::write_atomic(&target, |out| {
                 out.write_all(text.as_bytes())?;
                 out.write_all(b"\n")
             })
         });
-    written.map(drop).map_err(|source| ConfigError::Write {
+    written.map(drop).map_err(|error| ConfigError::Write {
         path: path.to_owned(),
-        source,
+        error,
     })
 }
 
@@ -168,6 +177,33 @@ mod tests {
     use super::*;
     use crate::settings::{NCDU_BARS, READ_ONLY};
     use crate::value::NcduBars;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_file_that_is_a_link_as_a_dotfile_manager_makes_it_stays_one_and_its_target_gets_the_setting() {
+        // Arrange: the config a link to a file kept elsewhere, as stow or
+        // chezmoi keep it.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let kept = dir.path().join("dotfiles/tss.json");
+        let path = dir.path().join("config/tss/config.json");
+        fs::create_dir_all(kept.parent().expect("a folder")).expect("its folder");
+        fs::create_dir_all(path.parent().expect("a folder")).expect("its folder");
+        fs::write(&kept, r#"{"ncdu": {"sort": "name"}}"#).expect("the file");
+        std::os::unix::fs::symlink(&kept, &path).expect("the link");
+
+        // Act
+        save(&path, &READ_ONLY, &true).expect("saved");
+
+        // Assert: still the link, to the same file, which has both settings.
+        assert!(
+            fs::symlink_metadata(&path).expect("there").is_symlink(),
+            "the link was replaced"
+        );
+        assert_eq!(fs::read_link(&path).expect("a link"), kept);
+        let saved: Json = serde_json::from_str(&fs::read_to_string(&kept).expect("kept")).expect("JSON");
+        assert_eq!(saved["ncdu"]["sort"], "name");
+        assert_eq!(saved["changes"]["read-only"], true);
+    }
 
     #[test]
     fn saving_a_setting_keeps_every_other_key_in_its_order_and_creates_the_file_when_missing() {
