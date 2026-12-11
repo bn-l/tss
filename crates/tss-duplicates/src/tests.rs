@@ -2156,6 +2156,72 @@ fn replace_hard_link_refuses_wider_permissions_on_original() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_batch_of_replacements_stopped_part_way_leaves_the_rest_as_they_were_and_nothing_for_recover() {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tss_delete::{Journal, Protect};
+
+    // Arrange: an original and three copies of it, to be hard-linked in one
+    // batch, stopped as the first is done.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("root");
+    std::fs::create_dir_all(&root).expect("root");
+    let bytes = vec![42u8; 4096];
+    let original = root.join("original");
+    std::fs::write(&original, &bytes).expect("original");
+    let copies: Vec<PathBuf> = (0..3).map(|i| root.join(format!("copy{i}"))).collect();
+    for c in &copies {
+        std::fs::write(c, &bytes).expect("a copy");
+    }
+    let seen = |p: &Path| {
+        let m = std::fs::metadata(p).expect("meta");
+        Candidate {
+            dir: tss_tree::DirId::ROOT,
+            name: p.file_name().expect("name").as_encoded_bytes().to_vec(),
+            size: m.len(),
+            allocated: m.len(),
+            mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
+            path: p.to_owned(),
+            data: None,
+        }
+    };
+    let pairs: Vec<(Candidate, Candidate)> = copies.iter().map(|c| (seen(c), seen(&original))).collect();
+    let inode = |p: &Path| std::fs::metadata(p).expect("there").ino();
+    let before: Vec<u64> = copies.iter().map(|c| inode(c)).collect();
+    let journal = dir.path().join("journal.jsonl");
+    let replacer = replace::Replacer::new(
+        Protect::new(None, &dir.path().join("elsewhere"), &[]),
+        Journal::at(journal.clone()),
+    );
+    let stop = AtomicBool::new(false);
+    let mut results = Vec::new();
+
+    // Act: stopped once the first is done; then a recovery, as `--recover`.
+    replacer.replace_all(
+        &pairs,
+        replace::How::Link,
+        &stop,
+        || {},
+        |i, r| {
+            results.push((i, r.is_ok()));
+            stop.store(true, Ordering::Relaxed);
+        },
+    );
+    let journal_size = std::fs::metadata(&journal).expect("the journal").len();
+    let recovered = replace::recover(&journal).expect("recover");
+
+    // Assert: the first is the original now, the others as they were, and
+    // nothing for recovery; the journal emptied.
+    assert_eq!(results, [(0, true)]);
+    assert_eq!(journal_size, 0);
+    assert_eq!(inode(&copies[0]), inode(&original));
+    assert_eq!(inode(&copies[1]), before[1]);
+    assert_eq!(inode(&copies[2]), before[2]);
+    assert!(recovered.is_empty());
+}
+
 #[test]
 fn finder_handles_empty_group_and_worker_panic_without_deadlock() {
     struct PanickingSource;
@@ -3115,7 +3181,8 @@ fn replacing_speed() {
             let r = &r;
             s.spawn(move || {
                 for batch in share.chunks(64) {
-                    r.replace_all(batch, How::Clone, || {}, |_, res| res.expect("replaced"));
+                    let go_on = std::sync::atomic::AtomicBool::new(false);
+                    r.replace_all(batch, How::Clone, &go_on, || {}, |_, res| res.expect("replaced"));
                 }
             });
         }

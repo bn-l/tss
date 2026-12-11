@@ -21,7 +21,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use tracing::{info, warn};
 
 pub use journal::{Journal, Recovered, hex, unhex};
 pub use protect::Protect;
@@ -168,19 +170,48 @@ impl Deleter {
     /// Why it wasn't deleted.
     pub fn delete_as(&self, t: &Target, way: Way) -> Result<(), Refused> {
         let mut result = Err(Refused::Failed("not deleted".into()));
-        self.delete_all(&[(t.clone(), way)], || {}, |_, r| result = r);
+        self.delete_all(&[(t.clone(), way)], &AtomicBool::new(false), || {}, |_, r| result = r);
         result
+    }
+
+    /// How many deletions its journal holds unfinished: cut off by a crash,
+    /// for `--recover` to finish or report. None if it can't be read.
+    pub fn unfinished(&self) -> Option<usize> {
+        self.journal
+            .interrupted()
+            .inspect_err(|e| warn!("can't read the journal of deletions: {e}"))
+            .ok()
+            .map(|v| v.len())
     }
 
     /// Deletes each of `items` the way it says, as [`Deleter::delete`] does
     /// one, with one wait for the journal to reach the disk for the lot.
     /// `before_each` is called before each item is acted on, and `each` with
     /// each item's place in `items` and what came of it, as it comes.
+    ///
+    /// Once `stop` is set, nothing more is begun: the item in hand is
+    /// finished, the rest are written down as called off, and `each` is
+    /// never called for them.
     pub fn delete_all(
         &self,
         items: &[(Target, Way)],
+        stop: &AtomicBool,
         mut before_each: impl FnMut(),
         mut each: impl FnMut(usize, Result<(), Refused>),
+    ) {
+        self.delete_each(items, stop, &mut before_each, &mut each);
+        // Nothing left unfinished, most often: the journal needn't keep it.
+        if let Err(e) = self.journal.tidy() {
+            warn!("can't empty the journal of deletions: {e}");
+        }
+    }
+
+    fn delete_each(
+        &self,
+        items: &[(Target, Way)],
+        stop: &AtomicBool,
+        before_each: &mut impl FnMut(),
+        each: &mut impl FnMut(usize, Result<(), Refused>),
     ) {
         // Checked first, and written down together.
         let mut going = Vec::with_capacity(items.len());
@@ -205,6 +236,9 @@ impl Deleter {
             };
             going.push((i, abs, mode));
         }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let ids = match self.journal.intend_all(
             going
                 .iter()
@@ -219,8 +253,17 @@ impl Deleter {
                 return;
             }
         };
-        for ((i, abs, mode), id) in going.into_iter().zip(ids) {
+        let mut pending = going.into_iter().zip(ids);
+        while let Some(((i, abs, mode), id)) = pending.next() {
             before_each();
+            if stop.load(Ordering::Relaxed) {
+                let called_off: Vec<u64> = std::iter::once(id).chain(pending.map(|(_, id)| id)).collect();
+                info!(items = called_off.len(), "deleting stopped: the rest left alone");
+                if let Err(e) = self.journal.cancelled(&called_off) {
+                    warn!("can't write down the deletions called off, so --recover would carry them out: {e}");
+                }
+                return;
+            }
             // Re-check right before acting to narrow the TOCTOU window after journal sync.
             let outcome = check(&abs).and_then(|()| act(&abs.path, &abs.expect, &mode));
             let result = match outcome {

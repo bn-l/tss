@@ -513,6 +513,40 @@ fn space_marks_items_y_copies_their_paths_esc_clears_them_and_b_asks_for_a_shell
 }
 
 #[test]
+fn what_an_earlier_run_left_unfinished_is_on_the_status_bar_until_a_key() {
+    // Arrange: a journal holding an intent that never ended, as a crash
+    // leaves it.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let journal = dir.path().join("journal.jsonl");
+    tss_delete::Journal::at(journal.clone())
+        .intend(serde_json::json!({ "path": "00" }))
+        .expect("an intent");
+    let changes = crate::delete::Changes {
+        deleter: Some(std::sync::Arc::new(tss_delete::Deleter::new(
+            tss_delete::Mode::Folder(dir.path().join("trash")),
+            tss_delete::Protect::new(None, dir.path(), &[]),
+            tss_delete::Journal::at(journal),
+        ))),
+        replacer: None,
+        between: None,
+    };
+
+    // Act
+    let mut app = app(Options {
+        tab: Tab::Ncdu,
+        ..Options::default()
+    })
+    .with_changes(changes);
+    let at_start = text(&frame(&mut app));
+    press(&mut app, KeyCode::Down);
+    let after_a_key = text(&frame(&mut app));
+
+    // Assert
+    assert!(at_start.contains("left 1 item unfinished: tss --recover"), "{at_start}");
+    assert!(!after_a_key.contains("tss --recover"), "{after_a_key}");
+}
+
+#[test]
 fn r_scans_the_chosen_folder_again_and_it_comes_back_whole() {
     // Arrange
     let (engine, sim, ids) = crate::testing::scan(12, 4_000);

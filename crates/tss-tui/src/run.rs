@@ -225,6 +225,7 @@ pub fn run_on(
         surface.carry_out(&mut app)?;
         jobs::timed("deleting", || crate::delete::poll(&mut app));
         jobs::timed("replacing", || crate::duplicates::replacing::poll(&mut app));
+        crate::quitting::poll(&mut app);
         // A big folder sorted aside, put in, may be the one on screen.
         if app.scanning_engine().take_aside() {
             shown = Shown::Screen;

@@ -23,6 +23,8 @@ pub enum Scope {
     Duplicates,
     /// The delete and replace dialogs.
     Dialog,
+    /// Asked whether to quit while a delete or replace runs.
+    Quitting,
     Options,
     Filter,
     Errors,
@@ -31,12 +33,13 @@ pub enum Scope {
 
 impl Scope {
     /// In the order the help lists them.
-    pub const ORDER: [Scope; 9] = [
+    pub const ORDER: [Scope; 10] = [
         Scope::All,
         Scope::Ncdu,
         Scope::Smart,
         Scope::Duplicates,
         Scope::Dialog,
+        Scope::Quitting,
         Scope::Options,
         Scope::Filter,
         Scope::Errors,
@@ -51,6 +54,7 @@ impl Scope {
             Scope::Smart => k.smart,
             Scope::Duplicates => k.duplicates,
             Scope::Dialog => k.dialogs,
+            Scope::Quitting => k.quitting,
             Scope::Options => k.options,
             Scope::Filter => k.filter,
             Scope::Errors => k.errors,
@@ -404,6 +408,20 @@ pub static ROWS: &[Row] = &[
         &[(C('n'), A::Keep), (C('q'), A::Keep), (Code(K::Esc), A::Keep)],
         |w| w.keys.keep,
     ),
+    // Asked whether to quit while a delete or replace runs.
+    row(
+        Scope::Quitting,
+        &[
+            (C('q'), A::Confirm),
+            (C('y'), A::Confirm),
+            (Code(K::Enter), A::Confirm),
+            (Ctrl('c'), A::Confirm),
+        ],
+        |w| w.keys.stop_and_quit,
+    ),
+    row(Scope::Quitting, &[(C('n'), A::Keep), (Code(K::Esc), A::Keep)], |w| {
+        w.keys.carry_on
+    }),
     // The options.
     row(Scope::Options, ARROWS, |w| w.keys.choose_setting),
     row(

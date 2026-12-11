@@ -154,6 +154,8 @@ pub enum Overlay {
     Filter { row: usize },
     /// The dialog replacing duplicates with clones or hard links.
     Replace(crate::duplicates::replacing::Plan),
+    /// Asking whether to quit while a delete or replace runs.
+    Quit,
 }
 
 /// Where things were on screen in the last frame, for the mouse.
@@ -356,6 +358,9 @@ pub struct App {
     /// next key: after minutes of it, a few seconds is easily missed.
     outcome: Option<String>,
     pub quit: bool,
+    /// Asked to quit while a delete or replace ran: it is stopping after
+    /// the item in hand, and tss quits once it has.
+    pub stopping: bool,
     pub regions: Regions,
     last_click: Option<(f64, u16, u16)>,
     /// Something changed that the next frame must show.
@@ -449,6 +454,7 @@ impl App {
             message: None,
             outcome: None,
             quit: false,
+            stopping: false,
             regions: Regions::default(),
             last_click: None,
             dirty: true,
@@ -604,6 +610,17 @@ impl App {
     /// it is settled: a snapshot of a tree half caught up would miss what
     /// the rest of the replay held.
     pub fn quitting(&mut self) {
+        // Still under way only when quitting wasn't asked, as when the
+        // keyboard is gone: it too stops after the item in hand, and tss
+        // waits for it, so nothing is cut off part way.
+        if let Some(d) = self.deleting.take() {
+            d.stop();
+            d.wait();
+        }
+        if let Some(r) = self.replacing.take() {
+            r.stop();
+            r.wait();
+        }
         if !self.scanning() && self.catch_up.is_none() {
             self.tell(true);
         }
@@ -666,7 +683,7 @@ impl App {
         self.applying = self.applying.max(changes.cursor);
         // Nothing changes the tree under a dialog asking about it.
         let asking = matches!(self.overlay, Some(Overlay::Delete { .. } | Overlay::Replace(_)));
-        let busy = asking || self.scanning() || self.deleting.is_some() || self.replacing.is_some();
+        let busy = asking || self.scanning() || self.job_running();
         // A replay arrives all at once and says when it has ended, so there
         // is no waiting for its changes to stop coming.
         let replayed = self.catch_up.is_some_and(|c| c.history_done);
@@ -1036,8 +1053,18 @@ impl App {
         self.marks = std::mem::take(&mut self.marks).into_iter().filter_map(item).collect();
     }
 
-    /// The same interface, able to delete as `changes` says.
+    /// The same interface, able to delete as `changes` says; told, until
+    /// the first key, of what an earlier run left unfinished.
     pub fn with_changes(mut self, changes: delete::Changes) -> App {
+        let unfinished = changes.unfinished();
+        if unfinished > 0 {
+            warn!(
+                unfinished,
+                "an earlier delete or replace never finished: tss --recover finishes or reports it"
+            );
+            let said = strings::fill(self.words.message.interrupted, &[("count", &unfinished)]);
+            self.say_until_key(said);
+        }
         self.changes = Some(changes);
         self
     }
@@ -1077,7 +1104,7 @@ impl App {
     /// True while anything changes the tree or the disk: a scan, catching
     /// up, deleting or replacing. Whatever else would change either waits.
     pub fn mutating(&self) -> bool {
-        self.scanning() || self.catch_up.is_some() || self.deleting.is_some() || self.replacing.is_some()
+        self.scanning() || self.catch_up.is_some() || self.job_running()
     }
 
     /// True while what `items` are may still change: catching up, a fresh
@@ -1086,7 +1113,7 @@ impl App {
     /// as of a folder new anywhere on a disk that never stops changing,
     /// holds them up no longer (PLAN_responsive-interface.md, 5.7).
     pub fn mutating_at(&self, items: &[Item]) -> bool {
-        if self.incoming.is_some() || self.catch_up.is_some() || self.deleting.is_some() || self.replacing.is_some() {
+        if self.incoming.is_some() || self.catch_up.is_some() || self.job_running() {
             return true;
         }
         let Some(tree) = self.tree() else {
@@ -1462,15 +1489,31 @@ impl App {
     /// What a delete or replace did, marked done, on the status bar until
     /// the next key.
     pub fn say_done(&mut self, outcome: impl Into<String>) {
-        self.outcome = Some(format!("{} {}", crate::ui::done_mark(self.theme.ascii), outcome.into()));
+        self.say_until_key(format!("{} {}", crate::ui::done_mark(self.theme.ascii), outcome.into()));
+    }
+
+    /// `said` on the status bar, where a delete's progress goes, until the
+    /// next key.
+    pub fn say_until_key(&mut self, said: impl Into<String>) {
+        self.outcome = Some(said.into());
         self.dirty = true;
     }
 
+    /// A delete or replace is under way.
+    pub fn job_running(&self) -> bool {
+        self.deleting.is_some() || self.replacing.is_some()
+    }
+
     /// What the status bar says of a delete or replace: under way, how far
-    /// it has got; ended, what it did, until a key is pressed.
+    /// it has got, and that it is stopping, if asked to; ended, what it did,
+    /// until a key is pressed.
     pub fn job(&self) -> Option<String> {
         crate::delete::progress(self)
             .or_else(|| crate::duplicates::replacing::progress(self))
+            .map(|p| match self.stopping {
+                true => strings::fill(self.words.status.stopping, &[("job", &p)]),
+                false => p,
+            })
             .map(|p| format!("{} {p}", crate::ui::spinner(self.now, self.theme.ascii)))
             .or_else(|| self.outcome.clone())
     }
@@ -1488,13 +1531,17 @@ impl App {
     pub fn wake_in(&self) -> Option<f64> {
         let mut soonest: Option<f64> = None;
         let mut due = |s: f64| soonest = Some(soonest.map_or(s, |t| t.min(s)));
-        if self.deleting.is_some() || self.replacing.is_some() {
+        // Quitting once a job stopped for it has ended: at once.
+        if self.quit {
+            due(0.0);
+        }
+        if self.job_running() {
             due(0.05);
         }
         // Changes gathered are read in once they have stopped coming: when
         // the newest is old enough, and only once nothing holds them up.
         let asking = matches!(self.overlay, Some(Overlay::Delete { .. } | Overlay::Replace(_)));
-        let busy = asking || self.scanning() || self.deleting.is_some() || self.replacing.is_some();
+        let busy = asking || self.scanning() || self.job_running();
         let newest = self
             .changed
             .values()
@@ -1667,12 +1714,14 @@ impl App {
     fn key(&mut self, k: KeyEvent) {
         self.dirty = true;
         self.outcome = None;
-        // Ctrl-c quits whatever is open.
-        if Key::Ctrl('c').matches(&k) {
-            self.quit = true;
+        // Ctrl-c quits whatever is open, asking first while a delete or
+        // replace runs; asked, it answers.
+        if Key::Ctrl('c').matches(&k) && self.overlay != Some(Overlay::Quit) {
+            crate::quitting::ask(self);
             return;
         }
         match self.overlay.clone() {
+            Some(Overlay::Quit) => crate::quitting::key(self, k),
             Some(Overlay::Options { row }) => match keys::action(Scope::Options, &k) {
                 Some(Action::Tab(n)) => self.switch_tab(n),
                 action => options::key(self, row, action),
@@ -1718,7 +1767,7 @@ impl App {
     /// What an action does with nothing open over the tabs.
     fn act(&mut self, action: Action) {
         match action {
-            Action::Quit => self.quit = true,
+            Action::Quit => crate::quitting::ask(self),
             Action::Help => self.overlay = Some(Overlay::Help { scroll: 0 }),
             Action::Info => self.info = !self.info,
             Action::CloseInfo => self.info = false,

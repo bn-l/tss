@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -38,6 +39,16 @@ pub struct Changes {
     /// Called by the deleting and replacing threads before each item: a
     /// test holds a job part way with it. None otherwise.
     pub between: Option<Between>,
+}
+
+impl Changes {
+    /// How many deletes and replaces an earlier run left unfinished, cut
+    /// off by a crash: `tss --recover` finishes or reports them.
+    pub fn unfinished(&self) -> usize {
+        let deletes = self.deleter.as_ref().and_then(|d| d.unfinished());
+        let replaces = self.replacer.as_ref().and_then(|r| r.unfinished());
+        deletes.unwrap_or(0) + replaces.unwrap_or(0)
+    }
 }
 
 /// Items written down in the journal together, with one wait for the
@@ -83,9 +94,13 @@ pub type Captured = (Item, Result<Target, Refused>);
 /// A deletion under way: each item's result, as it comes.
 pub struct Deleting {
     results: Receiver<Deleted>,
+    /// Set, the thread begins nothing more: tss is quitting.
+    stop: Arc<AtomicBool>,
+    /// Not yet done, or refused: once the thread has ended, those it never
+    /// began, stopped.
     left: usize,
-    /// The thread has measured the folders that held the items, after.
-    measured: bool,
+    /// The thread has ended: everything it did is in.
+    ended: bool,
     done: usize,
     /// How many were refused, each said as it was.
     refused: usize,
@@ -99,6 +114,20 @@ pub struct Deleting {
     for_good: BTreeSet<Item>,
     /// When it began, for the log.
     began: std::time::Instant,
+}
+
+impl Deleting {
+    /// Begins nothing more: the item in hand is finished, and the rest
+    /// left as they are, written down as called off.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Waits for the thread to end, its results unread: for quitting with
+    /// no interface left to show them.
+    pub fn wait(self) {
+        for _ in self.results.iter() {}
+    }
 }
 
 /// A folder that held items deleted: its own sizes, allocated and apparent,
@@ -284,6 +313,8 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
     let (send, results) = std::sync::mpsc::channel();
     let (deleter, between) = (changes.deleter.clone(), changes.between.clone());
     let good = for_good.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
     let spawned = std::thread::Builder::new().name("tss-delete".into()).spawn(move || {
         let before: Vec<Option<(u64, u64)>> = holders.iter().map(|(_, p)| Some(own_sizes(p)?.0)).collect();
         let pause = || {
@@ -305,10 +336,16 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
             }
         }
         for batch in going.chunks(BATCH) {
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
             let Some(deleter) = &deleter else {
                 // Demo mode: nothing on disk is touched.
                 for (item, _) in batch {
                     pause();
+                    if stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
                     if send.send(Deleted::Item(*item, Ok(()))).is_err() {
                         return;
                     }
@@ -318,7 +355,7 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
             let way = |item: &Item| if good.contains(item) { Way::ForGood } else { Way::Trash };
             let asked: Vec<(Target, Way)> = batch.iter().map(|(i, t)| (t.clone(), way(i))).collect();
             let mut gone = false;
-            deleter.delete_all(&asked, pause, |i, result| {
+            deleter.delete_all(&asked, &stopped, pause, |i, result| {
                 gone |= send.send(Deleted::Item(batch[i].0, result)).is_err();
             });
             if gone {
@@ -348,8 +385,9 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
     );
     app.deleting = Some(Deleting {
         results,
+        stop,
         left: summary.items.len(),
-        measured: false,
+        ended: false,
         done: 0,
         refused: 0,
         size: 0,
@@ -457,10 +495,7 @@ pub fn poll(app: &mut App) -> bool {
     let mut resized = Vec::new();
     loop {
         match d.results.try_recv() {
-            Ok(Deleted::Holders(holders)) => {
-                resized = holders;
-                d.measured = true;
-            }
+            Ok(Deleted::Holders(holders)) => resized = holders,
             Ok(Deleted::Item(item, result)) => {
                 d.left -= 1;
                 app.dirty = true;
@@ -510,7 +545,7 @@ pub fn poll(app: &mut App) -> bool {
             }
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => {
-                d.left = 0;
+                d.ended = true;
                 break;
             }
         }
@@ -527,9 +562,9 @@ pub fn poll(app: &mut App) -> bool {
         }
     }
     app.after_tree_change();
-    // Not done until the thread has measured the folders after: it ends
-    // once it has.
-    if d.left > 0 || !d.measured {
+    // Not done until the thread has ended: it measures the folders after,
+    // last of all.
+    if !d.ended {
         app.deleting = Some(d);
         return true;
     }
@@ -539,6 +574,7 @@ pub fn poll(app: &mut App) -> bool {
         moved,
         for_good = gone.0,
         refused = d.refused,
+        stopped = d.left,
         mb = d.size / 1_000_000,
         seconds = d.began.elapsed().as_secs_f64(),
         "a delete finished"

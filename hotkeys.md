@@ -17,7 +17,7 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | `b` | Open a shell in the current folder. |
 | `Ctrl-r` `⌘r` | Show the selected item in Finder, or the system's file manager. |
 | `?` | Show or hide the help. |
-| `q`, `Ctrl-c` | Quit. |
+| `q`, `Ctrl-c` | Quit; while a delete or replace runs, ask first. |
 | Click a tab | Switch to it. |
 | Click a folder in the path | Go to that folder. |
 | Click the unreadable count | Open the errors and warnings. |
@@ -94,6 +94,13 @@ A group's copies are all its files or folders except its original, which is mark
 | `n` `q`, `Esc` | Keep. |
 
 When deleting for good (`D`), press `D` twice more, each time once the dialog shows; `y` and `Enter` do nothing there.
+
+## Quitting while a delete or replace runs
+
+| Key | What it does |
+|---|---|
+| `q` `y`, `Enter`, `Ctrl-c` | Stop it once the item in hand is done, then quit. The rest are left as they are, and nothing is done to them later. |
+| `n`, `Esc` | Carry on, and don't quit. |
 
 ## Options
 

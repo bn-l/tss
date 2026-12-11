@@ -26,6 +26,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::json;
 use tracing::{debug, info, warn};
@@ -116,13 +117,14 @@ impl Replacer {
         self.replace_each(
             &[(copy.clone(), original.clone())],
             how,
-            || {},
-            || {
+            &AtomicBool::new(false),
+            &mut || {},
+            &mut || {
                 if let Some(f) = before_rename.take() {
                     f();
                 }
             },
-            |_, r| result = r,
+            &mut |_, r| result = r,
         );
         result
     }
@@ -132,32 +134,71 @@ impl Replacer {
     /// journal to reach the disk for the lot. `before_each` is called before
     /// each pair is acted on, and `each` with each pair's place in `pairs`
     /// and what came of it, as it comes.
+    ///
+    /// Once `stop` is set, nothing more is begun: the pair in hand is
+    /// finished, the rest are left as they are, and `each` is never called
+    /// for them.
     pub fn replace_all(
         &self,
         pairs: &[(Candidate, Candidate)],
         how: How,
-        before_each: impl FnMut(),
-        each: impl FnMut(usize, Result<(), Refused>),
+        stop: &AtomicBool,
+        mut before_each: impl FnMut(),
+        mut each: impl FnMut(usize, Result<(), Refused>),
     ) {
-        self.replace_each(pairs, how, before_each, || {}, each);
+        self.replace_each(pairs, how, stop, &mut before_each, &mut || {}, &mut each);
+    }
+
+    /// How many replacements its journal holds unfinished: cut off by a
+    /// crash, for `--recover` to tidy up after. None if it can't be read.
+    pub fn unfinished(&self) -> Option<usize> {
+        self.journal
+            .interrupted()
+            .inspect_err(|e| warn!("can't read the journal of replaced duplicates: {e}"))
+            .ok()
+            .map(|v| v.len())
     }
 
     fn replace_each(
         &self,
         pairs: &[(Candidate, Candidate)],
         how: How,
-        mut before_each: impl FnMut(),
-        mut before_rename: impl FnMut(),
-        mut each: impl FnMut(usize, Result<(), Refused>),
+        stop: &AtomicBool,
+        before_each: &mut impl FnMut(),
+        before_rename: &mut impl FnMut(),
+        each: &mut impl FnMut(usize, Result<(), Refused>),
     ) {
-        // Checked and compared first, then written down together.
+        self.replace_batch(pairs, how, stop, before_each, before_rename, each);
+        // Nothing left unfinished, most often: the journal needn't keep it.
+        if let Err(e) = self.journal.tidy() {
+            warn!("can't empty the journal of replaced duplicates: {e}");
+        }
+    }
+
+    fn replace_batch(
+        &self,
+        pairs: &[(Candidate, Candidate)],
+        how: How,
+        stop: &AtomicBool,
+        before_each: &mut impl FnMut(),
+        before_rename: &mut impl FnMut(),
+        each: &mut impl FnMut(usize, Result<(), Refused>),
+    ) {
+        // Checked and compared first, then written down together: each
+        // pair is read whole, so a stop is heeded between them.
         let mut ready = Vec::with_capacity(pairs.len());
         for (i, (copy, original)) in pairs.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
             match self.prepare(copy, original, how) {
                 Ok(Some(r)) => ready.push((i, r)),
                 Ok(None) => each(i, Ok(())),
                 Err(why) => each(i, Err(why)),
             }
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
         }
         let intents = ready
             .iter()
@@ -172,9 +213,18 @@ impl Replacer {
                 return;
             }
         };
-        for ((i, r), id) in ready.into_iter().zip(ids) {
+        let mut pending = ready.into_iter().zip(ids);
+        while let Some(((i, r), id)) = pending.next() {
             before_each();
-            each(i, self.act(r, id, how, &mut before_rename));
+            if stop.load(Ordering::Relaxed) {
+                let called_off: Vec<u64> = std::iter::once(id).chain(pending.map(|(_, id)| id)).collect();
+                info!(files = called_off.len(), "replacing stopped: the rest left alone");
+                if let Err(e) = self.journal.cancelled(&called_off) {
+                    warn!("can't write down the replacements called off: {e}");
+                }
+                return;
+            }
+            each(i, self.act(r, id, how, before_rename));
         }
     }
 

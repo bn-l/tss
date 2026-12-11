@@ -78,6 +78,7 @@ fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
         Some(Overlay::Delete { summary, asking }) => delete::draw(app, buf, area, &summary, asking),
         Some(Overlay::Replace(plan)) => crate::duplicates::replacing::draw(app, buf, area, &plan),
         Some(Overlay::Filter { row }) => filter::draw(app, buf, area, row),
+        Some(Overlay::Quit) => crate::quitting::draw(app, buf, area),
         None => {}
     }
 }

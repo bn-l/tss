@@ -543,6 +543,7 @@ fn a_batch_cut_short_by_a_crash_is_finished_by_recover_without_redoing_what_was_
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         deleter.delete_all(
             &items,
+            &AtomicBool::new(false),
             || {
                 calls += 1;
                 assert!(calls < 2, "the crash");
@@ -586,7 +587,8 @@ fn a_batch_takes_each_item_its_own_way_and_says_each_result_in_order() {
     let mut results = Vec::new();
 
     // Act
-    s.deleter().delete_all(&items, || {}, |i, r| results.push((i, r)));
+    s.deleter()
+        .delete_all(&items, &AtomicBool::new(false), || {}, |i, r| results.push((i, r)));
 
     // Assert
     results.sort_by_key(|(i, _)| *i);
@@ -601,6 +603,69 @@ fn a_batch_takes_each_item_its_own_way_and_says_each_result_in_order() {
     assert!(s.path("trash/doomed.txt").exists());
     assert!(!s.path("scan/gone-for-good.txt").exists() && !s.path("trash/gone-for-good.txt").exists());
     assert!(s.path("scan/changed.txt").exists());
+}
+
+#[test]
+fn a_batch_stopped_part_way_finishes_the_item_in_hand_and_leaves_recover_nothing_to_do() {
+    // Arrange: four files in one batch, stopped as the first is done.
+    let s = Setup::new();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(s.path("scan").join(name), b"more bytes").expect("a file");
+    }
+    let items: Vec<(Target, Way)> = ["scan/doomed.txt", "scan/a.txt", "scan/b.txt", "scan/c.txt"]
+        .iter()
+        .map(|p| (s.seen(p), Way::ForGood))
+        .collect();
+    let stop = AtomicBool::new(false);
+    let mut results = Vec::new();
+
+    // Act: stopped once the first is done; then a recovery, as `--recover`.
+    s.deleter().delete_all(
+        &items,
+        &stop,
+        || {},
+        |i, r| {
+            results.push((i, r));
+            stop.store(true, Ordering::Relaxed);
+        },
+    );
+    let protect = Protect::new(Some(&s.path("home")), &s.path("scan"), &[]);
+    let recovered = recover(&s.path("journal.jsonl"), &protect).expect("recover");
+
+    // Assert: the first gone, the rest there, and none for recovery to
+    // delete after all; the journal emptied.
+    assert_eq!(results, [(0, Ok(()))]);
+    let there: Vec<bool> = items.iter().map(|(t, _)| t.path.exists()).collect();
+    assert_eq!(there, [false, true, true, true]);
+    assert!(recovered.is_empty(), "{recovered:?}");
+    assert!(items[1..].iter().all(|(t, _)| t.path.exists()));
+}
+
+#[test]
+fn the_journal_is_emptied_once_nothing_in_it_is_unfinished_and_never_loses_another_runs_intent() {
+    // Arrange: another tss, sharing the journal, mid-delete: its intent
+    // written, its item not yet gone.
+    let s = Setup::new();
+    let journal = s.path("journal.jsonl");
+    let other = Journal::at(journal.clone());
+    let theirs = other.intend(serde_json::json!({ "path": "00" })).expect("their intent");
+    let ours = [(s.seen("scan/doomed.txt"), Way::Trash)];
+
+    // Act: a delete of ours while theirs is unfinished; theirs ends; then
+    // another of ours.
+    s.deleter().delete_all(&ours, &AtomicBool::new(false), || {}, |_, _| {});
+    let while_theirs_ran = Journal::at(journal.clone()).interrupted().expect("readable");
+    other.done(theirs).expect("their end");
+    fs::write(s.path("scan/later.txt"), b"later").expect("a file");
+    let later = [(s.seen("scan/later.txt"), Way::Trash)];
+    s.deleter()
+        .delete_all(&later, &AtomicBool::new(false), || {}, |_, _| {});
+    let size_after = fs::metadata(&journal).expect("the journal").len();
+
+    // Assert: their intent kept while it ran; once it ended, all emptied.
+    assert_eq!(while_theirs_ran.len(), 1, "{while_theirs_ran:?}");
+    assert_eq!(while_theirs_ran[0]["intent"].as_u64(), Some(theirs));
+    assert_eq!(size_after, 0);
 }
 
 /// How long moving an item to the real Trash takes, asking Finder as the

@@ -11,6 +11,8 @@
 //! what the folders holding it total, so those are scanned again.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use crossterm::event::KeyEvent;
@@ -61,11 +63,31 @@ impl Plan {
 pub struct Replacing {
     plan: Plan,
     results: Receiver<(usize, Result<(), Refused>)>,
+    /// Set, the threads begin nothing more: tss is quitting.
+    stop: Arc<AtomicBool>,
     ok: Vec<bool>,
+    /// Not yet done, or refused: once the threads have ended, those never
+    /// begun, stopped.
     left: usize,
+    /// The threads have ended: everything they did is in.
+    ended: bool,
     refused: usize,
     /// When it began, for the log.
     began: std::time::Instant,
+}
+
+impl Replacing {
+    /// Begins nothing more: the pairs in hand are finished, the rest left
+    /// as they are.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Waits for the threads to end, their results unread: for quitting
+    /// with no interface left to show them.
+    pub fn wait(self) {
+        for _ in self.results.iter() {}
+    }
 }
 
 /// `c` or `l`: opens the dialog for `pairs`, or says why not.
@@ -135,12 +157,15 @@ fn start(app: &mut App, plan: Plan) {
         let next = thread_of.len() % threads;
         shares[*thread_of.entry(original.path.clone()).or_insert(next)].push(i);
     }
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
     let spawned = std::thread::Builder::new().name("tss-replace".into()).spawn(move || {
         std::thread::scope(|scope| {
             for share in shares.into_iter().filter(|s| !s.is_empty()) {
                 // Kept to say why, should the thread not start.
                 let (unstarted, said) = (share.clone(), send.clone());
                 let (send, replacer, between, pairs) = (send.clone(), replacer.clone(), between.clone(), &pairs);
+                let stopped = &*stopped;
                 let worker = std::thread::Builder::new()
                     .name("tss-replace-pair".into())
                     .spawn_scoped(scope, move || {
@@ -150,11 +175,14 @@ fn start(app: &mut App, plan: Plan) {
                             }
                         };
                         for chunk in share.chunks(BATCH) {
+                            if stopped.load(Ordering::Relaxed) {
+                                return;
+                            }
                             let Some(replacer) = &replacer else {
                                 // Demo mode: nothing on disk is touched.
                                 for &i in chunk {
                                     pause();
-                                    if send.send((i, Ok(()))).is_err() {
+                                    if stopped.load(Ordering::Relaxed) || send.send((i, Ok(()))).is_err() {
                                         return;
                                     }
                                 }
@@ -162,7 +190,7 @@ fn start(app: &mut App, plan: Plan) {
                             };
                             let batch: Vec<(Candidate, Candidate)> = chunk.iter().map(|&i| pairs[i].clone()).collect();
                             let mut gone = false;
-                            replacer.replace_all(&batch, how, pause, |j, result| {
+                            replacer.replace_all(&batch, how, stopped, pause, |j, result| {
                                 gone |= send.send((chunk[j], result)).is_err();
                             });
                             if gone {
@@ -192,7 +220,9 @@ fn start(app: &mut App, plan: Plan) {
     );
     app.replacing = Some(Replacing {
         ok: vec![false; plan.pairs.len()],
+        stop,
         left: plan.pairs.len(),
+        ended: false,
         refused: 0,
         began: std::time::Instant::now(),
         plan,
@@ -244,12 +274,12 @@ pub fn poll(app: &mut App) -> bool {
             }
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => {
-                r.left = 0;
+                r.ended = true;
                 break;
             }
         }
     }
-    if r.left > 0 {
+    if !r.ended {
         app.replacing = Some(r);
         return true;
     }
@@ -272,6 +302,7 @@ fn finish(app: &mut App, r: &Replacing) {
     info!(
         replaced = done.len(),
         refused = r.refused,
+        stopped = r.left,
         mb = freed / 1_000_000,
         how = ?r.plan.how,
         seconds = r.began.elapsed().as_secs_f64(),

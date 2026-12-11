@@ -4,9 +4,13 @@
 //! ([`crate::recover`]), duplicates replaced in `tss-duplicates`, each in a
 //! journal of its own. One JSON object a line; paths as the hex of their
 //! bytes ([`hex`]), so any name survives.
+//!
+//! Several tss processes may share a journal: each write, and each look at
+//! what is unfinished, holds the file's lock, so one never empties the
+//! journal under an intent another has just written.
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +51,7 @@ impl Journal {
     fn append(&self, records: &[Json], sync: bool) -> io::Result<()> {
         let existed = fs::symlink_metadata(&self.path).is_ok();
         let mut f = tss_os::fs::open_append_nofollow(&self.path)?;
+        f.lock()?;
         let mut buf = Vec::with_capacity(256 * records.len());
         for record in records {
             serde_json::to_writer(&mut buf, record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -98,6 +103,14 @@ impl Journal {
         self.append(&[json!({ "failed": id })], false)
     }
 
+    /// Writes down that intents `ids` were called off before anything was
+    /// done to their items, as tss stopped: recovery must never act on
+    /// them. Waited for, since the item is still there to be acted on.
+    pub fn cancelled(&self, ids: &[u64]) -> io::Result<()> {
+        let records: Vec<Json> = ids.iter().map(|id| json!({ "cancelled": id })).collect();
+        self.append(&records, true)
+    }
+
     /// The intents written and never finished.
     pub fn interrupted(&self) -> io::Result<Vec<Json>> {
         let file = match tss_os::fs::open_read_nofollow(&self.path) {
@@ -105,25 +118,25 @@ impl Journal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let mut intents: Vec<Json> = Vec::new();
-        let mut finished = HashSet::new();
-        for line in BufReader::new(file).lines() {
-            // A line cut off by the crash says nothing; it is left out.
-            let Ok(record) = serde_json::from_str::<Json>(&line?) else {
-                continue;
-            };
-            if let Some(id) = record["done"].as_u64() {
-                finished.insert(id);
-            } else if let Some(id) = record["failed"].as_u64() {
-                finished.insert(id);
-            } else if record["intent"].is_u64() {
-                intents.push(record);
-            }
+        file.lock_shared()?;
+        unfinished(&file)
+    }
+
+    /// Empties the journal if nothing in it is unfinished, so it doesn't
+    /// grow with every change ever made. Emptied in place under the lock,
+    /// never removed: another process waiting to write would write to the
+    /// file removed, and its intent be lost.
+    pub fn tidy(&self) -> io::Result<()> {
+        let file = match tss_os::fs::open_read_write_nofollow(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        file.lock()?;
+        if unfinished(&file)?.is_empty() {
+            file.set_len(0)?;
         }
-        Ok(intents
-            .into_iter()
-            .filter(|r| r["intent"].as_u64().is_some_and(|id| !finished.contains(&id)))
-            .collect())
+        Ok(())
     }
 
     /// Empties the journal, once what it held is dealt with.
@@ -133,6 +146,31 @@ impl Journal {
             _ => Ok(()),
         }
     }
+}
+
+/// The intents in `file`, read from its start, that no record ends: done,
+/// failed or called off.
+fn unfinished(file: &File) -> io::Result<Vec<Json>> {
+    let mut intents: Vec<Json> = Vec::new();
+    let mut finished = HashSet::new();
+    for line in BufReader::new(file).lines() {
+        // A line cut off by the crash says nothing; it is left out.
+        let Ok(record) = serde_json::from_str::<Json>(&line?) else {
+            continue;
+        };
+        if let Some(id) = ["done", "failed", "cancelled"]
+            .iter()
+            .find_map(|end| record[end].as_u64())
+        {
+            finished.insert(id);
+        } else if record["intent"].is_u64() {
+            intents.push(record);
+        }
+    }
+    Ok(intents
+        .into_iter()
+        .filter(|r| r["intent"].as_u64().is_some_and(|id| !finished.contains(&id)))
+        .collect())
 }
 
 #[cfg(unix)]

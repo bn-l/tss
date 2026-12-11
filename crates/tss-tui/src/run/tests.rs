@@ -226,3 +226,130 @@ fn the_duplicates_search_runs_to_its_end_in_the_loop_and_the_tab_shows_what_it_f
     let shown: String = surface.buffer().content().iter().map(|c| c.symbol()).collect();
     assert!(shown.contains("file ×2"), "{shown}");
 }
+
+/// Folders named `junk…` still in `root`.
+fn junk_left(root: &Path) -> usize {
+    std::fs::read_dir(root)
+        .expect("the folder")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("junk"))
+        .count()
+}
+
+/// Waits up to five seconds for `done`.
+fn until(done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn q_during_a_delete_asks_first_then_stops_after_the_item_in_hand_and_leaves_the_rest_alone_for_good() {
+    // Arrange: six folders being moved to a stand-in Trash, one at a time
+    // as a gate lets each through; the dialog confirmed before the loop.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    for i in 0..6 {
+        std::fs::create_dir_all(root.join(format!("junk{i}"))).expect("a folder");
+        std::fs::write(root.join(format!("junk{i}/f")), vec![i; 9_000]).expect("a file");
+    }
+    let journal = dir.path().join("journal.jsonl");
+    let (permit, permits) = std::sync::mpsc::channel::<()>();
+    let permits = Mutex::new(permits);
+    let (engine, _) = crate::testing::on_disk(&root);
+    let mut app = App::new(engine, Options::default()).with_changes(crate::delete::Changes {
+        deleter: Some(Arc::new(tss_delete::Deleter::new(
+            tss_delete::Mode::Folder(dir.path().join("trash")),
+            tss_delete::Protect::new(None, &root, &[]),
+            tss_delete::Journal::at(journal.clone()),
+        ))),
+        replacer: None,
+        between: Some(Arc::new(move || {
+            let _ = permits.lock().expect("the permits").recv();
+        })),
+    });
+    let items: Vec<crate::model::Item> = {
+        let tree = app.tree().expect("a tree");
+        (0..6)
+            .filter_map(|i| crate::model::dir_at(tree, &root.join(format!("junk{i}"))))
+            .map(crate::model::Item::Dir)
+            .collect()
+    };
+    crate::delete::ask_for(&mut app, items, Vec::new(), crate::delete::Asking::Trash);
+    let mut buf = Buffer::empty(AREA);
+    let start = Instant::now();
+    while app.deleting.is_none() && start.elapsed() < Duration::from_secs(5) {
+        app.tick();
+        crate::frame::render(&mut app, &mut buf, AREA);
+        app.handle(&Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.deleting.is_some(), "the delete never started");
+    let (send, receive) = queue::bounded(64);
+    let (keys, events) = crossbeam_channel::unbounded();
+    let waker = receive.waker();
+    let press = move |code| {
+        keys.send((Instant::now(), Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
+            .expect("the loop listens");
+        waker.wake();
+    };
+    let (ended, loop_ended) = std::sync::mpsc::channel::<()>();
+    let watched = root.clone();
+    let beside = std::thread::spawn(move || {
+        // Two go; then `q`, and `Esc` to carry on; a third goes.
+        permit.send(()).expect("a permit");
+        permit.send(()).expect("a permit");
+        until(|| junk_left(&watched) == 4);
+        press(KeyCode::Char('q'));
+        std::thread::sleep(Duration::from_millis(500));
+        press(KeyCode::Esc);
+        permit.send(()).expect("a permit");
+        until(|| junk_left(&watched) == 3);
+        let after_carrying_on = junk_left(&watched);
+        // `q`, and `q` again once it has been seen: stop. The thread, let
+        // on, finds it must stop before the fourth.
+        press(KeyCode::Char('q'));
+        std::thread::sleep(Duration::from_millis(500));
+        press(KeyCode::Char('q'));
+        std::thread::sleep(Duration::from_millis(300));
+        let stopped_at = Instant::now();
+        permit.send(()).expect("a permit");
+        // Should tss not quit by itself, it is let finish, to end the test.
+        if loop_ended.recv_timeout(Duration::from_secs(5)).is_err() {
+            for _ in 0..3 {
+                let _ = permit.send(());
+            }
+            press(KeyCode::Char('q'));
+            std::thread::sleep(Duration::from_millis(500));
+            press(KeyCode::Char('q'));
+        }
+        (after_carrying_on, stopped_at)
+    });
+
+    // Act
+    let mut surface = Headless::new(AREA);
+    let app = run_on(app, receive, &events, &mut surface).expect("the loop ran");
+    let quit_at = Instant::now();
+    let _ = ended.send(());
+    let (after_carrying_on, stopped_at) = beside.join().expect("the script ran");
+    drop(send);
+
+    // Assert: `q` then `Esc` carried on; `q` twice stopped it after the
+    // third, and tss quit by itself once the thread had ended; the rest
+    // are where they were, and the journal holds nothing for `--recover`.
+    assert_eq!(after_carrying_on, 3);
+    assert!(
+        quit_at.duration_since(stopped_at) < Duration::from_secs(3),
+        "tss quit only {:?} after the job stopped",
+        quit_at.duration_since(stopped_at)
+    );
+    assert!(app.deleting.is_none());
+    assert_eq!(junk_left(&root), 3);
+    assert_eq!(junk_left(&dir.path().join("trash")), 3);
+    let unfinished = tss_delete::Journal::at(journal.clone())
+        .interrupted()
+        .expect("readable");
+    assert!(unfinished.is_empty(), "{unfinished:?}");
+    assert_eq!(std::fs::metadata(&journal).expect("the journal").len(), 0);
+}
