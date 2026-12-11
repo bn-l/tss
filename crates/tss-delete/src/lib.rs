@@ -509,6 +509,7 @@ fn check(t: &Target) -> Result<(), Refused> {
 
 const ORIGINAL_GONE: &str = "its original is gone";
 const ORIGINAL_CHANGED: &str = "its original has changed";
+const NOTHING_BACKS: &str = "nothing was found holding its bytes";
 
 /// The snapshots of the files holding `t`'s bytes besides, each checked to
 /// be as the search saw it. None if `t` isn't a copy.
@@ -521,6 +522,11 @@ fn backed(t: &Target) -> Result<Vec<(PathBuf, Snapshot)>, Refused> {
     let Some(backing) = &t.backing else {
         return Ok(Vec::new());
     };
+    // A copy is deleted only while something else holds its bytes: one
+    // said to have nothing is a pairing gone wrong, never a copy to delete.
+    if backing.files.is_empty() {
+        return Err(Refused::Unbacked(NOTHING_BACKS));
+    }
     backing
         .files
         .iter()

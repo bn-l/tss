@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -52,7 +52,12 @@ impl Journal {
         let existed = fs::symlink_metadata(&self.path).is_ok();
         let mut f = tss_os::fs::open_append_nofollow(&self.path)?;
         f.lock()?;
-        let mut buf = Vec::with_capacity(256 * records.len());
+        let mut buf = Vec::with_capacity(256 * records.len() + 1);
+        // A line a crash cut off is ended first: a record written after it
+        // on the same line would be lost with it.
+        if !ends_a_line(&f)? {
+            buf.push(b'\n');
+        }
         for record in records {
             serde_json::to_writer(&mut buf, record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             buf.push(b'\n');
@@ -146,6 +151,17 @@ impl Journal {
             _ => Ok(()),
         }
     }
+}
+
+/// Whether `file` is empty or ends with a whole line.
+fn ends_a_line(mut file: &File) -> io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8];
+    file.read_exact(&mut last)?;
+    Ok(last == *b"\n")
 }
 
 /// The intents in `file`, read from its start, that no record ends: done,

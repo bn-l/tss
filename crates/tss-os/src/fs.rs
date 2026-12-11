@@ -47,8 +47,9 @@ pub fn write_atomic(path: &Path, write: impl FnOnce(&mut BufWriter<&File>) -> io
     Ok(bytes)
 }
 
-/// Opens `path` for appending, creating it with mode 0600 on Unix and refusing
-/// symlinks (`O_NOFOLLOW`) so a pre-planted link cannot redirect writes.
+/// Opens `path` for appending, and reading what it holds, creating it with
+/// mode 0600 on Unix and refusing symlinks (`O_NOFOLLOW`) so a pre-planted
+/// link cannot redirect writes.
 ///
 /// # Errors
 ///
@@ -61,6 +62,7 @@ pub fn open_append_nofollow(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
@@ -76,7 +78,7 @@ pub fn open_append_nofollow(path: &Path) -> io::Result<File> {
                 "refusing to follow symbolic link",
             ));
         }
-        OpenOptions::new().create(true).append(true).open(path)
+        OpenOptions::new().create(true).read(true).append(true).open(path)
     }
 }
 

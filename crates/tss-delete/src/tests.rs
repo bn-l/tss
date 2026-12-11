@@ -176,6 +176,148 @@ fn an_interrupted_deletion_is_finished_if_unchanged_and_reported_if_not_and_twic
 }
 
 #[test]
+fn a_journal_whose_last_line_a_crash_cut_off_still_keeps_every_record_written_after_it() {
+    // Arrange: an intent written, then the start of another cut off by a
+    // crash, no newline after it; then the next run calls the first off,
+    // and asks to delete the other file.
+    let s = Setup::new();
+    let path = s.path("journal.jsonl");
+    let journal = Journal::at(path.clone());
+    let mode = Mode::Folder(s.path("trash"));
+    let file = s.seen("scan/doomed.txt");
+    let id = journal.intend(journal::deleting(&file, &mode)).expect("written");
+    let mut f = fs::OpenOptions::new().append(true).open(&path).expect("the journal");
+    std::io::Write::write_all(&mut f, br#"{"intent":12,"path":"/some"#).expect("a torn line");
+    drop(f);
+    let protect = Protect::new(None, &s.path("scan"), &[]);
+
+    // Act
+    journal.cancelled(&[id]).expect("written");
+    let left = journal.interrupted().expect("read");
+    let recovered = recover(&path, &protect).expect("recovered");
+
+    // Assert: the call-off kept, so recovery leaves the file alone.
+    assert!(left.is_empty(), "called off, yet unfinished: {left:?}");
+    assert!(recovered.is_empty(), "{recovered:?}");
+    assert_eq!(fs::read(&file.path).expect("still there"), b"twelve bytes");
+}
+
+#[cfg(unix)]
+#[test]
+fn with_its_journal_unwritable_nothing_is_deleted_and_each_item_says_why() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root may write anywhere: nothing to see.
+    if tss_os::user::uid() == 0 {
+        return;
+    }
+
+    // Arrange: the journal's folder made read-only.
+    let s = Setup::new();
+    fs::create_dir_all(s.path("state")).expect("a folder");
+    fs::set_permissions(s.path("state"), fs::Permissions::from_mode(0o500)).expect("read-only");
+    let deleter = Deleter::new(
+        Mode::Folder(s.path("trash")),
+        Protect::new(None, &s.path("scan"), &[]),
+        Journal::at(s.path("state/journal.jsonl")),
+    );
+    let asked = [
+        (s.seen("scan/doomed.txt"), Way::Trash),
+        (s.seen("scan/stuff"), Way::ForGood),
+    ];
+
+    // Act
+    let mut results = Vec::new();
+    deleter.delete_all(&asked, &Progress::default(), || {}, |i, r| results.push((i, r)));
+    fs::set_permissions(s.path("state"), fs::Permissions::from_mode(0o700)).expect("writable");
+
+    // Assert
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(
+        results.iter().all(|(_, r)| matches!(r, Err(Refused::Failed(_)))),
+        "{results:?}"
+    );
+    assert!(s.path("scan/doomed.txt").exists() && s.path("scan/stuff/inner/x").exists());
+}
+
+#[test]
+fn two_runs_of_tss_deleting_the_same_items_at_once_each_item_goes_once_and_nothing_is_left_unfinished() {
+    // Arrange: 40 files; two deleters sharing the journal and the Trash,
+    // as two runs of tss do, each asked for all of them, in turn opposite
+    // orders.
+    let s = Setup::new();
+    for i in 0..40 {
+        fs::write(s.path(&format!("scan/f{i:02}")), format!("file {i}")).expect("a file");
+    }
+    let targets: Vec<(Target, Way)> = (0..40)
+        .map(|i| (s.seen(&format!("scan/f{i:02}")), Way::Trash))
+        .collect();
+    let reversed: Vec<(Target, Way)> = targets.iter().rev().cloned().collect();
+
+    // Act
+    let run = |asked: &[(Target, Way)]| {
+        let mut results = Vec::new();
+        s.deleter()
+            .delete_all(asked, &Progress::default(), || {}, |i, r| results.push((i, r)));
+        results
+    };
+    let (one, two) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| run(&targets));
+        let two = scope.spawn(|| run(&reversed));
+        (one.join().expect("ran"), two.join().expect("ran"))
+    });
+
+    // Assert: every file in the Trash once, whole; each said gone by one run
+    // and refused by the other, or by both if a check of one found it gone;
+    // the journal with nothing left to finish.
+    let mut trashed: Vec<String> = fs::read_dir(s.path("trash"))
+        .expect("the Trash")
+        .map(|e| fs::read_to_string(e.expect("an entry").path()).expect("a file"))
+        .collect();
+    trashed.sort();
+    let want: Vec<String> = (0..40).map(|i| format!("file {i}")).collect();
+    let mut want_sorted = want.clone();
+    want_sorted.sort();
+    assert_eq!(trashed, want_sorted);
+    let gone = one.iter().chain(&two).filter(|(_, r)| r.is_ok()).count();
+    assert_eq!(gone, 40, "{one:?} {two:?}");
+    assert!(
+        Journal::at(s.path("journal.jsonl"))
+            .interrupted()
+            .expect("read")
+            .is_empty()
+    );
+}
+
+#[test]
+fn items_of_the_longest_name_a_folder_allows_go_to_the_trash_beside_each_other_none_lost() {
+    // Arrange: three files of one 255-byte name, in three folders.
+    let s = Setup::new();
+    let name = "n".repeat(255);
+    for d in ["a", "b", "c"] {
+        fs::create_dir_all(s.path(&format!("scan/{d}"))).expect("a folder");
+        fs::write(s.path(&format!("scan/{d}/{name}")), d).expect("a file");
+    }
+    let asked: Vec<(Target, Way)> = ["a", "b", "c"]
+        .iter()
+        .map(|d| (s.seen(&format!("scan/{d}/{name}")), Way::Trash))
+        .collect();
+
+    // Act
+    let mut results = Vec::new();
+    s.deleter()
+        .delete_all(&asked, &Progress::default(), || {}, |i, r| results.push((i, r)));
+
+    // Assert
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+    let mut held: Vec<String> = fs::read_dir(s.path("trash"))
+        .expect("the Trash")
+        .map(|e| fs::read_to_string(e.expect("an entry").path()).expect("a file"))
+        .collect();
+    held.sort();
+    assert_eq!(held, ["a", "b", "c"]);
+}
+
+#[test]
 fn protect_refuses_ancestors_of_protected_folders() {
     // Arrange
     let s = Setup::new();
@@ -231,6 +373,72 @@ fn protect_refuses_symlink_trailing_slash_dotdot_and_symlinked_protected_tree() 
     assert!(protect.refuses(&s.path("scan/sub/..")).is_some());
     // Real canonical target of a symlinked ~/.ssh must be refused.
     assert!(protect.refuses(&s.path("real_ssh/id_ed25519")).is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn every_protected_folder_is_refused_however_its_path_is_spelt_and_an_ordinary_file_never_is() {
+    // Arrange: a home with credentials and a keychain, the scanned folder,
+    // a folder the config protects, and a sibling folder to step through.
+    let s = Setup::new();
+    for d in [
+        "home/.ssh",
+        "home/.gnupg",
+        "home/Library/Keychains",
+        "home/sib",
+        "scan/sib",
+    ] {
+        fs::create_dir_all(s.path(d)).expect("a folder");
+    }
+    fs::write(s.path("home/notes.txt"), b"notes").expect("a file");
+    let protect = Protect::new(Some(&s.path("home")), &s.path("scan"), &[s.path("scan/stuff")]);
+    let spellings = |p: &Path| -> Vec<PathBuf> {
+        let whole = p.to_string_lossy().into_owned();
+        let mut out: Vec<String> = ["", "/", "//", "/.", "/./"]
+            .iter()
+            .map(|end| format!("{whole}{end}"))
+            .collect();
+        if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+            let (parent, name) = (parent.to_string_lossy(), name.to_string_lossy());
+            out.extend([
+                format!("{parent}//{name}"),
+                format!("{parent}/./{name}"),
+                format!("{parent}/sib/../{name}"),
+                format!("{parent}/{name}/../{name}"),
+            ]);
+        }
+        out.into_iter().map(PathBuf::from).collect()
+    };
+
+    // Act
+    let protected = [
+        "/",
+        "/usr",
+        "/usr/bin",
+        &*s.path("home").to_string_lossy(),
+        &*s.path("home/.ssh").to_string_lossy(),
+        &*s.path("home/.gnupg").to_string_lossy(),
+        &*s.path("home/Library/Keychains").to_string_lossy(),
+        &*s.path("scan").to_string_lossy(),
+        &*s.path("scan/stuff").to_string_lossy(),
+    ]
+    .map(|p| spellings(Path::new(p)));
+    let ordinary = ["home/notes.txt", "scan/doomed.txt"].map(|p| spellings(&s.path(p)));
+
+    // Assert
+    let allowed: Vec<&PathBuf> = protected
+        .iter()
+        .flatten()
+        .filter(|p| protect.refuses(p).is_none())
+        .collect();
+    assert!(allowed.is_empty(), "protected, yet not refused: {allowed:?}");
+    let refused: Vec<(&PathBuf, &str)> = ordinary
+        .iter()
+        .flatten()
+        .filter(|p| !p.ends_with(".") && !p.to_string_lossy().ends_with('/'))
+        .filter_map(|p| Some((p, protect.refuses(p)?)))
+        .collect();
+    assert!(refused.is_empty(), "ordinary, yet refused: {refused:?}");
 }
 
 #[cfg(target_os = "macos")]
@@ -823,6 +1031,91 @@ fn a_folder_only_partly_deletable_says_what_it_freed_and_why_the_rest_stayed() {
 }
 
 #[test]
+fn a_folder_deleted_for_good_while_another_program_writes_into_it_ends_gone_or_says_why_and_touches_nothing_beside_it()
+{
+    // Arrange: 30 folders of 20 files; outside, a file to keep; a program,
+    // a thread here, adding a file and taking one away, folder after
+    // folder, until told to stop, as a build writing into it does.
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    let s = Setup::new();
+    let base = s.path("scan/stuff");
+    for d in 0..30 {
+        fs::create_dir_all(base.join(format!("d{d}"))).expect("a folder");
+        for f in 0..20 {
+            fs::write(base.join(format!("d{d}/f{f}")), [1u8; 2_000]).expect("a file");
+        }
+    }
+    fs::create_dir_all(s.path("outside")).expect("a folder");
+    fs::write(s.path("outside/keep.txt"), b"not to be deleted").expect("a file");
+    fs::write(s.path("one"), [1u8; 3_000]).expect("a file");
+    let one = allocated(&fs::symlink_metadata(s.path("one")).expect("there"));
+    let before: u64 = walk_allocated(&base);
+    let target = s.seen("scan/stuff");
+    let (stop, written, taken) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
+    let progress = Progress::default();
+
+    // Act
+    let (results, took) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let at = base.join(format!("d{}", i % 30));
+                if fs::write(at.join(format!("new{i}")), [2u8; 3_000]).is_ok() {
+                    written.fetch_add(1, Ordering::Relaxed);
+                }
+                if i >= 7 && fs::remove_file(base.join(format!("d{}/new{}", (i - 7) % 30, i - 7))).is_ok() {
+                    taken.fetch_add(1, Ordering::Relaxed);
+                }
+                i += 1;
+            }
+        });
+        let started = std::time::Instant::now();
+        let mut results = Vec::new();
+        s.deleter()
+            .delete_all(&[(target, Way::ForGood)], &progress, || {}, |i, r| results.push((i, r)));
+        let took = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        (results, took)
+    });
+
+    // Assert: done in good time; the folder gone, or what stayed said and
+    // why; never more said freed than tss could have deleted: what was
+    // there, what the program wrote and didn't take away itself, and the
+    // folders grown; nothing beside it touched.
+    assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
+    let freed = progress.freed.load(Ordering::Relaxed);
+    match results.as_slice() {
+        [(0, Ok(()))] => assert!(!base.exists(), "said deleted, yet there"),
+        [(0, Err(Refused::Partly { freed: said, why }))] => {
+            assert!(base.exists() && !why.is_empty() && *said == freed, "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // A folder gaining entries may grow by a block or so: tss counts it
+    // as it is when it goes.
+    let grown = 31 * 4 * one;
+    let most = before + grown + (written.load(Ordering::Relaxed) - taken.load(Ordering::Relaxed)) * one;
+    assert!(freed > 0 && freed <= most, "freed {freed} of at most {most}");
+    assert_eq!(
+        fs::read(s.path("outside/keep.txt")).expect("kept"),
+        b"not to be deleted"
+    );
+    assert_eq!(fs::read(s.path("scan/doomed.txt")).expect("kept"), b"twelve bytes");
+}
+
+/// What everything below `at` takes on disk, the folders too.
+fn walk_allocated(at: &Path) -> u64 {
+    fs::read_dir(at)
+        .expect("a folder")
+        .filter_map(Result::ok)
+        .map(|e| {
+            let meta = fs::symlink_metadata(e.path()).expect("there");
+            allocated(&meta) + if meta.is_dir() { walk_allocated(&e.path()) } else { 0 }
+        })
+        .sum()
+}
+
+#[test]
 fn a_folder_being_deleted_for_good_stops_part_way_when_asked() {
     // Arrange: asked to stop before the first entry goes.
     let s = Setup::new();
@@ -883,6 +1176,36 @@ fn each_backing_the_other(s: &Setup) -> (Target, Target) {
         backed_by("scan/one.bin", "scan/two.bin"),
         backed_by("scan/two.bin", "scan/one.bin"),
     )
+}
+
+#[test]
+fn a_copy_said_to_be_backed_by_nothing_is_never_deleted_either_way() {
+    // Arrange: a copy whose backing names no file of an original, as a
+    // pairing gone wrong would hand over.
+    let s = Setup::new();
+    fs::write(s.path("scan/copy.bin"), [7u8; 4096]).expect("a file");
+    let copy = Target {
+        backing: Some(Backing::default()),
+        ..s.seen("scan/copy.bin")
+    };
+
+    // Act
+    let mut results = Vec::new();
+    for way in [Way::Trash, Way::ForGood] {
+        s.deleter().delete_all(
+            &[(copy.clone(), way)],
+            &Progress::default(),
+            || {},
+            |_, r| results.push(r),
+        );
+    }
+
+    // Assert
+    assert!(
+        results.iter().all(|r| matches!(r, Err(Refused::Unbacked(_)))),
+        "{results:?}"
+    );
+    assert!(s.path("scan/copy.bin").exists());
 }
 
 #[test]
