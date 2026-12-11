@@ -100,7 +100,7 @@ When deleting for good (`D`), press `D` twice more, each time once the dialog sh
 
 | Key | What it does |
 |---|---|
-| `q` `y`, `Enter`, `Ctrl-c` | Stop it once the item in hand is done, then quit. The rest are left as they are, and nothing is done to them later. |
+| `q` `y`, `Enter`, `Ctrl-c` | Stop it as soon as it safely can, then quit: an item in hand is finished, except a folder being deleted for good, which stops part way. The rest are left as they are, and nothing is done to them later. |
 | `n`, `Esc` | Carry on, and don't quit. |
 
 ## Options
