@@ -1755,14 +1755,7 @@ impl App {
                     Tab::Smart => keys::action(Scope::Smart, &k),
                     Tab::Duplicates => keys::action(Scope::Duplicates, &k),
                 };
-                // With the info panel open, Esc closes it before it does
-                // anything on the tab, such as clearing the marks.
-                let everywhere = keys::action(Scope::All, &k);
-                let action = match everywhere {
-                    Some(Action::CloseInfo) if self.info => everywhere,
-                    _ => on_tab.or(everywhere),
-                };
-                if let Some(action) = action {
+                if let Some(action) = on_tab.or_else(|| keys::action(Scope::All, &k)) {
                     self.act(action);
                 }
             }
@@ -1785,7 +1778,8 @@ impl App {
             Action::Quit => crate::quitting::ask(self),
             Action::Help => self.overlay = Some(Overlay::Help { scroll: 0 }),
             Action::Info => self.info = !self.info,
-            Action::CloseInfo => self.info = false,
+            Action::Dismiss if self.info => self.info = false,
+            Action::Dismiss => self.marks.clear(),
             Action::Errors => self.overlay = Some(Overlay::Errors { row: 0 }),
             Action::Filter => self.overlay = Some(Overlay::Filter { row: 0 }),
             // Without colour there's nothing to set.
@@ -1832,7 +1826,6 @@ impl App {
                 }
                 crate::ncdu::act(self, Action::Down);
             }
-            Action::ClearMarks => self.marks.clear(),
             Action::ClearFilter => self.set_filter(tss_filter::Filter::default()),
             Action::Copy => {
                 let paths = self.copied();

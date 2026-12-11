@@ -12,7 +12,7 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | `x` | Clear the filter. |
 | `!` | Open the errors and warnings. |
 | `i` | Show or hide the info panel. |
-| `Esc` | Close the info panel, when it's open; with it closed, what the tab's own keys say. |
+| `Esc` | Close the info panel when it's open; with it closed, clear all marks, which are the same on every tab. |
 | `r` | Rescan the selected folder. |
 | `b` | Open a shell in the current folder. |
 | `Ctrl-r` `⌘r` | Show the selected item in Finder, or the system's file manager. |
@@ -44,7 +44,6 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | `e` | Show or hide hidden files. |
 | `F` | List the largest files in and below this folder; again to go back. |
 | `Space` | Mark or unmark the selected item, and move to the next. |
-| `Esc` | Clear all marks. |
 | `d` | Move the marked items, or the selected item when nothing is marked, to the Trash; what is in the Trash already is deleted for good. |
 | `D` | Delete the marked items, or the selected item when nothing is marked, for good: press D twice more to be sure. |
 
@@ -58,13 +57,12 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | `→`, `l` | Open the chosen group. |
 | `←`, `h` | Close the chosen group, or go up to it from one of its items. |
 | `Enter` | On a group, open or close it; on an item, show it on the ncdu tab. |
-| `Space` | Tick or untick the chosen item, or every item of the chosen group, and move to the next row. |
-| `s` | Tick every suggested item. |
-| `Esc` | Untick everything. |
-| `d` | Move the ticked items, or the chosen one when nothing is ticked, to the Trash, once each is checked again: still not tracked by git, and its program not running. |
-| `D` | Delete the ticked items, or the chosen one when nothing is ticked, for good, once each is checked again: press D twice more to be sure. |
+| `Space` | Mark or unmark the chosen item, or every item of the chosen group, and move to the next row. |
+| `s` | Mark every suggested item. |
+| `d` | Move the marked items, or the chosen one when nothing is marked, to the Trash, once each is checked again: still not tracked by git, and its program not running. |
+| `D` | Delete the marked items, or the chosen one when nothing is marked, for good, once each is checked again: press D twice more to be sure. |
 
-Ticks are the ncdu tab's marks, so they show there too. Protected items, and those only their own tool can clean, can't be ticked.
+Marks are the same on every tab, so what is marked here shows marked on the others too. Protected items, and those only their own tool can clean, can't be marked.
 
 ## Duplicates
 

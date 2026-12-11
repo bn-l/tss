@@ -1425,7 +1425,6 @@ pub fn act(app: &mut App, action: Action) {
             }
             d.cursor = (d.cursor + 1).min(last);
         }
-        Action::ClearMarks => app.marks.clear(),
         // K makes the chosen copy its group's original.
         Action::Original => {
             let Some(&Row::Copy(g, c)) = d.rows.get(d.cursor) else {

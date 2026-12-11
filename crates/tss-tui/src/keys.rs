@@ -85,15 +85,15 @@ pub enum Action {
     Filter,
     Errors,
     Info,
-    /// Closes the info panel: Esc, before anything else it does on a tab.
-    CloseInfo,
+    /// Esc on any tab: closes the info panel when it's open, else clears
+    /// every mark, which are the same on every tab.
+    Dismiss,
     Rescan,
     Shell,
     Reveal,
     Help,
     Quit,
     Mark,
-    ClearMarks,
     Copy,
     /// `Y`: the open folder's path, or the folders holding what `y` copies.
     CopyFolder,
@@ -286,7 +286,7 @@ pub static ROWS: &[Row] = &[
     row(Scope::All, &[(C('x'), A::ClearFilter)], |w| w.keys.clear_filter),
     row(Scope::All, &[(C('!'), A::Errors)], |w| w.keys.errors_open),
     row(Scope::All, &[(C('i'), A::Info)], |w| w.keys.info),
-    row(Scope::All, &[(Code(K::Esc), A::CloseInfo)], |w| w.keys.close_info),
+    row(Scope::All, &[(Code(K::Esc), A::Dismiss)], |w| w.keys.dismiss),
     row(Scope::All, &[(C('r'), A::Rescan)], |w| w.keys.rescan),
     row(Scope::All, &[(C('b'), A::Shell)], |w| w.keys.shell),
     row(Scope::All, &[(Ctrl('r'), A::Reveal), (Cmd('r'), A::Reveal)], |w| {
@@ -340,7 +340,6 @@ pub static ROWS: &[Row] = &[
     row(Scope::Ncdu, &[(C('e'), A::ShowHidden)], |w| w.keys.show_hidden),
     row(Scope::Ncdu, &[(C('F'), A::Largest)], |w| w.keys.largest),
     row(Scope::Ncdu, &[(C(' '), A::Mark)], |w| w.keys.mark),
-    row(Scope::Ncdu, &[(Code(K::Esc), A::ClearMarks)], |w| w.keys.clear_marks),
     row(Scope::Ncdu, &[(C('d'), A::Delete)], |w| w.keys.delete_open),
     row(Scope::Ncdu, &[(C('D'), A::DeleteForGood)], |w| {
         w.keys.delete_open_for_good
@@ -364,7 +363,6 @@ pub static ROWS: &[Row] = &[
     row(Scope::Smart, &[(Code(K::Enter), A::Open)], |w| w.keys.show_or_open),
     row(Scope::Smart, &[(C(' '), A::Mark)], |w| w.keys.tick),
     row(Scope::Smart, &[(C('s'), A::TickSuggested)], |w| w.keys.tick_suggested),
-    row(Scope::Smart, &[(Code(K::Esc), A::ClearMarks)], |w| w.keys.untick),
     row(Scope::Smart, &[(C('d'), A::Delete)], |w| w.keys.delete_ticked),
     row(Scope::Smart, &[(C('D'), A::DeleteForGood)], |w| {
         w.keys.delete_ticked_for_good
@@ -373,9 +371,6 @@ pub static ROWS: &[Row] = &[
     row(Scope::Duplicates, ARROWS, |w| w.keys.navigate),
     row(Scope::Duplicates, &[(Code(K::Enter), A::Open)], |w| w.keys.expand),
     row(Scope::Duplicates, &[(C(' '), A::Mark)], |w| w.keys.mark_copies),
-    row(Scope::Duplicates, &[(Code(K::Esc), A::ClearMarks)], |w| {
-        w.keys.clear_marks
-    }),
     row(
         Scope::Duplicates,
         &[(Code(K::Right), A::Expand), (C('l'), A::Expand)],

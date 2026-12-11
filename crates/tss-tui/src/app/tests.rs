@@ -3081,3 +3081,27 @@ fn every_tab_names_mark_trash_and_delete_at_the_bottom() {
         );
     }
 }
+
+#[test]
+fn esc_on_every_tab_closes_the_info_panel_first_then_clears_the_marks() {
+    for tab in [Tab::Ncdu, Tab::Smart, Tab::Duplicates] {
+        // Arrange: two items marked on the ncdu tab, then the tab shown with
+        // the info panel open.
+        let mut app = app(Options::default());
+        frame(&mut app);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char(' '));
+        app.tab = tab;
+        app.info = true;
+        frame(&mut app);
+
+        // Act
+        press(&mut app, KeyCode::Esc);
+        let first = (app.info, app.marks.len());
+        press(&mut app, KeyCode::Esc);
+
+        // Assert
+        assert_eq!(first, (false, 2), "{tab:?}: the first Esc");
+        assert!(app.marks.is_empty(), "{tab:?}: the marks stayed");
+    }
+}
