@@ -107,19 +107,25 @@ pub fn size(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }
+    let last = UNITS.len() - 1;
     let mut v = bytes as f64;
     let mut u = 0;
-    while v >= 1024.0 && u < UNITS.len() - 1 {
+    while v >= 1024.0 && u < last {
         v /= 1024.0;
         u += 1;
     }
-    if v >= 100.0 {
-        format!("{v:.0} {}", UNITS[u])
-    } else if v >= 10.0 {
-        format!("{v:.1} {}", UNITS[u])
-    } else {
-        format!("{v:.2} {}", UNITS[u])
+    // Three figures, chosen by what the value rounds to: 99.96 is 100, not
+    // 100.0; and 1023.6 of a unit is 1.00 of the next, not 1024.
+    let decimals = |v: f64| match v {
+        v if v >= 99.95 => 0,
+        v if v >= 9.995 => 1,
+        _ => 2,
+    };
+    if v >= 1023.5 && u < last {
+        v /= 1024.0;
+        u += 1;
     }
+    format!("{:.*} {}", decimals(v), v, UNITS[u])
 }
 
 /// At most four characters: `5.7M`, `57M`, `571M`, `12K`, `512B`.
@@ -151,10 +157,13 @@ pub fn count(n: u64) -> String {
     out
 }
 
-/// `today`, `3 days`, `4 months`, `2 years`.
+/// `today`, `3 days`, `4 months`, `2 years`; ahead of now, as a clock set
+/// wrong or a file from an archive leaves, `tomorrow`, `in 3 days`.
 pub fn age(days: i64) -> String {
     match days {
-        i64::MIN..=0 => "today".into(),
+        i64::MIN..=-2 => format!("in {}", age(days.saturating_neg())),
+        -1 => "tomorrow".into(),
+        0 => "today".into(),
         1 => "yesterday".into(),
         2..=60 => format!("{days} days"),
         61..=729 => format!("{} months", days / 30),
@@ -253,6 +262,71 @@ mod tests {
             got,
             ("512 B".into(), "412 GiB".into(), "41.2 GiB".into(), "1,234,567".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod size_reads_back {
+    use super::size;
+    use proptest::prelude::*;
+
+    /// Checks `size(bytes)` as a reader takes it: three figures, under 1024
+    /// of its unit, reading back as `bytes` to within its last figure.
+    fn reads_back(bytes: u64) -> Result<(), String> {
+        let shown = size(bytes);
+        let (number, unit) = shown.split_once(' ').ok_or_else(|| format!("{shown:?}"))?;
+        let n: f64 = number.parse().map_err(|_| format!("{shown:?}"))?;
+        let power = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+            .iter()
+            .position(|u| *u == unit)
+            .ok_or_else(|| format!("{shown:?}: no such unit"))?;
+        if power == 0 {
+            return (n == bytes as f64)
+                .then_some(())
+                .ok_or_else(|| format!("{bytes} shown as {shown:?}"));
+        }
+        let figures = number.chars().filter(char::is_ascii_digit).count();
+        if !(1.0..1024.0).contains(&n) && power < 6 || figures != 3 && n < 1000.0 {
+            return Err(format!("{bytes} shown as {shown:?}"));
+        }
+        let back = n * 1024f64.powi(power as i32);
+        let last = if n >= 100.0 {
+            0.5
+        } else if n >= 10.0 {
+            0.05
+        } else {
+            0.005
+        };
+        let slack = last * 1024f64.powi(power as i32) * 1.000_001;
+        ((back - bytes as f64).abs() <= slack)
+            .then_some(())
+            .ok_or_else(|| format!("{bytes} shown as {shown:?}, which reads back as {back}"))
+    }
+
+    #[test]
+    fn sizes_either_side_of_each_unit_and_each_figure_read_back() {
+        // Arrange: either side of 1, 10, 100 and 1024 of each unit.
+        let mut sizes = Vec::new();
+        for p in 0..6u32 {
+            let unit = 1024u64.pow(p);
+            for k in [1u64, 10, 100, 1000, 1023, 1024] {
+                let at = k * unit;
+                sizes.extend([at - 1, at, at + 1, at.saturating_sub(unit / 200)]);
+            }
+        }
+
+        // Act
+        let wrong: Vec<String> = sizes.into_iter().filter_map(|b| reads_back(b).err()).collect();
+
+        // Assert
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    proptest! {
+        #[test]
+        fn every_size_reads_back_within_its_last_figure(bytes in (1u32..64).prop_flat_map(|bits| 0..(1u64 << bits))) {
+            prop_assert!(reads_back(bytes).is_ok(), "{}", reads_back(bytes).unwrap_err());
+        }
     }
 }
 
