@@ -1487,6 +1487,83 @@ fn while_a_delete_dialog_asks_a_click_behind_it_does_nothing_and_a_change_on_dis
 }
 
 #[test]
+fn the_scanned_folder_renamed_or_deleted_while_tss_runs_leaves_it_working_and_deleting_touches_nothing_elsewhere() {
+    for gone in ["renamed", "deleted"] {
+        // Arrange: the folder scanned, watched, deleting into a stand-in
+        // Trash.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (app, feed, _, sent) = watched_on_disk(dir.path());
+        let root = dir.path().join("home");
+        let deleter = tss_delete::Deleter::new(
+            tss_delete::Mode::Folder(dir.path().join("trash")),
+            tss_delete::Protect::new(None, &root, &[]),
+            tss_delete::Journal::at(dir.path().join("journal.jsonl")),
+        );
+        let mut app = app.with_changes(crate::delete::Changes {
+            deleter: Some(std::sync::Arc::new(deleter)),
+            replacer: None,
+            between: None,
+        });
+        frame(&mut app);
+
+        // Act: the folder taken away, the watch saying so; then the keys a
+        // user presses about it, deleting the top item included.
+        let moved = dir.path().join("moved");
+        if gone == "renamed" {
+            std::fs::rename(&root, &moved).expect("renamed");
+        } else {
+            std::fs::rename(&root, &moved).expect("set aside");
+            std::fs::create_dir(&root).expect("a new folder of its name");
+            std::fs::write(root.join("top.bin"), vec![9u8; 1_000]).expect("a new file of an old name");
+        }
+        feed.send(tss_watch::Changes {
+            dirs: [root.clone()].into(),
+            ..tss_watch::Changes::default()
+        });
+        settle_changes(&mut app, &sent);
+        for k in [KeyCode::Home, KeyCode::Enter, KeyCode::Backspace, KeyCode::Char('d')] {
+            press(&mut app, k);
+        }
+        until(&mut app, |a| a.capturing.is_none());
+        press(&mut app, KeyCode::Char('y'));
+        while crate::delete::poll(&mut app) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for k in [
+            KeyCode::Char('r'),
+            KeyCode::Char('2'),
+            KeyCode::Char('3'),
+            KeyCode::Char('1'),
+        ] {
+            press(&mut app, k);
+        }
+        settle_changes(&mut app, &sent);
+
+        // Assert: what was set aside is whole; nothing went to the Trash
+        // but what is in the folder now, if anything; tss still draws.
+        assert_eq!(
+            std::fs::read(moved.join("top.bin")).expect("kept"),
+            vec![2u8; 1_000],
+            "{gone}"
+        );
+        assert!(moved.join("a/b/c/f.bin").exists(), "{gone}");
+        let trashed: Vec<Vec<u8>> = std::fs::read_dir(dir.path().join("trash"))
+            .map(|d| {
+                d.filter_map(Result::ok)
+                    .filter_map(|e| std::fs::read(e.path()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            trashed.iter().all(|t| *t == vec![9u8; 1_000]),
+            "{gone}: {} trashed",
+            trashed.len()
+        );
+        assert!(!text(&frame(&mut app)).trim().is_empty());
+    }
+}
+
+#[test]
 fn a_folder_whose_subfolders_the_os_lost_track_of_is_read_again_whole() {
     // Arrange
     let dir = tempfile::tempdir().expect("a temporary folder");

@@ -456,6 +456,20 @@ impl World {
         }
         std::fs::hard_link(root.join("linked.bin"), root.join("docs/linked twin.bin")).expect("a hard link");
         held.insert("docs/linked twin.bin".into(), bytes(6, 7_000));
+        // A clone, where the disk makes them (a copy elsewhere), and a
+        // sparse file: 8 MiB long, a few KiB of it on disk.
+        reflink_copy::reflink_or_copy(root.join("unique.dat"), root.join("docs/unique clone.dat")).expect("a clone");
+        held.insert("docs/unique clone.dat".into(), bytes(5, 12_000));
+        let sparse = root.join("sparse.img");
+        std::fs::write(&sparse, bytes(12, 4_096)).expect("a file");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sparse)
+            .and_then(|f| f.set_len(8 << 20))
+            .expect("made long");
+        let mut long = bytes(12, 4_096);
+        long.resize(8 << 20, 0);
+        held.insert("sparse.img".into(), long);
         std::fs::create_dir_all(&outside).expect("a folder");
         std::fs::write(outside.join("secret.txt"), bytes(11, 6_000)).expect("a file");
         let links: BTreeMap<PathBuf, PathBuf> = [("out", "../outside"), ("a-link", "a.bin")]

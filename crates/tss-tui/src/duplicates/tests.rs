@@ -46,6 +46,28 @@ fn text(buf: &Buffer) -> String {
     buf.content().iter().map(|c| c.symbol()).collect()
 }
 
+/// What `path` and everything in it take on disk, as `du` counts it: each
+/// entry's blocks, a folder's own too.
+fn du(path: &Path) -> u64 {
+    let meta = std::fs::symlink_metadata(path).expect("there");
+    #[cfg(unix)]
+    let own = {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks() * 512
+    };
+    #[cfg(not(unix))]
+    let own = meta.len();
+    let inside: u64 = if meta.is_dir() {
+        std::fs::read_dir(path)
+            .expect("a folder")
+            .map(|e| du(&e.expect("an entry").path()))
+            .sum()
+    } else {
+        0
+    };
+    own + inside
+}
+
 #[test]
 fn the_tab_finds_copied_files_and_folders_on_disk_lists_folders_first_and_frees_what_they_waste() {
     // Arrange: a.bin and b.bin the same; x/ and y/ the same, a big file and
@@ -85,7 +107,6 @@ fn the_tab_finds_copied_files_and_folders_on_disk_lists_folders_first_and_frees_
     let open = text(&buf);
 
     // Assert
-    let tree = app.tree().expect("a tree");
     let d = app.dupes.as_ref().expect("the tab");
     let groups = d.list.clone();
     let kinds: Vec<(bool, Vec<String>)> = groups
@@ -108,16 +129,8 @@ fn the_tab_finds_copied_files_and_folders_on_disk_lists_folders_first_and_frees_
         ],
         "folders first, and the folders' files not listed again"
     );
-    let x = tree.children(DirId::ROOT).find(|&c| tree.name(c) == b"x").expect("x");
-    let a = std::fs::metadata(root.join("a.bin")).expect("a.bin");
-    #[cfg(unix)]
-    let a_allocated = {
-        use std::os::unix::fs::MetadataExt;
-        a.blocks() * 512
-    };
-    #[cfg(not(unix))]
-    let a_allocated = a.len();
-    let total = tree.totals(x).allocated + a_allocated;
+    // What a copy of each wastes, measured on disk as `du` does.
+    let total = du(&root.join("x")) + du(&root.join("a.bin"));
     assert_eq!(tab_figure(&app), Some(format!("✔ {}", text::size(total))));
     assert!(closed.contains("folder ×2") && closed.contains("file ×2"), "{closed}");
     assert!(open.contains('★'), "{open}");
@@ -509,6 +522,66 @@ fn shift_l_and_c_on_a_group_replace_its_copies_after_the_dialog_and_the_tab_show
     } else {
         assert!(after_clone.contains("can't clone"), "{after_clone}");
     }
+}
+
+#[test]
+fn files_modified_before_1970_or_far_ahead_are_ordered_by_when_on_every_tab_the_oldest_the_original() {
+    // Arrange: three copies, modified in 1960, yesterday and 2200.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    let epoch = std::time::SystemTime::UNIX_EPOCH;
+    let times = [
+        ("ancient.bin", epoch - Duration::from_secs(315_619_200)),
+        ("middle.bin", std::time::SystemTime::now() - Duration::from_secs(86_400)),
+        ("future.bin", epoch + Duration::from_secs(7_258_118_400)),
+    ];
+    for (name, at) in times {
+        std::fs::write(root.join(name), bytes(3, 1 << 20)).expect("a file");
+        std::fs::File::open(root.join(name))
+            .and_then(|f| f.set_modified(at))
+            .expect("its time");
+    }
+    let mut app = settled(&root, &dir.path().join("trash"));
+
+    // Act: the group opened; then ncdu, its modified column shown and the
+    // list sorted by it; then every tab drawn narrow.
+    press(&mut app, KeyCode::Enter);
+    let mut buf = Buffer::empty(AREA);
+    pass(&mut app, &mut buf);
+    let opened = screen_rows(&buf);
+    for k in [KeyCode::Char('1'), KeyCode::Char('m'), KeyCode::Char('M')] {
+        press(&mut app, k);
+    }
+    let sorted = rest(&mut app);
+    for k in ['1', '2', '3'] {
+        press(&mut app, KeyCode::Char(k));
+        for w in [20, 60] {
+            let area = Rect::new(0, 0, w, 12);
+            crate::frame::render(&mut app, &mut Buffer::empty(area), area);
+        }
+    }
+
+    // Assert: the 1960 copy the original; the 2200 one said to be ahead,
+    // not of today; the list in order of time, one way or the other.
+    let copies: Vec<&String> = opened
+        .iter()
+        .filter(|r| r.contains(".bin") && !r.contains('▾'))
+        .collect();
+    let starred: Vec<&&String> = copies.iter().filter(|r| r.contains('★')).collect();
+    assert!(
+        starred.len() == 1 && starred[0].contains("ancient.bin"),
+        "{starred:?}\n{}",
+        opened.join("\n")
+    );
+    let future = copies.iter().find(|r| r.contains("future.bin")).expect("listed");
+    assert!(!future.contains("today") && future.contains("in "), "{future}");
+    let at = |name: &str| sorted.find(name).unwrap_or_else(|| panic!("{name} listed:\n{sorted}"));
+    let order = [at("ancient.bin"), at("middle.bin"), at("future.bin")];
+    assert!(
+        order.is_sorted() || order.iter().rev().is_sorted(),
+        "not in order of time:\n{sorted}"
+    );
 }
 
 #[test]
