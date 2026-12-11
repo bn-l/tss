@@ -535,6 +535,68 @@ fn capital_y_copies_the_open_folder_s_path_whatever_is_marked() {
 }
 
 #[test]
+#[cfg(unix)]
+fn a_path_y_copies_whose_name_holds_a_control_character_pastes_into_a_shell_as_that_path_and_nothing_more() {
+    // Arrange: names holding a newline with a command on the line after
+    // it, an escape sequence, a tab; and one with a space.
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    let odd = ["evil\ntouch pwned", "\u{1b}[31mred", "tab\there"];
+    std::fs::create_dir_all(&root).expect("a folder");
+    for name in odd.iter().chain(&["a space"]) {
+        std::fs::write(root.join(name), b"x").expect("a file");
+    }
+    let mut app = App::new(crate::testing::on_disk(&root).0, Options::default());
+    frame(&mut app);
+    let mut copy = |name: &str| {
+        let item = Item::file(DirId::ROOT, name.as_bytes());
+        assert!(
+            model::entry(app.tree().expect("a tree"), item).is_some(),
+            "{name:?} scanned"
+        );
+        app.selected = Some(item);
+        app.requests.clear();
+        press(&mut app, KeyCode::Char('y'));
+        match app.requests.as_slice() {
+            [Request::Copy(text)] => text.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // Act: each copied, then pasted into a shell as `printf`'s argument.
+    let pasted: Vec<(&str, String, Vec<u8>)> = odd
+        .iter()
+        .map(|&name| {
+            let text = copy(name);
+            let out = std::process::Command::new("bash")
+                .args(["-c", &format!("printf '%s\\0' {text}")])
+                .current_dir(dir.path())
+                .output()
+                .expect("bash runs");
+            (name, text, out.stdout)
+        })
+        .collect();
+    let spaced = copy("a space");
+
+    // Assert: what was copied holds nothing a terminal or a line editor
+    // would act on; the shell takes it as the one path, and runs nothing
+    // else. A name with a space is copied as it is, for a file manager or
+    // an editor.
+    for (name, text, out) in &pasted {
+        assert!(!text.chars().any(char::is_control), "{name:?} copied as {text:?}");
+        let path = root.join(name);
+        assert_eq!(
+            *out,
+            [path.as_os_str().as_bytes(), b"\0"].concat(),
+            "{name:?} pasted as {text:?}"
+        );
+    }
+    assert!(!dir.path().join("pwned").exists(), "a line of what was pasted ran");
+    assert_eq!(spaced, root.join("a space").to_string_lossy());
+}
+
+#[test]
 fn what_an_earlier_run_left_unfinished_is_on_the_status_bar_until_a_key() {
     // Arrange: a journal holding an intent that never ended, as a crash
     // leaves it.

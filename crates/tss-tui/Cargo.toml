@@ -29,6 +29,9 @@ rayon.workspace = true
 tracing.workspace = true
 # y: paths copied through the terminal, base64-encoded in OSC 52.
 base64 = "0.22"
+# y: a path whose name holds a control character, copied as `$'…'`, so
+# pasted it is one line holding no control character.
+shell-quote = { version = "0.8", default-features = false, features = ["bash"] }
 # Ctrl-r: show the item in the file manager (plan, section 8.7).
 opener = { version = "0.9", features = ["reveal"] }
 # The Light theme: the terminal's own colours, asked for with OSC 10 and 11

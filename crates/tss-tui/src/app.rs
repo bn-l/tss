@@ -1932,12 +1932,23 @@ impl App {
         items.into_iter().filter_map(|i| self.os_path(i)).collect()
     }
 
-    /// Puts `paths` on the clipboard, a line each, and says how many.
+    /// Puts `paths` on the clipboard, a line each, and says how many. A
+    /// path holding a control character, or that isn't UTF-8, goes as
+    /// bash and zsh read `$'…'`: one line, nothing in it a terminal or a
+    /// line editor acts on, and pasted into a shell, that path. The rest go
+    /// as they are, for a file manager or an editor.
     fn copy(&mut self, paths: &[PathBuf]) {
+        use shell_quote::{Bash, QuoteRefExt};
         if paths.is_empty() {
             return;
         }
-        let lines: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let lines: Vec<String> = paths
+            .iter()
+            .map(|p| match p.to_str() {
+                Some(text) if !text.chars().any(char::is_control) => text.to_owned(),
+                _ => tss_scan::names::to_bytes(p.as_os_str()).as_ref().quoted(Bash),
+            })
+            .collect();
         let said = strings::fill(self.words.message.copied, &[("count", &paths.len())]);
         self.requests.push(Request::Copy(lines.join("\n")));
         self.say(said);
