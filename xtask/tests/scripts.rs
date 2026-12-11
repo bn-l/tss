@@ -10,11 +10,7 @@ use std::process::{Command, Output};
 /// script in `scripts/` is held to it, so a new one is checked unless it is
 /// added here on purpose. The RAM guard runs whatever it is given, and what
 /// it is given is held to the rule on its own.
-const NO_DISK_TOOL: &[&str] = &[
-    "dfdu_rules_to_rust.py",
-    "html_to_text.py",
-    "ram-guard.sh",
-];
+const NO_DISK_TOOL: &[&str] = &["html_to_text.py", "ram-guard.sh"];
 
 fn scripts() -> Vec<PathBuf> {
     let dir = xtask::repo_root().join("scripts");

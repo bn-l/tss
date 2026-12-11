@@ -4,7 +4,7 @@ tss includes material from the projects below, under their licences.
 
 ## dfdu
 
-The Smart tab's cleanup rules (`crates/tss-smart/src/builtin.rs`) are converted from dfdu's built-in rules, a copy of which is pinned at `research/raw/dfdu-rules/builtin.toml`, by `scripts/dfdu_rules_to_rust.py`.
+The Smart tab's cleanup rules (`crates/tss-smart/src/builtin.rs`), and their words (the `[smart_rules]` section of `crates/tss-strings/strings.toml`), were ported from dfdu's built-in rules.
 
 ```text
 MIT License
