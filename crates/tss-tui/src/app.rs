@@ -1922,7 +1922,7 @@ impl App {
     /// The paths `y` copies: the marked items', else what the tab has
     /// chosen; on Smart and Duplicates, a group's line stands for every
     /// item in it.
-    fn copied(&self) -> Vec<PathBuf> {
+    fn copied(&mut self) -> Vec<PathBuf> {
         let items = match self.tab {
             _ if !self.marks.is_empty() => self.marks.iter().copied().collect(),
             Tab::Ncdu => self.selected.into_iter().collect(),

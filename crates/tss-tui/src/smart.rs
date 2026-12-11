@@ -620,11 +620,13 @@ pub fn act(app: &mut App, action: Action) {
     }
 }
 
-/// The chosen line's items: its own, or every one of its group's.
-pub fn under_cursor(app: &App) -> Vec<Item> {
-    let s = &app.smart;
-    match s.rows.get(s.cursor) {
-        Some(Row::Item(i)) => vec![s.items()[*i].item()],
+/// The chosen line's items: its own, or every one of its group's. The
+/// lines are built again first if the matches changed since: a frame
+/// with no matches to show leaves them as they were.
+pub fn under_cursor(app: &mut App) -> Vec<Item> {
+    let s = &mut app.smart;
+    match s.row() {
+        Some(Row::Item(i)) => vec![s.items()[i].item()],
         Some(Row::Group(g)) => s.items().iter().filter(|m| g.holds(m)).map(Match::item).collect(),
         None => Vec::new(),
     }
