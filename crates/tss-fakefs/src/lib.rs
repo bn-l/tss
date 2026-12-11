@@ -1,7 +1,7 @@
 //! Seeded file trees for tss.
 //!
 //! One generator makes every made-up tree tss uses: the tests', demo mode's,
-//! the playground's, the fixture on disk and the benchmark trees
+//! the fixture on disk and the benchmark trees
 //! (plan, section 12.1). [`generate`] turns a [`Shape`] into a [`Tree`]; the
 //! same shape always gives the same tree, on every platform.
 //!

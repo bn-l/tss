@@ -51,8 +51,6 @@ enum Task {
     /// Print a tree on disk the way tss-fakefs lists a generated tree: one line
     /// per entry, by path. macOS and Linux only.
     List { path: PathBuf },
-    /// Fail if a crate under crates/ depends on the playground.
-    CheckPlayground,
     /// Scan PATH with the native backend and the portable one, and report
     /// every directory where they disagree (plan, section 12.5). Exits 1 if
     /// any does. scripts/crosscheck.sh runs it on fixtures.
@@ -106,10 +104,6 @@ fn main() -> Result<ExitCode> {
                     println!("Wrote {}.", path.display());
                 }
             }
-        }
-        Task::CheckPlayground => {
-            xtask::playground::check(&xtask::repo_root().join("Cargo.toml"))?;
-            println!("No crate under crates/ depends on {}.", xtask::playground::PACKAGE);
         }
         #[cfg(unix)]
         Task::Fixture { size, seed } => {

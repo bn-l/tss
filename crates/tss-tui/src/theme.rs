@@ -1,5 +1,4 @@
-//! tss's theme (plan, section 7.4), as the playground's `accepted` and
-//! `accepted-fallbacks` pages draw it, in whatever the terminal can show.
+//! tss's theme (plan, section 7.4), in whatever the terminal can show.
 //!
 //! The interface is in Sonokai, the terminal's own colours. The ncdu bars
 //! are the user's choice ([`Look`]): purple bars make the whole app purple,
@@ -11,9 +10,6 @@
 //! darkened a step at a time, and every colour keeps its hue and chroma at
 //! the lightness that sits as far from the light background as it does
 //! from Sonokai's dark one.
-//!
-//! xtask's `look` test checks every value of the Dark theme against the
-//! playground's `Theme::for_terminal`, for every look in every terminal.
 
 pub use tss_config::{ColourScheme, NcduBars};
 use tss_filter::FileClass;
@@ -99,7 +95,7 @@ pub struct Look {
 
 /// The Light theme's background where the terminal gives none that is
 /// light, and its text where the terminal's doesn't read on it: near
-/// white and near black, a little blue, as the playground's light looks.
+/// white and near black, a little blue.
 const PAPER: Lch = Lch::new(0.97, 0.006, 265.0);
 
 /// The least lightness of a terminal background the Light theme takes as

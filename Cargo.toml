@@ -1,9 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "playground", "xtask"]
-# Ordinary builds leave the playground out. Build it with `-p tss-playground`
-# or `--workspace`.
-default-members = ["crates/*", "xtask"]
+members = ["crates/*", "xtask"]
 
 [workspace.package]
 version = "0.1.0"

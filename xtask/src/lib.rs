@@ -13,7 +13,6 @@ pub mod disk;
 pub mod fixture;
 #[cfg(unix)]
 pub mod names;
-pub mod playground;
 
 use std::path::{Path, PathBuf};
 

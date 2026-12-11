@@ -1,78 +1,25 @@
 # tss development tasks. Run `just` to list them.
-#
-# The playground recipes run the demo app and the look studies, which read no
-# files: everything on screen is generated in memory. Extra arguments pass
-# through, e.g. `just demo --tab tree`.
 
 # The compiler rust-toolchain.toml pins.
 toolchain := `sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml`
 
 # Every recipe that builds, tests or benchmarks runs under this RAM watchdog,
 # which kills it, and tss's containers, before it can fill the Mac's memory.
-# The interactive playground recipes don't: a terminal app under it can't
-# read the keyboard.
 guard := "scripts/ram-guard.sh --"
 
 # Docker runs: labelled, so the watchdog can find and kill them, and capped,
 # so a container can't take all of Docker's VM, and with it the Mac's RAM.
 container := "docker run --rm --label tss --memory 6g --memory-swap 6g"
 
-tour_script :="wait:5 key:Down key:Right wait:1 key:Enter wait:1.5 key:Down wait:1.5 key:Backspace wait:1.5 key:d key:y wait:1.5 key:2 wait:1 key:j key:j wait:0.6 key:3 wait:2 key:1 wait:1"
-
 # List the recipes
 default:
     @just --list
-
-# Playground: open the demo app
-demo *ARGS:
-    cargo run --release -p tss-playground -- {{ARGS}}
-
-# Playground: the demo with a slow simulated scan, to watch the map fill in
-slow *ARGS:
-    cargo run --release -p tss-playground -- --rate 2000 {{ARGS}}
-
-# Playground: the demo with a large tree (about 300,000 entries)
-big *ARGS:
-    cargo run --release -p tss-playground -- --entries 300000 {{ARGS}}
-
-# Playground: the demo opening on one tab: tree, ncdu or duplicates
-tab NAME *ARGS:
-    cargo run --release -p tss-playground -- --tab {{NAME}} {{ARGS}}
-
-# Playground: open the look studies; optionally a page, or a page and letter: just studies looks-1:B
-studies PAGE="":
-    cargo run --release -p tss-playground -- --studies {{PAGE}}
-
-# Playground: the demo in one complete look: current, workshop, mosaic, cushion, dusk, neon, daylight, quiet
-look NAME *ARGS:
-    cargo run --release -p tss-playground -- --look {{NAME}} {{ARGS}}
-
-# Playground: render study pages to target/studies/PAGE.png (every page when none are given)
-study-shots *PAGES:
-    {{guard}} playground/scripts/study-shots.sh {{PAGES}}
-
-# Playground: render a still to target/shots/NAME.png, e.g. just shot tree "wait:6 key:Down"
-shot NAME SCRIPT="wait:6" *ARGS:
-    {{guard}} playground/scripts/shot.sh {{NAME}} --still --script "{{SCRIPT}}" {{ARGS}}
-
-# Playground: render an animated GIF to target/shots/NAME.gif
-gif NAME SCRIPT="wait:6" *ARGS:
-    {{guard}} playground/scripts/shot.sh {{NAME}} --script "{{SCRIPT}}" {{ARGS}}
-
-# Playground: record the tour of every tab to target/shots/tour.gif
-tour:
-    {{guard}} playground/scripts/shot.sh tour --size 160x44 --script "{{tour_script}}"
-
-# Playground: run the demo in a pseudo-terminal and check it exits cleanly
-smoke:
-    {{guard}} cargo build --release -p tss-playground
-    {{guard}} python3 -I playground/scripts/pty-smoke.py target/release/tss-playground
 
 # Write the generated fixture tree to fixtures/SIZE (small: about 50,000 entries; large: about a million)
 fixture SIZE="small" SEED="1":
     {{guard}} cargo xtask fixture --size {{SIZE}} --seed {{SEED}}
 
-# Run every test, the playground's included
+# Run every test
 test:
     {{guard}} cargo nextest run --workspace
 
@@ -147,11 +94,10 @@ crosscheck-linux TREE: linux-image
 hotkeys:
     {{guard}} cargo xtask hotkeys
 
-# Check for security advisories, unused dependencies, that no production crate uses the playground, and that hotkeys.md is up to date
+# Check for security advisories and unused dependencies, and that hotkeys.md is up to date
 deps:
     {{guard}} cargo deny check advisories
     {{guard}} cargo machete
-    {{guard}} cargo xtask check-playground
     {{guard}} cargo xtask hotkeys --check
 
 # The simulator, release-built, over seeds 0 to SEEDS-1 (`just check` runs 5,000; before a phase's gate, 200,000)
@@ -184,7 +130,3 @@ heap TREE THREADS="8":
 
 # Everything checked locally on the Mac; `just test-linux` checks Linux
 check: fmt-check deps clippy clippy-windows clippy-linux test sim
-
-# Follow the playground's log
-log:
-    tail -f target/dev-state/playground.log
