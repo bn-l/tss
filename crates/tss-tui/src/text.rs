@@ -2,6 +2,7 @@
 //! widths in columns, cuts at grapheme boundaries, sizes, counts and ages.
 //! Names are made safe to print first, by `tss_scan::names::escape`.
 
+use tss_strings::STRINGS;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -100,14 +101,16 @@ pub fn truncate_middle(s: &str, max: usize) -> String {
     format!("{head}…{}", tail.concat())
 }
 
-const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
-
 /// `412 GiB`, `41.2 GiB`, `4.12 GiB`, `512 B`.
 pub fn size(bytes: u64) -> String {
+    let units = STRINGS.size.units;
+    let shown = |number: &dyn std::fmt::Display, unit: usize| {
+        tss_strings::fill(STRINGS.size.shown, &[("number", number), ("unit", &units[unit])])
+    };
     if bytes < 1024 {
-        return format!("{bytes} B");
+        return shown(&bytes, 0);
     }
-    let last = UNITS.len() - 1;
+    let last = units.len() - 1;
     let mut v = bytes as f64;
     let mut u = 0;
     while v >= 1024.0 && u < last {
@@ -125,23 +128,7 @@ pub fn size(bytes: u64) -> String {
         v /= 1024.0;
         u += 1;
     }
-    format!("{:.*} {}", decimals(v), v, UNITS[u])
-}
-
-/// At most four characters: `5.7M`, `57M`, `571M`, `12K`, `512B`.
-pub fn size_short(bytes: u64) -> String {
-    let units = ["B", "K", "M", "G", "T", "P", "E"];
-    let mut v = bytes as f64;
-    let mut u = 0;
-    while v >= 999.5 && u < units.len() - 1 {
-        v /= 1024.0;
-        u += 1;
-    }
-    if u > 0 && v < 9.95 {
-        format!("{v:.1}{}", units[u])
-    } else {
-        format!("{v:.0}{}", units[u])
-    }
+    shown(&format!("{:.*}", decimals(v), v), u)
 }
 
 /// `41,233`.
@@ -160,24 +147,28 @@ pub fn count(n: u64) -> String {
 /// `today`, `3 days`, `4 months`, `2 years`; ahead of now, as a clock set
 /// wrong or a file from an archive leaves, `tomorrow`, `in 3 days`.
 pub fn age(days: i64) -> String {
+    let a = &STRINGS.age;
+    let count = |template: &str, n: i64| tss_strings::fill(template, &[("count", &n)]);
     match days {
-        i64::MIN..=-2 => format!("in {}", age(days.saturating_neg())),
-        -1 => "tomorrow".into(),
-        0 => "today".into(),
-        1 => "yesterday".into(),
-        2..=60 => format!("{days} days"),
-        61..=729 => format!("{} months", days / 30),
-        _ => format!("{} years", days / 365),
+        i64::MIN..=-2 => tss_strings::fill(a.ahead, &[("age", &age(days.saturating_neg()))]),
+        -1 => a.tomorrow.into(),
+        0 => a.today.into(),
+        1 => a.yesterday.into(),
+        2..=60 => count(a.days, days),
+        61..=729 => count(a.months, days / 30),
+        _ => count(a.years, days / 365),
     }
 }
 
 /// How long `secs` seconds is, roughly: "40 s", "5 min", "3 h", "2 days".
 pub fn ago(secs: i64) -> String {
+    let a = &STRINGS.age;
+    let count = |template: &str, n: i64| tss_strings::fill(template, &[("count", &n)]);
     match secs.max(0) {
-        s @ 0..60 => format!("{s} s"),
-        s @ 60..3_600 => format!("{} min", s / 60),
-        s @ 3_600..172_800 => format!("{} h", s / 3_600),
-        s => format!("{} days", s / 86_400),
+        s @ 0..60 => count(a.seconds, s),
+        s @ 60..3_600 => count(a.minutes, s / 60),
+        s @ 3_600..172_800 => count(a.hours, s / 3_600),
+        s => count(a.days, s / 86_400),
     }
 }
 
@@ -327,30 +318,5 @@ mod size_reads_back {
         fn every_size_reads_back_within_its_last_figure(bytes in (1u32..64).prop_flat_map(|bits| 0..(1u64 << bits))) {
             prop_assert!(reads_back(bytes).is_ok(), "{}", reads_back(bytes).unwrap_err());
         }
-    }
-}
-
-#[cfg(test)]
-mod short_size_tests {
-    use super::size_short;
-
-    #[test]
-    fn short_sizes_never_pass_four_characters() {
-        // Arrange: every unit boundary, and either side of each.
-        let mut sizes = vec![0u64, 1, 9, 10, 99, 100, 999, 1000, 1023, 1024, u64::MAX];
-        for p in 1..6 {
-            let b = 1024u64.pow(p);
-            sizes.extend([b - 1, b, b + 1, 10 * b - 1, 10 * b, 100 * b - 1, 999 * b, 1000 * b - 1]);
-        }
-
-        // Act
-        let shown: Vec<(u64, String)> = sizes.iter().map(|&b| (b, size_short(b))).collect();
-
-        // Assert
-        for (b, s) in shown {
-            assert!(s.chars().count() <= 4, "{b} bytes shown as {s:?}");
-        }
-        assert_eq!(size_short(5_976_883), "5.7M");
-        assert_eq!(size_short(512), "512B");
     }
 }

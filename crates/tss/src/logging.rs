@@ -14,6 +14,7 @@ use tracing::info;
 use tracing::level_filters::LevelFilter;
 use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 use tss_config::Settings;
+use tss_strings::{STRINGS, fill};
 
 /// Log lines that may wait for the log's writer thread.
 const LOG_QUEUE: usize = 1_024;
@@ -44,10 +45,8 @@ pub fn start(path: &Path, level: LevelFilter) -> Option<WorkerGuard> {
             Some(guard)
         }
         Err(e) => {
-            eprintln!(
-                "tss: can't write the log to {}: {e}; going on without it",
-                path.display()
-            );
+            let said = fill(STRINGS.cli.log_failed, &[("path", &path.display()), ("error", &e)]);
+            eprintln!("{said}");
             None
         }
     }
@@ -107,10 +106,13 @@ pub fn panic_hook(dir: PathBuf) {
             .and_then(|mut f| f.write_all(text.as_bytes()));
         match written {
             Ok(()) => eprintln!(
-                "tss crashed: {info}\nA report with the details is in {}",
-                report.display()
+                "{}",
+                fill(
+                    STRINGS.cli.crashed_report,
+                    &[("info", info), ("path", &report.display())]
+                )
             ),
-            Err(_) => eprintln!("tss crashed: {info}"),
+            Err(_) => eprintln!("{}", fill(STRINGS.cli.crashed, &[("info", info)])),
         }
     }));
 }

@@ -24,7 +24,6 @@ use crate::app::{App, Overlay};
 use crate::keys::{self, Action, Scope};
 use crate::model::{self, Item};
 use crate::panes;
-use crate::strings;
 use crate::text;
 use crate::ui::Ink;
 
@@ -211,7 +210,7 @@ fn open(app: &mut App, items: Vec<Item>, mut backed: BTreeMap<Item, Backing>, no
             Ok(capturing) => app.capturing = Some(capturing),
             Err(e) => {
                 warn!("can't check what to delete: {e}");
-                app.say(e.to_string());
+                app.say(tss_strings::fill(app.words.delete.cant_check, &[("error", &e)]));
                 return;
             }
         }
@@ -399,7 +398,7 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
     });
     if let Err(e) = spawned {
         warn!("can't start deleting: {e}");
-        app.say(e.to_string());
+        app.say(tss_strings::fill(app.words.delete.cant_start, &[("error", &e)]));
         return;
     }
     info!(
@@ -437,7 +436,7 @@ pub fn progress(app: &App) -> Option<String> {
         w.moving
     };
     let gone = d.moved.1 + d.progress.freed.load(Ordering::Relaxed);
-    Some(strings::fill(
+    Some(tss_strings::fill(
         template,
         &[
             ("done", &text::count((d.total - d.left) as u64)),
@@ -561,7 +560,7 @@ pub fn poll(app: &mut App) -> bool {
                         d.partly = (d.partly.0 + 1, d.partly.1 + freed);
                         let name = name_of(app, item);
                         warn!(name, mb = freed / 1_000_000, "partly deleted: {why}");
-                        let said = strings::fill(
+                        let said = tss_strings::fill(
                             app.words.delete.partly,
                             &[("name", &name), ("why", &why), ("size", &text::size(freed))],
                         );
@@ -574,7 +573,7 @@ pub fn poll(app: &mut App) -> bool {
                         d.refused += 1;
                         let name = name_of(app, item);
                         warn!(name, "not deleted: {why}");
-                        let said = strings::fill(app.words.delete.refused, &[("name", &name), ("why", &why)]);
+                        let said = tss_strings::fill(app.words.delete.refused, &[("name", &name), ("why", &why)]);
                         app.say(said);
                     }
                 }
@@ -621,7 +620,7 @@ pub fn poll(app: &mut App) -> bool {
     let mut said = Vec::new();
     for ((count, size), template) in [((moved, size), w.moved), (gone, w.deleted), (d.partly, w.partly_count)] {
         if count > 0 {
-            said.push(strings::fill(
+            said.push(tss_strings::fill(
                 template,
                 &[("count", &count), ("size", &text::size(size))],
             ));
@@ -629,9 +628,9 @@ pub fn poll(app: &mut App) -> bool {
     }
     // Some refused, each said as it came: the count stays with the rest.
     if said.is_empty() && d.refused > 0 {
-        said.push(strings::fill(w.refused_all, &[("count", &d.refused)]));
+        said.push(tss_strings::fill(w.refused_all, &[("count", &d.refused)]));
     } else if d.refused > 0 {
-        said.push(strings::fill(w.refused_count, &[("count", &d.refused)]));
+        said.push(tss_strings::fill(w.refused_count, &[("count", &d.refused)]));
     }
     if !said.is_empty() {
         app.say_done(said.join(" · "));
@@ -701,13 +700,13 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, asking: 
         Asking::Trash => w.question,
     };
     let frees = if for_good { w.frees } else { w.frees_later };
-    let question = strings::fill(question, &[("count", &count), ("size", &size), ("good", &good)]);
+    let question = tss_strings::fill(question, &[("count", &count), ("size", &size), ("good", &good)]);
     let mut lines: Vec<(String, Ink)> = text::wrap(&question, width)
         .into_iter()
         .map(|l| (l, Ink::new(th.text, th.panel).bold()))
         .collect();
     lines.push((
-        strings::fill(frees, &[("size", &text::size(summary.frees))]),
+        tss_strings::fill(frees, &[("size", &text::size(summary.frees))]),
         Ink::new(th.dim, th.panel),
     ));
     lines.push((String::new(), Ink::new(th.dim, th.panel)));
@@ -769,7 +768,7 @@ fn listed(app: &App, summary: &Summary, width: usize) -> Vec<String> {
         .collect();
     if summary.items.len() > LISTED {
         let more = summary.items.len() - LISTED;
-        out.push(strings::fill(app.words.delete.more, &[("count", &more)]));
+        out.push(tss_strings::fill(app.words.delete.more, &[("count", &more)]));
     }
     out
 }

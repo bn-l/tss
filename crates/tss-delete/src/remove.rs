@@ -16,6 +16,8 @@ use std::sync::atomic::Ordering;
 use cap_fs_ext::DirExt;
 use cap_std::fs::{Dir, Metadata, ReadDir};
 
+use tss_strings::{STRINGS, fill};
+
 use crate::{Progress, Refused};
 
 /// Times a folder is listed again when it is found not empty after every
@@ -76,7 +78,7 @@ impl Left {
 pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(), Refused> {
     let failed = |e: io::Error| Refused::Failed(e.to_string());
     let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(Refused::Failed("it has no folder above it".into()));
+        return Err(Refused::Failed(STRINGS.refused.no_folder_above.into()));
     };
     let above = Dir::open_ambient_dir(above, cap_std::ambient_authority()).map_err(failed)?;
     let top = above.open_dir_nofollow(name).map_err(failed)?;
@@ -86,7 +88,7 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
         use cap_std::fs::MetadataExt;
         let now = top.dir_metadata().map_err(failed)?;
         if inode != 0 && crate::fold_inode(u128::from(now.ino())) != inode {
-            return Err(Refused::Changed("another folder has its name"));
+            return Err(Refused::Changed(STRINGS.refused.another_folder));
         }
     }
     #[cfg(not(unix))]
@@ -98,7 +100,7 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
         if progress.stop.load(Ordering::Relaxed) {
             return Err(Refused::Partly {
                 freed,
-                why: "stopped part way".into(),
+                why: STRINGS.refused.stopped_part_way.into(),
             });
         }
         let next = if level.ended { None } else { level.entries.next() };
@@ -182,7 +184,7 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
             freed,
             why: match left.count {
                 1 => first.to_string(),
-                n => format!("{n} entries couldn't be deleted, the first: {first}"),
+                n => fill(STRINGS.refused.entries_left, &[("count", &n), ("first", &first)]),
             },
         }),
     }

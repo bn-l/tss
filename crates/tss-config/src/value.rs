@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use serde_json::Value as Json;
+use tss_strings::{STRINGS, fill};
 
 /// What a setting's values are, and how to read one from the command line
 /// and from the config file, and write it back there.
@@ -45,11 +46,13 @@ impl Value for bool {
     const PLACEHOLDER: Option<&'static str> = None;
 
     fn parse(text: &str) -> Result<bool, String> {
-        text.parse().map_err(|_| format!("{text:?} isn't true or false"))
+        text.parse()
+            .map_err(|_| fill(STRINGS.values.not_bool, &[("value", &format!("{text:?}"))]))
     }
 
     fn from_json(json: &Json) -> Result<bool, String> {
-        json.as_bool().ok_or_else(|| format!("{json} isn't true or false"))
+        json.as_bool()
+            .ok_or_else(|| fill(STRINGS.values.not_bool, &[("value", json)]))
     }
 
     fn to_json(&self) -> Json {
@@ -82,7 +85,7 @@ impl Value for Threads {
             n => n
                 .parse()
                 .map(Threads::Count)
-                .map_err(|_| format!("{n:?} isn't auto or a number above 0")),
+                .map_err(|_| fill(STRINGS.values.not_threads, &[("value", &format!("{n:?}"))])),
         }
     }
 
@@ -93,8 +96,8 @@ impl Value for Threads {
                 .as_u64()
                 .and_then(|n| NonZeroUsize::new(usize::try_from(n).ok()?))
                 .map(Threads::Count)
-                .ok_or_else(|| format!("{n} isn't a number above 0")),
-            other => Err(format!("{other} isn't \"auto\" or a number")),
+                .ok_or_else(|| fill(STRINGS.values.not_positive, &[("value", &n)])),
+            other => Err(fill(STRINGS.values.not_auto_or_number, &[("value", &other)])),
         }
     }
 
@@ -117,14 +120,14 @@ impl Value for Duration {
     fn parse(text: &str) -> Result<Duration, String> {
         let secs: u64 = text
             .parse()
-            .map_err(|_| format!("{text:?} isn't a whole number of seconds"))?;
+            .map_err(|_| fill(STRINGS.values.not_seconds, &[("value", &format!("{text:?}"))]))?;
         seconds(secs)
     }
 
     fn from_json(json: &Json) -> Result<Duration, String> {
         let secs = json
             .as_u64()
-            .ok_or_else(|| format!("{json} isn't a whole number of seconds"))?;
+            .ok_or_else(|| fill(STRINGS.values.not_seconds, &[("value", json)]))?;
         seconds(secs)
     }
 
@@ -138,7 +141,10 @@ fn seconds(secs: u64) -> Result<Duration, String> {
     if (1..=SECS_MOST).contains(&secs) {
         Ok(Duration::from_secs(secs))
     } else {
-        Err(format!("{secs} seconds isn't from 1 to {SECS_MOST}"))
+        Err(fill(
+            STRINGS.values.seconds_range,
+            &[("value", &secs), ("most", &SECS_MOST)],
+        ))
     }
 }
 
@@ -180,12 +186,12 @@ macro_rules! choices {
                     .iter()
                     .copied()
                     .find(|c| c.word() == text)
-                    .ok_or_else(|| format!("{text:?} isn't one of {}", $placeholder.replace('|', ", ")))
+                    .ok_or_else(|| tss_strings::fill(tss_strings::STRINGS.values.not_one_of, &[("value", &format!("{text:?}")), ("choices", &$placeholder.replace('|', ", "))]))
             }
 
             fn from_json(json: &Json) -> Result<$name, String> {
                 json.as_str()
-                    .ok_or_else(|| format!("{json} isn't one of {}", $placeholder.replace('|', ", ")))
+                    .ok_or_else(|| tss_strings::fill(tss_strings::STRINGS.values.not_one_of, &[("value", json), ("choices", &$placeholder.replace('|', ", "))]))
                     .and_then($name::parse)
             }
 
@@ -264,7 +270,7 @@ impl Value for Paths {
     /// An empty path would stand for every path: it is refused.
     fn parse(text: &str) -> Result<Paths, String> {
         if text.is_empty() {
-            return Err("an empty path".to_owned());
+            return Err(STRINGS.values.empty_path.to_owned());
         }
         Ok(Paths(vec![text.into()]))
     }
@@ -277,7 +283,7 @@ impl Value for Paths {
                     .collect::<Option<Vec<_>>>()
             })
             .map(Paths)
-            .ok_or_else(|| format!("{json} isn't a list of paths, none of them empty"))
+            .ok_or_else(|| fill(STRINGS.values.not_paths, &[("value", json)]))
     }
 
     fn to_json(&self) -> Json {
@@ -319,7 +325,7 @@ impl Value for Size {
         let (number, unit) = t.split_at(split);
         let n: f64 = number
             .parse()
-            .map_err(|_| format!("{text:?} isn't a size such as 250M or 1G"))?;
+            .map_err(|_| fill(STRINGS.values.not_size, &[("value", &format!("{text:?}"))]))?;
         let unit = unit.trim().to_ascii_uppercase();
         let bare = unit
             .strip_suffix("IB")
@@ -329,10 +335,10 @@ impl Value for Size {
             .iter()
             .position(|&u| u == bare)
             .filter(|_| unit != "IB")
-            .ok_or_else(|| format!("{unit:?} isn't a unit of size: K, M, G, T or P"))?;
+            .ok_or_else(|| fill(STRINGS.values.not_size_unit, &[("value", &format!("{unit:?}"))]))?;
         let bytes = n * 1024f64.powi(power as i32);
         if bytes >= u64::MAX as f64 {
-            return Err(format!("{text:?} is too large"));
+            return Err(fill(STRINGS.values.too_large, &[("value", &format!("{text:?}"))]));
         }
         Ok(Size(bytes.round() as u64))
     }
@@ -343,8 +349,8 @@ impl Value for Size {
             Json::Number(n) => n
                 .as_u64()
                 .map(Size)
-                .ok_or_else(|| format!("{n} isn't a number of bytes")),
-            other => Err(format!("{other} isn't a size such as \"250M\"")),
+                .ok_or_else(|| fill(STRINGS.values.not_bytes, &[("value", &n)])),
+            other => Err(fill(STRINGS.values.not_size, &[("value", &other)])),
         }
     }
 
@@ -365,7 +371,7 @@ impl MemoryLimit {
 
     fn at_least_the_least(size: Size) -> Result<MemoryLimit, String> {
         if size.0 < MemoryLimit::LEAST {
-            return Err(format!("{} bytes is below the least memory limit, 64K", size.0));
+            return Err(fill(STRINGS.values.below_memory_limit, &[("value", &size.0)]));
         }
         Ok(MemoryLimit(Some(size.0)))
     }

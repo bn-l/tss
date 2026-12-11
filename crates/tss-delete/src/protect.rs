@@ -7,6 +7,8 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use tss_strings::STRINGS;
+
 /// The paths deleting refuses.
 #[derive(Clone, Debug)]
 pub struct Protect {
@@ -61,44 +63,44 @@ const SYSTEM_TREES: &[&str] = &[
 /// In the home folder: cloud-synced folders, credentials and tool
 /// configuration, with everything in them.
 #[cfg(not(windows))]
-const HOME_TREES: &[(&str, &str)] = &[
-    ("Library/Mobile Documents", "it is synced to iCloud"),
-    ("Library/CloudStorage", "it is synced to a cloud service"),
-    ("Library/Keychains", "it holds passwords"),
-    (".ssh", "it holds credentials"),
-    (".gnupg", "it holds credentials"),
-    (".aws", "it holds credentials"),
-    (".azure", "it holds credentials"),
-    (".kube", "it holds credentials"),
-    (".password-store", "it holds credentials"),
-    (".netrc", "it holds credentials"),
-    (".docker", "it holds credentials"),
-    (".npmrc", "it holds credentials"),
-    (".pypirc", "it holds credentials"),
-    (".cargo/credentials.toml", "it holds credentials"),
-    (".config", "it holds tools' configuration"),
-    (".cargo/bin", "it holds installed programs"),
-    (".local/bin", "it holds installed programs"),
-    ("Dropbox", "it is synced to a cloud service"),
+static HOME_TREES: &[(&str, &str)] = &[
+    ("Library/Mobile Documents", STRINGS.protected.icloud),
+    ("Library/CloudStorage", STRINGS.protected.cloud),
+    ("Library/Keychains", STRINGS.protected.passwords),
+    (".ssh", STRINGS.protected.credentials),
+    (".gnupg", STRINGS.protected.credentials),
+    (".aws", STRINGS.protected.credentials),
+    (".azure", STRINGS.protected.credentials),
+    (".kube", STRINGS.protected.credentials),
+    (".password-store", STRINGS.protected.credentials),
+    (".netrc", STRINGS.protected.credentials),
+    (".docker", STRINGS.protected.credentials),
+    (".npmrc", STRINGS.protected.credentials),
+    (".pypirc", STRINGS.protected.credentials),
+    (".cargo/credentials.toml", STRINGS.protected.credentials),
+    (".config", STRINGS.protected.tools_config),
+    (".cargo/bin", STRINGS.protected.programs),
+    (".local/bin", STRINGS.protected.programs),
+    ("Dropbox", STRINGS.protected.cloud),
 ];
 
 #[cfg(windows)]
-const HOME_TREES: &[(&str, &str)] = &[
-    ("AppData", "it holds application data"),
-    ("OneDrive", "it is synced to a cloud service"),
-    (".ssh", "it holds credentials"),
-    (".gnupg", "it holds credentials"),
-    (".aws", "it holds credentials"),
-    (".azure", "it holds credentials"),
-    (".kube", "it holds credentials"),
-    (".password-store", "it holds credentials"),
-    (".netrc", "it holds credentials"),
-    (".docker", "it holds credentials"),
-    (".npmrc", "it holds credentials"),
-    (".pypirc", "it holds credentials"),
-    (".cargo/credentials.toml", "it holds credentials"),
-    (".config", "it holds tools' configuration"),
-    (".cargo/bin", "it holds installed programs"),
+static HOME_TREES: &[(&str, &str)] = &[
+    ("AppData", STRINGS.protected.app_data),
+    ("OneDrive", STRINGS.protected.cloud),
+    (".ssh", STRINGS.protected.credentials),
+    (".gnupg", STRINGS.protected.credentials),
+    (".aws", STRINGS.protected.credentials),
+    (".azure", STRINGS.protected.credentials),
+    (".kube", STRINGS.protected.credentials),
+    (".password-store", STRINGS.protected.credentials),
+    (".netrc", STRINGS.protected.credentials),
+    (".docker", STRINGS.protected.credentials),
+    (".npmrc", STRINGS.protected.credentials),
+    (".pypirc", STRINGS.protected.credentials),
+    (".cargo/credentials.toml", STRINGS.protected.credentials),
+    (".config", STRINGS.protected.tools_config),
+    (".cargo/bin", STRINGS.protected.programs),
 ];
 
 impl Protect {
@@ -111,12 +113,12 @@ impl Protect {
 
         #[cfg(not(windows))]
         {
-            push_both(&mut exact, Path::new("/"), "it is the top of the disk");
+            push_both(&mut exact, Path::new("/"), STRINGS.protected.disk_top);
             for &p in SYSTEM_FOLDERS {
-                push_both(&mut exact, Path::new(p), "it is a system folder");
+                push_both(&mut exact, Path::new(p), STRINGS.protected.system);
             }
             for &p in SYSTEM_TREES {
-                push_both(&mut within, Path::new(p), "it is a system folder");
+                push_both(&mut within, Path::new(p), STRINGS.protected.system);
             }
         }
         #[cfg(windows)]
@@ -131,7 +133,7 @@ impl Protect {
                 s.push(r"\");
                 PathBuf::from(s)
             };
-            push_both(&mut exact, &drive.join("Users"), "it is a system folder");
+            push_both(&mut exact, &drive.join("Users"), STRINGS.protected.system);
 
             let sys_root = std::env::var_os("SystemRoot")
                 .map(PathBuf::from)
@@ -147,24 +149,24 @@ impl Protect {
                 .unwrap_or_else(|| drive.join("ProgramData"));
 
             for p in [&sys_root, &prog_files, &prog_files_x86, &prog_data] {
-                push_both(&mut within, p, "it is a system folder");
+                push_both(&mut within, p, STRINGS.protected.system);
             }
             if let Some(one_drive) = std::env::var_os("OneDrive") {
-                push_both(&mut within, Path::new(&one_drive), "it is synced to a cloud service");
+                push_both(&mut within, Path::new(&one_drive), STRINGS.protected.cloud);
             }
         }
 
-        push_both(&mut exact, scan_root, "it is the folder being scanned");
+        push_both(&mut exact, scan_root, STRINGS.protected.scanned);
         if let Some(home) = home {
             let home_resolved = resolve_path(home, true);
             for &(rel, why) in HOME_TREES {
                 push_both(&mut within, &home.join(rel), why);
                 push_both(&mut within, &home_resolved.join(rel), why);
             }
-            push_both(&mut exact, home, "it is your home folder");
+            push_both(&mut exact, home, STRINGS.protected.home);
         }
         for p in extra {
-            push_both(&mut within, p, "the config file protects it");
+            push_both(&mut within, p, STRINGS.protected.config);
         }
         Protect { exact, within }
     }
@@ -195,7 +197,7 @@ impl Protect {
     fn check_resolved(&self, target: &Path, is_symlink: bool) -> Option<&'static str> {
         #[cfg(windows)]
         if is_drive_root(target) {
-            return Some("it is the top of the drive");
+            return Some(STRINGS.protected.drive_top);
         }
 
         if let Some(&(_, why)) = self.exact.iter().find(|(p, _)| path_eq(p, target)) {
@@ -208,7 +210,7 @@ impl Protect {
             && (self.exact.iter().any(|(p, _)| path_starts_with(p, target))
                 || self.within.iter().any(|(p, _)| path_starts_with(p, target)))
         {
-            return Some("it contains a protected folder");
+            return Some(STRINGS.protected.holds_protected);
         }
         None
     }

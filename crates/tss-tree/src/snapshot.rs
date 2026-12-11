@@ -73,7 +73,7 @@ pub struct Sections {
 
 /// Why sections couldn't be read back as a tree.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("not a valid tree: {0}")]
+#[error("{}", tss_strings::fill(tss_strings::STRINGS.snapshot.invalid, &[("what", .0)]))]
 pub struct Invalid(pub &'static str);
 
 impl Tree {

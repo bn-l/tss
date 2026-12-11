@@ -8,7 +8,6 @@ use tss_scan::{DirId, Total, names};
 use tss_tree::DirFlags;
 
 use crate::app::{App, Overlay, Tab};
-use crate::strings;
 use crate::text;
 use crate::theme::Palette;
 use crate::ui::{self, Ink};
@@ -90,7 +89,15 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
     let words = app.words;
     let bar = th.chrome;
     ui::fill(buf, r, bar);
-    let mut x = ui::put(buf, r.x, r.y, " ◆ tss ", 8, Ink::new(th.accent, bar).bold());
+    let name = format!(" {} ", words.tab.app);
+    let mut x = ui::put(
+        buf,
+        r.x,
+        r.y,
+        &name,
+        text::width(&name) as u16,
+        Ink::new(th.accent, bar).bold(),
+    );
     app.regions.tabs.clear();
     for (i, &tab) in app.tabs().iter().enumerate() {
         let active = tab == app.tab;
@@ -157,11 +164,11 @@ fn breadcrumb(app: &mut App, buf: &mut Buffer, r: Rect) {
     let root = view.dir_entry(DirId::ROOT).allocated.max(1);
     let (size, items) = (text::size(here.allocated), text::count(here.items));
     let mut right = if app.cwd == DirId::ROOT {
-        strings::fill(words.breadcrumb.here, &[("size", &size), ("items", &items)])
+        tss_strings::fill(words.breadcrumb.here, &[("size", &size), ("items", &items)])
     } else {
         let total = text::size(root);
         let percent = format!("{:.1}", 100.0 * here.allocated as f64 / root as f64);
-        strings::fill(
+        tss_strings::fill(
             words.breadcrumb.below_root,
             &[
                 ("size", &size),
@@ -183,7 +190,7 @@ fn breadcrumb(app: &mut App, buf: &mut Buffer, r: Rect) {
         .summary(words, |c| info::class_name(app, c))
         .filter(|_| !drawer)
     {
-        let what = strings::fill(words.breadcrumb.filter, &[("filter", &what)]);
+        let what = tss_strings::fill(words.breadcrumb.filter, &[("filter", &what)]);
         let room = usize::from(x.saturating_sub(3).saturating_sub(path_end + 2));
         let what = text::truncate_end(&what, room);
         ui::put_right(buf, x.saturating_sub(3), r.y, &what, Ink::new(th.accent, th.bg));
@@ -215,9 +222,9 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
     } else if let Some(catch_up) = app.catch_up() {
         let age = text::ago(tss_os::time::unix_now() - catch_up.since);
         let s = if catch_up.folders == 0 {
-            strings::fill(words.status.catching_up_check, &[("age", &age)])
+            tss_strings::fill(words.status.catching_up_check, &[("age", &age)])
         } else {
-            strings::fill(
+            tss_strings::fill(
                 words.status.catching_up,
                 &[("age", &age), ("count", &text::count(catch_up.folders as u64))],
             )
@@ -234,23 +241,23 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
         };
         let rate = text::count((p.entries as f64 / app.now.max(0.1)) as u64);
         let items = text::count(p.entries);
-        let s = strings::fill(
+        let s = tss_strings::fill(
             words.status.scanning,
             &[("percent", &percent), ("rate", &rate), ("items", &items)],
         );
         x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.warn, th.chrome).bold());
     } else {
         let items = app.engine.tree().map_or(0, |t| t.totals(DirId::ROOT).items);
-        let s = strings::fill(words.status.items, &[("count", &text::count(items))]);
+        let s = tss_strings::fill(words.status.items, &[("count", &text::count(items))]);
         x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.dim, th.chrome));
     }
     let free = app.tree().and_then(|t| app.space.free(t.dir_device(app.cwd)));
     if let Some(bytes) = free {
-        let s = strings::fill(words.status.free, &[("size", &text::size(bytes))]);
+        let s = tss_strings::fill(words.status.free, &[("size", &text::size(bytes))]);
         x = ui::put(buf, x + 2, r.y, &s, 20, Ink::new(th.dim, th.chrome));
     }
     if let Some(usage) = app.telemetry.usage() {
-        let s = strings::fill(words.status.memory, &[("size", &text::size(usage.footprint))]);
+        let s = tss_strings::fill(words.status.memory, &[("size", &text::size(usage.footprint))]);
         x = ui::put(buf, x + 2, r.y, &s, 20, Ink::new(th.faint, th.chrome));
     }
     // The engine scanning: behind a cached tree, the fresh scan's.
@@ -273,7 +280,7 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
     }
     let unread = app.engine.progress().unreadable;
     if unread > 0 {
-        let s = strings::fill(words.status.unreadable, &[("count", &unread)]);
+        let s = tss_strings::fill(words.status.unreadable, &[("count", &unread)]);
         let start = x + 2;
         x = ui::put(
             buf,
@@ -301,7 +308,7 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
         Tab::Duplicates => words.hints.duplicates,
     }
     .iter()
-    .filter_map(|h| strings::key_line(h))
+    .filter_map(|h| tss_strings::key_line(h))
     .collect();
     // As many as fit, most needed first.
     let room = usize::from(r.right()).saturating_sub(usize::from(x) + 4);

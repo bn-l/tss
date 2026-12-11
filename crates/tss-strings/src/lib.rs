@@ -1,9 +1,13 @@
 //! Every word tss shows (plan, section 8.9), from `strings.toml`, which the
-//! build script turns into [`STRINGS`]: `[tab] tree` is `STRINGS.tab.tree`.
+//! build script turns into [`STRINGS`]: `[tab] ncdu` is `STRINGS.tab.ncdu`.
+//! Every crate takes its words from here: the interface's, the command
+//! line's, and the reasons a delete, a replace or a Smart rule gives.
 //! [`STRINGS_ASCII`] holds the same words with their symbols spelled out,
 //! for terminals without them.
 
 use std::fmt::Display;
+
+pub mod ascii_words;
 
 include!(concat!(env!("OUT_DIR"), "/strings.rs"));
 
@@ -15,16 +19,35 @@ impl Strings {
 }
 
 /// `template` with each `{key}` replaced by its value, and `{s}` by "s"
-/// unless the `count` is 1.
+/// unless the `count` is 1. In one pass over the template, so a value,
+/// such as a file's name, is put in as it is, braces and all.
 pub fn fill(template: &str, values: &[(&str, &dyn Display)]) -> String {
-    let mut out = template.to_owned();
-    for (key, value) in values {
-        let value = value.to_string();
-        if *key == "count" {
-            out = out.replace("{s}", if value == "1" { "" } else { "s" });
+    let value = |key: &str| values.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string());
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let filled = after.find('}').and_then(|close| {
+            let key = &after[..close];
+            let said = match key {
+                "s" => value("count").map(|n| if n == "1" { "" } else { "s" }.to_owned()),
+                key => value(key),
+            };
+            said.map(|said| (said, close))
+        });
+        match filled {
+            Some((said, close)) => {
+                out.push_str(&said);
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
         }
-        out = out.replace(&format!("{{{key}}}"), &value);
     }
+    out.push_str(rest);
     out
 }
 
@@ -66,6 +89,22 @@ mod tests {
         assert_eq!(
             (one.as_str(), many.as_str()),
             ("moved 1 item (4 KiB)", "moved 1,204 items (9 GiB)")
+        );
+    }
+
+    #[test]
+    fn a_name_holding_braces_is_put_in_as_it_is_and_nothing_is_filled_inside_it() {
+        // Arrange: a file named like the template's own keys.
+        let template = "not deleted: {name}: {why} ({count} item{s})";
+        let name = "{why} {s} {count} {nope}.txt";
+
+        // Act
+        let said = fill(template, &[("name", &name), ("why", &"it was modified"), ("count", &1)]);
+
+        // Assert
+        assert_eq!(
+            said,
+            "not deleted: {why} {s} {count} {nope}.txt: it was modified (1 item)"
         );
     }
 

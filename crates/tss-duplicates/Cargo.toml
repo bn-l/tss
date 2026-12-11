@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+tss-strings.workspace = true
 # rayon: a large block is hashed across every core.
 blake3 = { version = "1.8", features = ["rayon"] }
 crossbeam-channel.workspace = true

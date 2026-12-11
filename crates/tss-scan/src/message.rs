@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use tss_strings::STRINGS;
+
 use crate::{DirId, EntryBatch, RawEntry, Total};
 
 /// What a scan was doing when a directory failed.
@@ -15,10 +17,11 @@ pub enum Operation {
 impl Operation {
     /// What the scan was doing, in words, to go before a path.
     pub fn doing(self) -> &'static str {
+        let w = &STRINGS.errors;
         match self {
-            Operation::Open => "opening",
-            Operation::List => "listing",
-            Operation::Stat => "reading the details of",
+            Operation::Open => w.opening,
+            Operation::List => w.listing,
+            Operation::Stat => w.reading_details,
         }
     }
 }
@@ -26,7 +29,7 @@ impl Operation {
 /// The error code of a [`DirStatus::Unreadable`], in words.
 pub fn error_text(code: i32) -> String {
     match code {
-        -1 => "the scanner crashed reading it".to_owned(),
+        -1 => STRINGS.errors.scanner_crashed.to_owned(),
         code => std::io::Error::from_raw_os_error(code).to_string(),
     }
 }

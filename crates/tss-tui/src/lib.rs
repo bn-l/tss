@@ -6,7 +6,6 @@
 pub mod ansi;
 pub mod app;
 pub mod ascii;
-pub mod ascii_words;
 pub mod background;
 pub mod below;
 pub mod blocks;
@@ -30,7 +29,6 @@ pub mod run;
 pub mod saving;
 pub mod smart;
 pub mod space;
-pub mod strings;
 pub mod telemetry;
 pub mod terminal;
 pub mod text;

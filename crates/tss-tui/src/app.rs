@@ -21,9 +21,9 @@ use crate::keys::{self, Action, Key, Scope};
 use crate::model::View;
 use crate::model::{self, Item};
 use crate::ncdu::{self, ListOptions, ListState};
-use crate::strings::{self, Strings};
 use crate::theme::{Look, Terminal, Theme};
 use crate::{delete, errors, options};
+use tss_strings::Strings;
 
 /// The tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1069,7 +1069,7 @@ impl App {
                 unfinished,
                 "an earlier delete or replace never finished: tss --recover finishes or reports it"
             );
-            let said = strings::fill(self.words.message.interrupted, &[("count", &unfinished)]);
+            let said = tss_strings::fill(self.words.message.interrupted, &[("count", &unfinished)]);
             self.say_until_key(said);
         }
         self.changes = Some(changes);
@@ -1496,7 +1496,7 @@ impl App {
     /// What a delete or replace did, marked done, on the status bar until
     /// the next key.
     pub fn say_done(&mut self, outcome: impl Into<String>) {
-        self.say_until_key(format!("{} {}", crate::ui::done_mark(self.theme.ascii), outcome.into()));
+        self.say_until_key(format!("{} {}", self.words.status.done_mark, outcome.into()));
     }
 
     /// `said` on the status bar, where a delete's progress goes, until the
@@ -1518,7 +1518,7 @@ impl App {
         crate::delete::progress(self)
             .or_else(|| crate::duplicates::replacing::progress(self))
             .map(|p| match self.stopping {
-                true => strings::fill(self.words.status.stopping, &[("job", &p)]),
+                true => tss_strings::fill(self.words.status.stopping, &[("job", &p)]),
                 false => p,
             })
             .map(|p| format!("{} {p}", crate::ui::spinner(self.now, self.theme.ascii)))
@@ -1991,7 +1991,7 @@ impl App {
                 _ => tss_scan::names::to_bytes(p.as_os_str()).as_ref().quoted(Bash),
             })
             .collect();
-        let said = strings::fill(self.words.message.copied, &[("count", &paths.len())]);
+        let said = tss_strings::fill(self.words.message.copied, &[("count", &paths.len())]);
         self.requests.push(Request::Copy(lines.join("\n")));
         self.say(said);
     }
@@ -2063,7 +2063,7 @@ impl App {
 
     /// Fills a template from the interface's words.
     pub fn fill(&self, template: &str, values: &[(&str, &dyn std::fmt::Display)]) -> String {
-        strings::fill(template, values)
+        tss_strings::fill(template, values)
     }
 }
 

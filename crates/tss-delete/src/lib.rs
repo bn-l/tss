@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tracing::{info, warn};
 use tss_os::snapshot::{Compared, Snapshot, same_bytes};
+use tss_strings::{STRINGS, fill};
 
 pub use journal::{Journal, Recovered, hex, unhex};
 pub use protect::Protect;
@@ -136,17 +137,17 @@ pub enum Way {
 /// Why an item wasn't deleted.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
-    #[error("it has changed since the scan: {0}")]
+    #[error("{}", fill(STRINGS.refused.changed, &[("why", .0)]))]
     Changed(&'static str),
-    #[error("it is protected: {0}")]
+    #[error("{}", fill(STRINGS.refused.protected, &[("why", .0)]))]
     Protected(&'static str),
-    #[error("it is gone already")]
+    #[error("{}", STRINGS.refused.gone)]
     Gone,
     #[error("{0}")]
     Failed(String),
     /// A folder deleted for good in part: `freed` bytes of it went, and
     /// the rest stayed, for the reason given.
-    #[error("only partly deleted: {why}")]
+    #[error("{}", fill(STRINGS.refused.partly, &[("why", .why)]))]
     Partly { freed: u64, why: String },
     /// A copy whose bytes nothing else may still hold, so deleting it
     /// could lose them: why.
@@ -208,7 +209,7 @@ impl Deleter {
     ///
     /// Why it wasn't deleted.
     pub fn delete_as(&self, t: &Target, way: Way) -> Result<(), Refused> {
-        let mut result = Err(Refused::Failed("not deleted".into()));
+        let mut result = Err(Refused::Failed(STRINGS.refused.not_deleted.into()));
         self.delete_all(&[(t.clone(), way)], &Progress::default(), || {}, |_, r| result = r);
         result
     }
@@ -423,7 +424,7 @@ pub fn recover(path: &Path, protect: &Protect) -> io::Result<Vec<Recovered>> {
     let mut out = Vec::new();
     for (target, mode) in journal.interrupted()?.iter().filter_map(journal::read_deleting) {
         let result = if !target.path.is_absolute() || matches!(&mode, Mode::Folder(f) if !f.is_absolute()) {
-            Err(Refused::Failed("refusing relative path in journal".into()))
+            Err(Refused::Failed(STRINGS.refused.relative_path.into()))
         } else {
             match fs::symlink_metadata(&target.path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Refused::Gone),
@@ -434,7 +435,7 @@ pub fn recover(path: &Path, protect: &Protect) -> io::Result<Vec<Recovered>> {
                     } else if target.backing.is_some() {
                         // What held its bytes wasn't written down, so it
                         // can't be checked: it stays.
-                        Err(Refused::Unbacked("a copy, whose original recovery can't check"))
+                        Err(Refused::Unbacked(STRINGS.refused.copy_unchecked))
                     } else {
                         check(&target).and_then(|()| act(&target.path, &target.expect, &mode, &Progress::default()))
                     }
@@ -458,15 +459,15 @@ fn check(t: &Target) -> Result<(), Refused> {
     match t.expect {
         Expect::Dir { inode } => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(Refused::Changed("it isn't a folder any more"));
+                return Err(Refused::Changed(STRINGS.refused.not_a_folder));
             }
             if inode != 0 && now_id.is_some_and(|id| fold_inode(id.inode) != inode) {
-                return Err(Refused::Changed("another folder has its name"));
+                return Err(Refused::Changed(STRINGS.refused.another_folder));
             }
             if let (Some(ex), Some(id)) = (t.exact, now_id)
                 && (id.device != ex.device || id.inode != ex.inode)
             {
-                return Err(Refused::Changed("another folder has its name"));
+                return Err(Refused::Changed(STRINGS.refused.another_folder));
             }
         }
         Expect::File { kind, size, mtime } => {
@@ -478,38 +479,34 @@ fn check(t: &Target) -> Result<(), Refused> {
                 Kind::Other
             };
             if now != kind {
-                return Err(Refused::Changed("it is another kind of file"));
+                return Err(Refused::Changed(STRINGS.refused.another_kind));
             }
             if meta.len() != size {
-                return Err(Refused::Changed("its length changed"));
+                return Err(Refused::Changed(STRINGS.refused.length_changed));
             }
             let modified = meta.modified().ok().map(tss_os::time::unix_seconds);
             if modified.is_some_and(|m| m != mtime) {
-                return Err(Refused::Changed("it was modified"));
+                return Err(Refused::Changed(STRINGS.refused.modified));
             }
             if let Some(ex) = t.exact {
                 if let Some(id) = now_id
                     && (id.device != ex.device || id.inode != ex.inode)
                 {
-                    return Err(Refused::Changed("another file has its name"));
+                    return Err(Refused::Changed(STRINGS.refused.another_file));
                 }
                 let now_mtime_ns = meta.modified().ok().map(tss_os::time::unix_nanos);
                 if ex.mtime_ns.is_some() && now_mtime_ns != ex.mtime_ns {
-                    return Err(Refused::Changed("it was modified"));
+                    return Err(Refused::Changed(STRINGS.refused.modified));
                 }
                 let now_ctime_ns = tss_os::time::changed_nanos(&meta);
                 if ex.ctime_ns.is_some() && now_ctime_ns != ex.ctime_ns {
-                    return Err(Refused::Changed("it was modified"));
+                    return Err(Refused::Changed(STRINGS.refused.modified));
                 }
             }
         }
     }
     Ok(())
 }
-
-const ORIGINAL_GONE: &str = "its original is gone";
-const ORIGINAL_CHANGED: &str = "its original has changed";
-const NOTHING_BACKS: &str = "nothing was found holding its bytes";
 
 /// The snapshots of the files holding `t`'s bytes besides, each checked to
 /// be as the search saw it. None if `t` isn't a copy.
@@ -525,15 +522,15 @@ fn backed(t: &Target) -> Result<Vec<(PathBuf, Snapshot)>, Refused> {
     // A copy is deleted only while something else holds its bytes: one
     // said to have nothing is a pairing gone wrong, never a copy to delete.
     if backing.files.is_empty() {
-        return Err(Refused::Unbacked(NOTHING_BACKS));
+        return Err(Refused::Unbacked(STRINGS.refused.nothing_backs));
     }
     backing
         .files
         .iter()
         .map(|(_, original)| {
             check(original).map_err(|why| match why {
-                Refused::Gone => Refused::Unbacked(ORIGINAL_GONE),
-                Refused::Changed(_) => Refused::Unbacked(ORIGINAL_CHANGED),
+                Refused::Gone => Refused::Unbacked(STRINGS.refused.original_gone),
+                Refused::Changed(_) => Refused::Unbacked(STRINGS.refused.original_changed),
                 other => other,
             })?;
             Ok((original.path.clone(), snapshot(&original.path)?))
@@ -564,7 +561,7 @@ fn compare(t: &Target, mode: &Mode, held: &[(PathBuf, Snapshot)], stop: &AtomicB
     let mut stack = vec![copy.to_owned()];
     while let Some(at) = stack.pop() {
         if stop.load(Ordering::Relaxed) {
-            return Err(Refused::Failed("stopped".into()));
+            return Err(Refused::Failed(STRINGS.refused.stopped.into()));
         }
         let meta = match fs::symlink_metadata(&at) {
             Ok(meta) => meta,
@@ -584,13 +581,15 @@ fn compare(t: &Target, mode: &Mode, held: &[(PathBuf, Snapshot)], stop: &AtomicB
         };
         let place = at.strip_prefix(copy).expect("listed below the copy");
         let Some((original, then)) = by_place.get(place) else {
-            return Err(Refused::Unbacked("it holds a file its original lacks"));
+            return Err(Refused::Unbacked(STRINGS.refused.original_lacks));
         };
         match same_bytes((&at, now), (original, *then)).map_err(failed)? {
             Compared::Same => {}
-            Compared::Differ => return Err(Refused::Unbacked("it differs from its original")),
-            Compared::Changed(path) if path == original => return Err(Refused::Unbacked(ORIGINAL_CHANGED)),
-            Compared::Changed(_) => return Err(Refused::Changed("it was modified")),
+            Compared::Differ => return Err(Refused::Unbacked(STRINGS.refused.differs)),
+            Compared::Changed(path) if path == original => {
+                return Err(Refused::Unbacked(STRINGS.refused.original_changed));
+            }
+            Compared::Changed(_) => return Err(Refused::Changed(STRINGS.refused.modified)),
         }
     }
     Ok(())
@@ -601,7 +600,7 @@ fn compare(t: &Target, mode: &Mode, held: &[(PathBuf, Snapshot)], stop: &AtomicB
 fn still_backed(held: &[(PathBuf, Snapshot)]) -> Result<(), Refused> {
     for (path, then) in held {
         if snapshot(path)? != *then {
-            return Err(Refused::Unbacked(ORIGINAL_CHANGED));
+            return Err(Refused::Unbacked(STRINGS.refused.original_changed));
         }
     }
     Ok(())
@@ -612,8 +611,8 @@ fn still_backed(held: &[(PathBuf, Snapshot)]) -> Result<(), Refused> {
 fn snapshot(path: &Path) -> Result<Snapshot, Refused> {
     match Snapshot::at(path) {
         Ok(Some(s)) => Ok(s),
-        Ok(None) => Err(Refused::Unbacked(ORIGINAL_CHANGED)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Refused::Unbacked(ORIGINAL_GONE)),
+        Ok(None) => Err(Refused::Unbacked(STRINGS.refused.original_changed)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Refused::Unbacked(STRINGS.refused.original_gone)),
         Err(e) => Err(Refused::Failed(e.to_string())),
     }
 }
@@ -675,16 +674,22 @@ fn act(path: &Path, expect: &Expect, mode: &Mode, progress: &Progress) -> Result
                         break;
                     }
                 }
-                into = found.ok_or_else(|| failed(format!("can't find a free name in {}", folder.display())))?;
+                into = found
+                    .ok_or_else(|| failed(fill(STRINGS.refused.no_free_name, &[("folder", &folder.display())])))?;
             }
-            fs::rename(path, &into).map_err(|e| failed(format!("can't move it to {}: {e}", folder.display())))
+            fs::rename(path, &into).map_err(|e| {
+                failed(fill(
+                    STRINGS.refused.cant_move,
+                    &[("folder", &folder.display()), ("error", &e)],
+                ))
+            })
         }
         Mode::Permanent => {
             let meta = fs::symlink_metadata(path).map_err(|e| failed(e.to_string()))?;
             match expect {
                 Expect::Dir { inode } => {
                     if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(Refused::Changed("it isn't a folder any more"));
+                        return Err(Refused::Changed(STRINGS.refused.not_a_folder));
                     }
                     return remove::folder(path, *inode, progress);
                 }
@@ -697,7 +702,7 @@ fn act(path: &Path, expect: &Expect, mode: &Mode, progress: &Progress) -> Result
                         }
                     }
                     if meta.is_dir() && !meta.file_type().is_symlink() {
-                        return Err(Refused::Changed("it is another kind of file"));
+                        return Err(Refused::Changed(STRINGS.refused.another_kind));
                     }
                     fs::remove_file(path).inspect(|()| {
                         progress.freed.fetch_add(allocated(&meta), Ordering::Relaxed);

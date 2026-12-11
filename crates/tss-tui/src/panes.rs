@@ -5,7 +5,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use crate::color::Rgb;
-use crate::strings;
 use crate::text;
 use crate::theme::Theme;
 use crate::ui::{self, Ink};
@@ -55,7 +54,7 @@ impl Dialog<'_> {
 /// `keys` from `x` along row `y`, the first in the accent.
 fn keys(th: &Theme, buf: &mut Buffer, x: u16, keys_row: u16, keys: &[&'static str]) {
     let mut kx = x;
-    for (i, (key, what)) in keys.iter().filter_map(|k| strings::key_line(k)).enumerate() {
+    for (i, (key, what)) in keys.iter().filter_map(|k| tss_strings::key_line(k)).enumerate() {
         let ink = if i == 0 {
             Ink::new(th.accent_text, th.accent).bold()
         } else {

@@ -22,7 +22,6 @@ use crate::background::{Cancel, Pass};
 use crate::below::Below;
 use crate::keys::Action;
 use crate::model::{self, Entry, Flags, Item, View};
-use crate::strings;
 use crate::text;
 use crate::theme::{Bars, RowLook, Theme};
 use crate::ui::{self, Ink};
@@ -440,7 +439,7 @@ pub fn act(app: &mut App, action: Action) {
             } else {
                 app.words.message.folder_contents
             };
-            let said = strings::fill(app.words.message.showing, &[("what", &what)]);
+            let said = tss_strings::fill(app.words.message.showing, &[("what", &what)]);
             app.say(said);
         }
         _ => {}
@@ -610,7 +609,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         text::size(here.apparent),
         text::count(here.items),
     );
-    let totals = strings::fill(
+    let totals = tss_strings::fill(
         words.ncdu.totals,
         &[("disk", &disk), ("apparent", &apparent), ("items", &items)],
     );

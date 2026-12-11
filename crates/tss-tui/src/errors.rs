@@ -15,7 +15,6 @@ use crate::app::{App, Overlay};
 use crate::color::Rgb;
 use crate::keys::Action;
 use crate::panes;
-use crate::strings;
 use crate::text;
 use crate::theme::Theme;
 use crate::ui::{self, Ink};
@@ -56,7 +55,10 @@ impl Group {
     /// The error's identifier, or what happened.
     fn title(self, app: &App) -> String {
         match self {
-            Group::Error(code) => tss_os::errno::name(code).map_or_else(|| format!("error {code}"), str::to_owned),
+            Group::Error(code) => tss_os::errno::name(code).map_or_else(
+                || tss_strings::fill(app.words.errors.code, &[("code", &code)]),
+                str::to_owned,
+            ),
             Group::TimedOut => app.words.errors.timed_out.to_owned(),
         }
     }
@@ -104,7 +106,7 @@ pub fn problems(app: &App) -> Vec<Problem> {
                     group,
                     path: names::escape(&tree.path(dir)).into_owned(),
                     detail: match group {
-                        Group::TimedOut => strings::fill(w.skipped, &[("doing", &doing)]),
+                        Group::TimedOut => tss_strings::fill(w.skipped, &[("doing", &doing)]),
                         Group::Error(_) => doing.to_owned(),
                     },
                     dir: Some(dir),
@@ -115,7 +117,7 @@ pub fn problems(app: &App) -> Vec<Problem> {
     out.extend(app.engine.stalled_for().into_iter().map(|(path, elapsed)| Problem {
         group: Group::TimedOut,
         path: names::escape(&path).into_owned(),
-        detail: strings::fill(w.stuck, &[("seconds", &format!("{:.0}", elapsed.as_secs_f64()))]),
+        detail: tss_strings::fill(w.stuck, &[("seconds", &format!("{:.0}", elapsed.as_secs_f64()))]),
         dir: None,
     }));
     out.sort_by(|a, b| (a.group, &a.path).cmp(&(b.group, &b.path)));

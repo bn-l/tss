@@ -11,7 +11,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tss_config::NcduSort;
 use tss_duplicates::replace::How;
 
-use crate::strings::Strings;
+use tss_strings::Strings;
 
 /// Where keys apply: on a tab, or in what is open over the tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,29 +166,31 @@ impl Key {
     }
 
     /// The key as the help shows it.
-    pub fn label(self) -> String {
+    pub fn label(self, w: &Strings) -> String {
+        let n = &w.key_names;
         let code = |c: KeyCode| -> String {
             match c {
-                KeyCode::Up => "↑".into(),
-                KeyCode::Down => "↓".into(),
-                KeyCode::Left => "←".into(),
-                KeyCode::Right => "→".into(),
-                KeyCode::Enter => "Enter".into(),
-                KeyCode::Esc => "Esc".into(),
-                KeyCode::Backspace => "Backspace".into(),
-                KeyCode::PageUp => "Page Up".into(),
-                KeyCode::PageDown => "Page Down".into(),
-                KeyCode::Home => "Home".into(),
-                KeyCode::End => "End".into(),
-                other => format!("{other:?}"),
+                KeyCode::Up => n.up,
+                KeyCode::Down => n.down,
+                KeyCode::Left => n.left,
+                KeyCode::Right => n.right,
+                KeyCode::Enter => n.enter,
+                KeyCode::Esc => n.esc,
+                KeyCode::Backspace => n.backspace,
+                KeyCode::PageUp => n.page_up,
+                KeyCode::PageDown => n.page_down,
+                KeyCode::Home => n.home,
+                KeyCode::End => n.end,
+                other => unreachable!("{other:?} is bound to nothing, so it has no name"),
             }
+            .to_owned()
         };
         match self {
-            Key::Char(' ') => "Space".into(),
+            Key::Char(' ') => n.space.into(),
             Key::Char(c) => c.to_string(),
             Key::Code(c) => code(c),
-            Key::Ctrl(c) => format!("Ctrl-{c}"),
-            Key::Cmd(c) => format!("⌘{c}"),
+            Key::Ctrl(c) => tss_strings::fill(n.ctrl, &[("key", &c)]),
+            Key::Cmd(c) => tss_strings::fill(n.cmd, &[("key", &c)]),
         }
     }
 
@@ -223,7 +225,7 @@ impl Row {
             if i > 0 {
                 out.push_str(if last == Some(key.kind()) { " " } else { ", " });
             }
-            out.push_str(&format!("`{}`", key.label()));
+            out.push_str(&format!("`{}`", key.label(w)));
             last = Some(key.kind());
         }
         if let Some(pointer) = self.pointer {

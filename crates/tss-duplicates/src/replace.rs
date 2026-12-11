@@ -33,6 +33,7 @@ use tracing::{debug, info, warn};
 use tss_delete::{Journal, Protect, hex, unhex};
 use tss_os::snapshot::{Compared, Snapshot, same_bytes};
 use tss_scan::names;
+use tss_strings::{STRINGS, fill};
 
 use crate::Candidate;
 
@@ -55,17 +56,17 @@ impl How {
 /// Why a copy wasn't replaced.
 #[derive(Debug, thiserror::Error)]
 pub enum Refused {
-    #[error("{0} has changed since it was read")]
+    #[error("{}", fill(STRINGS.refused.read_since, &[("path", .0)]))]
     Changed(String),
-    #[error("they are one file already")]
+    #[error("{}", STRINGS.refused.one_file)]
     Same,
-    #[error("this file system can't clone files")]
+    #[error("{}", STRINGS.refused.no_clones)]
     NoClones,
-    #[error("it is protected: {0}")]
+    #[error("{}", fill(STRINGS.refused.protected, &[("why", .0)]))]
     Protected(&'static str),
-    #[error("it belongs to another user, which a clone made by you can't keep")]
+    #[error("{}", STRINGS.refused.owner)]
     Owner,
-    #[error("the original has wider permissions than the copy, which a hard link would share")]
+    #[error("{}", STRINGS.refused.permissions)]
     Permissions,
     #[error("{0}")]
     Failed(#[from] io::Error),
@@ -521,7 +522,7 @@ pub fn recover(path: &Path) -> io::Result<Vec<Recovered>> {
         if !copy.is_absolute() || !temp.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "refusing relative path in replacement journal",
+                STRINGS.refused.relative_path,
             ));
         }
         let removed = match fs::remove_file(&temp) {

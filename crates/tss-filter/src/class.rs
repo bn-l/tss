@@ -110,7 +110,10 @@ impl std::str::FromStr for FileClass {
     fn from_str(text: &str) -> Result<FileClass, String> {
         FileClass::FILES.into_iter().find(|c| c.label() == text).ok_or_else(|| {
             let all: Vec<&str> = FileClass::FILES.iter().map(|c| c.label()).collect();
-            format!("{text:?} isn't one of {}", all.join(", "))
+            tss_strings::fill(
+                tss_strings::STRINGS.values.not_one_of,
+                &[("value", &format!("{text:?}")), ("choices", &all.join(", "))],
+            )
         })
     }
 }

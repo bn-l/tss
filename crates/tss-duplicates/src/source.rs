@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
+use tss_strings::STRINGS;
+
 use crate::cache::Stamp;
 
 /// A file's identity on its device: two names with the same one are the
@@ -95,7 +97,7 @@ pub trait Source: Sync {
 
 /// The file at a path is another than it was.
 pub(crate) fn replaced() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "file was replaced while reading")
+    io::Error::new(io::ErrorKind::InvalidData, STRINGS.duplicates.replaced)
 }
 
 /// The files on disk, read without keeping them in memory (plan, section
@@ -125,7 +127,7 @@ fn stamp_of(meta: &std::fs::Metadata) -> Option<Stamp> {
 }
 
 fn not_a_file() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")
+    io::Error::new(io::ErrorKind::InvalidInput, STRINGS.duplicates.not_a_file)
 }
 
 impl Source for Disk {

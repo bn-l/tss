@@ -57,7 +57,6 @@ use crate::app::App;
 use crate::background::{self, Polled, Running};
 use crate::keys::Action;
 use crate::model::{self, Item};
-use crate::strings;
 use crate::text;
 use crate::ui::{self, Ink};
 
@@ -1316,7 +1315,7 @@ fn lines_of<'a>(open: &HashSet<Key>, l: &'a Listed, i: usize) -> impl Iterator<I
 pub fn tab_figure(app: &App) -> Option<String> {
     let d = app.dupes.as_ref()?;
     if d.done() {
-        return Some(format!("{} {}", ui::done_mark(app.theme.ascii), text::size(d.low)));
+        return Some(format!("{} {}", app.words.status.done_mark, text::size(d.low)));
     }
     let figure = match d.stage {
         Stage::Waiting | Stage::Sizing => format!("≤ {}", text::size(d.bound)),
@@ -1388,7 +1387,7 @@ pub fn act(app: &mut App, action: Action) {
             app.dupes_settings.references = references.clone();
             app.save(&DUPLICATES_REFERENCE, &Paths(references));
             let shown = names::escape(&names::to_bytes(folder.as_os_str())).into_owned();
-            let said = strings::fill(app.words.duplicates.referenced, &[("folder", &shown)]);
+            let said = tss_strings::fill(app.words.duplicates.referenced, &[("folder", &shown)]);
             app.say(said);
         }
         Action::Rank => {
@@ -1403,7 +1402,7 @@ pub fn act(app: &mut App, action: Action) {
                 First::Shallowest => w.shallowest,
                 First::ShortestName => w.shortest_name,
             };
-            let said = strings::fill(w.ranked, &[("how", &how)]);
+            let said = tss_strings::fill(w.ranked, &[("how", &how)]);
             app.say(said);
         }
         // Space marks a copy, or every copy of a group that may go; marked
@@ -1448,7 +1447,7 @@ pub fn act(app: &mut App, action: Action) {
             } else {
                 app.words.duplicates.kept
             };
-            app.say(strings::fill(said, &[("name", &name)]));
+            app.say(tss_strings::fill(said, &[("name", &name)]));
         }
         Action::Replace(how) => {
             let (picked, left_out) = picked(d, &app.marks);
@@ -1460,7 +1459,10 @@ pub fn act(app: &mut App, action: Action) {
                 Ok(plan) => {
                     replacing::ask(app, Some(plan));
                     if left_out > 0 {
-                        app.say(strings::fill(app.words.duplicates.not_copies, &[("count", &left_out)]));
+                        app.say(tss_strings::fill(
+                            app.words.duplicates.not_copies,
+                            &[("count", &left_out)],
+                        ));
                     }
                 }
                 Err(Cannot::Original) => app.say(app.words.duplicates.original),
@@ -1509,13 +1511,13 @@ pub fn act(app: &mut App, action: Action) {
                     let shown: Vec<String> = only.iter().take(3).map(|n| names::escape(n).into_owned()).collect();
                     let mut names = shown.join(", ");
                     if only.len() > shown.len() {
-                        names.push_str(&strings::fill(
+                        names.push_str(&tss_strings::fill(
                             app.words.duplicates.more,
                             &[("count", &(only.len() - shown.len()))],
                         ));
                     }
                     let folder = names::escape(&copy.name).into_owned();
-                    notes.push(strings::fill(
+                    notes.push(tss_strings::fill(
                         app.words.duplicates.only_here,
                         &[("folder", &folder), ("names", &names)],
                     ));
@@ -1526,7 +1528,7 @@ pub fn act(app: &mut App, action: Action) {
             let left: Vec<String> = [(left_out, w.not_copies), (unpaired, w.unpaired)]
                 .into_iter()
                 .filter(|&(count, _)| count > 0)
-                .map(|(count, template)| strings::fill(template, &[("count", &count)]))
+                .map(|(count, template)| tss_strings::fill(template, &[("count", &count)]))
                 .collect();
             if copies.is_empty() {
                 app.say(left.join(" · "));
@@ -1585,11 +1587,11 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     ui::fill(buf, Rect::new(r.x, r.y, r.width, 2), th.panel);
     let (head, ink) = match d.stage {
         Stage::Waiting | Stage::Sizing => (
-            strings::fill(w.estimate, &[("size", &text::size(d.bound))]),
+            tss_strings::fill(w.estimate, &[("size", &text::size(d.bound))]),
             Ink::new(th.warn, th.panel).bold(),
         ),
         Stage::Hashing => (
-            strings::fill(
+            tss_strings::fill(
                 w.hashing,
                 &[
                     ("low", &text::size(low)),
@@ -1602,7 +1604,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             Ink::new(th.text, th.panel).bold(),
         ),
         Stage::Done if d.done() => (
-            strings::fill(
+            tss_strings::fill(
                 w.done,
                 &[
                     ("size", &text::size(low)),
@@ -1613,7 +1615,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             Ink::new(th.good, th.panel).bold(),
         ),
         Stage::Finding | Stage::Folders | Stage::Matching | Stage::Done => (
-            strings::fill(
+            tss_strings::fill(
                 w.folders,
                 &[
                     ("low", &text::size(low)),
@@ -1626,11 +1628,11 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     };
     let head = match d.folded {
         0 => head,
-        n => format!("{head} · {}", strings::fill(w.folded, &[("count", &n)])),
+        n => format!("{head} · {}", tss_strings::fill(w.folded, &[("count", &n)])),
     };
     let head = match d.failed {
         0 => head,
-        n => format!("{head} · {}", strings::fill(w.failed, &[("count", &n)])),
+        n => format!("{head} · {}", tss_strings::fill(w.failed, &[("count", &n)])),
     };
     ui::put(buf, r.x + 2, r.y, &head, r.width.saturating_sub(4), ink);
     // While the search runs: a spinner, how far a stage reading files has
@@ -1647,7 +1649,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         Stage::Finding => (None, w.finding.to_owned()),
         Stage::Folders => (
             Some(d.small_read as f64 / d.small_total.max(1) as f64),
-            reading(strings::fill(
+            reading(tss_strings::fill(
                 w.checking,
                 &[
                     ("folders", &text::count(d.possible.len() as u64)),
@@ -1755,7 +1757,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 let each = if l.clones {
                     w.clones.to_owned()
                 } else {
-                    strings::fill(w.each, &[("size", &text::size(l.size))])
+                    tss_strings::fill(w.each, &[("size", &text::size(l.size))])
                 };
                 ui::put_right(buf, r.right() - 2, y, &each, Ink::new(look.faint, bg));
             }
@@ -1778,7 +1780,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 let ink = Ink::new(if is_original { look.text } else { look.dim }, bg);
                 ui::put(buf, x, y, &text::truncate_middle(&path, usize::from(room)), room, ink);
                 let days = now.saturating_sub(copy.mtime) / 86_400;
-                let modified = strings::fill(w.modified, &[("age", &text::age(days))]);
+                let modified = tss_strings::fill(w.modified, &[("age", &text::age(days))]);
                 ui::put_right(buf, r.right() - 2, y, &modified, Ink::new(look.faint, bg));
             }
         }

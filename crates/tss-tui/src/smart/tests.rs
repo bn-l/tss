@@ -11,8 +11,8 @@ use tss_smart::{Os, Places, RULES, Rule};
 
 use super::*;
 use crate::app::Options;
-use crate::strings::STRINGS;
 use crate::testing::{AREA, frame, on_disk, press, screen_rows, spinning, text, until, until_asking};
+use tss_strings::STRINGS;
 
 /// A home folder: its folder, and its path as the scan sees it.
 struct Home {
@@ -478,7 +478,7 @@ fn an_item_git_tracks_by_the_time_d_is_pressed_is_left_out_of_the_dialog_with_a_
     };
     assert_eq!(summary.items, [item(&app, &home, "proj/node_modules")]);
     let cache = names::escape(&names::to_bytes(home.root.join("cache").as_os_str())).into_owned();
-    let note = strings::fill(
+    let note = tss_strings::fill(
         STRINGS.smart.left_out,
         &[("path", &cache), ("why", &STRINGS.smart.tracked)],
     );

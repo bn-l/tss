@@ -26,9 +26,9 @@ use crate::app::{App, Overlay};
 use crate::background::{Pace, Pass, Polled, Running};
 use crate::keys::{self, Action, Scope};
 use crate::model::View;
-use crate::strings::{self, Strings};
 use crate::ui::{self, Ink};
 use crate::{info, panes, text};
+use tss_strings::Strings;
 
 /// The sizes the drawer steps through, in bytes; their names are
 /// `filter.sizes` in strings.toml, in the same order.
@@ -306,16 +306,16 @@ impl FilterState {
             parts.push(c.include.trim().to_owned());
         }
         if !c.exclude.trim().is_empty() {
-            parts.push(strings::fill(w.summary_exclude, &[("patterns", &c.exclude.trim())]));
+            parts.push(tss_strings::fill(w.summary_exclude, &[("patterns", &c.exclude.trim())]));
         }
         if c.larger_than > 0 {
-            parts.push(strings::fill(
+            parts.push(tss_strings::fill(
                 w.summary_bigger,
                 &[("size", &size_name(words, c.larger_than))],
             ));
         }
         if c.older_than > 0 {
-            parts.push(strings::fill(
+            parts.push(tss_strings::fill(
                 w.summary_older,
                 &[("age", &age_name(words, c.older_than))],
             ));
@@ -535,7 +535,7 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
     if y < limit {
         let passes = match app.filter.passing() {
             None => w.nothing_set.to_owned(),
-            Some(s) => strings::fill(
+            Some(s) => tss_strings::fill(
                 w.passing,
                 &[("count", &text::count(s.files)), ("size", &text::size(s.allocated))],
             ),

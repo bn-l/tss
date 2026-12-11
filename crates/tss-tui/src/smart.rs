@@ -32,9 +32,9 @@ use crate::app::{App, Tab};
 use crate::background::{Cancel, Pass, Polled, Running};
 use crate::keys::Action;
 use crate::model::{self, Item};
-use crate::strings::{self, Strings};
 use crate::text;
 use crate::ui::{self, Ink};
+use tss_strings::Strings;
 
 mod kept;
 
@@ -545,7 +545,7 @@ pub fn poll(app: &mut App) -> bool {
 pub fn tab_figure(app: &App) -> Option<String> {
     app.smart.rules.as_ref()?;
     let mark = if app.smart.found.done() {
-        ui::done_mark(app.theme.ascii)
+        app.words.status.done_mark
     } else {
         ui::spinner(app.now, app.theme.ascii)
     };
@@ -653,10 +653,10 @@ fn show(app: &mut App, item: Item) {
 fn cannot_tick(w: &'static Strings, m: &Match) -> String {
     let rule = m.found.rule;
     match m.protected {
-        Some(p) => strings::fill(w.smart.protected_because, &[("why", &protected_why(w, p))]),
+        Some(p) => tss_strings::fill(w.smart.protected_because, &[("why", &protected_why(w, p))]),
         None => match rule.native {
             Some(n) if rule.safety == Safety::Manual => {
-                strings::fill(w.smart.manual_only, &[("command", &n.command.join(" "))])
+                tss_strings::fill(w.smart.manual_only, &[("command", &n.command.join(" "))])
             }
             _ => w.smart.report_only.to_owned(),
         },
@@ -727,7 +727,7 @@ fn tick_suggested(app: &mut App) {
         app.say(w.smart.nothing_suggested);
         return;
     }
-    let said = strings::fill(w.smart.ticked, &[("count", &items.len()), ("size", &text::size(size))]);
+    let said = tss_strings::fill(w.smart.ticked, &[("count", &items.len()), ("size", &text::size(size))]);
     app.marks.extend(items);
     app.say(said);
 }
@@ -792,7 +792,7 @@ fn delete(app: &mut App, asking: crate::delete::Asking) {
             let refused = deleter.as_ref().and_then(|d| d.protect().refuses(&found.path));
             let why = match (checks.tracked, checks.running, refused) {
                 (true, _, _) => w.smart.tracked.to_owned(),
-                (_, Some(p), _) => strings::fill(w.smart.running, &[("program", &p)]),
+                (_, Some(p), _) => tss_strings::fill(w.smart.running, &[("program", &p)]),
                 (_, _, Some(r)) => r.to_owned(),
                 _ => {
                     keep.push(item);
@@ -800,7 +800,7 @@ fn delete(app: &mut App, asking: crate::delete::Asking) {
                 }
             };
             let path = names::escape(&names::to_bytes(found.path.as_os_str())).into_owned();
-            notes.push(strings::fill(w.smart.left_out, &[("path", &path), ("why", &why)]));
+            notes.push(tss_strings::fill(w.smart.left_out, &[("path", &path), ("why", &why)]));
         }
         Some((keep, notes, asking))
     });
@@ -850,20 +850,20 @@ pub fn category_name(w: &'static Strings, id: &'static str) -> &'static str {
 fn why_words(w: &'static Strings, m: &Match) -> String {
     let s = &w.smart;
     if let Some(p) = m.protected {
-        return strings::fill(s.protected_because, &[("why", &protected_why(w, p))]);
+        return tss_strings::fill(s.protected_because, &[("why", &protected_why(w, p))]);
     }
     match m.why {
         Why::Suggested if m.tickable() => s.suggested.to_owned(),
         Why::Suggested => cannot_tick(w, m),
         Why::NotSafeEnough(_) => {
             let level = level_words(w, m.level()).0.to_lowercase();
-            strings::fill(s.not_safe, &[("level", &level)])
+            tss_strings::fill(s.not_safe, &[("level", &level)])
         }
         Why::Scanning => s.scanning.to_owned(),
         Why::Tracked => s.tracked.to_owned(),
-        Why::Running(p) => strings::fill(s.running, &[("program", &p)]),
-        Why::Small(least) => strings::fill(s.small, &[("size", &text::size(least))]),
-        Why::Recent(days) => strings::fill(s.recent, &[("days", &days)]),
+        Why::Running(p) => tss_strings::fill(s.running, &[("program", &p)]),
+        Why::Small(least) => tss_strings::fill(s.small, &[("size", &text::size(least))]),
+        Why::Recent(days) => tss_strings::fill(s.recent, &[("days", &days)]),
     }
 }
 
@@ -902,7 +902,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     };
     // The header: what the suggestions free, and the keys.
     ui::fill(buf, Rect::new(r.x, r.y, r.width, 2), th.panel);
-    let mut head = strings::fill(
+    let mut head = tss_strings::fill(
         w.smart.head,
         &[
             ("size", &text::size(m.suggested)),
@@ -913,7 +913,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     // Done once the matches are the whole tree's; till then a spinner, and
     // what it is matching.
     let ink = if s.found.done() {
-        head = strings::fill(w.smart.done, &[("head", &head)]);
+        head = tss_strings::fill(w.smart.done, &[("head", &head)]);
         Ink::new(th.good, th.panel).bold()
     } else {
         let doing = if scanning {
@@ -995,7 +995,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 let x = ui::put(buf, x, y, open(g), 2, Ink::new(look.dim, bg));
                 let right = format!(
                     "{}  {:>9}",
-                    strings::fill(w.smart.items, &[("count", &text::count(sum.count as u64))]),
+                    tss_strings::fill(w.smart.items, &[("count", &text::count(sum.count as u64))]),
                     text::size(sum.frees)
                 );
                 let room = r.right().saturating_sub(x + text::width(&right) as u16 + 4);
@@ -1022,7 +1022,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 ) + 2;
                 let status = why_words(w, it);
                 let days = now.saturating_sub(it.found.newest) / 86_400;
-                let modified = strings::fill(w.smart.modified, &[("age", &text::age(days))]);
+                let modified = tss_strings::fill(w.smart.modified, &[("age", &text::age(days))]);
                 let right = format!("{modified}  {status}");
                 let room = r.right().saturating_sub(x + text::width(&right) as u16 + 4);
                 let path = relative(&top, &it.found.path);
@@ -1053,13 +1053,13 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             Ink::new(th.text, th.panel),
         ),
         (
-            strings::fill(w.smart.lost, &[("lost", &rule.lost)]),
+            tss_strings::fill(w.smart.lost, &[("lost", &rule.lost)]),
             Ink::new(th.dim, th.panel),
         ),
     ];
     let third = match (it.found.degraded, rule.native) {
         (Some(reason), _) => Some(reason.to_owned()),
-        (None, Some(n)) => Some(strings::fill(w.smart.native, &[("command", &n.command.join(" "))])),
+        (None, Some(n)) => Some(tss_strings::fill(w.smart.native, &[("command", &n.command.join(" "))])),
         (None, None) => None,
     };
     lines.extend(third.map(|t| (t, Ink::new(th.faint, th.panel))));

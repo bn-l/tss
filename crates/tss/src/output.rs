@@ -14,6 +14,7 @@ use tss_duplicates::{Candidate, Report};
 use tss_filter::{Filtered, Matcher};
 use tss_ingest::{Finished, Kept, Unreadable};
 use tss_scan::{DirId, error_text, names};
+use tss_strings::{STRINGS, fill};
 use tss_tree::{DirFlags, File, Tree};
 
 use crate::cli::{Format, View};
@@ -74,12 +75,12 @@ impl<W: Write> Printer<W> {
             Format::Csv => csv(&mut self.out, self.view, root, finished, filtered, first),
             Format::Folded => match &finished.kept {
                 Kept::Tree(tree) => folded(&mut self.out, Measure { tree, filtered }),
-                Kept::Totals(_) => Err(io::Error::other("folded stacks need the whole tree: leave out -s")),
+                Kept::Totals(_) => Err(io::Error::other(STRINGS.cli.folded_whole)),
             },
             Format::NcduJson => match (&finished.kept, first) {
                 (Kept::Tree(tree), true) => tss_snapshot::ncdu::export(tree, &mut self.out, tss_os::time::unix_now()),
-                (Kept::Tree(_), false) => Err(io::Error::other("an ncdu export holds one folder: give one PATH")),
-                (Kept::Totals(_), _) => Err(io::Error::other("an ncdu export needs the whole tree: leave out -s")),
+                (Kept::Tree(_), false) => Err(io::Error::other(STRINGS.cli.ncdu_one)),
+                (Kept::Totals(_), _) => Err(io::Error::other(STRINGS.cli.ncdu_whole)),
             },
         }
     }
@@ -109,28 +110,32 @@ impl<W: Write> Printer<W> {
                 if !first {
                     writeln!(self.out)?;
                 }
-                writeln!(
-                    self.out,
-                    "{} in duplicates below {}, {} groups, {} read",
-                    size(total),
-                    names::escape(root),
-                    count(groups.len() as u64),
-                    size(report.read)
-                )?;
+                let head = fill(
+                    STRINGS.cli.duplicates,
+                    &[
+                        ("size", &size(total)),
+                        ("root", &names::escape(root)),
+                        ("count", &count(groups.len() as u64)),
+                        ("read", &size(report.read)),
+                    ],
+                );
+                writeln!(self.out, "{head}")?;
                 if report.folded > 0 {
-                    writeln!(
-                        self.out,
-                        "{} folders folded by the memory limit left out; a larger --memory-limit keeps them",
-                        count(report.folded as u64)
-                    )?;
+                    let folded = fill(STRINGS.cli.folded_left_out, &[("count", &count(report.folded as u64))]);
+                    writeln!(self.out, "{folded}")?;
                 }
                 for (kind, waste, _, copies) in &groups {
                     // Kept: the original, and any copy in a reference folder.
                     let removable = tss_duplicates::removable(copies, &rank.references, rank.first);
                     let clones = if tss_duplicates::clones(copies) {
-                        "  already clones, frees nothing"
+                        format!("  {}", STRINGS.duplicates.clones)
                     } else {
-                        ""
+                        String::new()
+                    };
+                    let kind = if *kind == "folder" {
+                        STRINGS.duplicates.folder
+                    } else {
+                        STRINGS.duplicates.file
                     };
                     writeln!(self.out, "{:>11}  {kind} ×{}{clones}", size(*waste), copies.len())?;
                     for (i, c) in copies.iter().enumerate() {
@@ -144,9 +149,7 @@ impl<W: Write> Printer<W> {
                 }
                 Ok(())
             }
-            Format::NcduJson | Format::Csv | Format::Folded => {
-                Err(io::Error::other("--duplicates prints text or json"))
-            }
+            Format::NcduJson | Format::Csv | Format::Folded => Err(io::Error::other(STRINGS.cli.duplicates_formats)),
             Format::Json => {
                 if !first {
                     self.out.write_all(b",")?;
@@ -205,18 +208,21 @@ impl<W: Write> Printer<W> {
 
 /// A size in bytes, in binary units with one decimal: `12.3 GiB`.
 pub fn size(bytes: u64) -> String {
-    const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let units = STRINGS.size.units;
+    let shown = |number: &dyn std::fmt::Display, unit: usize| {
+        fill(STRINGS.size.shown, &[("number", number), ("unit", &units[unit])])
+    };
     if bytes < 1024 {
-        return format!("{bytes} B");
+        return shown(&bytes, 0);
     }
     let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
+    let mut unit = 1;
     // Move up a unit once the value would print as 1024.0 or more.
-    while value >= 1023.95 && unit < UNITS.len() - 1 {
+    while value >= 1023.95 && unit < units.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
-    format!("{value:.1} {}", UNITS[unit])
+    shown(&format!("{value:.1}"), unit)
 }
 
 /// A count with thousands separated: `1,234,567`.

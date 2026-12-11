@@ -17,6 +17,7 @@ tss-ingest.workspace = true
 tss-tree.workspace = true
 # hotkeys.md is written from the interface's key bindings.
 tss-tui.workspace = true
+tss-strings.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 flate2 = "1.1"

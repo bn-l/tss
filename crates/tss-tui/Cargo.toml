@@ -17,6 +17,7 @@ tss-smart.workspace = true
 tss-tree.workspace = true
 tss-watch.workspace = true
 tss-ingest.workspace = true
+tss-strings.workspace = true
 # The readers' hashes, for the Duplicates tab's groups.
 blake3 = "1.8"
 # What the Duplicates tab found, shared with a list being built at no cost.
@@ -44,9 +45,6 @@ unicode-segmentation.workspace = true
 # SIGTERM and SIGHUP: tss quits as `q` confirmed does and gives the
 # terminal back, rather than ending at once.
 signal-hook = "0.3"
-
-[build-dependencies]
-toml = "1.2"
 
 [dev-dependencies]
 divan = "0.1.21"

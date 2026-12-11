@@ -1,0 +1,1098 @@
+# Every word tss shows (plan, section 8.9). A build script turns each key
+# into a field: `[tab] ncdu` is `STRINGS.tab.ncdu` in the code, and a key the
+# code uses but this file lacks fails the build. Every crate takes its words
+# from here: the interface's, the command line's and its --help, and the
+# reasons a delete, a replace or a Smart rule gives. Not here: the log, the
+# operating system's own error text, and the details of what is wrong
+# inside a damaged snapshot or export.
+#
+# - Words in braces, like `{count}`, are filled in by tss. Keep them.
+# - `{s}` becomes "s" when the number before it isn't 1: "1 item", "2 items".
+# - Text between backticks in a drawer's description is shown brighter, as
+#   code, without the backticks.
+
+# The tab bar along the top: tss's name, then each tab's.
+[tab]
+app = "◆ tss"
+ncdu = "ncdu"
+smart = "Smart"
+duplicates = "Duplicates"
+
+# The path bar under the tabs, on its right: the open folder's size and
+# how many items it holds.
+[breadcrumb]
+# At the folder scanned.
+here = "{size} · {items} items"
+# Inside it: also the share of the folder scanned.
+below_root = "{size} of {total} · {percent}% · {items} items"
+# While a filter is on; {filter} sums it up (see [filter] summary_*).
+filter = "filter: {filter}"
+
+# The status bar along the bottom, after the keys on its left.
+[status]
+# While the scan runs.
+scanning = "⟳ scanning {percent}% · {rate}/s · {items} items"
+# Opened from the scan cache, catching up on what changed on disk since
+# it was saved; the second before the count is known.
+catching_up = "⟳ catching up on the last {age}: {count} folder{s} changed"
+catching_up_check = "⟳ catching up on the last {age}"
+# Once caught up, following changes on disk: everywhere, or (on Linux)
+# only in the folders on screen.
+live = "● live"
+live_here = "● live: the folders on screen"
+# How many items the folder scanned holds, once the scan is done.
+items = "{count} items"
+# A delete or replace under way, and how far it has got.
+moving = "trashing · {done} of {count} · {size} of {total}"
+deleting = "deleting · {done} of {count} · {size} of {total}"
+cloning = "cloning · {done} of {count} files"
+linking = "linking · {done} of {count} files"
+# After `q` during one: it is stopping; {job} is its line above.
+stopping = "stopping · {job}"
+# How many folders couldn't be read; clicking it opens the errors.
+unreadable = "! {count} unreadable"
+# Free space on the disk scanned.
+free = "{size} free"
+# The memory tss itself takes.
+memory = "{size} MEM"
+# Past --memory-limit: a folder being read holds more than fits.
+over_limit = "! over the memory limit: a folder being listed holds more"
+# Before what has finished, where a spinner turned while it ran.
+done_mark = "✔"
+
+# The keys on the left of the status bar, for the tab shown, most needed
+# first: where the bar is too narrow for all, those at the end are left out.
+[hints]
+ncdu = [
+    "`↵` open",
+    "`Space` mark",
+    "`d` trash",
+    "`D` delete",
+    "`?` help",
+    "`←` up",
+    "`y` copy",
+    "`s n C M` sort",
+]
+smart = [
+    "`Space` mark",
+    "`d` trash",
+    "`D` delete",
+    "`s` suggested",
+    "`↵` show",
+    "`?` help",
+    "`y` copy",
+]
+duplicates = [
+    "`Space` mark",
+    "`d` trash",
+    "`D` delete",
+    "`c` clone",
+    "`L` link",
+    "`↵` expand",
+    "`?` help",
+    "`y` copy",
+]
+
+# Messages in the status bar, said after a key and gone after a few
+# seconds or the next key.
+[message]
+# Shown alone, instead of the interface, in a terminal too small for it.
+too_small = "tss: window too small"
+# A key that would change something, on a scan opened with -f.
+view_only = "opened from a file, which may describe another machine: view only"
+# `r` while a delete or replace runs.
+rescan_busy = "wait until the current operation finishes to rescan"
+# `←` at the folder scanned.
+at_top = "already at the top"
+# `Ctrl-r` and `b` in --demo, where there is no disk to show.
+reveal = "reveal in the file manager: not in demo mode"
+shell_demo = "a shell here: not in demo mode"
+# `F` on the ncdu tab: {what} is one of `largest` and `folder_contents`.
+showing = "showing {what}"
+# `y`: the paths put on the clipboard.
+copied = "copied {count} path{s}"
+# At start, when an earlier tss stopped part way through a delete or
+# replace, as a crash does.
+interrupted = "! an earlier run left {count} item{s} unfinished: tss --recover"
+# A paste anywhere but the filter's Include and Exclude rows.
+paste_ignored = "pasted text ignored: only the filter's name rows take text"
+# `b`: back from the shell it opened, or why it couldn't open one.
+shell = "back from the shell"
+shell_failed = "can't start a shell: {error}"
+# `Ctrl-r`: why the file manager couldn't show the item.
+reveal_failed = "can't show it in the file manager: {error}"
+# What `showing` says it shows.
+largest = "largest files below here"
+folder_contents = "folder contents"
+
+# The help, opened with `?`.
+[help]
+# The box's title.
+title = "Keys"
+# The search row, and what it shows before anything is typed.
+search = "Search: "
+search_hint = "type to search"
+# In place of the list, when nothing matches the search.
+no_match = "No key matches “{query}”."
+# Along the bottom, when the list is longer than the box.
+position = "lines {from}–{to} of {total}, ↑↓ to scroll"
+
+# What each key does: the help lists these, and `cargo xtask hotkeys`
+# writes them into hotkeys.md.
+[keys]
+# hotkeys.md only: its title, its first paragraph, and its table's headings.
+title = "tss keys"
+intro = "Every key tss responds to. A key that isn't listed does nothing. `cargo xtask hotkeys` writes this file from the key bindings; don't edit it by hand."
+key = "Key"
+does = "What it does"
+# The headings of the groups of keys.
+all = "Every tab"
+ncdu = "ncdu"
+dialogs = "Delete and replace dialogs"
+quitting = "Quitting while a delete or replace runs"
+options = "Options"
+filter = "Filter"
+errors = "Errors and warnings"
+help = "Help"
+# Notes under a group's heading.
+dialogs_note = "When deleting for good (`D`), press `D` twice more, each time once the dialog shows; `y` and `Enter` do nothing there."
+options_note = "Every change is saved as it's made. `Space` does nothing."
+filter_note = "On Include and Exclude, letters, numbers and `Space` are typed, `Backspace` deletes a letter, and `Ctrl-Backspace`, `⌘Backspace` or `Ctrl-u` clears the pattern. `Enter` does nothing."
+# Every tab.
+tabs = "Switch to the ncdu, Smart or Duplicates tab. With `--show-only`, they do nothing."
+options_open = "Open the options. Without colour or braille there's nothing to set, so it does nothing."
+filter_open = "Open the filter."
+clear_filter = "Clear the filter."
+errors_open = "Open the errors and warnings."
+info = "Show or hide the info panel."
+dismiss = "Close the info panel when it's open; with it closed, clear all marks, which are the same on every tab."
+rescan = "Rescan the selected folder."
+shell = "Open a shell in the current folder."
+reveal = "Show the selected item in Finder, or the system's file manager."
+help_open = "Show or hide the help."
+quit = "Quit; while a delete or replace runs, ask first."
+# The dialog `q` opens while a delete or replace runs.
+stop_and_quit = "Stop it as soon as it safely can, then quit: an item in hand is finished, except a folder being deleted for good, which stops part way. The rest are left as they are, and nothing is done to them later."
+carry_on = "Carry on, and don't quit."
+# The mouse: what is clicked, in the key column, then what it does.
+click_tab = "click a tab"
+click_tab_does = "Switch to it."
+click_path = "click a folder in the path"
+click_path_does = "Go to that folder."
+click_unreadable = "click the unreadable count"
+click = "click"
+double_click = "double-click"
+# The ncdu tab; `copy` and `copy_folder` are for every tab, and
+# `navigate`, `page` and `first_last` for the other tabs too.
+mark = "Mark or unmark the selected item, and move to the next."
+copy = "Copy the paths of the marked items, or of the chosen item when nothing is marked; on Smart and Duplicates, a group's line copies every item in it."
+copy_folder = "Copy the path of the folder open on the ncdu tab; on Smart and Duplicates, of the folders holding what `y` copies."
+delete_open = "Move the marked items, or the selected item when nothing is marked, to the Trash; what is in the Trash already is deleted for good."
+delete_open_for_good = "Delete the marked items, or the selected item when nothing is marked, for good: press D twice more to be sure."
+navigate = "Navigate."
+page = "Move a page up or down."
+first_last = "Go to the first or last row."
+list_click = "Select the row."
+open = "Open the selected folder."
+parent = "Go up to the folder above."
+sort_size = "Sort by size; again to reverse."
+sort_name = "Sort by name; again to reverse."
+sort_items = "Sort by number of items; again to reverse."
+sort_modified = "Sort by date modified; again to reverse."
+folders_first = "Folders first, or mixed in with files."
+show_items = "Show or hide the number of items."
+show_modified = "Show or hide the date modified."
+show_hidden = "Show or hide hidden files."
+largest = "List the largest files in and below this folder; again to go back."
+# The delete and replace dialogs.
+confirm = "Do what the dialog asks: move to the Trash, delete what is in it already, or replace."
+keep = "Keep."
+# The options.
+choose_setting = "Choose a setting."
+change_setting = "Change it."
+tabs_open = "Switch tab, with this still open."
+close = "Close."
+# The filter.
+choose_row = "Choose a row; on Include and Exclude, `j` and `k` are typed."
+change_row = "Change the chosen row's value; on Include and Exclude, `h` and `l` are typed."
+clear_row = "Set the row back to \"any\"."
+tabs_typing = "Switch tab, with the filter still open, except on Include and Exclude."
+close_typing = "Close; on Include and Exclude, `q` and `f` are typed."
+# The errors and warnings.
+choose_problem = "Choose a problem."
+retry = "Try the chosen one again."
+# The Smart tab: its heading, the note under it, then its keys.
+smart = "Smart"
+smart_note = "Marks are the same on every tab, so what is marked here shows marked on the others too. Protected items, and those only their own tool can clean, can't be marked."
+open_group = "Open the chosen group."
+close_group = "Close the chosen group, or go up to it from one of its items."
+show_or_open = "On a group, open or close it; on an item, show it on the ncdu tab."
+tick = "Mark or unmark the chosen item, or every item of the chosen group, and move to the next row."
+tick_suggested = "Mark every suggested item."
+delete_ticked = "Move the marked items, or the chosen one when nothing is marked, to the Trash, once each is checked again: still not tracked by git, and its program not running."
+delete_ticked_for_good = "Delete the marked items, or the chosen one when nothing is marked, for good, once each is checked again: press D twice more to be sure."
+# The Duplicates tab: its heading, the note under it, then its keys.
+duplicates = "Duplicates"
+duplicates_note = "A group's copies are all its files or folders except its original, which is marked ★."
+expand = "Show or hide a group's copies."
+mark_copies = "Mark or unmark the chosen copy, or every copy of the chosen group that may go, and move to the next row: d, D, c and L then act on everything marked."
+close_copies = "Hide a group's copies, from its line or one of them."
+pause = "Pause or resume reading files."
+reference = "Mark the folder holding the chosen copy as a reference folder: it holds originals, so nothing in it is ever proposed for removal."
+clone_copies = "Replace the chosen copy, or every copy of the chosen group, with a clone of its original: a separate file that shares the original's data on disk, so changing one leaves the other alone. Where the file system has no clones, it says so and does nothing."
+link_copies = "Replace the chosen copy, or every copy of the chosen group, with a hard link to its original: both paths become one file, so changing either changes both."
+delete_copies = "Move the chosen copy, or every copy of the chosen group, to the Trash."
+delete_copies_for_good = "Delete the chosen copy, or every copy of the chosen group, for good: press D twice more to be sure."
+rank = "Change how each group's original is chosen: the oldest, the one fewest folders deep, or the one with the shortest name. A file in a reference folder always comes first."
+keep_copy = "Make the chosen copy its group's original, which stays, for this session: a copy in a reference folder still comes first."
+# The help itself.
+scroll_line = "Scroll a line."
+scroll_page = "Scroll a page."
+top_bottom = "Go to the top or bottom."
+help_esc = "Clear the search; with nothing searched for, close the help."
+help_note = "Type to search: only the keys whose keys or description hold what you type are listed. Backspace deletes a letter, and Ctrl-Backspace, ⌘Backspace or Ctrl-u clears the search."
+
+# The ncdu tab: its column headings, and its line of totals at the bottom.
+[ncdu]
+# The headings above the list.
+size = "Size"
+graph = "Graph"
+items = "Items"
+modified = "Modified"
+name = "Name"
+# The Name heading while `F` lists the largest files.
+largest = "Largest files below here"
+# Along the bottom, as in ncdu.
+totals = "Total disk usage: {disk}   Apparent size: {apparent}   Items: {items}"
+
+# The info panel (`i`), about the item chosen: a label, then its value.
+[info]
+# The panel's title, then the labels down its left.
+title = "Info"
+disk = "Disk usage"
+apparent = "Apparent size"
+items = "Items"
+newest = "Newest change"
+modified = "Modified"
+file_type = "Type"
+frees = "Deleting frees"
+# Values beside "Deleting frees" and "Shared".
+frees_nothing = "nothing: linked elsewhere"
+shared = "Shared"
+shared_value = "{size} linked outside"
+# The headings of its breakdown of a folder's files, and the note under
+# them when only some of the files were counted.
+by_type = "By type"
+by_extension = "By extension"
+partial = "From the first {count} files only."
+# Notes about the item, under its figures.
+unreadable = "could not be read: permission denied"
+error_below = "something below could not be read"
+hardlink = "hard-linked: counted once"
+compressed = "stored compressed: uses less disk"
+dataless = "in iCloud only: uses no disk here"
+folded = "folded by the memory limit: open to rescan"
+scanning = "still being scanned"
+
+# Deleting: the dialog `d` (to the Trash) and `D` (for good) open, and what
+# the status bar says once it's done.
+[delete]
+# `d`: the title, the question, and a note in --demo.
+title = "Move to Trash"
+question = "Move {count} item{s} ({size}) to the Trash?"
+question_mixed = "Move {count} item{s} ({size}) to the Trash? {good} of them, in the Trash already, will be deleted for good."
+question_in_trash = "Delete {count} item{s} ({size}) for good? They are in the Trash already."
+demo = "Demo mode: this only changes memory."
+# The keys along its bottom: moving to the Trash, or deleting what is in
+# the Trash already.
+keys = [
+    "`y` move",
+    "`n` keep",
+]
+keys_in_trash = [
+    "`y` delete",
+    "`n` keep",
+]
+# `D`: the title and question, then what the second and third `D` say.
+title_permanent = "Delete for good"
+question_permanent = "Delete {count} item{s} ({size}) for good?"
+sure = "Sure? Press D again."
+really = "Really sure? Press D again: there is no Trash to get them back from."
+keys_permanent = [
+    "`D` again",
+    "`esc` keep",
+]
+# After the names listed, when there are more than fit.
+more = "and {count} more"
+# Under the names: what it frees, and what to know.
+frees = "This frees {size}"
+frees_later = "This frees {size} once the Trash is emptied"
+hard_links = "Some of these files have other names elsewhere, so their space isn't freed."
+filtered = "A filter is on: folders hold files it hides, and they are deleted too."
+# In the status bar, when `d` or `D` can't open the dialog.
+read_only = "read-only: nothing can be deleted"
+scanning = "wait until the scan finishes to delete"
+# In the status bar once it's done, until the next key.
+moved = "moved {count} item{s} ({size}) to the Trash"
+deleted = "deleted {count} item{s} ({size})"
+refused = "not deleted: {name}: {why}"
+refused_count = "{count} refused"
+refused_all = "deleted nothing: {count} refused"
+partly = "partly deleted: {name}: {why} · {size} freed"
+partly_count = "partly deleted {count} folder{s} ({size} freed)"
+# In the status bar when it can't begin.
+cant_check = "can't check what to delete: {error}"
+cant_start = "can't start deleting: {error}"
+
+# The dialog `q` opens while a delete or replace runs.
+[quit]
+# Its title, question, explanation and keys.
+title = "Quit"
+question = "Quit while this runs?"
+explain = "tss stops as soon as it safely can, then quits: an item in hand is finished, except a folder being deleted for good, which stops part way. The rest are left as they are, and nothing is done to them later."
+keys = [
+    "`q` stop and quit",
+    "`esc` carry on",
+]
+
+# The options (`o`): each setting's name, its choices, and a line about it.
+[options]
+# The title, and the keys along its bottom.
+title = "Options"
+keys = "↑↓ choose  ←→ change  ↵ close"
+# The heading above the settings.
+style = "Style"
+# Each setting: its name, its choices, and what it is about.
+theme = "Theme"
+theme_choices = [
+    "Auto",
+    "Dark",
+    "Light",
+]
+theme_about = "Dark is tss's own dark background. Light takes your terminal's own background and text, which should be light, with colours that read on them. Auto is Light on a light terminal, and Dark on any other."
+ncdu_bars = "ncdu bars"
+ncdu_bars_choices = [
+    "Classic",
+    "Purple",
+    "Type coloured",
+]
+ncdu_bars_about = "Classic is ncdu's [#####]. Purple and Type coloured are braille: every bar lavender, or each row in its type's colour. Purple themes the whole app in purple."
+
+# The filter (`f`): its rows, their choices, and the summary of what it
+# lets through.
+[filter]
+# The title, then each row's name.
+title = "Filter"
+file_type = "Type"
+include = "Include"
+exclude = "Exclude"
+bigger = "Larger than"
+older = "Older than"
+# Under the Include and Exclude rows.
+include_about = "Separate these filters with a comma. A `*` is a wildcard for any letters, e.g `*.mp4`. A filter ending in a `/` is considered a folder, e.g `node_modules/`."
+# In the Include and Exclude rows while they're empty.
+include_example = "*.mkv, *.mp4"
+exclude_example = "*.part"
+# A row set to nothing, and the choices of the Larger than and Older
+# than rows.
+any = "any"
+sizes = [
+    "any",
+    "1 MiB",
+    "10 MiB",
+    "100 MiB",
+    "1 GiB",
+    "10 GiB",
+]
+ages = [
+    "any",
+    "a week",
+    "a month",
+    "6 months",
+    "a year",
+    "2 years",
+    "5 years",
+]
+# Along its bottom: nothing set, or how many files and bytes the filter
+# lets through.
+nothing_set = "Nothing set: everything shows."
+passing = "{count} file{s} · {size}"
+# The keys along its bottom: on Include and Exclude, and on the others.
+keys_typing = "type a pattern  ↑↓ choose  esc close"
+keys = "↑↓ choose  ←→ change  ⌫ clear  x clear all  esc close"
+# The parts of the summary beside the path while a filter is on.
+summary_exclude = "not {patterns}"
+summary_bigger = "≥ {size}"
+summary_older = "older than {age}"
+
+# The errors and warnings (`!`): folders that couldn't be read, grouped by
+# why, each group with what it means and what to do.
+[errors]
+# The title, and the keys along its bottom.
+title = "Errors and warnings"
+keys = "↑↓ choose  r retry  esc close"
+# Each group of errors: what its code means, and what to do about it.
+# A group is headed by the code's name, such as EPERM.
+eperm_meaning = "operation not permitted"
+eperm_advice = "macOS lets only apps with Full Disk Access read these, whatever their permissions say. Give your terminal Full Disk Access in System Settings › Privacy & Security, then press r."
+eacces_meaning = "permission denied"
+eacces_advice = "Their permissions don't let you in, so their sizes are missing from the totals."
+# Any other code's group.
+other_advice = "tss couldn't read these, so their sizes are missing from the totals above them, which show ≥."
+# A folder whose system call is stuck right now, and one given up on.
+stuck = "waiting {seconds} s for an answer"
+skipped = "{doing} · no answer, skipped"
+# The heading of the folders given up on, and what to do.
+timed_out = "Timed out"
+timed_out_advice = "The network share stopped answering, so tss skipped it rather than wait. Press r to try again."
+# A group's heading, for an error code with no name.
+code = "error {code}"
+# What the scan was doing when a folder failed, before its path: in
+# the errors, and on the command line.
+opening = "opening"
+listing = "listing"
+reading_details = "reading the details of"
+scanner_crashed = "the scanner crashed reading it"
+
+# The Duplicates tab: the line along its top saying how the search is
+# going, its list of groups of copies, and what its keys say.
+[duplicates]
+# The line along the top: before the search, while it reads files, and
+# once done.
+estimate = "≤ {size} could be duplicates, from sizes alone · waiting for the scan to finish"
+hashing = "{low}–{high} in duplicates · {candidates} candidates · {read} of {total} read · each file read once"
+done = "✔ done · {size} in duplicates · {groups} groups · read {read} once"
+# The line under it, on what the search is doing.
+lockstep = "lockstep hashing: groups split the moment copies differ"
+scan_first = "the search starts when the scan ends"
+sizing = "grouping files by size"
+finding = "finding folders that may be copies"
+checking = "checking {folders} folders that may be copies · {read} of {total} small files read"
+matching = "matching folders"
+# The line under it once the search is done.
+keys = "↵ open a group · ★ proposed original · c clone · L hard link · d delete"
+# In place of the list: no copies found, or none yet.
+none = "No duplicates below this folder."
+waiting = "Groups appear here as hashing confirms them."
+# A group's line: what its copies are, and their size.
+folder = "folder"
+file = "file"
+clones = "already clones, frees nothing"
+each = "{size} each"
+# A copy's line: when it was last changed.
+modified = "modified {age}"
+# The line under the top one, after `p`.
+paused = "paused · p resumes"
+# After `R`, and after `O`: {how} is one of the three that follow.
+referenced = "{folder} holds originals"
+ranked = "originals: {how} first"
+oldest = "the oldest"
+shallowest = "the fewest folders deep"
+shortest_name = "the shortest name"
+# The line along the top while it looks for copies of whole folders.
+folders = "{low}–{high} in duplicates · looking for copies of folders · {read} read · each file read once"
+# In place of the list while it is worked out again after a change.
+updating = "Updating after the change…"
+# In the status bar: `Space`, `d`, `D`, `c` or `L` on the original, which
+# stays.
+original = "★ is the original, which stays: choose a copy, or change the original with R or O"
+# What `d`, `D`, `c` or `L` left out of the dialog, and why.
+not_copies = "left out: {count} marked item{s} that aren't copies that may go here"
+unpaired = "left out: {count} folder{s} with a file that couldn't be matched with one of its original's"
+# `K`: on a group's line, then what it did on a copy's.
+keep_a_copy = "choose a copy's line to make it the original"
+kept = "{name} is its group's original now"
+kept_but_referenced = "{name} is kept, but a copy in a reference folder comes first"
+# `c` or `L` on folders whose files can't be paired; and, in the dialog, a
+# copy holding files its original doesn't, {names} ending in `more`.
+layout = "these folders' files aren't all at the same paths, so c and L can't pair them; d still deletes"
+only_here = "{folder} holds names its original lacks: {names}"
+more = " and {count} more"
+# Groups left out because the memory limit folded their folders.
+folded = "{count} folded folder{s} left out: open one to read it again"
+# On the line along the top, when files couldn't be read.
+failed = "! {count} file{s} unreadable"
+# Why a possible copy couldn't be read.
+length_changed = "file length changed ({actual} bytes where {expected} were)"
+grew = "file grew past {expected} bytes while reading"
+short_read = "{got} bytes where {expected} were"
+replaced = "file was replaced while reading"
+not_a_file = "not a regular file"
+
+# The Smart tab: the line along its top, its groups by how safe they are
+# to delete, why each item is or isn't suggested, and what its keys say.
+[smart]
+# The line along the top: what is suggested, and once done; while it
+# works, what it is matching.
+head = "{size} suggested · {total} found in {count} item{s}"
+done = "✔ done · {head}"
+matching = "matching as the scan goes"
+matching_all = "matching the whole tree"
+# The line under it once done.
+keys = "Space mark · s mark suggested · ↵ show in ncdu · d delete"
+# In place of the list: nothing found, still looking, or in --demo.
+none = "Nothing found to clean up."
+waiting = "Looking for what can go…"
+off = "The cleanup rules look at the disk itself: not in demo mode."
+# The groups by how safe their items are to delete: a name, then what
+# it means.
+safe = "Safe"
+safe_what = "caches their program recreates"
+regenerable = "Regenerable"
+regenerable_what = "rebuilt when needed, at a cost"
+review = "Review first"
+review_what = "may hold your work"
+manual = "Manual"
+manual_what = "only the owning tool can clean these"
+protected = "Protected"
+protected_what = "shown, never offered"
+# A group's line: how many items; an item's line: when it was changed.
+items = "{count} item{s}"
+modified = "modified {age}"
+# Why an item is suggested or isn't, on its line.
+suggested = "suggested"
+scanning = "still being scanned"
+tracked = "git tracks it"
+running = "{program} is running"
+small = "smaller than {size}"
+recent = "changed in the last {days} days"
+not_safe = "not suggested: {level}"
+# Under the list, about the item chosen.
+lost = "Deleting it loses: {lost}"
+native = "Its own tool cleans it: {command}"
+# Why an item can't be marked: in the status bar when `Space` is pressed
+# on it, and the first on its line too.
+protected_because = "protected: {why}"
+manual_only = "only its own tool can clean it: {command}"
+report_only = "shown, never acted on"
+# `s`: what it marked.
+ticked = "marked {count} suggested item{s} ({size})"
+nothing_suggested = "nothing is suggested"
+# `Enter` on an item no longer on disk.
+gone = "it is no longer there"
+# `d` or `D`: the items marked are checked again before the dialog
+# opens; those that fail are left out, each saying why.
+checking = "checking the marked items again…"
+left_out = "{path} is left out: {why}"
+all_left_out = "nothing to delete: each marked item failed its checks"
+
+# The Smart tab's groups of rules, by what they find.
+[smart_category]
+app_browser = "Browser caches"
+content_broken_links = "Broken links"
+content_empty = "Empty folders"
+content_extracted = "Archives already extracted"
+content_installers = "Installers in Downloads"
+content_large_old = "Large old files"
+content_media = "Large videos"
+dev_android = "Android"
+dev_build = "Build output"
+dev_containers = "Containers and virtual machines"
+dev_deps = "Dependencies"
+dev_ide = "Editor caches"
+dev_pkgcache = "Package caches"
+dev_toolchains = "Toolchains"
+dev_xcode = "Xcode"
+sys_cache = "Caches"
+sys_crash = "Crash reports"
+sys_logs = "Logs"
+sys_trash = "Trash"
+
+# Replacing copies on the Duplicates tab: the dialog `c` (clones) and `L`
+# (hard links) open, and what the status bar says once it's done.
+[replace]
+# The dialog: its title and question, by which it is.
+title_clone = "Replace with clones"
+title_link = "Replace with hard links"
+question_clone = "Replace {count} file{s} ({size}) with clones of their originals?"
+question_link = "Replace {count} file{s} ({size}) with hard links to their originals?"
+# Under the question: what it frees, what the replacement is, and that
+# each file is checked first.
+frees = "This frees about {size}"
+about_clone = "A clone is a separate file that shares the original's data on disk: changing one leaves the other alone. Each keeps its own permissions and dates."
+about_link = "A hard link makes both paths one file: an edit through either path changes both."
+checked = "Each file is compared byte for byte with its original first; one that differs, or changed since it was read, is left alone."
+# The keys along its bottom.
+keys = [
+    "`y` replace",
+    "`n` keep",
+]
+# In the status bar, when `c` or `L` can't open the dialog.
+read_only = "read-only: nothing can be replaced"
+scanning = "wait until the scan finishes to replace"
+busy = "still replacing the last ones"
+nothing = "nothing to replace: these are clones already"
+# In the status bar once it's done, until the next key.
+cloned = "replaced {count} file{s} with clones · frees {size}"
+linked = "replaced {count} file{s} with hard links · frees {size}"
+refused = "not replaced: {name}: {why}"
+refused_all = "replaced nothing: {count} refused"
+cant_start = "can't start replacing: {error}"
+
+# Kinds of file, by name: the info panel's "By type", and the filter's Type
+# row.
+[class]
+video = "video"
+images = "images"
+audio = "audio"
+archives = "archives"
+code = "code"
+documents = "documents"
+programs = "programs"
+data = "data"
+caches = "caches"
+system = "system"
+other = "other"
+# A folder, in the info panel's "By type".
+folders = "folders"
+
+# Why an item wasn't deleted or replaced, said after its name.
+[refused]
+# The item isn't as the scan saw it ({why} is one of those from
+# not_a_folder to modified), it is protected ({why} from [protected]; this
+# one for replacing too), or it was gone already.
+changed = "it has changed since the scan: {why}"
+protected = "it is protected: {why}"
+gone = "it is gone already"
+# A folder deleted for good in part; {why} is stopped_part_way,
+# entries_left or the system's own error.
+partly = "only partly deleted: {why}"
+# `tss --recover`: a journal line whose path isn't whole, and a copy whose
+# original wasn't written down, so it can't be checked.
+relative_path = "refusing relative path in journal"
+copy_unchecked = "a copy, whose original recovery can't check"
+# What changed since the scan, after "it has changed since the scan:".
+not_a_folder = "it isn't a folder any more"
+another_folder = "another folder has its name"
+another_kind = "it is another kind of file"
+another_file = "another file has its name"
+length_changed = "its length changed"
+modified = "it was modified"
+# A copy on the Duplicates tab, checked against its original before it
+# goes.
+original_gone = "its original is gone"
+original_changed = "its original has changed"
+nothing_backs = "nothing was found holding its bytes"
+original_lacks = "it holds a file its original lacks"
+differs = "it differs from its original"
+# Stopped by `q`: checking a copy, and part way through a folder.
+stopped = "stopped"
+stopped_part_way = "stopped part way"
+# Seldom seen: the item wasn't reached; no free name for it in the Trash;
+# a folder with nothing above it; moving it to the Trash failed.
+not_deleted = "not deleted"
+no_free_name = "can't find a free name in {folder}"
+no_folder_above = "it has no folder above it"
+cant_move = "can't move it to {folder}: {error}"
+# Deleting a folder for good: what it holds couldn't all be deleted.
+entries_left = "{count} entries couldn't be deleted, the first: {first}"
+# Replacing a copy with a clone or hard link; {path} is the copy or its
+# original.
+read_since = "{path} has changed since it was read"
+one_file = "they are one file already"
+no_clones = "this file system can't clone files"
+owner = "it belongs to another user, which a clone made by you can't keep"
+permissions = "the original has wider permissions than the copy, which a hard link would share"
+
+# Why a folder can't be deleted at all, said after "it is protected:", and
+# on the Smart tab after "protected:". drive_top and app_data are Windows'.
+[protected]
+# Wherever it is: the top of the disk, a system folder, the folder
+# scanned, your home folder, one the config file's "protect" names, and
+# one holding any of these.
+disk_top = "it is the top of the disk"
+drive_top = "it is the top of the drive"
+system = "it is a system folder"
+scanned = "it is the folder being scanned"
+home = "it is your home folder"
+config = "the config file protects it"
+holds_protected = "it contains a protected folder"
+# Folders in your home folder, with everything in them.
+icloud = "it is synced to iCloud"
+cloud = "it is synced to a cloud service"
+passwords = "it holds passwords"
+credentials = "it holds credentials"
+tools_config = "it holds tools' configuration"
+programs = "it holds installed programs"
+app_data = "it holds application data"
+
+# Why a snapshot (-f, or the scan cache) or an ncdu export couldn't be read.
+[snapshot]
+# -f given a file that isn't a tss snapshot, or one from a newer tss.
+not_snapshot = "not a tss snapshot"
+version = "written by a tss whose snapshots this one can't read"
+# A snapshot that is damaged; {what} says where.
+damaged = "damaged: {what}"
+invalid = "not a valid tree: {what}"
+# -f given a .json that isn't an ncdu export; {at} is how far in.
+not_ncdu = "not an ncdu export: {what}, at byte {at}"
+
+# Why a value given to a flag, or in the config file, isn't taken: {value}
+# is the value given.
+[values]
+# A switch, such as --mouse.
+not_bool = "{value} isn't true or false"
+# --threads.
+not_threads = "{value} isn't auto or a number above 0"
+not_positive = "{value} isn't a number above 0"
+not_auto_or_number = "{value} isn't \"auto\" or a number"
+# --stall-timeout.
+not_seconds = "{value} isn't a whole number of seconds"
+seconds_range = "{value} seconds isn't from 1 to {most}"
+# A flag with choices, such as --theme or --type.
+not_one_of = "{value} isn't one of {choices}"
+# --duplicates-reference, and the config file's "protect".
+empty_path = "an empty path"
+not_paths = "{value} isn't a list of paths, none of them empty"
+# A size: --duplicates-min-size, --memory-limit, --larger-than.
+not_size = "{value} isn't a size such as 250M or 1G"
+not_size_unit = "{value} isn't a unit of size: K, M, G, T or P"
+too_large = "{value} is too large"
+not_bytes = "{value} isn't a number of bytes"
+below_memory_limit = "{value} bytes is below the least memory limit, 64K"
+# --older-than.
+not_age = "{value} isn't an age such as 30d, 2w, 6mo or 1y"
+age_unit_missing = "{value} needs a unit: d, w, mo or y"
+not_age_unit = "{value} isn't a unit of age: d, w, mo or y"
+age_too_short = "{value} must be at least 1 day"
+age_too_long = "{value} is too long ago"
+# --include and --exclude: a pattern that doesn't compile.
+bad_include = "the include pattern {pattern} isn't valid: {why}"
+bad_exclude = "the exclude pattern {pattern} isn't valid: {why}"
+
+# The config file, and where tss keeps its files.
+[config]
+# Reading and writing the config file. A save that fails says so in the
+# status bar too.
+read = "can't read {path}: {error}"
+json = "{path} isn't valid JSON: {error}"
+not_an_object = "{path} must hold a JSON object, with one object inside it for each group of settings"
+write = "can't write {path}: {error}"
+# Warnings at start, on the command line: {at} is the config file, and
+# {nearest} the name below, when one is close to what was written.
+no_group = "{at}: there's no group \"{group}\"{nearest}"
+not_object = "{at}: \"{group}\" must be an object of settings"
+no_setting = "{at}: \"{group}\" has no setting \"{key}\"{nearest}"
+nearest = "; did you mean \"{name}\"?"
+bad_value = "{at}: \"{key}\" in \"{group}\": {error}; using the default"
+# When there is no home folder to put a file in; {what} is one of the
+# three after it.
+no_home = "can't find your home folder, so set {variable} to say where tss should keep its {what}"
+config_file = "config file"
+cache = "cache"
+log = "log"
+
+# `--help`: what each flag does, under its heading.
+[flags]
+# Under tss's name at the top of --help.
+about = "A fast disk-usage analyser"
+# The headings over each group of flags.
+heading_scanning = "Scanning"
+heading_ui = "UI"
+heading_ncdu = "ncdu"
+heading_duplicates = "Duplicates"
+heading_changes = "Changes"
+heading_without_ui = "Without the UI"
+heading_other = "Other"
+heading_demo = "Demo"
+heading_filter = "Filter"
+# A setting's --no- flag, which turns off what is on by default.
+turn_off = "Turn off --{flag}"
+# The settings, which the config file can hold too.
+one_file_system = "Stay on the file system of each PATH"
+follow_symlinks = "Follow symbolic links to folders, with loop detection: never into a folder above the link"
+background = "Scan at the lowest disk and processor priority, out of everything else's way"
+threads = "Scan threads [default: auto: on macOS the performance cores and two more, up to 8; elsewhere every core, up to 16]"
+scan_exclude_kernfs = "Don't scan /proc, /sys, /dev, /run or other pseudo file systems"
+scan_exclude_firmlinks = "Scanning /, don't count /System/Volumes/Data twice: its folders are reached through firmlinks too"
+exclusive_size = "Count each file's size on disk as what deleting it alone would free: data it shares with clones, or that snapshots hold, left out, so a folder shows at least what deleting it frees. Slower: on Linux each file is opened"
+memory_limit = "The most memory the scanned tree may take: past it, finished folders are folded to their totals, which stay exact, and opening one scans it again; none for no limit [default: 1G]"
+stall_timeout = "Report a system call blocked this long, and skip its folder at three times it [default: 10]"
+tab = "Tab to open on [default: ncdu]"
+show_only = "Show this tab and no other"
+color = "always: colour even when NO_COLOR is set; never: no colour [default: auto]"
+color_mode = "How many colours the terminal shows [default: auto]"
+glyphs = "ascii: no braille, box lines or symbols [default: auto]"
+theme = "light: the terminal's own background and text, with colours that read on them; auto: light on a light terminal, else dark [default: auto]"
+mouse = "Report the mouse: clicks on the tabs, the path and the list"
+ncdu_bars = "[default: purple]"
+ncdu_sort = "[default: size]"
+ncdu_reverse = "Reverse the sort"
+ncdu_folders_first = "Folders before files"
+ncdu_show_items = "Show the Items column"
+ncdu_show_modified = "Show the Modified column"
+ncdu_hidden = "Hidden files [default: show]"
+read_only = "Disable deleting and every other change"
+duplicates_min_size = "Smallest file considered [default: 1M]"
+duplicates_paranoid = "Also compare bytes while hashing"
+duplicates_same_layout = "Duplicate folders must also match file layout: the same names at the same paths"
+duplicates_reference = "Treat DIR as holding originals: nothing in it is proposed for removal (repeatable)"
+duplicates_original = "Which copy is kept as the original [default: oldest]"
+# The flags of one run.
+paths = "Folders to scan [default: .]"
+non_interactive = "Print results instead of opening the interface [the default when the output isn't a terminal]"
+summarize = "Totals only, without keeping the tree"
+depth = "Print the folders down to depth N [default: 1]"
+top = "Print the N largest files"
+duplicates = "Find duplicates and print the groups (reads file contents)"
+output = "Write the scan to FILE instead of printing it: a snapshot (.tss) or an ncdu export (.json, or .json.zst compressed)"
+input = "Open a snapshot or an ncdu or gdu export instead of scanning: view only"
+progress = "How to show progress on stderr; auto shows a line when it is a terminal"
+config = "Read settings from FILE instead of the usual config file"
+no_config = "Read no config file"
+log_file = "Write the log to FILE instead of the usual place"
+log_level = "off, error, warn, info, debug or trace"
+recover = "Finish or report deletions a crash interrupted"
+no_cache = "Don't open a folder from the scan cache, nor save its scan there"
+refresh = "Scan afresh this once, not catching up from the scan cache, and save the result there"
+no_watch = "Don't follow changes after the scan"
+demo = "Show the interface on generated data, without reading the disk"
+seed = "The demo data's seed: the same seed, the same tree [default: 1]"
+entries = "About how many entries the demo data has, up to 100,000,000 [default: 300000]"
+wide = "Files in the demo's one very wide folder [default: a twelfth of the entries, at most 100000]"
+rate = "Entries per second the demo's scan reads, 0 for all at once [default: 150000]"
+file_type = "video, images, audio, archives, code, documents, programs, data, caches, system or other"
+include = "Only names matching one of these, separated by commas"
+exclude = "Hide names matching any of these, separated by commas"
+larger_than = "For example 250M or 1G"
+older_than = "For example 30d, 6mo or 1y"
+# --format's choices.
+format_ncdu_json = "ncdu's export format, which ncdu, gdu and dfdu read"
+format_csv = "The folders and files the text would show, as comma-separated values"
+format_folded = "Folded stacks, for inferno or flamegraph.pl: an icicle chart of the tree"
+
+# What tss says on the command line, outside the interface.
+[cli]
+# Before an error that stops tss, and each warning about the config file.
+error = "tss: {error}"
+# --config naming a file that isn't there.
+no_config_file = "there's no config file at {path}"
+# Flags that can't go together, refused before anything is read.
+recover_read_only = "--recover finishes deletions a crash interrupted, which --read-only forbids"
+demo_needs_terminal = "demo mode shows the interface, so it needs a terminal and no -n, -s, -d, -t or --format"
+one_folder = "the interface shows one folder at a time; give one, or print several with -n"
+output_kinds = "-o writes a snapshot (.tss) or an ncdu export (.json or .json.zst)"
+output_one = "-o writes one folder's scan: give one PATH"
+duplicates_formats = "--duplicates prints text or json"
+summary_whole = "-s prints totals, and folded stacks and ncdu exports need the whole tree: leave out -s"
+folded_whole = "folded stacks need the whole tree: leave out -s"
+ncdu_one = "an ncdu export holds one folder: give one PATH"
+ncdu_whole = "an ncdu export needs the whole tree: leave out -s"
+ncdu_unfiltered = "an ncdu export holds everything, so it can't be filtered"
+# What tss was doing when something failed, said before the reason.
+running = "running the interface"
+starting_readers = "starting the threads that read files"
+opening = "opening {path}"
+writing = "writing {path}"
+writing_results = "writing the results"
+# -n: a folder that couldn't be read, as du says it, and a possible
+# copy that couldn't be.
+unreadable = "! {doing} {path}: {why}"
+couldnt_read = "! couldn't read {path}: {why}"
+# --duplicates: the line above the groups, and the note under it.
+duplicates = "{size} in duplicates below {root}, {count} groups, {read} read"
+folded_left_out = "{count} folders folded by the memory limit left out; a larger --memory-limit keeps them"
+# --recover: what it was reading, then a line for each item it found.
+reading_journal = "reading the journal of deletions"
+reading_replace_journal = "reading the journal of replaced duplicates"
+nothing_interrupted = "Nothing was interrupted."
+replace_undone = "left {path} as it was, and removed the unfinished replacement beside it"
+replace_done = "{path} was replaced, or left as it was"
+delete_finished = "finished deleting {path}"
+delete_gone = "{path} was deleted already"
+left = "left {path}: {why}"
+# At start, when the log can't be written.
+log_failed = "tss: can't write the log to {path}: {error}; going on without it"
+# When tss crashes, and where the report on it is.
+crashed = "tss crashed: {info}"
+crashed_report = "tss crashed: {info}\nA report with the details is in {path}"
+
+# The progress line on stderr while a scan runs without the interface.
+[progress]
+# The line; {share} is one of the next two, when the total is known or
+# estimated, else nothing.
+scanning = "Scanning: {share}{count} entries, {size}, {seconds} s"
+of_volume = "{percent} of {total}, "
+of_estimate = "{percent} of about {total}, "
+# Added to it: folders that couldn't be read, and one a call is stuck on.
+unreadable = ", {count} unreadable"
+waiting = "; waiting on {path} for {seconds} s"
+
+# Keys as the help and hotkeys.md name them: the key column.
+[key_names]
+up = "↑"
+down = "↓"
+left = "←"
+right = "→"
+enter = "Enter"
+esc = "Esc"
+backspace = "Backspace"
+page_up = "Page Up"
+page_down = "Page Down"
+home = "Home"
+end = "End"
+space = "Space"
+# With Ctrl or ⌘ held; {key} is the letter.
+ctrl = "Ctrl-{key}"
+cmd = "⌘{key}"
+
+# Sizes everywhere: a number and its unit, 1024 of each the next.
+[size]
+units = [
+    "B",
+    "KiB",
+    "MiB",
+    "GiB",
+    "TiB",
+    "PiB",
+    "EiB",
+]
+shown = "{number} {unit}"
+
+# Dates, as how long ago: on the ncdu, Smart and Duplicates tabs and in
+# the filter. A date ahead of now, as a clock set wrong leaves, is "in"
+# that long.
+[age]
+today = "today"
+yesterday = "yesterday"
+tomorrow = "tomorrow"
+days = "{count} days"
+months = "{count} months"
+years = "{count} years"
+ahead = "in {age}"
+# How long since: the scan cache was saved, on the status bar.
+seconds = "{count} s"
+minutes = "{count} min"
+hours = "{count} h"
+
+# The Smart tab's rules (crates/tss-smart/src/builtin.rs), each key starting
+# with the rule's id.
+# Under the list, about the item chosen: its rule's _name, a dash, and its
+# _explanation; then its _lost, after "Deleting it loses:"; then, for a
+# match less safe than its rule usually is, its _degraded, saying why.
+[smart_rules]
+generic_cachedir_tag_name = "Tagged cache directory"
+generic_cachedir_tag_explanation = "The directory holds a valid CACHEDIR.TAG (bford.info/cachedir), which marks its whole subtree as cache."
+generic_cachedir_tag_lost = "Cached data; the owning program recreates it."
+rust_target_name = "Rust build output (target/)"
+rust_target_explanation = "Build output of a Cargo project. Cargo writes CACHEDIR.TAG into the default target directory."
+rust_target_lost = "All compiled artifacts; the next build recompiles every crate."
+node_node_modules_name = "Node.js dependencies (node_modules)"
+node_node_modules_explanation = "Installed packages for a JavaScript project. Reinstall with npm ci, pnpm install, yarn or bun install."
+node_node_modules_lost = "Installed packages; reinstalling needs network access unless the package manager cache has them."
+node_node_modules_degraded = "No lockfile next to it: reinstalling may resolve different versions."
+python_venv_name = "Python virtual environment"
+python_venv_explanation = "A virtual environment with the packages installed for a project."
+python_venv_lost = "Installed packages; recreate the environment and reinstall."
+python_venv_degraded = "No lockfile or requirements.txt next to it: the installed versions may not be reproducible."
+npm_cache_name = "npm cache"
+npm_cache_explanation = "Content-addressed cache of downloaded npm packages."
+npm_cache_lost = "Packages are downloaded again on the next install."
+pnpm_store_name = "pnpm store"
+pnpm_store_explanation = "The pnpm content-addressable store, hard-linked into projects' node_modules."
+pnpm_store_lost = "Packages not used by any project are downloaded again when needed. Deleting the store by hand breaks projects that link into it."
+yarn_cache_name = "Yarn cache"
+yarn_cache_explanation = "Downloaded package archives kept by Yarn."
+yarn_cache_lost = "Packages are downloaded again on the next install."
+bun_cache_name = "Bun install cache"
+bun_cache_explanation = "Packages downloaded by bun install."
+bun_cache_lost = "Packages are downloaded again on the next install."
+pip_cache_name = "pip cache"
+pip_cache_explanation = "Downloaded and built wheels kept by pip."
+pip_cache_lost = "Packages are downloaded or built again on the next install."
+uv_cache_name = "uv cache"
+uv_cache_explanation = "Packages, wheels and Python builds cached by uv."
+uv_cache_lost = "Packages are downloaded again; environments that link into the cache are relinked by uv."
+cargo_registry_name = "Cargo registry and git caches"
+cargo_registry_explanation = "Downloaded crate archives, their unpacked sources and git dependencies."
+cargo_registry_lost = "Crates are downloaded again on the next build; offline builds fail until then."
+go_build_cache_name = "Go build cache"
+go_build_cache_explanation = "Compiled packages and test results cached by the go command."
+go_build_cache_lost = "The next build recompiles."
+go_module_cache_name = "Go module cache"
+go_module_cache_explanation = "Downloaded Go modules. The files are read-only, so go clean removes them, not rm."
+go_module_cache_lost = "Modules are downloaded again on the next build."
+gradle_user_caches_name = "Gradle caches and wrapper distributions"
+gradle_user_caches_explanation = "Downloaded dependencies, transformed artifacts, build cache and wrapper distributions under the Gradle user home."
+gradle_user_caches_lost = "Dependencies and Gradle distributions are downloaded again on the next build."
+maven_repository_name = "Maven local repository"
+maven_repository_explanation = "Artifacts downloaded by Maven (and by Gradle builds that use mavenLocal)."
+maven_repository_lost = "Artifacts are downloaded again; artifacts installed with mvn install that exist nowhere else are gone."
+homebrew_cache_name = "Homebrew download cache"
+homebrew_cache_explanation = "Downloaded bottles and source archives kept by Homebrew."
+homebrew_cache_lost = "Packages are downloaded again if reinstalled."
+cocoapods_cache_name = "CocoaPods cache"
+cocoapods_cache_explanation = "Downloaded pod sources kept by CocoaPods."
+cocoapods_cache_lost = "Pods are downloaded again on the next pod install."
+xcode_derived_data_name = "Xcode DerivedData"
+xcode_derived_data_explanation = "Per-project build products, indexes and logs created by Xcode."
+xcode_derived_data_lost = "The next build and indexing take longer."
+xcode_device_support_name = "Xcode device support files"
+xcode_device_support_explanation = "Debug symbols copied from connected devices, one folder per OS version (about 2-5 GB each)."
+xcode_device_support_lost = "Xcode copies them again the next time a device with that OS version is connected for debugging."
+xcode_archives_name = "Xcode archives"
+xcode_archives_explanation = "App archives made with Product > Archive, kept for distribution and for symbolicating crash reports."
+xcode_archives_lost = "The archived build and its dSYMs; crash reports from that version can no longer be symbolicated."
+xcode_simulator_devices_name = "Simulator devices"
+xcode_simulator_devices_explanation = "Data of the simulator devices: installed apps, their data and settings. Simulator runtimes under /Library/Developer/CoreSimulator are managed by simctl and stay protected."
+xcode_simulator_devices_lost = "Apps and data installed in the simulators that are removed."
+xcode_caches_name = "Xcode and simulator caches"
+xcode_caches_explanation = "Caches of Xcode and CoreSimulator."
+xcode_caches_lost = "Rebuilt as Xcode and the simulators run."
+android_avd_name = "Android emulator (AVD)"
+android_avd_explanation = "An Android Virtual Device: emulator disk images, user data, installed apps and quick-boot snapshots."
+android_avd_lost = "Everything installed or stored inside the emulator."
+android_system_images_name = "Android system images"
+android_system_images_explanation = "Emulator system images, one folder per API level. Emulators made from a removed image stop working until it is installed again."
+android_system_images_lost = "The image is downloaded again with the SDK Manager (1-3 GB each)."
+docker_desktop_disk_name = "Docker Desktop disk image"
+docker_desktop_disk_explanation = "The virtual disk that holds Docker Desktop's images, containers, volumes and build cache. Deleting the file loses all of them; docker system prune frees space inside it."
+docker_desktop_disk_lost = "With prune: stopped containers, unused networks, dangling images and build cache. Volumes are kept."
+orbstack_data_name = "OrbStack data"
+orbstack_data_explanation = "OrbStack's container and machine data. Clean up from OrbStack or with docker system prune."
+orbstack_data_lost = "Containers, images, volumes and Linux machines."
+podman_storage_name = "Podman storage"
+podman_storage_explanation = "Images, containers and volumes of rootless Podman."
+podman_storage_lost = "With prune: stopped containers, unused images and build cache."
+rustup_toolchains_name = "Rust toolchains"
+rustup_toolchains_explanation = "Toolchains installed by rustup, one folder per channel and target."
+rustup_toolchains_lost = "The toolchain is downloaded again when a project asks for it."
+jetbrains_caches_name = "JetBrains IDE caches"
+jetbrains_caches_explanation = "Indexes and caches of JetBrains IDEs and Android Studio, one folder per IDE version."
+jetbrains_caches_lost = "The IDE re-indexes projects on the next start; old versions' folders are not used again."
+vscode_caches_name = "VS Code caches"
+vscode_caches_explanation = "HTTP, code and extension download caches of VS Code."
+vscode_caches_lost = "Rebuilt as VS Code runs."
+sys_user_caches_name = "User caches"
+sys_user_caches_explanation = "Caches that applications keep for the user. Specific caches inside are listed by their own rules."
+sys_user_caches_lost = "Applications rebuild their caches; some log in again or download data again."
+sys_logs_name = "User logs"
+sys_logs_explanation = "Log files written by applications for the user."
+sys_logs_lost = "Old logs, which can help when reporting a problem."
+sys_crash_reports_name = "Crash reports"
+sys_crash_reports_explanation = "Crash and diagnostic reports kept for the user."
+sys_crash_reports_lost = "Reports that could be sent to a developer."
+sys_trash_name = "Trash"
+sys_trash_explanation = "Files moved to the Trash. They take space until the Trash is emptied."
+sys_trash_lost = "The files in the Trash, for good."
+browser_chrome_cache_name = "Chrome cache"
+browser_chrome_cache_explanation = "The HTTP and code cache of Google Chrome."
+browser_chrome_cache_lost = "Pages load more slowly until the cache fills again."
+content_installers_downloads_name = "Installers and disk images in Downloads"
+content_installers_downloads_explanation = "Installer packages and disk images, usually no longer needed once the software is installed."
+content_installers_downloads_lost = "The installer file. Old or licensed versions may not be downloadable again."
+content_extracted_archives_name = "Archives already extracted"
+content_extracted_archives_explanation = "An archive in Downloads or on the Desktop with a folder of the same name next to it, usually its extracted copy."
+content_extracted_archives_lost = "The archive. Check that the folder holds everything it had; it may have been changed since."
+content_large_videos_name = "Large video files"
+content_large_videos_explanation = "Video files over 1 GiB in your home folder: recordings, exports and downloads."
+content_large_videos_lost = "The video. Keep a copy elsewhere if you still want it."
+content_large_old_name = "Large files not modified in 6 months"
+content_large_old_explanation = "Files over 1 GiB in your home folder that have not been modified for 180 days or more. Old disk images, VM disks, exports and backups often end up here."
+content_large_old_lost = "The file. It may still be read by an app even though it has not changed; check what it is first."
+content_empty_dirs_name = "Empty folders"
+content_empty_dirs_explanation = "Folders in your home folder with nothing in them. They take almost no space; this tidies up. Off by default: turn it on with `enabled = true` in a rule file."
+content_empty_dirs_lost = "The empty folder. An app or build may expect it to exist and recreate it, or fail without it."
+content_broken_links_name = "Broken symbolic links"
+content_broken_links_explanation = "Symbolic links in your home folder whose target no longer exists. They take no space; this tidies up."
+content_broken_links_lost = "The link. If its target comes back (a drive not mounted, a file being replaced), the link is gone."

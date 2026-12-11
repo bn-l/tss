@@ -34,7 +34,6 @@ use tss_scan::queue::{self, Disconnected};
 use base64::Engine as _;
 
 use crate::app::{App, Request, Shown};
-use crate::strings;
 use crate::theme::Colours;
 use crate::{frame, jobs};
 
@@ -610,7 +609,7 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
                 if let Err(e) = opener::reveal(&path) {
                     warn!("can't reveal: {e}");
                     debug!(path = %path.display(), "can't reveal");
-                    let said = strings::fill(app.words.message.reveal_failed, &[("error", &e)]);
+                    let said = tss_strings::fill(app.words.message.reveal_failed, &[("error", &e)]);
                     app.say(said);
                 }
             }
@@ -633,7 +632,7 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
                     Ok(_) => app.say(app.words.message.shell),
                     Err(e) => {
                         warn!(shell = %shell.to_string_lossy(), "can't start a shell: {e}");
-                        let said = strings::fill(app.words.message.shell_failed, &[("error", &e)]);
+                        let said = tss_strings::fill(app.words.message.shell_failed, &[("error", &e)]);
                         app.say(said);
                     }
                 }

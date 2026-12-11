@@ -8,121 +8,95 @@ use clap::{ArgMatches, Args, Command, FromArgMatches, ValueEnum};
 use tracing::level_filters::LevelFilter;
 use tss_config::{Size, Value};
 use tss_filter::{FileClass, Filter};
+use tss_strings::STRINGS;
 
 /// The flags that describe one run.
 #[derive(Debug, Args)]
 pub struct Cli {
-    /// Folders to scan [default: .]
-    #[arg(value_name = "PATH")]
+    #[arg(help = STRINGS.flags.paths, value_name = "PATH")]
     pub paths: Vec<PathBuf>,
 
-    /// Print results instead of opening the interface [the default when the output isn't a terminal]
-    #[arg(short = 'n', long, help_heading = "Without the UI")]
+    #[arg(help = STRINGS.flags.non_interactive, short = 'n', long, help_heading = STRINGS.flags.heading_without_ui)]
     pub non_interactive: bool,
 
-    /// Totals only, without keeping the tree
-    #[arg(short = 's', long, help_heading = "Without the UI", conflicts_with_all = ["depth", "top"])]
+    #[arg(help = STRINGS.flags.summarize, short = 's', long, help_heading = STRINGS.flags.heading_without_ui, conflicts_with_all = ["depth", "top"])]
     pub summarize: bool,
 
-    /// Print the folders down to depth N [default: 1]
-    #[arg(short = 'd', long, value_name = "N", help_heading = "Without the UI")]
+    #[arg(help = STRINGS.flags.depth, short = 'd', long, value_name = "N", help_heading = STRINGS.flags.heading_without_ui)]
     pub depth: Option<usize>,
 
-    /// Print the N largest files
-    #[arg(short = 't', long, value_name = "N", help_heading = "Without the UI")]
+    #[arg(help = STRINGS.flags.top, short = 't', long, value_name = "N", help_heading = STRINGS.flags.heading_without_ui)]
     pub top: Option<usize>,
 
-    #[arg(long, value_enum, default_value_t = Format::Text, help_heading = "Without the UI")]
+    #[arg(long, value_enum, default_value_t = Format::Text, help_heading = STRINGS.flags.heading_without_ui)]
     pub format: Format,
 
-    /// Find duplicates and print the groups (reads file contents)
-    #[arg(long, help_heading = "Without the UI", conflicts_with = "summarize")]
+    #[arg(help = STRINGS.flags.duplicates, long, help_heading = STRINGS.flags.heading_without_ui, conflicts_with = "summarize")]
     pub duplicates: bool,
 
-    /// Write the scan to FILE instead of printing it: a snapshot (.tss) or an ncdu export (.json, or .json.zst compressed)
-    #[arg(short = 'o', long = "output", value_name = "FILE", help_heading = "Without the UI", conflicts_with_all = ["summarize", "duplicates"])]
+    #[arg(help = STRINGS.flags.output, short = 'o', long = "output", value_name = "FILE", help_heading = STRINGS.flags.heading_without_ui, conflicts_with_all = ["summarize", "duplicates"])]
     pub output: Option<PathBuf>,
 
-    /// Open a snapshot or an ncdu or gdu export instead of scanning: view only
-    #[arg(short = 'f', long = "input", value_name = "FILE", help_heading = "Without the UI", conflicts_with_all = ["paths", "demo", "duplicates", "output"])]
+    #[arg(help = STRINGS.flags.input, short = 'f', long = "input", value_name = "FILE", help_heading = STRINGS.flags.heading_without_ui, conflicts_with_all = ["paths", "demo", "duplicates", "output"])]
     pub input: Option<PathBuf>,
 
-    /// How to show progress on stderr; auto shows a line when it is a terminal
-    #[arg(long, value_enum, default_value_t = ProgressMode::Auto, help_heading = "Without the UI")]
+    #[arg(help = STRINGS.flags.progress, long, value_enum, default_value_t = ProgressMode::Auto, help_heading = STRINGS.flags.heading_without_ui)]
     pub progress: ProgressMode,
 
-    /// Read settings from FILE instead of the usual config file
-    #[arg(long, value_name = "FILE", help_heading = "Other", conflicts_with = "no_config")]
+    #[arg(help = STRINGS.flags.config, long, value_name = "FILE", help_heading = STRINGS.flags.heading_other, conflicts_with = "no_config")]
     pub config: Option<PathBuf>,
 
-    /// Read no config file
-    #[arg(long, help_heading = "Other")]
+    #[arg(help = STRINGS.flags.no_config, long, help_heading = STRINGS.flags.heading_other)]
     pub no_config: bool,
 
-    /// Write the log to FILE instead of the usual place
-    #[arg(long, value_name = "FILE", help_heading = "Other")]
+    #[arg(help = STRINGS.flags.log_file, long, value_name = "FILE", help_heading = STRINGS.flags.heading_other)]
     pub log_file: Option<PathBuf>,
 
-    /// off, error, warn, info, debug or trace
-    #[arg(long, value_name = "LEVEL", default_value_t = LevelFilter::INFO, help_heading = "Other")]
+    #[arg(help = STRINGS.flags.log_level, long, value_name = "LEVEL", default_value_t = LevelFilter::INFO, help_heading = STRINGS.flags.heading_other)]
     pub log_level: LevelFilter,
 
-    /// Finish or report deletions a crash interrupted
-    #[arg(long, help_heading = "Changes")]
+    #[arg(help = STRINGS.flags.recover, long, help_heading = STRINGS.flags.heading_changes)]
     pub recover: bool,
 
-    /// Don't open a folder from the scan cache, nor save its scan there
     #[cfg(target_os = "macos")]
-    #[arg(long, help_heading = "Scanning", conflicts_with = "refresh")]
+    #[arg(help = STRINGS.flags.no_cache, long, help_heading = STRINGS.flags.heading_scanning, conflicts_with = "refresh")]
     pub no_cache: bool,
 
-    /// Scan afresh this once, not catching up from the scan cache, and save the result there
     #[cfg(target_os = "macos")]
-    #[arg(long, help_heading = "Scanning")]
+    #[arg(help = STRINGS.flags.refresh, long, help_heading = STRINGS.flags.heading_scanning)]
     pub refresh: bool,
 
-    /// Don't follow changes after the scan
-    #[arg(long, help_heading = "Scanning")]
+    #[arg(help = STRINGS.flags.no_watch, long, help_heading = STRINGS.flags.heading_scanning)]
     pub no_watch: bool,
 
-    /// Show the interface on generated data, without reading the disk
-    #[arg(long, help_heading = "Demo", conflicts_with = "paths")]
+    #[arg(help = STRINGS.flags.demo, long, help_heading = STRINGS.flags.heading_demo, conflicts_with = "paths")]
     pub demo: bool,
 
-    /// The demo data's seed: the same seed, the same tree [default: 1]
-    #[arg(long, value_name = "N", requires = "demo", help_heading = "Demo")]
+    #[arg(help = STRINGS.flags.seed, long, value_name = "N", requires = "demo", help_heading = STRINGS.flags.heading_demo)]
     pub seed: Option<u64>,
 
-    /// About how many entries the demo data has, up to 100,000,000 [default: 300000]
-    #[arg(long, value_name = "N", requires = "demo", help_heading = "Demo", value_parser = clap::value_parser!(u64).range(1..=100_000_000))]
+    #[arg(help = STRINGS.flags.entries, long, value_name = "N", requires = "demo", help_heading = STRINGS.flags.heading_demo, value_parser = clap::value_parser!(u64).range(1..=100_000_000))]
     pub entries: Option<u64>,
 
-    /// Files in the demo's one very wide folder [default: a twelfth of the entries, at most 100000]
-    #[arg(long, value_name = "N", requires = "demo", help_heading = "Demo")]
+    #[arg(help = STRINGS.flags.wide, long, value_name = "N", requires = "demo", help_heading = STRINGS.flags.heading_demo)]
     pub wide: Option<u64>,
 
-    /// Entries per second the demo's scan reads, 0 for all at once [default: 150000]
-    #[arg(long, value_name = "N", requires = "demo", help_heading = "Demo")]
+    #[arg(help = STRINGS.flags.rate, long, value_name = "N", requires = "demo", help_heading = STRINGS.flags.heading_demo)]
     pub rate: Option<u64>,
 
-    /// video, images, audio, archives, code, documents, programs, data, caches, system or other
-    #[arg(long = "type", value_name = "TYPE", help_heading = "Filter")]
+    #[arg(help = STRINGS.flags.file_type, long = "type", value_name = "TYPE", help_heading = STRINGS.flags.heading_filter)]
     pub file_type: Option<FileClass>,
 
-    /// Only names matching one of these, separated by commas
-    #[arg(long, value_name = "PATTERNS", help_heading = "Filter")]
+    #[arg(help = STRINGS.flags.include, long, value_name = "PATTERNS", help_heading = STRINGS.flags.heading_filter)]
     pub include: Option<String>,
 
-    /// Hide names matching any of these, separated by commas
-    #[arg(long, value_name = "PATTERNS", help_heading = "Filter")]
+    #[arg(help = STRINGS.flags.exclude, long, value_name = "PATTERNS", help_heading = STRINGS.flags.heading_filter)]
     pub exclude: Option<String>,
 
-    /// For example 250M or 1G
-    #[arg(long, value_name = "SIZE", value_parser = |t: &str| Size::parse(t), help_heading = "Filter")]
+    #[arg(help = STRINGS.flags.larger_than, long, value_name = "SIZE", value_parser = |t: &str| Size::parse(t), help_heading = STRINGS.flags.heading_filter)]
     pub larger_than: Option<Size>,
 
-    /// For example 30d, 6mo or 1y
-    #[arg(long, value_name = "AGE", value_parser = tss_filter::parse_age, help_heading = "Filter")]
+    #[arg(help = STRINGS.flags.older_than, long, value_name = "AGE", value_parser = tss_filter::parse_age, help_heading = STRINGS.flags.heading_filter)]
     pub older_than: Option<u32>,
 }
 
@@ -130,11 +104,11 @@ pub struct Cli {
 pub enum Format {
     Text,
     Json,
-    /// ncdu's export format, which ncdu, gdu and dfdu read
+    #[value(help = STRINGS.flags.format_ncdu_json)]
     NcduJson,
-    /// The folders and files the text would show, as comma-separated values
+    #[value(help = STRINGS.flags.format_csv)]
     Csv,
-    /// Folded stacks, for inferno or flamegraph.pl: an icicle chart of the tree
+    #[value(help = STRINGS.flags.format_folded)]
     Folded,
 }
 
@@ -207,7 +181,7 @@ impl Cli {
 pub fn command() -> Command {
     let settings = Command::new("tss")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("A fast disk-usage analyser")
+        .about(STRINGS.flags.about)
         .args(tss_config::settings::args())
         // One tab shown is the tab opened on.
         .mut_arg("show-only", |a| a.conflicts_with("tab"));

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches};
+use tss_strings::{STRINGS, fill};
 
 use crate::file::ConfigFile;
 use crate::value::{
@@ -45,11 +46,11 @@ impl Group {
     /// The group's heading in `--help`.
     pub fn heading(self) -> &'static str {
         match self {
-            Group::Scan => "Scanning",
-            Group::Ui => "UI",
-            Group::Ncdu => "ncdu",
-            Group::Duplicates => "Duplicates",
-            Group::Changes => "Changes",
+            Group::Scan => STRINGS.flags.heading_scanning,
+            Group::Ui => STRINGS.flags.heading_ui,
+            Group::Ncdu => STRINGS.flags.heading_ncdu,
+            Group::Duplicates => STRINGS.flags.heading_duplicates,
+            Group::Changes => STRINGS.flags.heading_changes,
         }
     }
 }
@@ -73,7 +74,7 @@ pub static ONE_FILE_SYSTEM: Setting<bool> = Setting {
     key: "one-file-system",
     long: "one-file-system",
     short: Some('x'),
-    help: "Stay on the file system of each PATH",
+    help: STRINGS.flags.one_file_system,
     default: false,
 };
 
@@ -82,7 +83,7 @@ pub static FOLLOW_SYMLINKS: Setting<bool> = Setting {
     key: "follow-symlinks",
     long: "follow-symlinks",
     short: Some('L'),
-    help: "Follow symbolic links to folders, with loop detection: never into a folder above the link",
+    help: STRINGS.flags.follow_symlinks,
     default: false,
 };
 
@@ -91,7 +92,7 @@ pub static BACKGROUND: Setting<bool> = Setting {
     key: "background",
     long: "background",
     short: None,
-    help: "Scan at the lowest disk and processor priority, out of everything else's way",
+    help: STRINGS.flags.background,
     default: false,
 };
 
@@ -100,7 +101,7 @@ pub static THREADS: Setting<Threads> = Setting {
     key: "threads",
     long: "threads",
     short: Some('j'),
-    help: "Scan threads [default: auto: on macOS the performance cores and two more, up to 8; elsewhere every core, up to 16]",
+    help: STRINGS.flags.threads,
     default: Threads::Auto,
 };
 
@@ -109,7 +110,7 @@ pub static SCAN_EXCLUDE_KERNFS: Setting<bool> = Setting {
     key: "exclude-kernfs",
     long: "scan-exclude-kernfs",
     short: None,
-    help: "Don't scan /proc, /sys, /dev, /run or other pseudo file systems",
+    help: STRINGS.flags.scan_exclude_kernfs,
     default: true,
 };
 
@@ -118,7 +119,7 @@ pub static SCAN_EXCLUDE_FIRMLINKS: Setting<bool> = Setting {
     key: "exclude-firmlinks",
     long: "scan-exclude-firmlinks",
     short: None,
-    help: "Scanning /, don't count /System/Volumes/Data twice: its folders are reached through firmlinks too",
+    help: STRINGS.flags.scan_exclude_firmlinks,
     default: true,
 };
 
@@ -127,7 +128,7 @@ pub static EXCLUSIVE_SIZE: Setting<bool> = Setting {
     key: "exclusive-size",
     long: "exclusive-size",
     short: None,
-    help: "Count each file's size on disk as what deleting it alone would free: data it shares with clones, or that snapshots hold, left out, so a folder shows at least what deleting it frees. Slower: on Linux each file is opened",
+    help: STRINGS.flags.exclusive_size,
     default: false,
 };
 
@@ -136,7 +137,7 @@ pub static MEMORY_LIMIT: Setting<MemoryLimit> = Setting {
     key: "memory-limit",
     long: "memory-limit",
     short: None,
-    help: "The most memory the scanned tree may take: past it, finished folders are folded to their totals, which stay exact, and opening one scans it again; none for no limit [default: 1G]",
+    help: STRINGS.flags.memory_limit,
     default: MemoryLimit(Some(1 << 30)),
 };
 
@@ -157,7 +158,7 @@ pub static STALL_TIMEOUT: Setting<Duration> = Setting {
     key: "stall-timeout",
     long: "stall-timeout",
     short: None,
-    help: "Report a system call blocked this long, and skip its folder at three times it [default: 10]",
+    help: STRINGS.flags.stall_timeout,
     default: Duration::from_secs(10),
 };
 
@@ -166,7 +167,7 @@ pub static TAB: Setting<StartTab> = Setting {
     key: "tab",
     long: "tab",
     short: None,
-    help: "Tab to open on [default: ncdu]",
+    help: STRINGS.flags.tab,
     default: StartTab::Ncdu,
 };
 
@@ -175,7 +176,7 @@ pub static SHOW_ONLY: Setting<ShowOnly> = Setting {
     key: "show-only",
     long: "show-only",
     short: None,
-    help: "Show this tab and no other",
+    help: STRINGS.flags.show_only,
     default: ShowOnly::All,
 };
 
@@ -184,7 +185,7 @@ pub static COLOR: Setting<Colour> = Setting {
     key: "color",
     long: "color",
     short: None,
-    help: "always: colour even when NO_COLOR is set; never: no colour [default: auto]",
+    help: STRINGS.flags.color,
     default: Colour::Auto,
 };
 
@@ -193,7 +194,7 @@ pub static COLOR_MODE: Setting<ColourMode> = Setting {
     key: "color-mode",
     long: "color-mode",
     short: None,
-    help: "How many colours the terminal shows [default: auto]",
+    help: STRINGS.flags.color_mode,
     default: ColourMode::Auto,
 };
 
@@ -202,7 +203,7 @@ pub static GLYPHS: Setting<Glyphs> = Setting {
     key: "glyphs",
     long: "glyphs",
     short: None,
-    help: "ascii: no braille, box lines or symbols [default: auto]",
+    help: STRINGS.flags.glyphs,
     default: Glyphs::Auto,
 };
 
@@ -211,8 +212,7 @@ pub static THEME: Setting<ColourScheme> = Setting {
     key: "theme",
     long: "theme",
     short: None,
-    help: "light: the terminal's own background and text, with colours that read on them; auto: light on a \
-           light terminal, else dark [default: auto]",
+    help: STRINGS.flags.theme,
     default: ColourScheme::Auto,
 };
 
@@ -221,7 +221,7 @@ pub static MOUSE: Setting<bool> = Setting {
     key: "mouse",
     long: "mouse",
     short: None,
-    help: "Report the mouse: clicks on the tabs, the path and the list",
+    help: STRINGS.flags.mouse,
     default: true,
 };
 
@@ -230,7 +230,7 @@ pub static NCDU_BARS: Setting<NcduBars> = Setting {
     key: "bars",
     long: "ncdu-bars",
     short: None,
-    help: "[default: purple]",
+    help: STRINGS.flags.ncdu_bars,
     default: NcduBars::Purple,
 };
 
@@ -239,7 +239,7 @@ pub static NCDU_SORT: Setting<NcduSort> = Setting {
     key: "sort",
     long: "ncdu-sort",
     short: None,
-    help: "[default: size]",
+    help: STRINGS.flags.ncdu_sort,
     default: NcduSort::Size,
 };
 
@@ -248,7 +248,7 @@ pub static NCDU_REVERSE: Setting<bool> = Setting {
     key: "reverse",
     long: "ncdu-reverse",
     short: None,
-    help: "Reverse the sort",
+    help: STRINGS.flags.ncdu_reverse,
     default: false,
 };
 
@@ -257,7 +257,7 @@ pub static NCDU_FOLDERS_FIRST: Setting<bool> = Setting {
     key: "folders-first",
     long: "ncdu-folders-first",
     short: None,
-    help: "Folders before files",
+    help: STRINGS.flags.ncdu_folders_first,
     default: false,
 };
 
@@ -266,7 +266,7 @@ pub static NCDU_SHOW_ITEMS: Setting<bool> = Setting {
     key: "show-items",
     long: "ncdu-show-items",
     short: None,
-    help: "Show the Items column",
+    help: STRINGS.flags.ncdu_show_items,
     default: false,
 };
 
@@ -275,7 +275,7 @@ pub static NCDU_SHOW_MODIFIED: Setting<bool> = Setting {
     key: "show-modified",
     long: "ncdu-show-modified",
     short: None,
-    help: "Show the Modified column",
+    help: STRINGS.flags.ncdu_show_modified,
     default: false,
 };
 
@@ -284,7 +284,7 @@ pub static NCDU_HIDDEN: Setting<Hidden> = Setting {
     key: "hidden",
     long: "ncdu-hidden",
     short: None,
-    help: "Hidden files [default: show]",
+    help: STRINGS.flags.ncdu_hidden,
     default: Hidden::Show,
 };
 
@@ -293,7 +293,7 @@ pub static READ_ONLY: Setting<bool> = Setting {
     key: "read-only",
     long: "read-only",
     short: None,
-    help: "Disable deleting and every other change",
+    help: STRINGS.flags.read_only,
     default: false,
 };
 
@@ -302,7 +302,7 @@ pub static DUPLICATES_MIN_SIZE: Setting<Size> = Setting {
     key: "min-size",
     long: "duplicates-min-size",
     short: None,
-    help: "Smallest file considered [default: 1M]",
+    help: STRINGS.flags.duplicates_min_size,
     default: Size(1 << 20),
 };
 
@@ -311,7 +311,7 @@ pub static DUPLICATES_PARANOID: Setting<bool> = Setting {
     key: "paranoid",
     long: "duplicates-paranoid",
     short: None,
-    help: "Also compare bytes while hashing",
+    help: STRINGS.flags.duplicates_paranoid,
     default: false,
 };
 
@@ -320,7 +320,7 @@ pub static DUPLICATES_SAME_LAYOUT: Setting<bool> = Setting {
     key: "same-layout",
     long: "duplicates-same-layout",
     short: None,
-    help: "Duplicate folders must also match file layout: the same names at the same paths",
+    help: STRINGS.flags.duplicates_same_layout,
     default: false,
 };
 
@@ -329,7 +329,7 @@ pub static DUPLICATES_REFERENCE: Setting<Paths> = Setting {
     key: "reference",
     long: "duplicates-reference",
     short: None,
-    help: "Treat DIR as holding originals: nothing in it is proposed for removal (repeatable)",
+    help: STRINGS.flags.duplicates_reference,
     default: Paths(Vec::new()),
 };
 
@@ -338,7 +338,7 @@ pub static DUPLICATES_ORIGINAL: Setting<Original> = Setting {
     key: "original",
     long: "duplicates-original",
     short: None,
-    help: "Which copy is kept as the original [default: oldest]",
+    help: STRINGS.flags.duplicates_original,
     default: Original::Oldest,
 };
 
@@ -463,7 +463,7 @@ impl<T: Value> Defined for Setting<T> {
                 arg.help(help).action(ArgAction::SetTrue).overrides_with(&no),
                 Arg::new(&no)
                     .long(&no)
-                    .help(format!("Turn off --{}", self.long))
+                    .help(fill(STRINGS.flags.turn_off, &[("flag", &self.long)]))
                     .hide(!on)
                     .help_heading(self.group.heading())
                     .action(ArgAction::SetTrue)
@@ -504,11 +504,14 @@ impl<T: Value> Defined for Setting<T> {
         if let Some(json) = file.and_then(|f| f.value(self.group.key(), self.key)) {
             match T::from_json(json) {
                 Ok(value) => return Box::new(value),
-                Err(e) => warnings.push(format!(
-                    "{}: \"{}\" in \"{}\": {e}; using the default",
-                    file.expect("read from it").path().display(),
-                    self.key,
-                    self.group.key()
+                Err(e) => warnings.push(fill(
+                    STRINGS.config.bad_value,
+                    &[
+                        ("at", &file.expect("read from it").path().display()),
+                        ("key", &self.key),
+                        ("group", &self.group.key()),
+                        ("error", &e),
+                    ],
                 )),
             }
         }

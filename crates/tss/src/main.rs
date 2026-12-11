@@ -31,6 +31,7 @@ use tss_config::{ConfigFile, Hidden, Locations, Settings, ShowOnly, StartTab, Th
 use tss_ingest::{Engine, Finished, Keep, ScanError};
 use tss_os::priority::Priority;
 use tss_scan::{Backend, DirId, Message, Native, Scan, ScanOptions, Total, error_text, names, queue};
+use tss_strings::{STRINGS, fill};
 use tss_tui::rescan::{Backends, ScanRescanner, ScanSetup};
 
 use cli::{Cli, Format};
@@ -61,7 +62,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             error!("{e:#}");
-            eprintln!("tss: {e:#}");
+            eprintln!("{}", fill(STRINGS.cli.error, &[("error", &format!("{e:#}"))]));
             ExitCode::from(2)
         }
     }
@@ -81,9 +82,10 @@ fn run(
 
     let file = match (cli.no_config, &cli.config) {
         (true, _) => None,
-        (false, Some(path)) => {
-            Some(ConfigFile::read(path)?.ok_or_else(|| eyre::eyre!("there's no config file at {}", path.display()))?)
-        }
+        (false, Some(path)) => Some(
+            ConfigFile::read(path)?
+                .ok_or_else(|| eyre::eyre!(fill(STRINGS.cli.no_config_file, &[("path", &path.display())])))?,
+        ),
         (false, None) => ConfigFile::read(&locations.config)?,
     };
     let (mut settings, warnings) = Settings::resolve(matches, file.as_ref());
@@ -94,7 +96,7 @@ fn run(
     }
     for w in &warnings {
         warn!("{w}");
-        eprintln!("tss: {w}");
+        eprintln!("{}", fill(STRINGS.cli.error, &[("error", w)]));
     }
     logging::started(matches, &settings);
     // Settings tss once had: logged, never reported as a mistake.
@@ -103,10 +105,7 @@ fn run(
     }
 
     if cli.recover {
-        eyre::ensure!(
-            !settings.get(&READ_ONLY),
-            "--recover finishes deletions a crash interrupted, which --read-only forbids"
-        );
+        eyre::ensure!(!settings.get(&READ_ONLY), STRINGS.cli.recover_read_only);
         return recover(cli, &settings, &locations);
     }
     // A pattern that doesn't compile is refused before anything is read.
@@ -123,10 +122,7 @@ fn run(
         return open_input(cli, &settings, file, shown, config, matcher);
     }
     if cli.demo {
-        eyre::ensure!(
-            shown,
-            "demo mode shows the interface, so it needs a terminal and no -n, -s, -d, -t or --format"
-        );
+        eyre::ensure!(shown, STRINGS.cli.demo_needs_terminal);
         return demo::run(cli, &settings, config);
     }
     if shown {
@@ -157,7 +153,7 @@ fn run(
                 let printed = match (&finished.kept, cli.duplicates, &cli.output) {
                     (tss_ingest::Kept::Tree(tree), _, Some(file)) => {
                         write_output(file, &path, &settings, tree)
-                            .wrap_err_with(|| format!("writing {}", file.display()))?;
+                            .wrap_err_with(|| fill(STRINGS.cli.writing, &[("path", &file.display())]))?;
                         Ok(())
                     }
                     (tss_ingest::Kept::Tree(tree), true, None) => {
@@ -172,7 +168,7 @@ fn run(
                                 spinning: tss_duplicates::order::spinning(&path),
                             },
                         )
-                        .wrap_err("starting the threads that read files")?;
+                        .wrap_err(STRINGS.cli.starting_readers)?;
                         let report = tss_duplicates::find(
                             tree,
                             DirId::ROOT,
@@ -191,10 +187,8 @@ fn run(
                         // unreadable folder is: its group may be missing.
                         for (path, why) in &report.failed {
                             code = code.max(1);
-                            eprintln!(
-                                "! couldn't read {}: {why}",
-                                names::escape(&names::to_bytes(path.as_os_str()))
-                            );
+                            let path = names::escape(&names::to_bytes(path.as_os_str())).into_owned();
+                            eprintln!("{}", fill(STRINGS.cli.couldnt_read, &[("path", &path), ("why", why)]));
                         }
                         printer
                             .as_mut()
@@ -212,7 +206,7 @@ fn run(
             }
             Err(e) => {
                 error!("{e}");
-                eprintln!("tss: {e}");
+                eprintln!("{}", fill(STRINGS.cli.error, &[("error", &e)]));
                 code = 2;
             }
         }
@@ -232,7 +226,7 @@ fn interact(
 ) -> eyre::Result<ExitCode> {
     let paths = cli.paths();
     let [path] = paths.as_slice() else {
-        eyre::bail!("the interface shows one folder at a time; give one, or print several with -n");
+        eyre::bail!(STRINGS.cli.one_folder);
     };
     let root = names::to_bytes(path.as_os_str()).into_owned();
     // Taken before anything is read, so a change made while the scan runs
@@ -319,7 +313,7 @@ fn interact(
                 },
             )
         }));
-    tss_tui::run(app, receive).wrap_err("running the interface")?;
+    tss_tui::run(app, receive).wrap_err(STRINGS.cli.running)?;
     // A snapshot cut off by exiting would be lost: the one before stays.
     for save in std::mem::take(&mut *saves.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
         let _ = save.join();
@@ -496,7 +490,7 @@ impl Written {
         } else if name.ends_with(".json.zst") {
             Ok(Written::Ncdu { packed: true })
         } else {
-            eyre::bail!("-o writes a snapshot (.tss) or an ncdu export (.json or .json.zst)")
+            eyre::bail!(STRINGS.cli.output_kinds)
         }
     }
 }
@@ -505,24 +499,24 @@ impl Written {
 /// of a large tree shouldn't end in "can't print that".
 fn check_flags(cli: &Cli, filtered: bool) -> eyre::Result<()> {
     if let Some(file) = &cli.output {
-        eyre::ensure!(cli.paths().len() == 1, "-o writes one folder's scan: give one PATH");
+        eyre::ensure!(cli.paths().len() == 1, STRINGS.cli.output_one);
         Written::of(file)?;
     }
     if cli.duplicates {
         eyre::ensure!(
             matches!(cli.format, Format::Text | Format::Json),
-            "--duplicates prints text or json"
+            STRINGS.cli.duplicates_formats
         );
     }
     if cli.view().summary {
         eyre::ensure!(
             !matches!(cli.format, Format::Folded | Format::NcduJson),
-            "-s prints totals, and folded stacks and ncdu exports need the whole tree: leave out -s"
+            STRINGS.cli.summary_whole
         );
     }
     if cli.format == Format::NcduJson {
-        eyre::ensure!(cli.paths().len() == 1, "an ncdu export holds one folder: give one PATH");
-        eyre::ensure!(!filtered, "an ncdu export holds everything, so it can't be filtered");
+        eyre::ensure!(cli.paths().len() == 1, STRINGS.cli.ncdu_one);
+        eyre::ensure!(!filtered, STRINGS.cli.ncdu_unfiltered);
     }
     Ok(())
 }
@@ -537,7 +531,8 @@ fn open_input(
     config: Option<std::path::PathBuf>,
     matcher: tss_filter::Matcher,
 ) -> eyre::Result<ExitCode> {
-    let (tree, opened) = tss_snapshot::open(file).wrap_err_with(|| format!("opening {}", file.display()))?;
+    let (tree, opened) =
+        tss_snapshot::open(file).wrap_err_with(|| fill(STRINGS.cli.opening, &[("path", &file.display())]))?;
     info!(path = %file.display(), ?opened, "opened a saved scan");
     let root = tree.path(DirId::ROOT);
     let engine = tss_ingest::Engine::loaded(&root, tree);
@@ -547,7 +542,7 @@ fn open_input(
         options.view_only = true;
         // Nothing is scanned: the queue is closed from the start.
         let (_, receive) = tss_scan::queue::bounded(1);
-        tss_tui::run(tss_tui::App::new(engine, options), receive).wrap_err("running the interface")?;
+        tss_tui::run(tss_tui::App::new(engine, options), receive).wrap_err(STRINGS.cli.running)?;
         return Ok(ExitCode::SUCCESS);
     }
     let finished = engine.finish().map_err(|e| eyre::eyre!("{e}"))?;
@@ -567,19 +562,22 @@ fn printer(cli: &Cli, matcher: Option<tss_filter::Matcher>) -> eyre::Result<Opti
     match Printer::new(io::stdout().lock(), cli.format, cli.view(), matcher) {
         Ok(printer) => Ok(Some(printer)),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(None),
-        Err(e) => Err(e).wrap_err("writing the results"),
+        Err(e) => Err(e).wrap_err(STRINGS.cli.writing_results),
     }
 }
 
 /// Says on stderr, as `du` does, each folder that couldn't be read.
 fn say_unreadable(unreadable: &[tss_ingest::Unreadable]) {
     for u in unreadable {
-        eprintln!(
-            "! {} {}: {}",
-            u.operation.doing(),
-            names::escape(&u.path),
-            error_text(u.error)
+        let said = fill(
+            STRINGS.cli.unreadable,
+            &[
+                ("doing", &u.operation.doing()),
+                ("path", &names::escape(&u.path)),
+                ("why", &error_text(u.error)),
+            ],
         );
+        eprintln!("{said}");
     }
 }
 
@@ -612,32 +610,33 @@ fn hashes_file(locations: &Locations) -> PathBuf {
 fn recover(cli: &Cli, settings: &Settings, locations: &Locations) -> eyre::Result<ExitCode> {
     let root = cli.paths().into_iter().next().unwrap_or_else(|| ".".into());
     let found = tss_delete::recover(&locations.cache.join("journal.jsonl"), &protect(settings, &root))
-        .wrap_err("reading the journal of deletions")?;
+        .wrap_err(STRINGS.cli.reading_journal)?;
     let replaced = tss_duplicates::replace::recover(&locations.cache.join(REPLACE_JOURNAL))
-        .wrap_err("reading the journal of replaced duplicates")?;
+        .wrap_err(STRINGS.cli.reading_replace_journal)?;
     // Paths made safe to print: a name can hold what a terminal obeys.
     let shown = |p: &Path| names::escape(&names::to_bytes(p.as_os_str())).into_owned();
     let mut lines = Vec::new();
     if found.is_empty() && replaced.is_empty() {
-        lines.push("Nothing was interrupted.".to_owned());
+        lines.push(STRINGS.cli.nothing_interrupted.to_owned());
     }
     for r in &replaced {
         let path = shown(&r.copy);
-        lines.push(if r.removed {
-            format!("left {path} as it was, and removed the unfinished replacement beside it")
+        let said = if r.removed {
+            STRINGS.cli.replace_undone
         } else {
-            format!("{path} was replaced, or left as it was")
-        });
+            STRINGS.cli.replace_done
+        };
+        lines.push(fill(said, &[("path", &path)]));
     }
     let mut code = 0;
     for r in &found {
         let path = shown(&r.target.path);
         lines.push(match &r.result {
-            Ok(()) => format!("finished deleting {path}"),
-            Err(tss_delete::Refused::Gone) => format!("{path} was deleted already"),
+            Ok(()) => fill(STRINGS.cli.delete_finished, &[("path", &path)]),
+            Err(tss_delete::Refused::Gone) => fill(STRINGS.cli.delete_gone, &[("path", &path)]),
             Err(why) => {
                 code = 1;
-                format!("left {path}: {why}")
+                fill(STRINGS.cli.left, &[("path", &path), ("why", why)])
             }
         });
     }
@@ -652,7 +651,7 @@ fn quietly(written: io::Result<()>) -> eyre::Result<bool> {
     match written {
         Ok(()) => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(true),
-        Err(e) => Err(e).wrap_err("writing the results"),
+        Err(e) => Err(e).wrap_err(STRINGS.cli.writing_results),
     }
 }
 

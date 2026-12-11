@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+tss-strings.workspace = true
 # Each frame's checksum.
 crc32c = "0.6.9"
 # Frames compressed and decompressed on every core.

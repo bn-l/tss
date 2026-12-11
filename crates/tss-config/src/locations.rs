@@ -3,6 +3,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use tss_strings::STRINGS;
+
 /// Where tss reads and writes its own files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Locations {
@@ -40,7 +42,7 @@ impl Platform {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LocationError {
-    #[error("can't find your home folder, so set {0} to say where tss should keep its {1}")]
+    #[error("{}", tss_strings::fill(STRINGS.config.no_home, &[("variable", .0), ("what", .1)]))]
     NoHome(&'static str, &'static str),
 }
 
@@ -152,7 +154,7 @@ impl Env<'_> {
     }
 
     fn default_config(&self, platform: Platform) -> Result<PathBuf, LocationError> {
-        let what = "config file";
+        let what = STRINGS.config.config_file;
         Ok(match platform {
             // The config file is in the XDG place on macOS too (section 11.2),
             // where command-line tools keep theirs.
@@ -163,7 +165,7 @@ impl Env<'_> {
     }
 
     fn default_cache(&self, platform: Platform) -> Result<PathBuf, LocationError> {
-        let what = "cache";
+        let what = STRINGS.config.cache;
         Ok(match platform {
             Platform::MacOs => self.home(CACHE_VAR, what)?.join("Library/Caches/tss"),
             Platform::Unix => self.xdg("XDG_CACHE_HOME", ".cache", CACHE_VAR, what)?.join("tss"),
@@ -174,7 +176,7 @@ impl Env<'_> {
     }
 
     fn default_log(&self, platform: Platform) -> Result<PathBuf, LocationError> {
-        let what = "log";
+        let what = STRINGS.config.log;
         Ok(match platform {
             Platform::MacOs => self.home(LOG_VAR, what)?.join("Library/Logs/tss/tss.log"),
             Platform::Unix => self

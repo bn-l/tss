@@ -28,6 +28,7 @@ use std::path::Path;
 use rayon::prelude::*;
 use serde_json::{Value as Json, json};
 use tracing::info;
+use tss_strings::{STRINGS, fill};
 use tss_tree::Tree;
 pub use tss_tree::snapshot::Sections;
 
@@ -106,15 +107,15 @@ impl Header {
 pub enum Error {
     #[error("{0}")]
     Io(#[from] io::Error),
-    #[error("not a tss snapshot")]
+    #[error("{}", STRINGS.snapshot.not_snapshot)]
     NotSnapshot,
-    #[error("written by a tss whose snapshots this one can't read")]
+    #[error("{}", STRINGS.snapshot.version)]
     Version,
-    #[error("damaged: {0}")]
+    #[error("{}", fill(STRINGS.snapshot.damaged, &[("what", .0)]))]
     Damaged(&'static str),
     #[error(transparent)]
     Invalid(#[from] tss_tree::snapshot::Invalid),
-    #[error("not an ncdu export: {what}, at byte {at}")]
+    #[error("{}", fill(STRINGS.snapshot.not_ncdu, &[("what", .what), ("at", .at)]))]
     Ncdu { what: &'static str, at: u64 },
 }
 

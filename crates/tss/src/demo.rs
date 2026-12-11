@@ -101,7 +101,7 @@ pub fn run(cli: &Cli, settings: &Settings, config: Option<PathBuf>) -> eyre::Res
                 },
             )
         }));
-    tss_tui::run(app, started.receive).wrap_err("running the interface")?;
+    tss_tui::run(app, started.receive).wrap_err(tss_strings::STRINGS.cli.running)?;
     Ok(ExitCode::SUCCESS)
 }
 

@@ -130,12 +130,6 @@ pub fn spinner(now: f64, ascii: bool) -> &'static str {
     }
 }
 
-/// The tick that says something is done, where a spinner turned while it
-/// wasn't.
-pub fn done_mark(ascii: bool) -> &'static str {
-    if ascii { "ok" } else { "✔" }
-}
-
 /// The spinner's step at `now`: a frame is due each time it changes.
 pub fn spin_step(now: f64) -> u64 {
     (now.max(0.0) / SPIN_STEP) as u64

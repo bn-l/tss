@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 use tracing::{debug, warn};
+use tss_strings::{STRINGS, fill};
 
 use crate::cache::{HashCache, Key, Learned, PREFIXES, Prefix, prefix};
 use crate::source::replaced;
@@ -233,14 +234,17 @@ pub(crate) fn not_read(path: &std::path::Path, what: &str, e: Option<&dyn std::f
 fn length_changed(actual: u64, expected: u64) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        format!("file length changed ({actual} bytes where {expected} were)"),
+        fill(
+            STRINGS.duplicates.length_changed,
+            &[("actual", &actual), ("expected", &expected)],
+        ),
     )
 }
 
 fn file_grew(expected: u64) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        format!("file grew past {expected} bytes while reading"),
+        fill(STRINGS.duplicates.grew, &[("expected", &expected)]),
     )
 }
 
@@ -308,7 +312,10 @@ fn read_all<F>(
     let e = match got {
         Ok(n) if n == len => return Some(m),
         Ok(n) => {
-            let e = io::Error::new(io::ErrorKind::UnexpectedEof, format!("{n} bytes where {len} were"));
+            let e = io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                fill(STRINGS.duplicates.short_read, &[("got", &n), ("expected", &len)]),
+            );
             not_read(&m.candidate.path, "a possible duplicate changed length", Some(&e));
             e
         }
@@ -976,7 +983,7 @@ fn catch_up<S: Source>(
         if n < len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("{n} bytes where {len} were"),
+                fill(STRINGS.duplicates.short_read, &[("got", &n), ("expected", &len)]),
             ));
         }
         read.fetch_add(len as u64, Ordering::Relaxed);
@@ -1014,7 +1021,7 @@ fn rest<S: Source>(
         if n < len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("{n} bytes where {len} were"),
+                fill(STRINGS.duplicates.short_read, &[("got", &n), ("expected", &len)]),
             ));
         }
         feed(&mut hasher, &buf[..len]);

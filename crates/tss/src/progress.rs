@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::json;
 use tss_ingest::Engine;
 use tss_scan::{Total, names};
+use tss_strings::{STRINGS, fill};
 
 use crate::cli::ProgressMode;
 use crate::output::{count, size};
@@ -46,27 +47,37 @@ impl Progress {
         // Progress is a courtesy: if stderr can't take it, the scan goes on.
         let _ = match self.mode {
             ProgressMode::Bar => {
+                let w = &STRINGS.progress;
                 let share = match p.total {
-                    Some(Total::Volume(all)) => format!("{} of {}, ", percent(p.allocated, all), size(all)),
-                    Some(Total::Estimate { bytes, .. }) => {
-                        format!("{} of about {}, ", percent(p.allocated, bytes), size(bytes))
-                    }
+                    Some(Total::Volume(all)) => fill(
+                        w.of_volume,
+                        &[("percent", &percent(p.allocated, all)), ("total", &size(all))],
+                    ),
+                    Some(Total::Estimate { bytes, .. }) => fill(
+                        w.of_estimate,
+                        &[("percent", &percent(p.allocated, bytes)), ("total", &size(bytes))],
+                    ),
                     None => String::new(),
                 };
-                let mut text = format!(
-                    "Scanning: {share}{} entries, {}, {:.1} s",
-                    count(p.entries),
-                    size(p.allocated),
-                    elapsed.as_secs_f64()
+                let mut text = fill(
+                    w.scanning,
+                    &[
+                        ("share", &share),
+                        ("count", &count(p.entries)),
+                        ("size", &size(p.allocated)),
+                        ("seconds", &format!("{:.1}", elapsed.as_secs_f64())),
+                    ],
                 );
                 if p.unreadable > 0 {
-                    text.push_str(&format!(", {} unreadable", count(p.unreadable as u64)));
+                    text.push_str(&fill(w.unreadable, &[("count", &count(p.unreadable as u64))]));
                 }
                 if let Some((path, since)) = stalls.first() {
-                    text.push_str(&format!(
-                        "; waiting on {} for {} s",
-                        shorten(&names::escape(path)),
-                        elapsed.saturating_sub(*since).as_secs()
+                    text.push_str(&fill(
+                        w.waiting,
+                        &[
+                            ("path", &shorten(&names::escape(path))),
+                            ("seconds", &elapsed.saturating_sub(*since).as_secs()),
+                        ],
                     ));
                 }
                 self.shown = true;

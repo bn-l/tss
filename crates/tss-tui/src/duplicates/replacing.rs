@@ -27,7 +27,6 @@ use crate::app::{App, Overlay};
 use crate::keys::{self, Action, Scope};
 use crate::model::{self, Item};
 use crate::panes;
-use crate::strings;
 use crate::text;
 use crate::ui::Ink;
 
@@ -242,7 +241,7 @@ fn start(app: &mut App, plan: Plan) {
     });
     if let Err(e) = spawned {
         warn!("can't start replacing: {e}");
-        app.say(e.to_string());
+        app.say(tss_strings::fill(app.words.replace.cant_start, &[("error", &e)]));
         return;
     }
     info!(
@@ -274,7 +273,7 @@ pub fn progress(app: &App) -> Option<String> {
         How::Link => w.linking,
     };
     let count = r.plan.pairs.len();
-    Some(strings::fill(
+    Some(tss_strings::fill(
         template,
         &[
             ("done", &text::count((count - r.left) as u64)),
@@ -302,7 +301,7 @@ pub fn poll(app: &mut App) -> bool {
                         let name = names::escape(&r.plan.pairs[i].0.name).into_owned();
                         warn!("not replaced: {why}");
                         debug!(path = %r.plan.pairs[i].0.path.display(), "not replaced");
-                        let said = strings::fill(app.words.replace.refused, &[("name", &name), ("why", &why)]);
+                        let said = tss_strings::fill(app.words.replace.refused, &[("name", &name), ("why", &why)]);
                         app.say(said);
                     }
                 }
@@ -350,7 +349,10 @@ fn finish(app: &mut App, r: &Replacing) {
         "replacing finished"
     );
     if done.is_empty() {
-        app.say_done(strings::fill(app.words.replace.refused_all, &[("count", &r.refused)]));
+        app.say_done(tss_strings::fill(
+            app.words.replace.refused_all,
+            &[("count", &r.refused)],
+        ));
         return;
     }
     app.space.refresh();
@@ -386,10 +388,13 @@ fn finish(app: &mut App, r: &Replacing) {
         How::Clone => app.words.replace.cloned,
         How::Link => app.words.replace.linked,
     };
-    let mut said = strings::fill(template, &[("count", &done.len()), ("size", &text::size(freed))]);
+    let mut said = tss_strings::fill(template, &[("count", &done.len()), ("size", &text::size(freed))]);
     if r.refused > 0 {
         said.push_str(" · ");
-        said.push_str(&strings::fill(app.words.delete.refused_count, &[("count", &r.refused)]));
+        said.push_str(&tss_strings::fill(
+            app.words.delete.refused_count,
+            &[("count", &r.refused)],
+        ));
     }
     app.say_done(said);
     if r.plan.how == How::Link {
@@ -447,7 +452,7 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, plan: &Plan) {
         How::Link => w.question_link,
     };
     let size: u64 = plan.pairs.iter().map(|(c, _)| c.size).sum();
-    let question = strings::fill(
+    let question = tss_strings::fill(
         question,
         &[
             ("count", &plan.pairs.len()),
@@ -458,7 +463,7 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, plan: &Plan) {
     for l in text::wrap(&question, usize::from(width)) {
         lines.push((l, Ink::new(th.text, th.panel).bold()));
     }
-    let frees = strings::fill(w.frees, &[("size", &text::size(plan.frees))]);
+    let frees = tss_strings::fill(w.frees, &[("size", &text::size(plan.frees))]);
     lines.push((frees, Ink::new(th.dim, th.panel)));
     lines.push((String::new(), Ink::new(th.dim, th.panel)));
     for para in [about, w.checked] {

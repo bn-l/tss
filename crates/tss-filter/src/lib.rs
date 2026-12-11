@@ -17,6 +17,7 @@ mod patterns;
 pub use class::FileClass;
 pub use filtered::{Changed, Filtered, InDir, Sums};
 use patterns::Patterns;
+use tss_strings::{STRINGS, fill};
 use tss_tree::{File, FileKind, Stats};
 
 /// Seconds in a day.
@@ -46,7 +47,10 @@ pub enum Field {
 
 /// A pattern that doesn't compile.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the {} pattern {pattern:?} isn't valid: {why}", match field { Field::Include => "include", Field::Exclude => "exclude" })]
+#[error("{}", fill(
+    match field { Field::Include => STRINGS.values.bad_include, Field::Exclude => STRINGS.values.bad_exclude },
+    &[("pattern", &format!("{pattern:?}")), ("why", why)],
+))]
 pub struct BadPattern {
     pub field: Field,
     pub pattern: String,
@@ -205,25 +209,30 @@ pub fn parse_age(text: &str) -> Result<u32, String> {
     let (number, unit) = t.split_at(split);
     let n: f64 = number
         .parse()
-        .map_err(|_| format!("{text:?} isn't an age such as 30d, 2w, 6mo or 1y"))?;
+        .map_err(|_| fill(STRINGS.values.not_age, &[("value", &format!("{text:?}"))]))?;
     let days = match unit.trim() {
         "d" | "day" | "days" => 1.0,
         "w" | "week" | "weeks" => 7.0,
         "mo" | "month" | "months" => 365.25 / 12.0,
         "y" | "year" | "years" => 365.25,
-        "" => return Err(format!("{text:?} needs a unit: d, w, mo or y")),
-        u => return Err(format!("{u:?} isn't a unit of age: d, w, mo or y")),
+        "" => {
+            return Err(fill(
+                STRINGS.values.age_unit_missing,
+                &[("value", &format!("{text:?}"))],
+            ));
+        }
+        u => return Err(fill(STRINGS.values.not_age_unit, &[("value", &format!("{u:?}"))])),
     };
     if !n.is_finite() || n < 0.0 {
-        return Err(format!("{text:?} isn't an age such as 30d, 2w, 6mo or 1y"));
+        return Err(fill(STRINGS.values.not_age, &[("value", &format!("{text:?}"))]));
     }
     let scaled = n * days;
     if scaled > 0.0 && scaled < 1.0 {
-        return Err(format!("{text:?} must be at least 1 day"));
+        return Err(fill(STRINGS.values.age_too_short, &[("value", &format!("{text:?}"))]));
     }
     let total = scaled.floor();
     if !(0.0..=f64::from(u32::MAX)).contains(&total) {
-        return Err(format!("{text:?} is too long ago"));
+        return Err(fill(STRINGS.values.age_too_long, &[("value", &format!("{text:?}"))]));
     }
     Ok(total as u32)
 }

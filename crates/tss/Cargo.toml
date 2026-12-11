@@ -11,6 +11,7 @@ name = "tss"
 path = "src/main.rs"
 
 [dependencies]
+tss-strings.workspace = true
 crossterm.workspace = true
 clap.workspace = true
 eyre.workspace = true

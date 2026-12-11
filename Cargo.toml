@@ -32,6 +32,7 @@ tss-snapshot = { path = "crates/tss-snapshot" }
 tss-watch = { path = "crates/tss-watch" }
 tss-os = { path = "crates/tss-os" }
 tss-smart = { path = "crates/tss-smart" }
+tss-strings = { path = "crates/tss-strings" }
 
 # These two move fast and must agree with each other, so they are pinned
 # exactly and upgraded together, on purpose.

@@ -3229,6 +3229,7 @@ dependencies = [
  "tss-scan",
  "tss-smart",
  "tss-snapshot",
+ "tss-strings",
  "tss-tree",
  "tss-tui",
  "tss-watch",
@@ -3246,6 +3247,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tss-os",
+ "tss-strings",
 ]
 
 [[package]]
@@ -3261,6 +3263,7 @@ dependencies = [
  "trash",
  "tss-os",
  "tss-scan",
+ "tss-strings",
 ]
 
 [[package]]
@@ -3282,6 +3285,7 @@ dependencies = [
  "tss-ingest",
  "tss-os",
  "tss-scan",
+ "tss-strings",
  "tss-tree",
  "xattr",
 ]
@@ -3306,6 +3310,7 @@ dependencies = [
  "tss-fakefs",
  "tss-ingest",
  "tss-scan",
+ "tss-strings",
  "tss-tree",
 ]
 
@@ -3370,6 +3375,7 @@ dependencies = [
  "tracing",
  "tss-fakefs",
  "tss-os",
+ "tss-strings",
 ]
 
 [[package]]
@@ -3383,6 +3389,7 @@ dependencies = [
  "tss-ingest",
  "tss-os",
  "tss-scan",
+ "tss-strings",
  "tss-tree",
 ]
 
@@ -3400,8 +3407,16 @@ dependencies = [
  "tss-fakefs",
  "tss-os",
  "tss-scan",
+ "tss-strings",
  "tss-tree",
  "zstd",
+]
+
+[[package]]
+name = "tss-strings"
+version = "0.1.0"
+dependencies = [
+ "toml",
 ]
 
 [[package]]
@@ -3415,6 +3430,7 @@ dependencies = [
  "tss-fakefs",
  "tss-os",
  "tss-scan",
+ "tss-strings",
  "zstd",
 ]
 
@@ -3438,7 +3454,6 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "terminal-colorsaurus",
- "toml",
  "tracing",
  "tss-config",
  "tss-delete",
@@ -3449,6 +3464,7 @@ dependencies = [
  "tss-os",
  "tss-scan",
  "tss-smart",
+ "tss-strings",
  "tss-tree",
  "tss-watch",
  "unicode-segmentation",
@@ -4010,6 +4026,7 @@ dependencies = [
  "tss-ingest",
  "tss-playground",
  "tss-scan",
+ "tss-strings",
  "tss-tree",
  "tss-tui",
  "xattr",

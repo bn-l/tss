@@ -5,10 +5,10 @@ use tss_scan::DirId;
 use super::*;
 use crate::frame;
 use crate::ncdu::Row;
-use crate::strings::STRINGS;
 use crate::testing::{AREA, folders_of, frame, press, scanned, text, until, until_asking};
 use crate::theme::{ColourScheme, Palette};
 use tss_filter::FileClass;
+use tss_strings::STRINGS;
 
 fn app(options: Options) -> App {
     App::new(scanned(11, 4_000), options)
@@ -2428,7 +2428,7 @@ fn the_status_bar_says_how_much_room_is_left_on_the_volume_of_the_folder_on_scre
 
     // Assert: what the volume says, as the status bar puts it.
     let free = app.space.free(device).expect("asked");
-    let said = strings::fill(STRINGS.status.free, &[("size", &crate::text::size(free))]);
+    let said = tss_strings::fill(STRINGS.status.free, &[("size", &crate::text::size(free))]);
     assert!(shown.contains(&said), "{said:?} not in {shown}");
     let close = tss_os::space::free(&root).expect("the volume says");
     assert!(free.abs_diff(close) < 1 << 30, "{free} against {close}");

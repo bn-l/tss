@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as Json};
 
+use tss_strings::{STRINGS, fill};
+
 use crate::settings::{ALL, RETIRED, Setting};
 use crate::value::Value;
 
@@ -15,13 +17,13 @@ use crate::value::Value;
 /// twice.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("can't read {}: {error}", .path.display())]
+    #[error("{}", fill(STRINGS.config.read, &[("path", &.path.display()), ("error", .error)]))]
     Read { path: PathBuf, error: io::Error },
-    #[error("{} isn't valid JSON: {error}", .path.display())]
+    #[error("{}", fill(STRINGS.config.json, &[("path", &.path.display()), ("error", .error)]))]
     Json { path: PathBuf, error: serde_json::Error },
-    #[error("{} must hold a JSON object, with one object inside it for each group of settings", .path.display())]
+    #[error("{}", fill(STRINGS.config.not_an_object, &[("path", &.path.display())]))]
     NotAnObject { path: PathBuf },
-    #[error("can't write {}: {error}", .path.display())]
+    #[error("{}", fill(STRINGS.config.write, &[("path", &.path.display()), ("error", .error)]))]
     Write { path: PathBuf, error: io::Error },
 }
 
@@ -82,11 +84,14 @@ impl ConfigFile {
         for (group, keys) in &self.groups {
             let retired_group = RETIRED.iter().any(|(g, _)| g == group);
             if !groups.contains(&group.as_str()) && !retired_group {
-                out.push(format!("{at}: there's no group \"{group}\"{}", nearest(group, &groups)));
+                out.push(fill(
+                    STRINGS.config.no_group,
+                    &[("at", &at), ("group", group), ("nearest", &nearest(group, &groups))],
+                ));
                 continue;
             }
             let Json::Object(keys) = keys else {
-                out.push(format!("{at}: \"{group}\" must be an object of settings"));
+                out.push(fill(STRINGS.config.not_object, &[("at", &at), ("group", group)]));
                 continue;
             };
             let known: Vec<&str> = ALL
@@ -97,9 +102,14 @@ impl ConfigFile {
             let unknown =
                 |k: &&String| !known.contains(&k.as_str()) && !RETIRED.contains(&(group.as_str(), k.as_str()));
             for key in keys.keys().filter(unknown) {
-                out.push(format!(
-                    "{at}: \"{group}\" has no setting \"{key}\"{}",
-                    nearest(key, &known)
+                out.push(fill(
+                    STRINGS.config.no_setting,
+                    &[
+                        ("at", &at),
+                        ("group", group),
+                        ("key", key),
+                        ("nearest", &nearest(key, &known)),
+                    ],
                 ));
             }
         }
@@ -127,7 +137,7 @@ fn nearest(word: &str, among: &[&str]) -> String {
         .map(|c| (strsim::levenshtein(word, c), *c))
         .filter(|&(d, _)| d <= 3)
         .min()
-        .map(|(_, c)| format!("; did you mean \"{c}\"?"))
+        .map(|(_, c)| fill(STRINGS.config.nearest, &[("name", &c)]))
         .unwrap_or_default()
 }
 

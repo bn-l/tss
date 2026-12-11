@@ -11,7 +11,6 @@ use ratatui::layout::Rect;
 use crate::app::{App, Overlay};
 use crate::keys::{self, Scope};
 use crate::panes;
-use crate::strings;
 use crate::text;
 use crate::ui::{self, Ink};
 
@@ -178,7 +177,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect, scroll: usize, search: 
         );
     }
     if lines.is_empty() {
-        let none = strings::fill(words.no_match, &[("query", &search)]);
+        let none = tss_strings::fill(words.no_match, &[("query", &search)]);
         ui::put(
             buf,
             r.x + 3,
@@ -245,7 +244,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect, scroll: usize, search: 
                 Ink::new(th.accent, th.panel),
             );
         }
-        let at = strings::fill(
+        let at = tss_strings::fill(
             app.words.help.position,
             &[
                 ("from", &(scroll + 1)),

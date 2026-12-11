@@ -93,7 +93,7 @@ fn main() -> Result<ExitCode> {
         }
         Task::Hotkeys { check } => {
             let path = xtask::repo_root().join("hotkeys.md");
-            let written = tss_tui::keys::markdown(&tss_tui::strings::STRINGS);
+            let written = tss_tui::keys::markdown(&tss_strings::STRINGS);
             let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
             match (check, on_disk == written) {
                 (_, true) => println!("{} matches the key bindings.", path.display()),

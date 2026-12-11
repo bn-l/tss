@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::*;
-use crate::strings::STRINGS;
+use tss_strings::STRINGS;
 
 #[test]
 fn no_key_does_two_things_in_one_place() {

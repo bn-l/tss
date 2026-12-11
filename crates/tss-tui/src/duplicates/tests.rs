@@ -7,8 +7,8 @@ use tss_duplicates::{Disk, Reading};
 
 use super::*;
 use crate::app::{Options, Tab};
-use crate::strings::STRINGS;
 use crate::testing::{screen_rows, spinning};
+use tss_strings::STRINGS;
 
 const AREA: Rect = Rect {
     x: 0,
@@ -845,7 +845,7 @@ fn the_header_says_how_many_files_could_not_be_read() {
 
     // Assert
     let head = text(&buf);
-    let said = strings::fill(app.words.duplicates.failed, &[("count", &1)]);
+    let said = tss_strings::fill(app.words.duplicates.failed, &[("count", &1)]);
     assert!(head.contains(&said), "{head}");
 }
 

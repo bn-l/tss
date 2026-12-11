@@ -1,0 +1,13 @@
+[package]
+name = "tss-strings"
+description = "Every word tss shows, from strings.toml: the interface's, the command line's, and the reasons each crate gives"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+toml = "1.2"
+
+[lints]
+workspace = true
