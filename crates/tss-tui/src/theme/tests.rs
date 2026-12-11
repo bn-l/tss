@@ -184,7 +184,7 @@ fn auto_is_light_on_a_light_terminal_and_dark_on_any_other() {
 }
 
 #[test]
-fn a_marked_row_is_inverted_on_the_accent_darker_in_light_and_the_cursor_still_shows() {
+fn a_marked_row_is_inverted_in_the_accents_colour_dark_in_light_and_the_cursor_still_shows() {
     for scheme in [ColourScheme::Dark, ColourScheme::Light] {
         for &ncdu in NcduBars::ALL {
             // Arrange
@@ -196,10 +196,13 @@ fn a_marked_row_is_inverted_on_the_accent_darker_in_light_and_the_cursor_still_s
             // Assert
             let what = format!("{ncdu:?} in {scheme:?}");
             assert!(marked.inverted && both.inverted, "{what}");
-            assert_eq!(
-                (marked.bg, marked.text),
-                (th.accent, th.accent_text),
-                "{what}: not inverted"
+            let hue = |c: Rgb| Lch::from_rgb(c).h;
+            let apart = (hue(marked.bg) - hue(th.accent)).rem_euclid(360.0);
+            assert!(
+                apart.min(360.0 - apart) <= 10.0,
+                "{what}: {:?} isn't the accent's colour, {:?}",
+                marked.bg,
+                th.accent
             );
             for row in [marked, both] {
                 let contrast = (row.text.lightness() - row.bg.lightness()).abs();

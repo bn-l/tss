@@ -33,6 +33,18 @@ impl Item {
     }
 }
 
+/// Whether there are `items` and every one is among `marks`: a group's
+/// line is drawn marked then, as Space on it marks just those.
+pub fn all_marked(mut items: impl Iterator<Item = Item>, marks: &std::collections::BTreeSet<Item>) -> bool {
+    let mut any = false;
+    !marks.is_empty()
+        && items.all(|i| {
+            any = true;
+            marks.contains(&i)
+        })
+        && any
+}
+
 /// FNV-1a: quick on short names, and spread well enough that two names in
 /// one folder never meet in practice. Only the interface's identities use
 /// it; nothing is ever decided by it alone.

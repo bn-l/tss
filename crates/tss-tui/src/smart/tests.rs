@@ -267,6 +267,57 @@ fn a_ticked_item_is_drawn_inverted_and_one_that_can_t_be_ticked_keeps_its_dot() 
 }
 
 #[test]
+fn a_category_whose_items_are_all_marked_looks_as_they_do_once_they_are() {
+    // Arrange: the category open, the cursor on a level's line, off it and
+    // its item; how both look before.
+    let home = home();
+    let mut app = app(&home, Options::default());
+    choose_item(&mut app, &home, "loose/node_modules");
+    let category = Row::Group(Group::Category(Level::Review, "dev.deps"));
+    let to_a_level = |app: &mut App| choose(app, |_, r| matches!(r, Row::Group(Group::Level(_))));
+    to_a_level(&mut app);
+    let before = frame(&mut app);
+
+    // Act: Space on the category, which marks its one item; the cursor back.
+    choose(&mut app, |_, r| r == category);
+    press(&mut app, KeyCode::Char(' '));
+    to_a_level(&mut app);
+    let after = frame(&mut app);
+
+    // Assert: both lines changed, alike.
+    let rows = app.smart.rows().to_vec();
+    let at = |r: Row| rows.iter().position(|&x| x == r).expect("the line");
+    let item_row = Row::Item(
+        app.smart
+            .items()
+            .iter()
+            .position(|m| m.found.path == home.root.join("loose/node_modules"))
+            .expect("matched"),
+    );
+    let item_y = (0..AREA.height)
+        .find(|&y| {
+            (0..AREA.width)
+                .map(|x| after[(x, y)].symbol())
+                .collect::<String>()
+                .contains("loose/node_modules")
+        })
+        .expect("the item on screen");
+    let category_y = item_y - (at(item_row) - at(category)) as u16;
+    let ground = |buf: &Buffer, y: u16| buf[(AREA.width - 2, y)].bg;
+    assert_eq!(app.marks.len(), 1);
+    assert_ne!(
+        ground(&before, item_y),
+        ground(&after, item_y),
+        "the item looks as before"
+    );
+    assert_eq!(
+        ground(&after, category_y),
+        ground(&after, item_y),
+        "the category looks unlike its item"
+    );
+}
+
+#[test]
 fn space_ticks_the_chosen_item_and_moves_to_the_next_row() {
     // Arrange
     let home = home();

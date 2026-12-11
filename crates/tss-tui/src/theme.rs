@@ -111,6 +111,15 @@ const INK: Lch = Lch::new(0.24, 0.02, 265.0);
 /// towards the cursor's band, so the cursor shows.
 const CURSOR_ON_MARK: f64 = 0.25;
 
+/// How much lighter than the accent a marked row's ground is on the Light
+/// theme: the accent mirrored is a deep purple, heavy across a whole row.
+/// Its light text must still read on it, at 4.5 to 1 at least: dimmed by
+/// [`MARKED_DIM`], 4.8 to 1 on a terminal's cream ground.
+const MARK_LIGHTER: f64 = 0.08;
+
+/// How far a marked row's secondary text is mixed towards its ground.
+const MARKED_DIM: f64 = 0.15;
+
 /// The least chroma a colour has on the Light theme's background, so it
 /// still reads as a colour once darkened.
 const LIGHT_CHROMA: f64 = 0.08;
@@ -177,6 +186,9 @@ pub struct Theme {
     pub faint: Rgb,
     pub accent: Rgb,
     pub accent_text: Rgb,
+    /// The ground of a marked row, drawn inverted ([`Theme::row`]), its
+    /// text in [`Theme::accent_text`].
+    pub mark: Rgb,
     pub error: Rgb,
     pub good: Rgb,
     pub warn: Rgb,
@@ -258,6 +270,7 @@ impl Theme {
             t.list_kind = Some((lavender, lavender));
             t.accent = lavender.to_rgb();
             t.accent_text = sonokai::BLACK;
+            t.mark = t.accent;
         }
         t
     }
@@ -277,6 +290,7 @@ impl Theme {
             faint: GREY,
             accent: YELLOW,
             accent_text: BLACK,
+            mark: YELLOW,
             error: RED,
             good: GREEN,
             warn: ORANGE,
@@ -340,6 +354,10 @@ impl Theme {
             faint: text.mix(bg, 0.5),
             accent: mirror_rgb(self.accent),
             accent_text: bg,
+            mark: {
+                let m = mirror(Lch::from_rgb(self.mark));
+                m.with_l(m.l + MARK_LIGHTER).to_rgb()
+            },
             error: mirror_rgb(self.error),
             good: mirror_rgb(self.good),
             warn: mirror_rgb(self.warn),
@@ -359,15 +377,15 @@ impl Theme {
     pub fn row(&self, chosen: bool, marked: bool) -> RowLook {
         if marked && self.inverts_marks() {
             let bg = if chosen {
-                self.accent.mix(self.chrome_hi, CURSOR_ON_MARK)
+                self.mark.mix(self.chrome_hi, CURSOR_ON_MARK)
             } else {
-                self.accent
+                self.mark
             };
             let text = self.accent_text;
             RowLook {
                 bg,
                 text,
-                dim: text.mix(bg, 0.25),
+                dim: text.mix(bg, MARKED_DIM),
                 faint: text.mix(bg, 0.45),
                 inverted: true,
             }

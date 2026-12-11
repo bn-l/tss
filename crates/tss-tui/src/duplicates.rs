@@ -1243,6 +1243,11 @@ pub fn under_cursor(app: &App) -> Vec<Item> {
     }
 }
 
+/// What marking group `l` marks: each of its copies that may go.
+fn markable(l: &Listed) -> impl Iterator<Item = Item> + '_ {
+    l.removable.iter().map(move |&c| copy_item(l, c))
+}
+
 /// The item copy `c` of group `l` is, as marks keep it.
 fn copy_item(l: &Listed, c: usize) -> Item {
     let copy = &l.copies[c];
@@ -1410,10 +1415,7 @@ pub fn act(app: &mut App, action: Action) {
                     app.say(app.words.duplicates.original);
                     return;
                 }
-                Some(Row::Group(g)) => {
-                    let l = &d.list[*g];
-                    l.removable.iter().map(|&c| copy_item(l, c)).collect()
-                }
+                Some(Row::Group(g)) => markable(&d.list[*g]).collect(),
                 None => return,
             };
             if items.iter().all(|i| app.marks.contains(i)) {
@@ -1699,30 +1701,45 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let now = tss_os::time::unix_now();
     for (i, row) in d.rows.iter().enumerate().skip(d.scroll).take(h) {
         let y = body.y + (i - d.scroll) as u16;
-        let marked = matches!(*row, Row::Copy(g, c) if app.marks.contains(&copy_item(&d.list[g], c)));
-        let bg = th.row(i == d.cursor, marked).bg;
+        // A group's line is marked once every copy that may go is.
+        let marked = match *row {
+            Row::Copy(g, c) => app.marks.contains(&copy_item(&d.list[g], c)),
+            Row::Group(g) => model::all_marked(markable(&d.list[g]), &app.marks),
+        };
+        let look = th.row(i == d.cursor, marked);
+        let bg = look.bg;
+        // Accent on a marked row, inverted, would vanish into it.
+        let accent = if look.inverted { look.text } else { th.accent };
         ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
         if marked && !th.inverts_marks() {
-            ui::put(buf, r.x + 6, y, "●", 1, Ink::new(th.accent, bg));
+            let x = if matches!(row, Row::Group(_)) { r.x + 1 } else { r.x + 6 };
+            ui::put(buf, x, y, "●", 1, Ink::new(th.accent, bg));
         }
         match *row {
             Row::Group(g) => {
                 let l = &d.list[g];
                 let open = d.open.contains(&l.key);
-                let mut x = ui::put(buf, r.x + 2, y, if open { "▾ " } else { "▸ " }, 2, Ink::new(th.dim, bg));
+                let mut x = ui::put(
+                    buf,
+                    r.x + 2,
+                    y,
+                    if open { "▾ " } else { "▸ " },
+                    2,
+                    Ink::new(look.dim, bg),
+                );
                 x = ui::put(
                     buf,
                     x,
                     y,
                     &format!("{:>9}", text::size(l.waste)),
                     9,
-                    Ink::new(th.text, bg).bold(),
+                    Ink::new(look.text, bg).bold(),
                 ) + 3;
                 let kind = format!("{} ×{}", if l.folder { w.folder } else { w.file }, l.copies.len());
                 let kind_ink = if l.folder {
-                    Ink::new(th.accent, bg)
+                    Ink::new(accent, bg)
                 } else {
-                    Ink::new(th.dim, bg)
+                    Ink::new(look.dim, bg)
                 };
                 x = ui::put(buf, x, y, &format!("{kind:<10}"), 10, kind_ink) + 1;
                 let name = names::escape(&l.copies[l.original].name).into_owned();
@@ -1733,14 +1750,14 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                     y,
                     &text::truncate_middle(&name, usize::from(room)),
                     room,
-                    Ink::new(th.text, bg),
+                    Ink::new(look.text, bg),
                 );
                 let each = if l.clones {
                     w.clones.to_owned()
                 } else {
                     strings::fill(w.each, &[("size", &text::size(l.size))])
                 };
-                ui::put_right(buf, r.right() - 2, y, &each, Ink::new(th.faint, bg));
+                ui::put_right(buf, r.right() - 2, y, &each, Ink::new(look.faint, bg));
             }
             Row::Copy(g, c) => {
                 let l = &d.list[g];
@@ -1754,15 +1771,15 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                     y,
                     if is_original { "★ " } else { "  " },
                     2,
-                    Ink::new(th.accent, bg),
+                    Ink::new(accent, bg),
                 );
                 let path = relative(&top, &copy.path);
                 let room = r.right().saturating_sub(x + 24);
-                let ink = Ink::new(if is_original { th.text } else { th.dim }, bg);
+                let ink = Ink::new(if is_original { look.text } else { look.dim }, bg);
                 ui::put(buf, x, y, &text::truncate_middle(&path, usize::from(room)), room, ink);
                 let days = now.saturating_sub(copy.mtime) / 86_400;
                 let modified = strings::fill(w.modified, &[("age", &text::age(days))]);
-                ui::put_right(buf, r.right() - 2, y, &modified, Ink::new(th.faint, bg));
+                ui::put_right(buf, r.right() - 2, y, &modified, Ink::new(look.faint, bg));
             }
         }
     }

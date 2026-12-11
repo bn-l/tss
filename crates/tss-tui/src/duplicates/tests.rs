@@ -2242,7 +2242,10 @@ mod original_checked {
 
 /// Copies marked with Space, across groups.
 mod marking {
+    use ratatui::style::Color;
+
     use super::*;
+    use crate::theme::ColourScheme;
 
     /// Three groups of two files each, the first of each older, the
     /// original: (a, b), (c, d), (e, f).
@@ -2262,6 +2265,140 @@ mod marking {
 
     fn group_of(name: &'static str) -> impl Fn(&Row, &[Listed]) -> bool {
         move |r, listed| matches!(r, Row::Group(g) if listed[*g].copies.iter().any(|c| c.name == name.as_bytes()))
+    }
+
+    /// A frame, read as lines of text.
+    struct Seen(Buffer);
+
+    impl Seen {
+        fn of(app: &mut App) -> Seen {
+            Seen(crate::testing::frame(app))
+        }
+
+        /// The line showing `what`, and where on it `what` begins.
+        fn find(&self, what: &str) -> (u16, u16) {
+            (0..AREA.height)
+                .find_map(|y| {
+                    let line: Vec<&str> = (0..AREA.width).map(|x| self.0[(x, y)].symbol()).collect();
+                    let at = line.concat().find(what)?;
+                    let x = line
+                        .iter()
+                        .scan(0, |n, s| {
+                            *n += s.len();
+                            Some(*n)
+                        })
+                        .position(|n| n > at)?;
+                    Some((y, x as u16))
+                })
+                .unwrap_or_else(|| panic!("{what} not on screen"))
+        }
+
+        /// The ground of the line showing `what`.
+        fn ground(&self, what: &str) -> Color {
+            let (y, _) = self.find(what);
+            self.0[(AREA.width - 2, y)].bg
+        }
+
+        /// The colour `what` is written in, and the ground under it.
+        fn ink(&self, what: &str) -> (Color, Color) {
+            let (y, x) = self.find(what);
+            (self.0[(x, y)].fg, self.0[(x, y)].bg)
+        }
+    }
+
+    /// The WCAG contrast ratio of two colours: 1 for one on itself, 21 for
+    /// black on white; 4.5 is enough for text to read easily.
+    fn contrast(a: Color, b: Color) -> f64 {
+        let luminance = |c: Color| {
+            let Color::Rgb(r, g, b) = c else {
+                panic!("{c:?} isn't RGB")
+            };
+            let linear = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.039_28 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        };
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn a_group_looks_marked_once_every_copy_that_may_go_is_and_a_marked_copy_as_on_ncdu_and_readable() {
+        for scheme in [ColourScheme::Dark, ColourScheme::Light] {
+            // Arrange: a.bin, older, the original of b.bin and c.bin. Light
+            // in the colours a real terminal gave on 11 Dec.
+            let dir = tempfile::tempdir().expect("a temporary folder");
+            let root = dir.path().join("home");
+            std::fs::create_dir_all(&root).expect("a folder");
+            for name in ["a.bin", "b.bin", "c.bin"] {
+                std::fs::write(root.join(name), bytes(4, 2 << 20)).expect("a file");
+            }
+            older(&root, &["a.bin"]);
+            let mut app = App::new(
+                scan(&root),
+                Options {
+                    tab: Tab::Duplicates,
+                    look: crate::theme::Look {
+                        scheme,
+                        ..crate::theme::Look::default()
+                    },
+                    ..Options::default()
+                },
+            );
+            app.colours_answered(Some(crate::theme::Colours {
+                text: crate::color::Rgb(44, 35, 46),
+                background: crate::color::Rgb(248, 239, 231),
+            }));
+            let mut app = settled_over(app, &root, &dir.path().join("trash"));
+            press(&mut app, KeyCode::Enter);
+            let copy = |name: &'static str| move |r: &Row, listed: &[Listed]| matches!(r, Row::Copy(g, c) if listed[*g].copies[*c].name == name.as_bytes());
+
+            // Act: b marked, the cursor on the original; then c too; then
+            // the ncdu tab, its cursor on a.bin.
+            choose(&mut app, copy("b.bin"));
+            press(&mut app, KeyCode::Char(' '));
+            choose(&mut app, copy("a.bin"));
+            let partly = Seen::of(&mut app);
+            choose(&mut app, copy("c.bin"));
+            press(&mut app, KeyCode::Char(' '));
+            choose(&mut app, copy("a.bin"));
+            let whole = Seen::of(&mut app);
+            app.tab = Tab::Ncdu;
+            app.selected = Some(Item::file(DirId::ROOT, b"a.bin"));
+            let ncdu = Seen::of(&mut app);
+
+            // Assert
+            let group = "file ×3";
+            assert_ne!(
+                partly.ground(group),
+                partly.ground("b.bin"),
+                "{scheme:?}: marked with c not"
+            );
+            assert_eq!(
+                whole.ground(group),
+                whole.ground("b.bin"),
+                "{scheme:?}: unmarked with all marked"
+            );
+            assert_eq!(whole.ground("c.bin"), whole.ground("b.bin"), "{scheme:?}");
+            assert_eq!(
+                whole.ground("b.bin"),
+                ncdu.ground("b.bin"),
+                "{scheme:?}: unlike on ncdu"
+            );
+            for what in ["b.bin", group] {
+                let (ink, ground) = whole.ink(what);
+                let ratio = contrast(ink, ground);
+                assert!(
+                    ratio >= 4.5,
+                    "{scheme:?}: {what} marked is hard to read: {ratio:.1} to 1"
+                );
+            }
+        }
     }
 
     #[test]

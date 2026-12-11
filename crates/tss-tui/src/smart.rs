@@ -672,6 +672,14 @@ fn protected_why(w: &'static Strings, p: Protected) -> &'static str {
 
 /// Ticks or unticks the chosen item, or every item of the chosen group:
 /// those that may be ticked.
+/// What marking group `g` of `items` marks: those of its items that can be.
+fn markable(items: &[Match], g: Group) -> impl Iterator<Item = Item> + '_ {
+    items
+        .iter()
+        .filter(move |m| g.holds(m) && m.tickable())
+        .map(Match::item)
+}
+
 fn tick(app: &mut App) {
     let w = app.words;
     if app.read_only {
@@ -692,12 +700,7 @@ fn tick(app: &mut App) {
             }
             vec![m.item()]
         }
-        Row::Group(g) => s
-            .items()
-            .iter()
-            .filter(|m| g.holds(m) && m.tickable())
-            .map(Match::item)
-            .collect(),
+        Row::Group(g) => markable(s.items(), g).collect(),
     };
     if items.iter().all(|i| app.marks.contains(i)) {
         for i in &items {
@@ -961,10 +964,17 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let now = tss_os::time::unix_now();
     for (i, row) in s.rows.iter().enumerate().skip(s.scroll).take(h) {
         let y = body.y + (i - s.scroll) as u16;
-        let ticked = matches!(*row, Row::Item(n) if marks.contains(&m.items[n].item()));
+        // A group's line is marked once every item of it that can be is.
+        let ticked = match *row {
+            Row::Item(n) => marks.contains(&m.items[n].item()),
+            Row::Group(g) => model::all_marked(markable(&m.items, g), &marks),
+        };
         let look = th.row(i == cursor, ticked);
         let bg = look.bg;
         ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
+        if ticked && !th.inverts_marks() && matches!(row, Row::Group(_)) {
+            ui::put(buf, r.x + 1, y, "●", 1, Ink::new(th.accent, bg));
+        }
         let open = |g: Group| {
             if g.open_at_first() != s.toggled.contains(&g) {
                 "▾ "
