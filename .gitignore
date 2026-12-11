@@ -1,10 +1,10 @@
-
 **/.env
 target/
 **/*.rs.bk
 *.pdb
 Cargo.lock.bak
+__pycache__/
+.DS_Store
 
 # Generated fixture trees: never commit, never point tools at anything else
 /fixtures/
-/.DS_Store
