@@ -633,6 +633,7 @@ fn set_modified(path: &Path, at: SystemTime) {
 fn quiet(app: &App) -> bool {
     !app.dirty
         && app.capturing.is_none()
+        && !app.smart.rechecking()
         && !app.job_running()
         && !app.scanning()
         && !app.spinning()

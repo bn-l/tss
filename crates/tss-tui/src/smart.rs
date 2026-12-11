@@ -405,6 +405,12 @@ impl Smart {
         }
     }
 
+    /// Whether the marked items are being checked again before a delete
+    /// asks about them: its dialog is still to open.
+    pub fn rechecking(&self) -> bool {
+        self.rechecking.is_some()
+    }
+
     /// The matches, once worked out.
     pub fn matches(&self) -> Option<&Matches> {
         self.found.get()
