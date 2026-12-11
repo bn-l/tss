@@ -237,8 +237,10 @@ pub fn run_on(
             // Only a scan of everything, not a snapshot opened (5.6).
             if finish == Finish::Everything {
                 let (hard_linked, most_names) = app.tree().map_or((0, 0), tss_tree::Tree::hard_linked);
+                // Since tss started, not how long this scan took: for a fresh
+                // scan of everything, "scan: done" says that.
                 info!(
-                    seconds = start.elapsed().as_secs_f64(),
+                    since_start = start.elapsed().as_secs_f64(),
                     entries = p.entries,
                     unreadable = p.unreadable,
                     tree_bytes = app.tree().map_or(0, tss_tree::Tree::memory),
