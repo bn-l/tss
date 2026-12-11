@@ -36,7 +36,7 @@ pub fn start(path: &Path, level: LevelFilter) -> Option<WorkerGuard> {
                 .thread_name("tss-log")
                 .finish(file);
             tracing_subscriber::fmt()
-                .with_writer(writer)
+                .with_writer(move || OneLine(writer.clone()))
                 .with_ansi(false)
                 .with_thread_names(true)
                 .with_max_level(level)
@@ -50,6 +50,39 @@ pub fn start(path: &Path, level: LevelFilter) -> Option<WorkerGuard> {
             );
             None
         }
+    }
+}
+
+/// Writes each record, which the log's formatter hands over whole, as one
+/// line with no control character in it: one from a name or a message
+/// goes escaped, a newline as `\n`, an escape as `\u{1b}`. So every line
+/// of the log is a record, a file named to look like one can't add a line,
+/// and reading the log in a terminal can't set it doing anything.
+struct OneLine<W>(W);
+
+impl<W: Write> Write for OneLine<W> {
+    fn write(&mut self, record: &[u8]) -> std::io::Result<usize> {
+        let (body, end) = match record.strip_suffix(b"\n") {
+            Some(body) => (body, "\n"),
+            None => (record, ""),
+        };
+        let mut line = String::with_capacity(record.len() + 8);
+        for c in String::from_utf8_lossy(body).chars() {
+            match c {
+                '\n' => line.push_str("\\n"),
+                '\r' => line.push_str("\\r"),
+                '\t' => line.push_str("\\t"),
+                c if c.is_control() => line.push_str(&c.escape_unicode().to_string()),
+                c => line.push(c),
+            }
+        }
+        line.push_str(end);
+        self.0.write_all(line.as_bytes())?;
+        Ok(record.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
     }
 }
 

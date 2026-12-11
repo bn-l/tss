@@ -55,7 +55,9 @@ const ESTIMATE_FOR: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
     let (cli, matches) = cli::parse();
-    match run(&cli, &matches) {
+    // Kept until tss ends, so an error that ends it is logged too.
+    let mut log = None;
+    match run(&cli, &matches, &mut log) {
         Ok(code) => code,
         Err(e) => {
             error!("{e:#}");
@@ -65,10 +67,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: &Cli, matches: &ArgMatches) -> eyre::Result<ExitCode> {
+fn run(
+    cli: &Cli,
+    matches: &ArgMatches,
+    log_kept: &mut Option<tracing_appender::non_blocking::WorkerGuard>,
+) -> eyre::Result<ExitCode> {
     let locations = Locations::from_env()?;
     let log = cli.log_file.as_deref().unwrap_or(&locations.log);
-    let _log = logging::start(log, cli.log_level);
+    *log_kept = logging::start(log, cli.log_level);
     logging::panic_hook(log.parent().unwrap_or(Path::new(".")).to_owned());
     let open_files = tss_scan::raise_open_file_limit();
     info!(?open_files, "the open-file limit, after raising it");

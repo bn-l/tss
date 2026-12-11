@@ -659,21 +659,6 @@ fn an_unknown_key_in_the_config_file_is_reported_with_the_nearest_one_and_ignore
 }
 
 #[test]
-fn a_config_file_that_isnt_json_stops_tss_with_2() {
-    // Arrange
-    let s = Sandbox::new();
-    fs::write(s.state("config.json"), "{ scan: threads = 2 }").expect("config");
-    let tree = s.tree();
-
-    // Act
-    let out = s.tss([tree.as_os_str()]);
-
-    // Assert
-    assert_eq!(out.status.code(), Some(2));
-    assert!(stderr(&out).contains("isn't valid JSON"), "{}", stderr(&out));
-}
-
-#[test]
 fn a_tree_changing_while_it_is_scanned_never_crashes_the_scan() {
     // Arrange: a thread makes and deletes files the whole time.
     let s = Sandbox::new();
@@ -1502,6 +1487,90 @@ fn without_a_home_folder_tss_runs_when_every_path_of_its_own_is_given() {
     // Assert
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!stdout(&out).is_empty());
+}
+
+#[test]
+fn with_its_config_cache_and_log_folders_unwritable_tss_still_scans_and_says_what_it_couldnt_keep() {
+    // Root may write anywhere: nothing to see.
+    if tss_os::user::uid() == 0 {
+        return;
+    }
+
+    // Arrange: one folder, read-only, for all of tss's own files.
+    let s = Sandbox::new();
+    fs::write(s.tree().join("a.bin"), vec![1u8; 9_000]).expect("a file");
+    let own = s.state("locked");
+    fs::create_dir(&own).expect("a folder");
+    fs::set_permissions(&own, Permissions::from_mode(0o500)).expect("read-only");
+
+    // Act
+    let out = Command::new(env!("CARGO_BIN_EXE_tss"))
+        .args(["--progress", "none", "-n", "-s"])
+        .arg(s.tree())
+        .env("TSS_CONFIG_PATH", own.join("config.json"))
+        .env("TSS_CACHE_DIR", own.join("cache"))
+        .env("TSS_LOG", own.join("tss.log"))
+        .env("TSS_TRASH_DIR", own.join("trash"))
+        .output()
+        .expect("tss runs");
+    fs::set_permissions(&own, Permissions::from_mode(0o700)).expect("writable");
+
+    // Assert
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains(&*s.tree().to_string_lossy()), "{}", stdout(&out));
+    assert!(stderr(&out).contains("can't write the log"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_config_file_that_isnt_json_stops_tss_saying_so_once_and_the_log_says_why() {
+    // Arrange
+    let s = Sandbox::new();
+    fs::write(s.state("config.json"), "{not json").expect("a broken config file");
+
+    // Act
+    let out = s.tss([os(b"-n"), s.tree().as_os_str()]);
+
+    // Assert: one line, naming the file and what is wrong, once; the log
+    // has it too.
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    let lines: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(
+        lines[0].starts_with("tss: ") && lines[0].contains("config.json isn't valid JSON"),
+        "{err}"
+    );
+    assert_eq!(lines[0].matches("line 1 column 2").count(), 1, "{err}");
+    assert!(s.log().contains("isn't valid JSON"), "{}", s.log());
+}
+
+#[test]
+fn a_name_holding_a_newline_or_an_escape_leaves_every_line_of_the_log_one_whole_record() {
+    // Arrange: the scan to be written to a file whose name holds a newline
+    // and a line made to look like one of the log's, and an escape.
+    let s = Sandbox::new();
+    fs::write(s.tree().join("a.bin"), b"some bytes").expect("a file");
+    let forged = "2026-01-01T00:00:00.000000Z ERROR tss: forged";
+    let out_file = s.state(&format!("scan\n{forged}\r\u{1b}[2J.json"));
+
+    // Act
+    let out = s.tss([os(b"-o"), out_file.as_os_str(), s.tree().as_os_str()]);
+
+    // Assert: the scan written, the log saying so; every line of it begins
+    // as a record does, and none is the forged one or holds a control
+    // character.
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(out_file.exists());
+    let log = s.log();
+    assert!(log.contains("the scan written"), "{log}");
+    for line in log.lines() {
+        assert!(
+            line.starts_with(char::is_numeric),
+            "a line that isn't a record: {line:?}"
+        );
+        assert!(!line.starts_with(forged), "a forged line: {line:?}");
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+    }
 }
 
 #[test]
