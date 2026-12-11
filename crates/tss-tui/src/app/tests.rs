@@ -6,7 +6,7 @@ use super::*;
 use crate::frame;
 use crate::ncdu::Row;
 use crate::strings::STRINGS;
-use crate::testing::{AREA, frame, press, scanned, text, until, until_asking};
+use crate::testing::{AREA, folders_of, frame, press, scanned, text, until, until_asking};
 use crate::theme::{ColourScheme, Palette};
 use tss_filter::FileClass;
 
@@ -885,20 +885,6 @@ fn let_come(held: &std::sync::Mutex<Vec<(std::path::PathBuf, Listed)>>) {
     for (path, done) in held.lock().expect("the held listings").drain(..) {
         done(tss_scan::listing(&tss_scan::portable::Portable, &path));
     }
-}
-
-/// Every folder of `tree` by its path below the top, with its totals: to
-/// compare a tree with a scan of the same disk.
-fn folders_of(tree: &tss_tree::Tree) -> std::collections::BTreeMap<Vec<u8>, tss_tree::Totals> {
-    let mut out = std::collections::BTreeMap::new();
-    let mut stack = vec![(DirId::ROOT, Vec::new())];
-    while let Some((d, path)) = stack.pop() {
-        for c in tree.children(d) {
-            stack.push((c, tss_scan::names::join([path.as_slice(), tree.name(c)])));
-        }
-        out.insert(path, tree.totals(d));
-    }
-    out
 }
 
 #[test]

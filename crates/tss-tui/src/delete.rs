@@ -135,7 +135,7 @@ impl Deleting {
 
 /// A folder that held items deleted: its own sizes, allocated and apparent,
 /// before and after, and when it was modified after.
-type Resized = (DirId, (u64, u64), (u64, u64), i64);
+pub(crate) type Resized = (DirId, (u64, u64), (u64, u64), i64);
 
 /// What the deleting thread says.
 enum Deleted {
@@ -649,7 +649,7 @@ fn name_of(app: &App, item: Item) -> String {
 
 /// A folder's own sizes, allocated and apparent, as the scan measures them,
 /// and when it was modified, in seconds since 1970.
-fn own_sizes(path: &std::path::Path) -> Option<((u64, u64), i64)> {
+pub(crate) fn own_sizes(path: &std::path::Path) -> Option<((u64, u64), i64)> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     #[cfg(unix)]
     let allocated = {

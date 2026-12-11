@@ -512,6 +512,44 @@ fn shift_l_and_c_on_a_group_replace_its_copies_after_the_dialog_and_the_tab_show
 }
 
 #[test]
+fn once_c_has_cloned_a_copy_tss_shows_every_folder_as_a_fresh_scan_of_the_disk_does() {
+    // Arrange: a.bin, a day old, the original; its copy in sub/, and sub/
+    // and the top folder, an hour old, so the clone renamed into sub/
+    // leaves it newer than anything the scan saw.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(root.join("sub")).expect("a folder");
+    std::fs::write(root.join("a.bin"), bytes(1, 2 << 20)).expect("a file");
+    std::fs::write(root.join("sub/b.bin"), bytes(1, 2 << 20)).expect("a file");
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3_600);
+    for p in ["sub/b.bin", "sub", ""] {
+        std::fs::File::open(root.join(p))
+            .and_then(|f| f.set_modified(hour_ago))
+            .expect("an hour back");
+    }
+    older(&root, &["a.bin"]);
+    let mut app = settled(&root, &dir.path().join("trash"));
+
+    // Act
+    choose(&mut app, |r, _| matches!(r, Row::Group(_)));
+    press(&mut app, KeyCode::Char('c'));
+    press(&mut app, KeyCode::Char('y'));
+    let said = replaced(&mut app);
+
+    // Assert: where the disk clones (APFS does); elsewhere nothing was
+    // replaced.
+    assert!(!cfg!(target_os = "macos") || said.contains("with clones"), "{said}");
+    if !said.contains("with clones") {
+        return;
+    }
+    let (fresh, _) = crate::testing::on_disk(&root);
+    assert_eq!(
+        app.tree().map(crate::testing::folders_of),
+        fresh.tree().map(crate::testing::folders_of)
+    );
+}
+
+#[test]
 fn folders_are_replaced_file_by_file_only_when_laid_out_alike_and_deleting_one_names_what_only_it_has() {
     // Arrange: x/ the original; y/ alike; z/ the same contents, one file
     // under another name.

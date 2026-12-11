@@ -59,10 +59,22 @@ impl Plan {
     }
 }
 
+/// What the replacing thread says.
+enum Replaced {
+    /// A pair replaced, or refused.
+    Pair(usize, Result<(), Refused>),
+    /// Once all are: the folders holding the copies, each with its own
+    /// sizes before and after, and when it was modified after: renaming a
+    /// clone or a link into a folder changes when it was.
+    Holders(Vec<crate::delete::Resized>),
+}
+
 /// Replacing under way: each pair's result, as it comes.
 pub struct Replacing {
     plan: Plan,
-    results: Receiver<(usize, Result<(), Refused>)>,
+    results: Receiver<Replaced>,
+    /// The folders holding the copies, measured after.
+    resized: Vec<crate::delete::Resized>,
     /// Set, the threads begin nothing more: tss is quitting.
     stop: Arc<AtomicBool>,
     ok: Vec<bool>,
@@ -157,9 +169,19 @@ fn start(app: &mut App, plan: Plan) {
         let next = thread_of.len() % threads;
         shares[*thread_of.entry(original.path.clone()).or_insert(next)].push(i);
     }
+    let mut holders: Vec<(DirId, PathBuf)> = pairs
+        .iter()
+        .filter_map(|(copy, _)| Some((copy.dir, copy.path.parent()?.to_owned())))
+        .collect();
+    holders.sort();
+    holders.dedup();
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
     let spawned = std::thread::Builder::new().name("tss-replace".into()).spawn(move || {
+        let before: Vec<Option<(u64, u64)>> = holders
+            .iter()
+            .map(|(_, p)| Some(crate::delete::own_sizes(p)?.0))
+            .collect();
         std::thread::scope(|scope| {
             for share in shares.into_iter().filter(|s| !s.is_empty()) {
                 // Kept to say why, should the thread not start.
@@ -182,7 +204,8 @@ fn start(app: &mut App, plan: Plan) {
                                 // Demo mode: nothing on disk is touched.
                                 for &i in chunk {
                                     pause();
-                                    if stopped.load(Ordering::Relaxed) || send.send((i, Ok(()))).is_err() {
+                                    if stopped.load(Ordering::Relaxed) || send.send(Replaced::Pair(i, Ok(()))).is_err()
+                                    {
                                         return;
                                     }
                                 }
@@ -191,7 +214,7 @@ fn start(app: &mut App, plan: Plan) {
                             let batch: Vec<(Candidate, Candidate)> = chunk.iter().map(|&i| pairs[i].clone()).collect();
                             let mut gone = false;
                             replacer.replace_all(&batch, how, stopped, pause, |j, result| {
-                                gone |= send.send((chunk[j], result)).is_err();
+                                gone |= send.send(Replaced::Pair(chunk[j], result)).is_err();
                             });
                             if gone {
                                 return;
@@ -201,11 +224,21 @@ fn start(app: &mut App, plan: Plan) {
                 if let Err(e) = worker {
                     warn!("can't start a thread to replace copies: {e}");
                     for i in unstarted {
-                        let _ = said.send((i, Err(Refused::Failed(std::io::Error::other(e.to_string())))));
+                        let refused = Refused::Failed(std::io::Error::other(e.to_string()));
+                        let _ = said.send(Replaced::Pair(i, Err(refused)));
                     }
                 }
             }
         });
+        let resized = holders
+            .iter()
+            .zip(before)
+            .filter_map(|((d, path), then)| {
+                let (now, modified) = crate::delete::own_sizes(path)?;
+                Some((*d, then?, now, modified))
+            })
+            .collect();
+        let _ = send.send(Replaced::Holders(resized));
     });
     if let Err(e) = spawned {
         warn!("can't start replacing: {e}");
@@ -227,6 +260,7 @@ fn start(app: &mut App, plan: Plan) {
         began: std::time::Instant::now(),
         plan,
         results,
+        resized: Vec::new(),
     });
 }
 
@@ -257,7 +291,8 @@ pub fn poll(app: &mut App) -> bool {
     };
     loop {
         match r.results.try_recv() {
-            Ok((i, result)) => {
+            Ok(Replaced::Holders(resized)) => r.resized = resized,
+            Ok(Replaced::Pair(i, result)) => {
                 r.left -= 1;
                 app.dirty = true;
                 match result {
@@ -287,9 +322,15 @@ pub fn poll(app: &mut App) -> bool {
     false
 }
 
-/// Shows what was replaced on the tab, says so, and scans again the
-/// folders whose totals a hard link changed.
+/// Shows what was replaced on the tab, says so, takes in the folders
+/// holding the copies as they are now, and scans again those whose totals
+/// a hard link changed.
 fn finish(app: &mut App, r: &Replacing) {
+    for &(dir, then, now, modified) in &r.resized {
+        if app.tree().is_some_and(|t| t.is_within(dir, DirId::ROOT)) {
+            app.engine.resize(dir, then, now, modified);
+        }
+    }
     let done: Vec<&(Candidate, Candidate)> = r
         .plan
         .pairs
