@@ -16,6 +16,8 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | `r` | Rescan the selected folder. |
 | `b` | Open a shell in the current folder. |
 | `Ctrl-r` `⌘r` | Show the selected item in Finder, or the system's file manager. |
+| `y` | Copy the paths of the marked items, or of the chosen item when nothing is marked; on Smart and Duplicates, a group's line copies every item in it. |
+| `Y` | Copy the path of the folder open on the ncdu tab; on Smart and Duplicates, of the folders holding what `y` copies. |
 | `?` | Show or hide the help. |
 | `q`, `Ctrl-c` | Quit; while a delete or replace runs, ask first. |
 | Click a tab | Switch to it. |
@@ -43,7 +45,6 @@ Every key tss responds to. A key that isn't listed does nothing. `cargo xtask ho
 | `F` | List the largest files in and below this folder; again to go back. |
 | `Space` | Mark or unmark the selected item, and move to the next. |
 | `Esc` | Clear all marks. |
-| `y` | Copy the paths of the marked items, or of the selected item when nothing is marked. |
 | `d` | Move the marked items, or the selected item when nothing is marked, to the Trash; what is in the Trash already is deleted for good. |
 | `D` | Delete the marked items, or the selected item when nothing is marked, for good: press D twice more to be sure. |
 

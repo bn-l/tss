@@ -527,16 +527,53 @@ impl Input {
     }
 }
 
+/// Puts `text` on the pasteboard with `pbcopy`, on a thread of its own so
+/// the interface never waits for it: whatever the terminal does with OSC 52,
+/// the paths are there to paste.
+#[cfg(target_os = "macos")]
+fn pasteboard(text: String) {
+    let copy = move || -> io::Result<()> {
+        let mut child = std::process::Command::new("pbcopy")
+            // Its input's encoding comes from the locale: UTF-8, whatever
+            // tss was started with.
+            .env("LC_ALL", "en_US.UTF-8")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        if let Some(mut input) = child.stdin.take() {
+            input.write_all(text.as_bytes())?;
+        }
+        let status = child.wait()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("pbcopy ended with {status}")))
+        }
+    };
+    let spawned = std::thread::Builder::new().name("tss-pbcopy".into()).spawn(move || {
+        if let Err(e) = copy() {
+            warn!("can't put the paths on the pasteboard with pbcopy: {e}");
+        }
+    });
+    if let Err(e) = spawned {
+        warn!("can't start a thread to run pbcopy: {e}");
+    }
+}
+
 /// Carries out what the app asked for that needs the terminal.
 fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()> {
     for request in std::mem::take(&mut app.requests) {
         match request {
             Request::Copy(text) => {
                 // OSC 52: the terminal puts it on the clipboard, over ssh too.
-                let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&text);
                 let mut out = stdout();
                 write!(out, "\x1b]52;c;{encoded}\x07")?;
                 out.flush()?;
+                // Not every terminal does, or allows it.
+                #[cfg(target_os = "macos")]
+                pasteboard(text);
             }
             Request::Reveal(path) => {
                 if let Err(e) = opener::reveal(&path) {

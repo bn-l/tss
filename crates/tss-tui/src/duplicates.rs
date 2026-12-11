@@ -1210,6 +1210,19 @@ fn chosen(copies: &[Candidate], (references, first, kept): Choosing<'_>) -> (usi
     }
 }
 
+/// The chosen line's items: its copy, or every copy of its group, the
+/// original among them.
+pub fn under_cursor(app: &App) -> Vec<Item> {
+    let Some(d) = app.dupes.as_ref() else {
+        return Vec::new();
+    };
+    match d.rows.get(d.cursor) {
+        Some(&Row::Copy(g, c)) => vec![copy_item(&d.list[g], c)],
+        Some(&Row::Group(g)) => (0..d.list[g].copies.len()).map(|c| copy_item(&d.list[g], c)).collect(),
+        None => Vec::new(),
+    }
+}
+
 /// The item copy `c` of group `l` is, as marks keep it.
 fn copy_item(l: &Listed, c: usize) -> Item {
     let copy = &l.copies[c];

@@ -513,6 +513,28 @@ fn space_marks_items_y_copies_their_paths_esc_clears_them_and_b_asks_for_a_shell
 }
 
 #[test]
+fn capital_y_copies_the_open_folder_s_path_whatever_is_marked() {
+    // Arrange: a folder open, an item in another marked.
+    let mut app = app(Options {
+        tab: Tab::Ncdu,
+        ..Options::default()
+    });
+    frame(&mut app);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Enter);
+    let open = app.os_path(Item::Dir(app.cwd)).expect("the open folder's path");
+
+    // Act
+    press(&mut app, KeyCode::Char('Y'));
+
+    // Assert
+    assert_ne!(app.cwd, DirId::ROOT, "no folder was opened");
+    assert_eq!(app.marks.len(), 1);
+    assert_eq!(app.requests, [Request::Copy(open.to_string_lossy().into_owned())]);
+}
+
+#[test]
 fn what_an_earlier_run_left_unfinished_is_on_the_status_bar_until_a_key() {
     // Arrange: a journal holding an intent that never ended, as a crash
     // leaves it.

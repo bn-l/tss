@@ -1820,17 +1820,25 @@ impl App {
             Action::ClearMarks => self.marks.clear(),
             Action::ClearFilter => self.set_filter(tss_filter::Filter::default()),
             Action::Copy => {
-                let paths: Vec<String> = self
-                    .acted_on()
-                    .into_iter()
-                    .filter_map(|i| self.os_path(i))
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
-                if !paths.is_empty() {
-                    let said = strings::fill(self.words.message.copied, &[("count", &paths.len())]);
-                    self.requests.push(Request::Copy(paths.join("\n")));
-                    self.say(said);
-                }
+                let paths = self.copied();
+                self.copy(&paths);
+            }
+            Action::CopyFolder => {
+                let folders = match self.tab {
+                    Tab::Ncdu => self.os_path(Item::Dir(self.cwd)).into_iter().collect(),
+                    Tab::Smart | Tab::Duplicates => {
+                        let mut holding: Vec<PathBuf> = self
+                            .copied()
+                            .iter()
+                            .filter_map(|p| p.parent())
+                            .map(PathBuf::from)
+                            .collect();
+                        holding.sort();
+                        holding.dedup();
+                        holding
+                    }
+                };
+                self.copy(&folders);
             }
             action => match self.tab {
                 Tab::Ncdu => ncdu::act(self, action),
@@ -1909,6 +1917,30 @@ impl App {
         } else {
             self.marks.iter().copied().collect()
         }
+    }
+
+    /// The paths `y` copies: the marked items', else what the tab has
+    /// chosen; on Smart and Duplicates, a group's line stands for every
+    /// item in it.
+    fn copied(&self) -> Vec<PathBuf> {
+        let items = match self.tab {
+            _ if !self.marks.is_empty() => self.marks.iter().copied().collect(),
+            Tab::Ncdu => self.selected.into_iter().collect(),
+            Tab::Smart => crate::smart::under_cursor(self),
+            Tab::Duplicates => crate::duplicates::under_cursor(self),
+        };
+        items.into_iter().filter_map(|i| self.os_path(i)).collect()
+    }
+
+    /// Puts `paths` on the clipboard, a line each, and says how many.
+    fn copy(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let lines: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let said = strings::fill(self.words.message.copied, &[("count", &paths.len())]);
+        self.requests.push(Request::Copy(lines.join("\n")));
+        self.say(said);
     }
 
     /// `item`'s path, as the OS takes it.

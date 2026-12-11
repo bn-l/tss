@@ -306,6 +306,33 @@ fn a_protected_item_can_t_be_ticked_by_hand_or_as_a_suggestion() {
 }
 
 #[test]
+fn y_copies_the_chosen_match_s_path_or_its_category_s_and_capital_y_the_folder_holding_it() {
+    // Arrange: nothing ticked; a match chosen.
+    let home = home();
+    let mut app = app(&home, Options::default());
+    choose_item(&mut app, &home, "loose/node_modules");
+
+    // Act: the match, the folder holding it; then its category's line.
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Char('Y'));
+    choose(&mut app, |_, r| {
+        matches!(r, Row::Group(Group::Category(Level::Review, "dev.deps")))
+    });
+    press(&mut app, KeyCode::Char('y'));
+
+    // Assert
+    let copied = |rel: &str| crate::app::Request::Copy(home.root.join(rel).to_string_lossy().into_owned());
+    assert_eq!(
+        app.requests,
+        [
+            copied("loose/node_modules"),
+            copied("loose"),
+            copied("loose/node_modules")
+        ]
+    );
+}
+
+#[test]
 fn enter_on_an_item_shows_it_chosen_on_the_ncdu_tab() {
     // Arrange
     let home = home();

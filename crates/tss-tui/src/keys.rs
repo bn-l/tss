@@ -95,6 +95,8 @@ pub enum Action {
     Mark,
     ClearMarks,
     Copy,
+    /// `Y`: the open folder's path, or the folders holding what `y` copies.
+    CopyFolder,
     Delete,
     /// `D`: deleting for good, once pressed twice more.
     DeleteForGood,
@@ -290,6 +292,8 @@ pub static ROWS: &[Row] = &[
     row(Scope::All, &[(Ctrl('r'), A::Reveal), (Cmd('r'), A::Reveal)], |w| {
         w.keys.reveal
     }),
+    row(Scope::All, &[(C('y'), A::Copy)], |w| w.keys.copy),
+    row(Scope::All, &[(C('Y'), A::CopyFolder)], |w| w.keys.copy_folder),
     row(Scope::All, &[(C('?'), A::Help)], |w| w.keys.help_open),
     row(Scope::All, &[(C('q'), A::Quit), (Ctrl('c'), A::Quit)], |w| w.keys.quit),
     pointer(Scope::All, &[], |w| w.keys.click_tab, |w| w.keys.click_tab_does),
@@ -337,7 +341,6 @@ pub static ROWS: &[Row] = &[
     row(Scope::Ncdu, &[(C('F'), A::Largest)], |w| w.keys.largest),
     row(Scope::Ncdu, &[(C(' '), A::Mark)], |w| w.keys.mark),
     row(Scope::Ncdu, &[(Code(K::Esc), A::ClearMarks)], |w| w.keys.clear_marks),
-    row(Scope::Ncdu, &[(C('y'), A::Copy)], |w| w.keys.copy),
     row(Scope::Ncdu, &[(C('d'), A::Delete)], |w| w.keys.delete_open),
     row(Scope::Ncdu, &[(C('D'), A::DeleteForGood)], |w| {
         w.keys.delete_open_for_good

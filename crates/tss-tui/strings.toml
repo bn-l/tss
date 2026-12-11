@@ -45,6 +45,7 @@ ncdu = [
     "`D` delete",
     "`?` help",
     "`←` up",
+    "`y` copy",
     "`s n C M` sort",
 ]
 smart = [
@@ -54,6 +55,7 @@ smart = [
     "`s` suggested",
     "`↵` show",
     "`?` help",
+    "`y` copy",
 ]
 duplicates = [
     "`Space` mark",
@@ -63,6 +65,7 @@ duplicates = [
     "`L` link",
     "`↵` expand",
     "`?` help",
+    "`y` copy",
 ]
 
 [message]
@@ -126,7 +129,8 @@ click = "click"
 double_click = "double-click"
 mark = "Mark or unmark the selected item, and move to the next."
 clear_marks = "Clear all marks."
-copy = "Copy the paths of the marked items, or of the selected item when nothing is marked."
+copy = "Copy the paths of the marked items, or of the chosen item when nothing is marked; on Smart and Duplicates, a group's line copies every item in it."
+copy_folder = "Copy the path of the folder open on the ncdu tab; on Smart and Duplicates, of the folders holding what `y` copies."
 delete_open = "Move the marked items, or the selected item when nothing is marked, to the Trash; what is in the Trash already is deleted for good."
 delete_open_for_good = "Delete the marked items, or the selected item when nothing is marked, for good: press D twice more to be sure."
 navigate = "Navigate."

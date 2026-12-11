@@ -330,6 +330,49 @@ fn settled_with(app: App, root: &Path, trash: &Path, finder: crate::duplicates::
     app
 }
 
+#[test]
+fn y_copies_every_copy_of_the_chosen_group_or_the_chosen_copy_and_capital_y_the_folders_holding_them() {
+    // Arrange: a.bin, and its copy in sub/.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(root.join("sub")).expect("a folder");
+    std::fs::write(root.join("a.bin"), bytes(1, 2 << 20)).expect("a file");
+    std::fs::write(root.join("sub/b.bin"), bytes(1, 2 << 20)).expect("a file");
+    let mut app = settled(&root, &dir.path().join("trash"));
+    rest(&mut app);
+
+    // Act: on the group's line; then on its last copy.
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Char('Y'));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Char('y'));
+
+    // Assert
+    let copied: Vec<Vec<String>> = app
+        .requests
+        .iter()
+        .map(|r| match r {
+            crate::app::Request::Copy(text) => {
+                let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+                lines.sort();
+                lines
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let path = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+    assert_eq!(copied.len(), 3, "{copied:?}");
+    assert_eq!(copied[0], [path("a.bin"), path("sub/b.bin")]);
+    assert_eq!(
+        copied[1],
+        [path(""), path("sub")].map(|p| p.trim_end_matches('/').to_owned())
+    );
+    assert_eq!(copied[2].len(), 1);
+    assert!(copied[0].contains(&copied[2][0]), "{copied:?}");
+}
+
 fn press(app: &mut App, code: KeyCode) -> String {
     app.handle(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
     rest(app)

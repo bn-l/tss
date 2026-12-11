@@ -620,6 +620,16 @@ pub fn act(app: &mut App, action: Action) {
     }
 }
 
+/// The chosen line's items: its own, or every one of its group's.
+pub fn under_cursor(app: &App) -> Vec<Item> {
+    let s = &app.smart;
+    match s.rows.get(s.cursor) {
+        Some(Row::Item(i)) => vec![s.items()[*i].item()],
+        Some(Row::Group(g)) => s.items().iter().filter(|m| g.holds(m)).map(Match::item).collect(),
+        None => Vec::new(),
+    }
+}
+
 /// Shows `item` on the ncdu tab, chosen in its folder.
 fn show(app: &mut App, item: Item) {
     let Some(tree) = app.tree() else {
