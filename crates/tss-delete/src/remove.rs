@@ -1,0 +1,202 @@
+//! Deleting a folder for good, entry by entry (plan, section 8.6), instead
+//! of in one call to `remove_dir_all`: a folder of hundreds of thousands of
+//! files takes minutes, and this way it shows how far it has got, can stop
+//! part way, and says what it couldn't delete and how much it freed.
+//!
+//! Every step is taken relative to an open handle on the folder above
+//! (`cap-std`), and no link is followed: a folder swapped for a link part way
+//! deletes nothing outside, the protection the standard library's
+//! `remove_dir_all` has.
+
+use std::ffi::OsString;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+use cap_fs_ext::DirExt;
+use cap_std::fs::{Dir, Metadata, ReadDir};
+
+use crate::{Progress, Refused};
+
+/// Times a folder is listed again when it is found not empty after every
+/// entry listed was deleted: something added entries meanwhile, or the
+/// listing missed some as entries went.
+const PASSES: u8 = 3;
+
+/// A folder being emptied: its handle, its listing, and its name in the
+/// folder above.
+struct Level {
+    dir: Dir,
+    entries: ReadDir,
+    name: OsString,
+    /// Its listing failed part way: what is left in it stays.
+    ended: bool,
+    /// Something in it couldn't be deleted, so it can't be either.
+    troubled: bool,
+    passes: u8,
+}
+
+impl Level {
+    fn open(dir: Dir, name: OsString) -> io::Result<Level> {
+        let entries = dir.entries()?;
+        Ok(Level {
+            dir,
+            entries,
+            name,
+            ended: false,
+            troubled: false,
+            passes: 1,
+        })
+    }
+}
+
+/// What deleting a folder left behind.
+#[derive(Default)]
+struct Left {
+    count: u64,
+    first: Option<io::Error>,
+}
+
+impl Left {
+    fn note(&mut self, e: io::Error) {
+        self.count += 1;
+        self.first.get_or_insert(e);
+    }
+}
+
+/// Deletes the folder at `path`, which must be the one whose folded inode
+/// is `inode` (0 if unknown), and everything in it, adding each file's
+/// size to `progress` as it goes. An entry that can't be deleted is passed
+/// over, and the rest still go.
+///
+/// # Errors
+///
+/// [`Refused::Partly`] with what it freed, if anything was left: stopped, or
+/// entries it couldn't delete; anything else if it couldn't begin.
+pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(), Refused> {
+    let failed = |e: io::Error| Refused::Failed(e.to_string());
+    let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(Refused::Failed("it has no folder above it".into()));
+    };
+    let above = Dir::open_ambient_dir(above, cap_std::ambient_authority()).map_err(failed)?;
+    let top = above.open_dir_nofollow(name).map_err(failed)?;
+    // The folder checked a moment ago, not one put in its place since.
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        let now = top.dir_metadata().map_err(failed)?;
+        if inode != 0 && crate::fold_inode(u128::from(now.ino())) != inode {
+            return Err(Refused::Changed("another folder has its name"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = inode;
+    let mut freed = 0;
+    let mut left = Left::default();
+    let mut stack = vec![Level::open(top, name.to_owned()).map_err(failed)?];
+    while let Some(level) = stack.last_mut() {
+        if progress.stop.load(Ordering::Relaxed) {
+            return Err(Refused::Partly {
+                freed,
+                why: "stopped part way".into(),
+            });
+        }
+        let next = if level.ended { None } else { level.entries.next() };
+        match next {
+            Some(Ok(entry)) => {
+                let name = entry.file_name();
+                // Its own type, not what a link leads to.
+                let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                if is_dir {
+                    match level.dir.open_dir_nofollow(&name).and_then(|d| Level::open(d, name)) {
+                        Ok(inner) => stack.push(inner),
+                        // Gone since it was listed: as good as deleted.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            level.troubled = true;
+                            left.note(e);
+                        }
+                    }
+                    continue;
+                }
+                let size = entry.metadata().map_or(0, |m| allocated(&m));
+                match level.dir.remove_file_or_symlink(&name) {
+                    Ok(()) => {
+                        freed += size;
+                        progress.freed.fetch_add(size, Ordering::Relaxed);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        level.troubled = true;
+                        left.note(e);
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                level.ended = true;
+                level.troubled = true;
+                left.note(e);
+            }
+            None => {
+                let mut done = stack.pop().expect("a level");
+                // What it holds stays, so it stays too: not counted again.
+                if done.troubled {
+                    if let Some(holder) = stack.last_mut() {
+                        holder.troubled = true;
+                    }
+                    continue;
+                }
+                let holder = stack.last().map_or(&above, |l| &l.dir);
+                match holder.remove_dir(&done.name) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    // Entries came, or were missed: listed again.
+                    Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty && done.passes < PASSES => {
+                        match done.dir.entries() {
+                            Ok(entries) => {
+                                done.entries = entries;
+                                done.passes += 1;
+                                stack.push(done);
+                            }
+                            Err(e) => {
+                                left.note(e);
+                                if let Some(holder) = stack.last_mut() {
+                                    holder.troubled = true;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        left.note(e);
+                        if let Some(holder) = stack.last_mut() {
+                            holder.troubled = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match left.first {
+        None => Ok(()),
+        Some(first) => Err(Refused::Partly {
+            freed,
+            why: match left.count {
+                1 => first.to_string(),
+                n => format!("{n} entries couldn't be deleted, the first: {first}"),
+            },
+        }),
+    }
+}
+
+/// The space `m`'s file takes on the disk.
+fn allocated(m: &Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        m.blocks() * 512
+    }
+    #[cfg(not(unix))]
+    {
+        m.len()
+    }
+}

@@ -516,7 +516,7 @@ fn permanent_mode_never_removes_directory_when_file_was_expected() {
     };
 
     // Act: call `act` directly to simulate TOCTOU replacement of file by directory.
-    let result = act(&dir_path, &file_expect, &Mode::Permanent);
+    let result = act(&dir_path, &file_expect, &Mode::Permanent, &Progress::default());
 
     // Assert
     assert_eq!(result, Err(Refused::Changed("it is another kind of file")));
@@ -543,7 +543,7 @@ fn a_batch_cut_short_by_a_crash_is_finished_by_recover_without_redoing_what_was_
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         deleter.delete_all(
             &items,
-            &AtomicBool::new(false),
+            &Progress::default(),
             || {
                 calls += 1;
                 assert!(calls < 2, "the crash");
@@ -588,7 +588,7 @@ fn a_batch_takes_each_item_its_own_way_and_says_each_result_in_order() {
 
     // Act
     s.deleter()
-        .delete_all(&items, &AtomicBool::new(false), || {}, |i, r| results.push((i, r)));
+        .delete_all(&items, &Progress::default(), || {}, |i, r| results.push((i, r)));
 
     // Assert
     results.sort_by_key(|(i, _)| *i);
@@ -616,17 +616,17 @@ fn a_batch_stopped_part_way_finishes_the_item_in_hand_and_leaves_recover_nothing
         .iter()
         .map(|p| (s.seen(p), Way::ForGood))
         .collect();
-    let stop = AtomicBool::new(false);
+    let progress = Progress::default();
     let mut results = Vec::new();
 
     // Act: stopped once the first is done; then a recovery, as `--recover`.
     s.deleter().delete_all(
         &items,
-        &stop,
+        &progress,
         || {},
         |i, r| {
             results.push((i, r));
-            stop.store(true, Ordering::Relaxed);
+            progress.stop.store(true, Ordering::Relaxed);
         },
     );
     let protect = Protect::new(Some(&s.path("home")), &s.path("scan"), &[]);
@@ -653,13 +653,12 @@ fn the_journal_is_emptied_once_nothing_in_it_is_unfinished_and_never_loses_anoth
 
     // Act: a delete of ours while theirs is unfinished; theirs ends; then
     // another of ours.
-    s.deleter().delete_all(&ours, &AtomicBool::new(false), || {}, |_, _| {});
+    s.deleter().delete_all(&ours, &Progress::default(), || {}, |_, _| {});
     let while_theirs_ran = Journal::at(journal.clone()).interrupted().expect("readable");
     other.done(theirs).expect("their end");
     fs::write(s.path("scan/later.txt"), b"later").expect("a file");
     let later = [(s.seen("scan/later.txt"), Way::Trash)];
-    s.deleter()
-        .delete_all(&later, &AtomicBool::new(false), || {}, |_, _| {});
+    s.deleter().delete_all(&later, &Progress::default(), || {}, |_, _| {});
     let size_after = fs::metadata(&journal).expect("the journal").len();
 
     // Assert: their intent kept while it ran; once it ended, all emptied.
@@ -734,4 +733,180 @@ fn what_is_inside_a_trash_folder_is_told_from_the_folder_itself_and_from_what_is
         assert!(in_system_trash(Path::new(&format!("/mnt/d/.Trash/{uid}/files/x"))));
         assert!(!in_system_trash(Path::new("/mnt/d/data/x")));
     }
+}
+
+/// What the stand-in for the folder deleted for good holds: files nested
+/// three deep, an empty folder, and a link to a folder outside, which must
+/// survive.
+fn doomed_tree(s: &Setup) -> u64 {
+    let base = s.path("scan/stuff");
+    let mut written = 0;
+    for (rel, len) in [
+        ("a.bin", 40_000),
+        ("inner/b.bin", 9_000),
+        ("inner/deeper/c.bin", 70_000),
+    ] {
+        let path = base.join(rel);
+        fs::create_dir_all(path.parent().expect("a folder")).expect("folders");
+        fs::write(&path, vec![7u8; len]).expect("a file");
+        written += allocated(&fs::symlink_metadata(&path).expect("there"));
+    }
+    fs::create_dir_all(base.join("empty")).expect("a folder");
+    fs::create_dir_all(s.path("outside")).expect("a folder");
+    fs::write(s.path("outside/keep.txt"), b"not to be deleted").expect("a file");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(s.path("outside"), base.join("inner/link")).expect("a link");
+        written += allocated(&fs::symlink_metadata(base.join("inner/link")).expect("there"));
+    }
+    written + allocated(&fs::symlink_metadata(base.join("inner/x")).expect("there"))
+}
+
+#[test]
+fn a_folder_deleted_for_good_goes_file_by_file_counting_each_and_follows_no_link_out() {
+    // Arrange
+    let s = Setup::new();
+    let files = doomed_tree(&s);
+    let target = s.seen("scan/stuff");
+    let progress = Progress::default();
+
+    // Act
+    let mut results = Vec::new();
+    s.deleter()
+        .delete_all(&[(target, Way::ForGood)], &progress, || {}, |i, r| results.push((i, r)));
+
+    // Assert: all gone, every file counted, the folder the link led to
+    // untouched.
+    assert_eq!(results, [(0, Ok(()))]);
+    assert!(!s.path("scan/stuff").exists());
+    assert_eq!(progress.freed.load(Ordering::Relaxed), files);
+    assert_eq!(
+        fs::read(s.path("outside/keep.txt")).expect("still there"),
+        b"not to be deleted"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_only_partly_deletable_says_what_it_freed_and_why_the_rest_stayed() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root may delete anything: nothing to see.
+    if tss_os::user::uid() == 0 {
+        return;
+    }
+
+    // Arrange: one folder inside that can't be changed, a file in it.
+    let s = Setup::new();
+    let files = doomed_tree(&s);
+    let locked = s.path("scan/stuff/inner/deeper");
+    let kept = allocated(&fs::symlink_metadata(locked.join("c.bin")).expect("there"));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).expect("locked");
+    let target = s.seen("scan/stuff");
+    let progress = Progress::default();
+
+    // Act
+    let mut results = Vec::new();
+    s.deleter()
+        .delete_all(&[(target, Way::ForGood)], &progress, || {}, |i, r| results.push((i, r)));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlocked");
+
+    // Assert: everything else went, and the result says how much and why.
+    let [(0, Err(Refused::Partly { freed, why }))] = results.as_slice() else {
+        panic!("{results:?}");
+    };
+    assert_eq!(*freed, files - kept);
+    assert_eq!(progress.freed.load(Ordering::Relaxed), files - kept);
+    // One file couldn't go; the folders holding it aren't counted again.
+    assert!(why.starts_with("Permission denied"), "{why}");
+    assert!(locked.join("c.bin").exists());
+    assert!(!s.path("scan/stuff/a.bin").exists() && !s.path("scan/stuff/inner/b.bin").exists());
+}
+
+#[test]
+fn a_folder_being_deleted_for_good_stops_part_way_when_asked() {
+    // Arrange: asked to stop before the first entry goes.
+    let s = Setup::new();
+    doomed_tree(&s);
+    let progress = Progress::default();
+    progress.stop.store(true, Ordering::Relaxed);
+
+    // Act
+    let result = remove::folder(&s.path("scan/stuff"), 0, &progress);
+
+    // Assert
+    assert_eq!(
+        result,
+        Err(Refused::Partly {
+            freed: 0,
+            why: "stopped part way".into()
+        })
+    );
+    assert!(s.path("scan/stuff/a.bin").exists());
+}
+
+#[test]
+fn a_folder_put_in_the_place_of_the_one_checked_is_not_deleted() {
+    // Arrange: the folder seen, then another under its name.
+    let s = Setup::new();
+    let seen = s.seen("scan/stuff");
+    fs::rename(s.path("scan/stuff"), s.path("scan/was-stuff")).expect("moved away");
+    fs::create_dir_all(s.path("scan/stuff")).expect("another folder");
+    fs::write(s.path("scan/stuff/new.txt"), b"someone else's").expect("a file");
+    let Expect::Dir { inode } = seen.expect else {
+        panic!("a folder");
+    };
+
+    // Act
+    let result = remove::folder(&seen.path, inode, &Progress::default());
+
+    // Assert
+    #[cfg(unix)]
+    assert_eq!(result, Err(Refused::Changed("another folder has its name")));
+    #[cfg(not(unix))]
+    let _ = result;
+    assert!(s.path("scan/stuff/new.txt").exists());
+}
+
+/// How long deleting a folder for good takes, file by file as tss does,
+/// against the standard library's `remove_dir_all`, on two trees alike of
+/// 20,000 small files in 200 folders.
+#[test]
+#[ignore = "a measurement: cargo test --release -p tss-delete folder_delete_speed -- --ignored --nocapture"]
+fn folder_delete_speed() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let tree = |name: &str| {
+        let top = dir.path().join(name);
+        for f in 0..200 {
+            let folder = top.join(format!("d{f}"));
+            fs::create_dir_all(&folder).expect("a folder");
+            for i in 0..100 {
+                fs::write(folder.join(format!("f{i}")), [1u8; 100]).expect("a file");
+            }
+        }
+        top
+    };
+    // Each first in turn, so neither has the disk's cache to itself.
+    let (mut file_by_file, mut at_once) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    for round in 0..2 {
+        let (ours, std) = (tree(&format!("ours{round}")), tree(&format!("std{round}")));
+        let mut time_ours = || {
+            let began = std::time::Instant::now();
+            remove::folder(&ours, 0, &Progress::default()).expect("deleted");
+            file_by_file += began.elapsed();
+        };
+        let mut time_std = || {
+            let began = std::time::Instant::now();
+            fs::remove_dir_all(&std).expect("deleted");
+            at_once += began.elapsed();
+        };
+        if round == 0 {
+            time_ours();
+            time_std();
+        } else {
+            time_std();
+            time_ours();
+        }
+    }
+    let (file_by_file, at_once) = (file_by_file / 2, at_once / 2);
+    println!("20,000 files: file by file {file_by_file:.2?}; remove_dir_all {at_once:.2?}");
 }

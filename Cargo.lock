@@ -3246,6 +3246,8 @@ dependencies = [
 name = "tss-delete"
 version = "0.1.0"
 dependencies = [
+ "cap-fs-ext",
+ "cap-std",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

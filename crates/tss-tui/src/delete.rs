@@ -10,14 +10,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tracing::{info, warn};
-use tss_delete::{Deleter, Expect, Kind, Refused, Target, Way};
+use tss_delete::{Deleter, Expect, Kind, Progress, Refused, Target, Way};
 use tss_scan::{DirId, names};
 
 use crate::app::{App, Overlay};
@@ -94,8 +94,9 @@ pub type Captured = (Item, Result<Target, Refused>);
 /// A deletion under way: each item's result, as it comes.
 pub struct Deleting {
     results: Receiver<Deleted>,
-    /// Set, the thread begins nothing more: tss is quitting.
-    stop: Arc<AtomicBool>,
+    /// What the thread has deleted for good so far, file by file; and
+    /// whether to stop, as tss quits.
+    pub(crate) progress: Arc<Progress>,
     /// Not yet done, or refused: once the thread has ended, those it never
     /// began, stopped.
     left: usize,
@@ -107,6 +108,8 @@ pub struct Deleting {
     size: u64,
     /// Those of them moved to the Trash, and how big.
     moved: (usize, u64),
+    /// Folders deleted for good only in part, and what of them went.
+    partly: (usize, u64),
     /// How many items, and how big, all told.
     total: usize,
     total_size: u64,
@@ -117,10 +120,10 @@ pub struct Deleting {
 }
 
 impl Deleting {
-    /// Begins nothing more: the item in hand is finished, and the rest
-    /// left as they are, written down as called off.
+    /// Begins nothing more, and stops a folder being deleted for good part
+    /// way: the rest are left as they are, written down as called off.
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.progress.stop.store(true, Ordering::Relaxed);
     }
 
     /// Waits for the thread to end, its results unread: for quitting with
@@ -313,9 +316,10 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
     let (send, results) = std::sync::mpsc::channel();
     let (deleter, between) = (changes.deleter.clone(), changes.between.clone());
     let good = for_good.clone();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = Arc::clone(&stop);
+    let progress = Arc::new(Progress::default());
+    let shared = Arc::clone(&progress);
     let spawned = std::thread::Builder::new().name("tss-delete".into()).spawn(move || {
+        let stopped = &shared.stop;
         let before: Vec<Option<(u64, u64)>> = holders.iter().map(|(_, p)| Some(own_sizes(p)?.0)).collect();
         let pause = || {
             if let Some(between) = &between {
@@ -355,7 +359,7 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
             let way = |item: &Item| if good.contains(item) { Way::ForGood } else { Way::Trash };
             let asked: Vec<(Target, Way)> = batch.iter().map(|(i, t)| (t.clone(), way(i))).collect();
             let mut gone = false;
-            deleter.delete_all(&asked, &stopped, pause, |i, result| {
+            deleter.delete_all(&asked, &shared, pause, |i, result| {
                 gone |= send.send(Deleted::Item(batch[i].0, result)).is_err();
             });
             if gone {
@@ -385,13 +389,14 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
     );
     app.deleting = Some(Deleting {
         results,
-        stop,
+        progress,
         left: summary.items.len(),
         ended: false,
         done: 0,
         refused: 0,
         size: 0,
         moved: (0, 0),
+        partly: (0, 0),
         total: summary.items.len(),
         total_size: summary.size,
         for_good,
@@ -400,7 +405,8 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
 }
 
 /// What the status bar says while a delete runs: how many of how many,
-/// and how much.
+/// and how much, counting the files of a folder being deleted for good as
+/// each goes, so the figure moves through one big folder too.
 pub fn progress(app: &App) -> Option<String> {
     let d = app.deleting.as_ref()?;
     let w = &app.words.status;
@@ -409,12 +415,13 @@ pub fn progress(app: &App) -> Option<String> {
     } else {
         w.moving
     };
+    let gone = d.moved.1 + d.progress.freed.load(Ordering::Relaxed);
     Some(strings::fill(
         template,
         &[
             ("done", &text::count((d.total - d.left) as u64)),
             ("count", &text::count(d.total as u64)),
-            ("size", &text::size(d.size)),
+            ("size", &text::size(d.size.max(gone).min(d.total_size))),
             ("total", &text::size(d.total_size)),
         ],
     ))
@@ -530,13 +537,24 @@ pub fn poll(app: &mut App) -> bool {
                             }
                         }
                     }
+                    // A folder deleted for good in part: what is left of
+                    // it is read again.
+                    Err(Refused::Partly { freed, why }) => {
+                        d.partly = (d.partly.0 + 1, d.partly.1 + freed);
+                        let name = name_of(app, item);
+                        warn!(name, mb = freed / 1_000_000, "partly deleted: {why}");
+                        let said = strings::fill(
+                            app.words.delete.partly,
+                            &[("name", &name), ("why", &why), ("size", &text::size(freed))],
+                        );
+                        app.say(said);
+                        if let Item::Dir(dir) = item {
+                            app.rescan_subtree(dir);
+                        }
+                    }
                     Err(why) => {
                         d.refused += 1;
-                        let name = app
-                            .tree()
-                            .and_then(|t| model::entry(t, item))
-                            .map(|e| names::escape(&e.name).into_owned())
-                            .unwrap_or_default();
+                        let name = name_of(app, item);
                         warn!(name, "not deleted: {why}");
                         let said = strings::fill(app.words.delete.refused, &[("name", &name), ("why", &why)]);
                         app.say(said);
@@ -573,6 +591,8 @@ pub fn poll(app: &mut App) -> bool {
     info!(
         moved,
         for_good = gone.0,
+        partly = d.partly.0,
+        partly_mb = d.partly.1 / 1_000_000,
         refused = d.refused,
         stopped = d.left,
         mb = d.size / 1_000_000,
@@ -581,7 +601,7 @@ pub fn poll(app: &mut App) -> bool {
     );
     let w = &app.words.delete;
     let mut said = Vec::new();
-    for ((count, size), template) in [((moved, size), w.moved), (gone, w.deleted)] {
+    for ((count, size), template) in [((moved, size), w.moved), (gone, w.deleted), (d.partly, w.partly_count)] {
         if count > 0 {
             said.push(strings::fill(
                 template,
@@ -599,6 +619,14 @@ pub fn poll(app: &mut App) -> bool {
         app.say_done(said.join(" · "));
     }
     false
+}
+
+/// `item`'s name, made safe to show.
+fn name_of(app: &App, item: Item) -> String {
+    app.tree()
+        .and_then(|t| model::entry(t, item))
+        .map(|e| names::escape(&e.name).into_owned())
+        .unwrap_or_default()
 }
 
 /// A folder's own sizes, allocated and apparent, as the scan measures them,

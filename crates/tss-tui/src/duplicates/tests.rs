@@ -1747,6 +1747,93 @@ mod progress_shown {
         assert!(!after_a_key.contains("moved 6 items"), "{after_a_key}");
     }
 
+    /// Opens the `D` dialog for `items` and presses `D` until the delete
+    /// starts, each press once the dialog has been drawn.
+    fn delete_for_good(app: &mut App, items: Vec<Item>) {
+        crate::delete::ask_for(app, items, Vec::new(), crate::delete::Asking::ForGood(1));
+        let start = Instant::now();
+        while app.overlay.is_some() && app.deleting.is_none() && start.elapsed() < Duration::from_secs(10) {
+            press(app, KeyCode::Char('D'));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn one_big_folder_deleted_for_good_shows_its_bytes_going_while_it_is_still_0_of_1() {
+        // Arrange: one folder, the deleting thread held before it.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("home");
+        std::fs::create_dir_all(root.join("target")).expect("a folder");
+        for i in 0..4 {
+            std::fs::write(root.join(format!("target/f{i}")), bytes(i, 1 << 20)).expect("a file");
+        }
+        let mut app = settled(&root, &dir.path().join("trash"));
+        let (permit, between) = gate();
+        if let Some(c) = app.changes.as_mut() {
+            c.between = Some(between);
+        }
+        let tree = app.tree().expect("a tree");
+        let folder = model::dir_at(tree, &root.join("target")).expect("the folder");
+        let total = model::entry(tree, Item::Dir(folder)).expect("there").allocated;
+
+        // Act: started; half its bytes gone, as the thread counts them
+        // file by file; then let through.
+        delete_for_good(&mut app, vec![Item::Dir(folder)]);
+        let at_start = until_shows(&mut app, "deleting · 0 of 1");
+        app.deleting
+            .as_ref()
+            .expect("deleting")
+            .progress
+            .freed
+            .store(total / 2, std::sync::atomic::Ordering::Relaxed);
+        let half_way = later(&mut app, 0.0);
+        permit.send(()).expect("a permit");
+        let done = until_shows(&mut app, "deleted 1 item");
+
+        // Assert
+        let half = format!("deleting · 0 of 1 · {} of {}", text::size(total / 2), text::size(total));
+        assert!(at_start.contains("deleting · 0 of 1 · 0 B"), "{at_start}");
+        assert!(half_way.contains(&half), "{half}: {half_way}");
+        assert!(done.contains("✔ deleted 1 item"), "{done}");
+        assert!(!root.join("target").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_deleted_for_good_only_in_part_says_so_and_what_it_freed() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root may delete anything: nothing to see.
+        if tss_os::user::uid() == 0 {
+            return;
+        }
+
+        // Arrange: a folder holding one it can't change, a file in that.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("home");
+        let locked = root.join("junk/locked");
+        std::fs::create_dir_all(&locked).expect("folders");
+        std::fs::write(root.join("junk/a.bin"), bytes(1, 1 << 20)).expect("a file");
+        std::fs::write(locked.join("c.bin"), bytes(2, 1 << 20)).expect("a file");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("locked");
+        let goes = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(root.join("junk/a.bin")).expect("there").blocks() * 512
+        };
+        let mut app = settled(&root, &dir.path().join("trash"));
+        let junk = model::dir_at(app.tree().expect("a tree"), &root.join("junk")).expect("the folder");
+
+        // Act
+        delete_for_good(&mut app, vec![Item::Dir(junk)]);
+        let done = until_shows(&mut app, "partly deleted 1 folder");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("unlocked");
+
+        // Assert: what could go went, and the outcome says how much.
+        let said = format!("✔ partly deleted 1 folder ({} freed)", text::size(goes));
+        assert!(done.contains(&said), "{said}: {done}");
+        assert!(!root.join("junk/a.bin").exists());
+        assert!(locked.join("c.bin").exists());
+    }
+
     #[test]
     fn a_clone_shows_how_far_it_has_got_and_what_it_did_until_a_key_is_pressed() {
         // Arrange: a folder and its copy of four files, the replacing

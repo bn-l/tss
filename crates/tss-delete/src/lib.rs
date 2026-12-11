@@ -16,6 +16,7 @@
 
 mod journal;
 mod protect;
+mod remove;
 
 use std::ffi::OsString;
 use std::fs;
@@ -123,6 +124,20 @@ pub enum Refused {
     Gone,
     #[error("{0}")]
     Failed(String),
+    /// A folder deleted for good in part: `freed` bytes of it went, and
+    /// the rest stayed, for the reason given.
+    #[error("only partly deleted: {why}")]
+    Partly { freed: u64, why: String },
+}
+
+/// What a batch of deletes shares with whoever watches it.
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// Set, nothing more is begun, and a folder being deleted for good
+    /// stops part way.
+    pub stop: AtomicBool,
+    /// The bytes deleted for good so far, file by file.
+    pub freed: AtomicU64,
 }
 
 /// Deletes items, safely.
@@ -170,7 +185,7 @@ impl Deleter {
     /// Why it wasn't deleted.
     pub fn delete_as(&self, t: &Target, way: Way) -> Result<(), Refused> {
         let mut result = Err(Refused::Failed("not deleted".into()));
-        self.delete_all(&[(t.clone(), way)], &AtomicBool::new(false), || {}, |_, r| result = r);
+        self.delete_all(&[(t.clone(), way)], &Progress::default(), || {}, |_, r| result = r);
         result
     }
 
@@ -189,17 +204,18 @@ impl Deleter {
     /// `before_each` is called before each item is acted on, and `each` with
     /// each item's place in `items` and what came of it, as it comes.
     ///
-    /// Once `stop` is set, nothing more is begun: the item in hand is
-    /// finished, the rest are written down as called off, and `each` is
-    /// never called for them.
+    /// What is deleted for good is counted in `progress` as it goes. Once
+    /// its `stop` is set, nothing more is begun: a folder being deleted for
+    /// good stops part way, any other item in hand is finished, the rest are
+    /// written down as called off, and `each` is never called for them.
     pub fn delete_all(
         &self,
         items: &[(Target, Way)],
-        stop: &AtomicBool,
+        progress: &Progress,
         mut before_each: impl FnMut(),
         mut each: impl FnMut(usize, Result<(), Refused>),
     ) {
-        self.delete_each(items, stop, &mut before_each, &mut each);
+        self.delete_each(items, progress, &mut before_each, &mut each);
         // Nothing left unfinished, most often: the journal needn't keep it.
         if let Err(e) = self.journal.tidy() {
             warn!("can't empty the journal of deletions: {e}");
@@ -209,7 +225,7 @@ impl Deleter {
     fn delete_each(
         &self,
         items: &[(Target, Way)],
-        stop: &AtomicBool,
+        progress: &Progress,
         before_each: &mut impl FnMut(),
         each: &mut impl FnMut(usize, Result<(), Refused>),
     ) {
@@ -236,7 +252,7 @@ impl Deleter {
             };
             going.push((i, abs, mode));
         }
-        if stop.load(Ordering::Relaxed) {
+        if progress.stop.load(Ordering::Relaxed) {
             return;
         }
         let ids = match self.journal.intend_all(
@@ -256,7 +272,7 @@ impl Deleter {
         let mut pending = going.into_iter().zip(ids);
         while let Some(((i, abs, mode), id)) = pending.next() {
             before_each();
-            if stop.load(Ordering::Relaxed) {
+            if progress.stop.load(Ordering::Relaxed) {
                 let called_off: Vec<u64> = std::iter::once(id).chain(pending.map(|(_, id)| id)).collect();
                 info!(items = called_off.len(), "deleting stopped: the rest left alone");
                 if let Err(e) = self.journal.cancelled(&called_off) {
@@ -265,7 +281,7 @@ impl Deleter {
                 return;
             }
             // Re-check right before acting to narrow the TOCTOU window after journal sync.
-            let outcome = check(&abs).and_then(|()| act(&abs.path, &abs.expect, &mode));
+            let outcome = check(&abs).and_then(|()| act(&abs.path, &abs.expect, &mode, progress));
             let result = match outcome {
                 Ok(()) => self
                     .journal
@@ -363,7 +379,7 @@ pub fn recover(path: &Path, protect: &Protect) -> io::Result<Vec<Recovered>> {
                     if let Some(why) = protect.refuses(&target.path) {
                         Err(Refused::Protected(why))
                     } else {
-                        check(&target).and_then(|()| act(&target.path, &target.expect, &mode))
+                        check(&target).and_then(|()| act(&target.path, &target.expect, &mode, &Progress::default()))
                     }
                 }
             }
@@ -463,10 +479,24 @@ fn ctime_nanos(_meta: &fs::Metadata) -> Option<i128> {
     None
 }
 
+/// The space `meta`'s file takes on the disk.
+fn allocated(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks() * 512
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
+}
+
 static TRASH_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Deletes `path` the `mode`'s way.
-fn act(path: &Path, expect: &Expect, mode: &Mode) -> Result<(), Refused> {
+/// Deletes `path` the `mode`'s way, counting in `progress` what goes for
+/// good.
+fn act(path: &Path, expect: &Expect, mode: &Mode, progress: &Progress) -> Result<(), Refused> {
     let failed = |e: String| Refused::Failed(e);
     match mode {
         Mode::Trash => TRASH.delete(path).map_err(|e| failed(e.to_string())),
@@ -495,11 +525,11 @@ fn act(path: &Path, expect: &Expect, mode: &Mode) -> Result<(), Refused> {
         Mode::Permanent => {
             let meta = fs::symlink_metadata(path).map_err(|e| failed(e.to_string()))?;
             match expect {
-                Expect::Dir { .. } => {
+                Expect::Dir { inode } => {
                     if meta.file_type().is_symlink() || !meta.is_dir() {
                         return Err(Refused::Changed("it isn't a folder any more"));
                     }
-                    fs::remove_dir_all(path)
+                    return remove::folder(path, *inode, progress);
                 }
                 Expect::File { .. } => {
                     #[cfg(windows)]
@@ -512,7 +542,9 @@ fn act(path: &Path, expect: &Expect, mode: &Mode) -> Result<(), Refused> {
                     if meta.is_dir() && !meta.file_type().is_symlink() {
                         return Err(Refused::Changed("it is another kind of file"));
                     }
-                    fs::remove_file(path)
+                    fs::remove_file(path).inspect(|()| {
+                        progress.freed.fetch_add(allocated(&meta), Ordering::Relaxed);
+                    })
                 }
             }
             .map_err(|e| failed(e.to_string()))
