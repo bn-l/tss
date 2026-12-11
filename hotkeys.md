@@ -90,10 +90,10 @@ A group's copies are all its files or folders except its original, which is mark
 
 | Key | What it does |
 |---|---|
-| `y`, `Enter` | Move to the Trash. |
+| `y`, `Enter` | Do what the dialog asks: move to the Trash, delete what is in it already, or replace. |
 | `n` `q`, `Esc` | Keep. |
 
-When deleting permanently (`--delete permanent`, or where there's no Trash), type `delete` and press `Enter`.
+When deleting for good (`D`), press `D` twice more, each time once the dialog shows; `y` and `Enter` do nothing there.
 
 ## Options
 
