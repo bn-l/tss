@@ -43,8 +43,44 @@ pub fn write_atomic(path: &Path, write: impl FnOnce(&mut BufWriter<&File>) -> io
     drop(out);
     tmp.as_file().sync_all()?;
     let bytes = tmp.as_file().metadata()?.len();
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(bytes)
+    // Windows refuses to rename over a file another writer is replacing at
+    // that moment, saying access is denied; a moment later it can.
+    let mut tmp = tmp;
+    let mut tries = 0u32;
+    loop {
+        match tmp.persist(path) {
+            Ok(_) => return Ok(bytes),
+            Err(e) if cfg!(windows) && e.error.kind() == io::ErrorKind::PermissionDenied && tries < 20 => {
+                tmp = e.file;
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5 << tries.min(4)));
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
+}
+
+/// Sets the time `path`, a file or a folder, was last modified. Windows
+/// changes it only through a handle opened to write attributes, and opens
+/// a folder only with `FILE_FLAG_BACKUP_SEMANTICS`; elsewhere reading is
+/// enough.
+///
+/// # Errors
+///
+/// If `path` can't be opened or its time can't be set.
+pub fn set_modified(path: &Path, at: std::time::SystemTime) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options.open(path)?.set_modified(at)
 }
 
 /// Opens `path` for appending, and reading what it holds, creating it with
