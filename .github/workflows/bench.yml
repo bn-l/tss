@@ -80,6 +80,7 @@ jobs:
         run: cargo xtask fixture --size large
 
       - name: The machine and the tools
+        continue-on-error: true
         run: |
           {
             echo "### $RUNNER_OS ($ImageOS $ImageVersion)"
@@ -92,8 +93,7 @@ jobs:
             for tool in hyperfine dua dust diskus dfdu gdu gdu-go ncdu; do
               command -v "$tool" >/dev/null && echo "$tool: $("$tool" --version 2>&1 | head -1)"
             done
-            du=$(du --version 2>/dev/null | head -1 || true)
-            echo "du: ${du:-the system's}"
+            echo "du: $(du --version 2>/dev/null | head -1 || echo built in)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
