@@ -1,0 +1,118 @@
+# Times tss and the other disk tools scanning the same generated tree, about
+# a million entries, on macOS, Linux and Windows: scripts/bench.sh, the script
+# BENCHMARKS.md's local runs use. Started by hand. Each job's summary shows
+# its tables, the machine and the tools' versions; the JSON is an artifact.
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Rounds, each running every tool once
+        default: "10"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUNS: ${{ inputs.runs || '10' }}
+
+jobs:
+  scan:
+    name: Scan (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # The versions BENCHMARKS.md's local runs use. A tool that fails to
+      # install is left out of the tables, not the run.
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: hyperfine@2.0.0
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        continue-on-error: true
+        with:
+          tool: dua-cli@2.45.1
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        continue-on-error: true
+        with:
+          tool: du-dust@1.2.4
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        continue-on-error: true
+        with:
+          tool: diskus@0.9.0
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        continue-on-error: true
+        with:
+          tool: dfdu@0.6.0
+      - name: ncdu and gdu, their own builds
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: |
+          curl -fsSL https://dev.yorhel.nl/download/ncdu-2.9.1-linux-x86_64.tar.gz | sudo tar -xz -C /usr/local/bin ncdu
+          curl -fsSL https://github.com/dundee/gdu/releases/download/v5.39.0/gdu_linux_amd64.tgz | tar -xz -C "$RUNNER_TEMP"
+          sudo install "$RUNNER_TEMP/gdu_linux_amd64" /usr/local/bin/gdu
+      - name: ncdu and gdu, Homebrew's
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: brew install ncdu gdu
+      - name: gdu's own build (ncdu has none for Windows)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/dundee/gdu/releases/download/v5.39.0/gdu_windows_amd64.exe.zip -OutFile "$env:RUNNER_TEMP\gdu.zip"
+          Expand-Archive "$env:RUNNER_TEMP\gdu.zip" -DestinationPath "$env:RUNNER_TEMP\gdu"
+          Copy-Item "$env:RUNNER_TEMP\gdu\gdu_windows_amd64.exe" "$env:USERPROFILE\.cargo\bin\gdu.exe"
+
+      - name: Write the fixture
+        run: cargo xtask fixture --size large
+
+      - name: The machine and the tools
+        run: |
+          {
+            echo "### $RUNNER_OS ($ImageOS $ImageVersion)"
+            echo '```'
+            case $RUNNER_OS in
+              Linux) lscpu | grep -E '^(Model name|CPU\(s\))'; free -h | head -2; df -hT . | tail -1 ;;
+              macOS) sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; sw_vers; df -h . | tail -1 ;;
+              Windows) powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name; (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors; [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1); (Get-CimInstance Win32_OperatingSystem).Caption; Get-Volume -DriveLetter D | Select-Object FileSystem, Size, SizeRemaining | Format-List" ;;
+            esac
+            for tool in hyperfine dua dust diskus dfdu gdu gdu-go ncdu; do
+              command -v "$tool" >/dev/null && echo "$tool: $("$tool" --version 2>&1 | head -1)"
+            done
+            du=$(du --version 2>/dev/null | head -1 || true)
+            echo "du: ${du:-the system's}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Scan, warm
+        run: scripts/bench.sh fixtures/large --runs "$RUNS"
+      - name: Scan, cold
+        if: runner.os != 'Windows'
+        run: scripts/bench.sh fixtures/large --cold --runs 5
+
+      - name: Tables
+        if: always()
+        run: |
+          for table in target/bench/*.md; do
+            [[ -f $table ]] || continue
+            echo "### $(basename "$table" .md)"
+            cat "$table"
+          done >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-${{ runner.os }}
+          path: target/bench/
