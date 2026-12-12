@@ -4,21 +4,22 @@
 //! (plan, section 2.2). `cargo xtask fixture` and `cargo xtask gen` fill it
 //! from `tss-fakefs` and mark it with [`MARKER`], which the scripts check before
 //! running anything.
+//!
+//! On Windows a tree is written for benchmarks, simply: NTFS has holes only
+//! in files marked sparse one by one, so files are written without their
+//! length, and the folders the tree makes unreadable stay readable. The
+//! number of entries, which is what a scan's work depends on, is the same.
 
-use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use eyre::{Result, WrapErr, bail, ensure};
+use eyre::{Result, WrapErr, ensure};
 use tss_fakefs::listing::{self, Line};
 use tss_fakefs::{EntryId, Kind, Shape, Storage, Tree};
-
-use crate::disk;
 
 /// The file at the root of `fixtures/` that marks it as the fixture folder.
 pub const MARKER: &str = ".tss-fixture";
@@ -98,7 +99,7 @@ pub fn replace<T>(name: &str, fill: impl FnOnce(&Path) -> Result<T>) -> Result<(
 /// it has none.
 pub fn write(tree: &Tree, dir: &Path, data: Data) -> Result<Written> {
     fs::create_dir(dir).wrap_err_with(|| format!("making {}", dir.display()))?;
-    let at = |id: EntryId| dir.join(OsStr::from_bytes(&tree.path(id)));
+    let at = |id: EntryId| dir.join(native(&tree.path(id)));
     let mut written = Written::default();
     for id in tree.ids().skip(1) {
         let path = at(id);
@@ -115,8 +116,9 @@ pub fn write(tree: &Tree, dir: &Path, data: Data) -> Result<Written> {
         .collect();
     for &id in dirs.iter().rev() {
         let path = at(id);
-        set_mtime(&File::open(&path)?, tree.entry(id).mtime).wrap_err_with(|| format!("dating {}", path.display()))?;
+        set_mtime(&open_dir(&path)?, tree.entry(id).mtime).wrap_err_with(|| format!("dating {}", path.display()))?;
     }
+    #[cfg(unix)]
     for &id in dirs.iter().rev() {
         if matches!(&tree.entry(id).kind, Kind::Dir(d) if d.unreadable) {
             fs::set_permissions(at(id), fs::Permissions::from_mode(0o000))?;
@@ -139,7 +141,7 @@ fn write_entry(
         Kind::File(f) => {
             let cloned = match f.storage {
                 Storage::CloneOf(original) => {
-                    let cloned = reflink_copy::reflink(at(original), path).is_ok();
+                    let cloned = clone(&at(original), path);
                     written.clones_copied += usize::from(!cloned);
                     cloned
                 }
@@ -154,8 +156,63 @@ fn write_entry(
             Ok(())
         }
         Kind::HardLink(to) => fs::hard_link(at(*to), path),
-        Kind::Symlink(target) => std::os::unix::fs::symlink(OsStr::from_bytes(target), path),
+        Kind::Symlink(target) => symlink(&native(target), path),
     }
+}
+
+/// A path of the generated tree, `/` between its names, as a path here: its
+/// bytes on Unix; on Windows, where the generator made only valid Unicode
+/// names, as text with Windows's separator.
+#[cfg(unix)]
+fn native(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes))
+}
+
+#[cfg(windows)]
+fn native(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).replace('/', "\\"))
+}
+
+/// Makes `path` a clone of `original`; false where the file system has no
+/// clones, as on NTFS.
+#[cfg(unix)]
+fn clone(original: &Path, path: &Path) -> bool {
+    reflink_copy::reflink(original, path).is_ok()
+}
+
+#[cfg(windows)]
+fn clone(_original: &Path, _path: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn symlink(target: &Path, path: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, path)
+}
+
+/// Windows has links to files and links to folders: a link to a folder is
+/// made as one when its folder is already written, else as a link to a file.
+#[cfg(windows)]
+fn symlink(target: &Path, path: &Path) -> io::Result<()> {
+    if path.parent().is_some_and(|p| p.join(target).is_dir()) {
+        std::os::windows::fs::symlink_dir(target, path)
+    } else {
+        std::os::windows::fs::symlink_file(target, path)
+    }
+}
+
+/// A folder, opened so its time can be set.
+#[cfg(unix)]
+fn open_dir(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+/// A folder, opened so its time can be set: Windows opens a folder only
+/// with FILE_FLAG_BACKUP_SEMANTICS.
+#[cfg(windows)]
+fn open_dir(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    File::options().write(true).custom_flags(0x0200_0000).open(path)
 }
 
 /// Writes a file as `data` says and leaves the rest a hole. A clone already
@@ -171,7 +228,7 @@ fn write_file(path: &Path, f: &tss_fakefs::File, cloned: bool, data: Data, mtime
     // real zeros when a file grows while it still holds unsynced writes from
     // the same open, and leaves it a hole after the file has been closed.
     let file = File::options().write(true).open(path)?;
-    if !cloned {
+    if !cloned && cfg!(unix) {
         file.set_len(f.size)?;
     }
     set_mtime(&file, mtime)
@@ -184,6 +241,7 @@ fn set_mtime(file: &File, mtime: i64) -> io::Result<()> {
 
 /// Stores where a file was downloaded from, as the OS does for downloads.
 /// Returns false where the file system keeps no such attributes.
+#[cfg(unix)]
 fn set_origin(path: &Path, url: &str) -> io::Result<bool> {
     #[cfg(target_os = "macos")]
     let (name, value) = {
@@ -205,22 +263,29 @@ fn set_origin(path: &Path, url: &str) -> io::Result<bool> {
     }
 }
 
+#[cfg(windows)]
+fn set_origin(_path: &Path, _url: &str) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Checks the tree on disk in `dir` against `tree`, entry by entry.
 pub fn check(tree: &Tree, dir: &Path) -> Result<()> {
     check_listing(&listing::expected(tree), dir)
 }
 
 /// Checks the tree on disk in `dir` against the listing it should have.
+#[cfg(unix)]
 fn check_listing(want: &[Line], dir: &Path) -> Result<()> {
-    let got = disk::list(dir).wrap_err_with(|| format!("listing {}", dir.display()))?;
+    let got = crate::disk::list(dir).wrap_err_with(|| format!("listing {}", dir.display()))?;
     if want == got {
         return Ok(());
     }
+    use std::collections::BTreeSet;
     let (want_set, got_set): (BTreeSet<&Line>, BTreeSet<&Line>) = (want.iter().collect(), got.iter().collect());
     let show = |lines: std::collections::btree_set::Difference<'_, &Line>| {
         lines.take(10).map(|l| format!("\n  {l}")).collect::<String>()
     };
-    bail!(
+    eyre::bail!(
         "{} doesn't match the generated tree ({} entries generated, {} on disk).\nMissing or different:{}\nNot expected:{}",
         dir.display(),
         want.len(),
@@ -228,6 +293,13 @@ fn check_listing(want: &[Line], dir: &Path) -> Result<()> {
         show(want_set.difference(&got_set)),
         show(got_set.difference(&want_set))
     )
+}
+
+/// On Windows the tree is written without its lengths, and nothing lists
+/// it here, so there is nothing to check it against.
+#[cfg(windows)]
+fn check_listing(_want: &[Line], _dir: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// Deletes a fixture, first unlocking any folder written unreadable. Refuses
@@ -251,10 +323,12 @@ pub fn remove(dir: &Path) -> Result<()> {
 
 /// Deletes a tree [`write`] made, unlocking its unreadable folders first.
 pub fn remove_written(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
     unlock(dir).wrap_err_with(|| format!("unlocking {}", dir.display()))?;
     fs::remove_dir_all(dir).wrap_err_with(|| format!("deleting {}", dir.display()))
 }
 
+#[cfg(unix)]
 fn unlock(dir: &Path) -> io::Result<()> {
     if fs::symlink_metadata(dir)?.permissions().mode() & 0o777 == 0 {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;

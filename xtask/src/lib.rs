@@ -1,7 +1,6 @@
 //! tss's development tasks, run with `cargo xtask <task>` (see `main.rs`).
 //!
-//! The fixture is written on macOS and Linux only: a fixture's large files are
-//! sparse, and Windows would write every byte of them.
+//! On Windows the fixture is written for benchmarks only: see [`fixture`].
 
 pub mod bench_table;
 #[cfg(unix)]
@@ -9,7 +8,6 @@ pub mod copies;
 pub mod crosscheck;
 #[cfg(unix)]
 pub mod disk;
-#[cfg(unix)]
 pub mod fixture;
 #[cfg(unix)]
 pub mod names;

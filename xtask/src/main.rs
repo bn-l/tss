@@ -5,7 +5,6 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use eyre::Result;
-#[cfg(unix)]
 use xtask::fixture::Data;
 
 /// tss's development tasks.
@@ -14,7 +13,8 @@ use xtask::fixture::Data;
 enum Task {
     /// Write a generated home-like tree into fixtures/, the one folder disk
     /// tools may read during development, and check it against the tree it
-    /// came from. Replaces the fixture of that size. macOS and Linux only.
+    /// came from. Replaces the fixture of that size. On Windows, written for
+    /// benchmarks only: files without their length, nothing locked.
     Fixture {
         /// small: about 50,000 entries, for quick runs; large: about a
         /// million, for scale.
@@ -25,7 +25,7 @@ enum Task {
     },
     /// Write a benchmark tree into fixtures/NAME: tss-fakefs's generator, with
     /// every file a hole, so millions of files take almost no disk. Replaces
-    /// a tree of that name. macOS and Linux only.
+    /// a tree of that name. On Windows, files without their length.
     Gen {
         /// About how many entries the tree has.
         #[arg(long)]
@@ -105,13 +105,11 @@ fn main() -> Result<ExitCode> {
                 }
             }
         }
-        #[cfg(unix)]
         Task::Fixture { size, seed } => {
             let started = std::time::Instant::now();
             let (path, written) = xtask::fixture::make(size.name(), &size.shape(seed), Data::Bytes)?;
             report(&path, &written, started);
         }
-        #[cfg(unix)]
         Task::Gen {
             entries,
             wide,
@@ -152,7 +150,7 @@ fn main() -> Result<ExitCode> {
             print!("{}", tss_fakefs::listing::render(&xtask::disk::list(&path)?));
         }
         #[cfg(not(unix))]
-        Task::Fixture { .. } | Task::Gen { .. } | Task::Copies { .. } | Task::List { .. } | Task::Names { .. } => {
+        Task::Copies { .. } | Task::List { .. } | Task::Names { .. } => {
             eprintln!("This task runs on macOS and Linux only.");
             return Ok(ExitCode::from(2));
         }
@@ -161,7 +159,6 @@ fn main() -> Result<ExitCode> {
 }
 
 /// Says what writing a tree did.
-#[cfg(unix)]
 fn report(path: &std::path::Path, written: &xtask::fixture::Written, started: std::time::Instant) {
     println!(
         "Wrote {} entries to {} in {:.1} s, and checked them.",
