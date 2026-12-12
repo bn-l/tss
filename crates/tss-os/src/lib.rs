@@ -14,11 +14,14 @@
 //! [`bulk::clone_id`] says which files are clones on macOS. [`windir`] reads
 //! Windows directories a buffer at a time; its parser is built and tested
 //! everywhere, its calls on Windows alone. [`snapshot`]: what a file is at
-//! a moment, and comparing two files byte for byte.
+//! a moment, and comparing two files byte for byte. On Windows, [`changed`]:
+//! when an open file last changed.
 
 pub mod alloc;
 #[cfg(target_os = "macos")]
 pub mod bulk;
+#[cfg(windows)]
+pub mod changed;
 pub mod cpu;
 pub mod disk;
 pub mod errno;

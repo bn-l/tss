@@ -126,6 +126,24 @@ fn stamp_of(meta: &std::fs::Metadata) -> Option<Stamp> {
     }
 }
 
+/// When the open `file` changed: from its attributes on Unix; on Windows,
+/// which keeps a change time only for an open file, from the file.
+fn stamp_of_open(file: &File, meta: &std::fs::Metadata) -> Option<Stamp> {
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        tss_os::changed::times(file)
+            .map(|(modified, changed)| Stamp { modified, changed })
+            .inspect_err(|e| tracing::debug!("a file's times couldn't be read: {e}"))
+            .ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        stamp_of(meta)
+    }
+}
+
 fn not_a_file() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, STRINGS.duplicates.not_a_file)
 }
@@ -156,6 +174,7 @@ impl Source for Disk {
             tracing::debug!(path = %path.display(), "reading through the cache: F_NOCACHE refused: {e}");
         }
         let fid = tss_os::identity::from_file(&file)?;
+        let stamp = stamp_of_open(&file, &meta);
         Ok(Opened {
             file,
             identity: Identity {
@@ -163,7 +182,7 @@ impl Source for Disk {
                 inode: fid.inode,
             },
             len: Some(meta.len()),
-            stamp: stamp_of(&meta),
+            stamp,
         })
     }
 
