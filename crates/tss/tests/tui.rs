@@ -710,6 +710,11 @@ fn on_the_duplicates_tab_shift_l_and_c_replace_copies_on_disk_through_the_dialog
     {
         std::thread::sleep(Duration::from_millis(20));
     }
+    // APFS clones: the pair is listed again, as clones, once the tab has
+    // caught up with the change, which a slow machine takes a moment to.
+    if cfg!(target_os = "macos") {
+        s.wait_for("already clones, frees nothing");
+    }
     let after = s.text();
     s.press(b"q");
     let code = s.end();
@@ -720,9 +725,6 @@ fn on_the_duplicates_tab_shift_l_and_c_replace_copies_on_disk_through_the_dialog
     assert_eq!(inode("sub/d.bin"), inode("sub/c.bin"));
     assert_ne!(inode("b.bin"), inode("a.bin"));
     assert_eq!(fs::read(tree.join("b.bin")).expect("b.bin"), vec![1u8; 2 << 20]);
-    if cfg!(target_os = "macos") {
-        assert!(after.contains("already clones, frees nothing"), "{after}");
-    }
     assert!(state.join("hashes.bin").exists(), "the hashes are kept for next time");
     s.assert_given_back();
 }

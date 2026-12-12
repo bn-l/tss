@@ -377,12 +377,18 @@ fn y_copies_every_copy_of_the_chosen_group_or_the_chosen_copy_and_capital_y_the_
             other => panic!("{other:?}"),
         })
         .collect();
-    let path = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+    // Each path as the system writes it, name by name.
+    let path = |rel: &str| {
+        rel.split('/')
+            .fold(root.clone(), |p, name| p.join(name))
+            .to_string_lossy()
+            .into_owned()
+    };
     assert_eq!(copied.len(), 3, "{copied:?}");
     assert_eq!(copied[0], [path("a.bin"), path("sub/b.bin")]);
     assert_eq!(
         copied[1],
-        [path(""), path("sub")].map(|p| p.trim_end_matches('/').to_owned())
+        [path(""), path("sub")].map(|p| p.trim_end_matches(std::path::MAIN_SEPARATOR).to_owned())
     );
     assert_eq!(copied[2].len(), 1);
     assert!(copied[0].contains(&copied[2][0]), "{copied:?}");
@@ -398,7 +404,12 @@ fn press(app: &mut App, code: KeyCode) -> String {
 fn rest(app: &mut App) -> String {
     let mut buf = Buffer::empty(AREA);
     let start = Instant::now();
+    let mut last = start;
     loop {
+        // The interface's clock moves as the loop's does: the list is built
+        // again at most twice a second by it.
+        app.now += last.elapsed().as_secs_f64();
+        last = Instant::now();
         pass(app, &mut buf);
         if app.dupes.as_ref().is_none_or(Dupes::settled) || start.elapsed() > Duration::from_secs(20) {
             return text(&buf);

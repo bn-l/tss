@@ -119,6 +119,14 @@ fn find_hashed<S: Source>(
     (groups, found, same_file, hashes)
 }
 
+/// `path`'s names joined by `/`, as the tests write paths, on any system.
+fn slashed(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 #[test]
 fn every_planted_copy_is_found_and_nothing_else_is_matched() {
     let mut total = 0;
@@ -715,7 +723,7 @@ fn folders_pair_up_file_by_file_only_when_every_file_is_at_the_same_path() {
         .expect("the same layout")
         .iter()
         .map(|(c, o)| {
-            let rel = |p: &Path, top: &str| p.strip_prefix(root.join(top)).expect("below").display().to_string();
+            let rel = |p: &Path, top: &str| slashed(p.strip_prefix(root.join(top)).expect("below"));
             (rel(&c.path, "y"), rel(&o.path, "x"))
         })
         .collect();
@@ -958,11 +966,12 @@ mod caching {
         );
     }
 
-    /// The disk, counting the files opened and looked at.
+    /// The disk, counting the files opened and looked at, and the bytes read.
     #[derive(Default)]
     struct Counting {
         opens: AtomicU64,
         looks: AtomicU64,
+        read: AtomicU64,
     }
 
     impl Source for Counting {
@@ -981,7 +990,9 @@ mod caching {
         }
 
         fn read_at(&self, file: &mut fs::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-            Disk.read_at(file, offset, buf)
+            let n = Disk.read_at(file, offset, buf)?;
+            self.read.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
         }
 
         fn data(&self, file: &fs::File, identity: Identity) -> Option<(u64, u64)> {
@@ -1004,7 +1015,7 @@ mod caching {
     /// The files of one size at `paths` hashed in lockstep by readers, as a
     /// size group is, remembering what was learned in `file`: the copies
     /// found; and how many files were opened, and how many looked at.
-    fn hash_group(paths: &[PathBuf], file: &Path) -> (Copies, u64, u64) {
+    fn hash_group(paths: &[PathBuf], file: &Path) -> (Copies, u64, u64, u64) {
         let source = Arc::new(Counting::default());
         let reading = Reading {
             cache: Some(Arc::new(HashCache::at(file.to_owned()))),
@@ -1032,7 +1043,12 @@ mod caching {
             .collect();
         groups.sort();
         let counted = |n: &AtomicU64| n.load(Ordering::Relaxed);
-        (groups, counted(&source.opens), counted(&source.looks))
+        (
+            groups,
+            counted(&source.opens),
+            counted(&source.looks),
+            counted(&source.read),
+        )
     }
 
     #[test]
@@ -1069,15 +1085,17 @@ mod caching {
                 .expect("written out");
         }
         let file = dir.path().join("hashes.bin");
-        let (first, first_opens, _) = hash_group(&paths, &file);
+        let (first, first_opens, _, _) = hash_group(&paths, &file);
 
         // Act
-        let (second, opens, looks) = hash_group(&paths, &file);
+        let (second, opens, looks, read) = hash_group(&paths, &file);
 
         // Assert: the same copies, each as the same stored copy of its
         // bytes; every file opened the first time, and the second, each
-        // looked at instead. Where the source can't say which stored copy a
-        // file is without opening it, only the copies are opened, to ask.
+        // looked at instead, and nothing read. Where the source can't say
+        // which stored copy a file is without opening it, only the copies are
+        // opened, to ask; on Windows, which says nothing of a file without
+        // opening it, each is.
         assert_eq!(second, first);
         let names: Vec<&str> = first[0].iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["a.bin", "b.bin", "c.bin"]);
@@ -1089,8 +1107,11 @@ mod caching {
             );
         }
         assert_eq!(first_opens, 4);
+        assert_eq!(read, 0);
         if cfg!(target_os = "macos") {
             assert_eq!((opens, looks), (0, 4 + 3));
+        } else if cfg!(windows) {
+            assert_eq!(opens, 4);
         } else {
             assert!(opens <= 3, "{opens} opened");
         }
@@ -1099,7 +1120,7 @@ mod caching {
     /// The small files at `paths` hashed whole by readers, as a folder's are,
     /// remembering hashes in `file`: each one's hash, and how many files
     /// were opened and how many looked at.
-    fn hash_whole(paths: &[PathBuf], file: &Path) -> (HashMap<PathBuf, blake3::Hash>, u64, u64) {
+    fn hash_whole(paths: &[PathBuf], file: &Path) -> (HashMap<PathBuf, blake3::Hash>, u64, u64, u64) {
         let source = Arc::new(Counting::default());
         let reading = Reading {
             cache: Some(Arc::new(HashCache::at(file.to_owned()))),
@@ -1117,7 +1138,12 @@ mod caching {
         }
         finder.save_cache().expect("saving").join().expect("saved");
         let counted = |n: &AtomicU64| n.load(Ordering::Relaxed);
-        (hashes, counted(&source.opens), counted(&source.looks))
+        (
+            hashes,
+            counted(&source.opens),
+            counted(&source.looks),
+            counted(&source.read),
+        )
     }
 
     #[test]
@@ -1131,17 +1157,24 @@ mod caching {
             fs::write(p, format!("file {seed} ").repeat(100)).expect("a file");
         }
         let file = dir.path().join("hashes.bin");
-        let (first, first_opens, _) = hash_whole(&paths, &file);
+        let (first, first_opens, _, _) = hash_whole(&paths, &file);
         // f007 held "file 3 " a hundred times: as long, other bytes.
         fs::write(&paths[7], "file 9 ".repeat(100)).expect("rewritten as long");
 
         // Act
-        let (second, opens, looks) = hash_whole(&paths, &file);
+        let (second, opens, looks, read) = hash_whole(&paths, &file);
 
         // Assert: every file read the first time; the second, each looked
-        // at, and only the one rewritten opened, its hash a new one.
+        // at, and only the one rewritten opened and read, its hash a new
+        // one. Windows says nothing of a file without opening it, so there
+        // each is opened, and still only that one read.
         assert_eq!(first_opens, 300);
-        assert_eq!((opens, looks), (1, 300));
+        if cfg!(windows) {
+            assert_eq!(opens, 300);
+        } else {
+            assert_eq!((opens, looks), (1, 300));
+        }
+        assert_eq!(read, "file 9 ".len() as u64 * 100);
         let changed = &paths[7];
         assert_ne!(second[changed], first[changed]);
         for p in paths.iter().filter(|&p| p != changed) {
@@ -1661,7 +1694,7 @@ fn with_the_same_layout_asked_for_folders_match_only_with_the_same_names_and_a_m
                     .iter()
                     .map(|&d| {
                         let p = PathBuf::from(names::to_os(&tree.path(d)));
-                        p.strip_prefix(&root).expect("below").display().to_string()
+                        slashed(p.strip_prefix(&root).expect("below"))
                     })
                     .collect();
                 dirs.sort();

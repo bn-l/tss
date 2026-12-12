@@ -78,6 +78,17 @@ impl Kept {
         self.value.is_some() && !redoing(self.whole) && !self.running.as_ref().is_some_and(|j| redoing(j.whole))
     }
 
+    /// What they wait for, to say why a test found them not done.
+    #[cfg(test)]
+    pub fn waiting_for(&self) -> String {
+        format!(
+            "matched {}, whole next {:?}, running {:?}",
+            self.value.is_some(),
+            self.whole,
+            self.running.as_ref().map(|j| j.whole)
+        )
+    }
+
     /// Whether a job is working them out whole.
     #[cfg(test)]
     pub fn matching_whole(&self) -> bool {

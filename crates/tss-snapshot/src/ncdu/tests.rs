@@ -112,15 +112,24 @@ fn ncdus_own_example_imports() {
 
 #[test]
 fn names_that_arent_utf8_or_hold_quotes_backslashes_or_control_characters_come_back_as_they_were() {
-    // Arrange: a root holding files of awkward names.
-    let names: [&[u8]; 4] = [b"\xff\xfe not utf-8", b"say \"hi\"", b"back\\slash", b"two\nlines\x01"];
+    // Arrange: a root holding files of awkward names. On Windows `\\` is a
+    // separator, so a name holding one isn't one name there, and is refused.
+    let names: Vec<&[u8]> = [
+        &b"\xff\xfe not utf-8"[..],
+        b"say \"hi\"",
+        b"back\\slash",
+        b"two\nlines\x01",
+    ]
+    .into_iter()
+    .filter(|n| !(cfg!(windows) && n.contains(&b'\\')))
+    .collect();
     let root = RawEntry {
         kind: EntryKind::Dir,
         ..RawEntry::default()
     };
     let mut tree = Tree::new(b"/r", &root);
     let mut batch = EntryBatch::default();
-    for n in names {
+    for &n in &names {
         batch.push(
             n,
             RawEntry {

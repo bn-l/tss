@@ -331,8 +331,10 @@ mod tests {
 
         let mut saw_deep = false;
         let mut saw_done = false;
+        // The growth can come in the history or, where the system hasn't
+        // stored it yet (as on GitHub's runners), just after it, live.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !saw_done && std::time::Instant::now() < deadline {
+        while !(saw_done && saw_deep) && std::time::Instant::now() < deadline {
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
                 match ev {
                     Event::Dir { path, .. } | Event::Subtree { path, .. }

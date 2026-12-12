@@ -717,7 +717,7 @@ fn folding_during_the_scan_keeps_every_total_exact_hard_links_across_folders_and
                 assert!(in_whole);
                 let original = {
                     let mut at = DirId::ROOT;
-                    for part in path.split(|&b| b == b'/').skip(1) {
+                    for part in path.split(|&b| b == tss_scan::names::SEPARATOR[0]).skip(1) {
                         at = whole
                             .children(at)
                             .find(|&c| whole.name(c) == part)

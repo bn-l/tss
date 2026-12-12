@@ -192,8 +192,10 @@ impl Tree {
     /// The entry at `path` (names separated by `/`), if there is one. A
     /// name needn't be UTF-8.
     pub fn find(&self, path: impl AsRef<[u8]>) -> Option<EntryId> {
+        // At `/`, and on Windows at `\` too, as paths there are written: no
+        // generated name holds either.
         path.as_ref()
-            .split(|&b| b == b'/')
+            .split(|&b| b == b'/' || (cfg!(windows) && b == b'\\'))
             .filter(|p| !p.is_empty())
             .try_fold(EntryId::ROOT, |at, part| {
                 self.children(at)

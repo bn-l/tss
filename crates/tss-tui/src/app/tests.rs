@@ -478,13 +478,24 @@ fn the_errors_list_every_unreadable_folder_under_its_errors_name() {
     let listed = crate::errors::problems(&app);
     press(&mut app, KeyCode::Esc);
 
-    // Assert
-    assert!(
-        screen.contains("EACCES") && screen.contains("permission denied"),
-        "{screen}"
-    );
+    // Assert: named as the OS names it; Windows's codes have no names here.
+    if cfg!(windows) {
+        assert!(
+            screen.contains("error 5") && screen.contains("Access is denied"),
+            "{screen}"
+        );
+    } else {
+        assert!(
+            screen.contains("EACCES") && screen.contains("permission denied"),
+            "{screen}"
+        );
+    }
     assert_eq!(listed.len(), unreadable);
-    assert!(listed.iter().all(|p| p.group == crate::errors::Group::Error(13)));
+    assert!(
+        listed
+            .iter()
+            .all(|p| p.group == crate::errors::Group::Error(tss_os::errno::ACCESS))
+    );
     assert_eq!(app.overlay, None);
 }
 
@@ -513,7 +524,8 @@ fn space_marks_items_y_copies_their_paths_esc_clears_them_and_b_asks_for_a_shell
         panic!("{copied:?}");
     };
     assert_eq!(text.lines().count(), 2);
-    assert!(text.lines().all(|l| l.starts_with("home/")), "{text}");
+    let home = format!("home{}", std::path::MAIN_SEPARATOR);
+    assert!(text.lines().all(|l| l.starts_with(&home)), "{text}");
     assert!(app.marks.is_empty());
     assert_eq!(app.requests, [Request::Shell(PathBuf::from("home"))]);
 }

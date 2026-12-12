@@ -111,11 +111,20 @@ fn listed(app: &App, home: &Home) -> Vec<(String, Level)> {
         .collect()
 }
 
+/// `path` below the home folder, its names joined by `/` as the tests
+/// write paths, on any system.
 fn below(home: &Home, path: &Path) -> String {
     path.strip_prefix(&home.root)
         .expect("below the home folder")
-        .to_string_lossy()
-        .into_owned()
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `rel`, written with `/`, as the system writes it on screen.
+fn shown(rel: &str) -> String {
+    rel.replace('/', std::path::MAIN_SEPARATOR_STR)
 }
 
 /// The item of the match at `rel` below the home folder.
@@ -202,7 +211,11 @@ fn s_ticks_exactly_the_suggested_items_and_the_label_shows_what_they_free() {
 
     // Assert
     assert_eq!(app.marks, suggested.into_iter().collect());
-    assert!(bar.contains(&format!("Smart  ✔ {}", text::size(frees))), "{bar}");
+    assert!(
+        bar.contains(&format!("Smart  ✔ {}", text::size(frees))),
+        "{bar}\n{}",
+        app.smart.found.waiting_for()
+    );
     assert_eq!(app.smart.matches().map(|m| m.suggested), Some(frees));
 }
 
@@ -248,7 +261,7 @@ fn a_ticked_item_is_drawn_inverted_and_one_that_can_t_be_ticked_keeps_its_dot() 
             .unwrap_or_else(|| panic!("{what} not on screen"))
     };
     let text = |y: u16| (0..AREA.width).map(|x| buf[(x, y)].symbol()).collect::<String>();
-    let (ticked, protected) = (line("loose/node_modules"), line(".config/tool"));
+    let (ticked, protected) = (line(&shown("loose/node_modules")), line(&shown(".config/tool")));
     let ground = |y: u16| buf[(AREA.width - 2, y)].bg;
     assert_ne!(ground(ticked), ground(protected), "the ticked item isn't inverted");
     assert_ne!(
@@ -297,7 +310,7 @@ fn a_category_whose_items_are_all_marked_looks_as_they_do_once_they_are() {
             (0..AREA.width)
                 .map(|x| after[(x, y)].symbol())
                 .collect::<String>()
-                .contains("loose/node_modules")
+                .contains(&shown("loose/node_modules"))
         })
         .expect("the item on screen");
     let category_y = item_y - (at(item_row) - at(category)) as u16;
@@ -370,7 +383,7 @@ fn y_copies_the_chosen_match_s_path_or_its_category_s_and_capital_y_the_folder_h
     press(&mut app, KeyCode::Char('y'));
 
     // Assert
-    let copied = |rel: &str| crate::app::Request::Copy(home.root.join(rel).to_string_lossy().into_owned());
+    let copied = |rel: &str| crate::app::Request::Copy(home.root.join(shown(rel)).to_string_lossy().into_owned());
     assert_eq!(
         app.requests,
         [
@@ -1159,7 +1172,11 @@ fn the_tab_spins_while_the_scan_runs_and_says_done_once_a_match_of_the_finished_
     for shown in &during {
         assert!(spinning(&shown[0]) && !shown[0].contains('✔'), "{}", shown[0]);
     }
-    assert!(app.smart.found.done(), "not done after {passes} passes");
+    assert!(
+        app.smart.found.done(),
+        "not done after {passes} passes: {}",
+        app.smart.found.waiting_for()
+    );
     assert!(after[0].contains('✔') && !spinning(&after[0]), "{}", after[0]);
     assert!(after.iter().any(|r| r.contains("✔ done")), "{}", after.join("\n"));
     let (kept, fresh) = kept_and_fresh(&app, &home);

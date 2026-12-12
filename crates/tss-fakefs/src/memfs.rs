@@ -22,11 +22,33 @@ use crate::tree::{EntryId, Kind, Tree};
 /// Entries one batch holds, as a backend's buffer would.
 pub const BATCH: usize = 256;
 
+// Each failure under the code the OS gives it, so it is shown as a real
+// one is: Unix's errno, or on Windows its error code.
+#[cfg(not(windows))]
 pub const ENOENT: i32 = 2;
+#[cfg(not(windows))]
 pub const EIO: i32 = 5;
+#[cfg(not(windows))]
 pub const EINVAL: i32 = 22;
+#[cfg(not(windows))]
 pub const EACCES: i32 = 13;
+#[cfg(not(windows))]
 pub const ENOTDIR: i32 = 20;
+/// `ERROR_FILE_NOT_FOUND`.
+#[cfg(windows)]
+pub const ENOENT: i32 = 2;
+/// `ERROR_IO_DEVICE`.
+#[cfg(windows)]
+pub const EIO: i32 = 1117;
+/// `ERROR_INVALID_PARAMETER`.
+#[cfg(windows)]
+pub const EINVAL: i32 = 87;
+/// `ERROR_ACCESS_DENIED`.
+#[cfg(windows)]
+pub const EACCES: i32 = 5;
+/// `ERROR_DIRECTORY`.
+#[cfg(windows)]
+pub const ENOTDIR: i32 = 267;
 
 /// The device of every entry outside a mounted folder.
 pub const DEVICE: u64 = 1;
