@@ -48,7 +48,9 @@ fn spins_below(sys: &Path, major: u32, minor: u32, depth: u32) -> Option<bool> {
     {
         dev.pop();
     }
-    let shown = dev.to_string_lossy();
+    // In any case: Hyper-V's bus shows as `VMBUS:00` (Azure, GitHub's
+    // runners), virtio's as `virtio2`.
+    let shown = dev.to_string_lossy().to_ascii_lowercase();
     if ["/virtio", "/xen", "/vmbus"].iter().any(|v| shown.contains(v)) {
         return Some(false);
     }
@@ -92,4 +94,34 @@ fn spins_below(sys: &Path, major: u32, minor: u32, depth: u32) -> Option<bool> {
     }
     let rotational = std::fs::read_to_string(dev.join("queue/rotational")).ok()?;
     Some(rotational.trim() == "1")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn a_disk_on_hyper_v_s_bus_isnt_taken_to_spin_whatever_its_flag_says() {
+        // Arrange: Azure's disk as its kernel lays it out (GitHub's Linux
+        // runners): on Hyper-V's bus, `VMBUS:00` in capitals, its queue
+        // claiming to spin, seen through its partition.
+        let sys = tempfile::tempdir().expect("a temporary folder");
+        let disk = sys.path().join(
+            "devices/LNXSYSTM:00/LNXSYBUS:00/ACPI0004:00/VMBUS:00/f8b3781b-1e82-4818-a1c3-63d806ec15bb/host0/target0:0:0/0:0:0:0/block/sda",
+        );
+        std::fs::create_dir_all(disk.join("queue")).expect("its queue");
+        std::fs::write(disk.join("queue/rotational"), "1\n").expect("its flag");
+        std::fs::create_dir_all(disk.join("sda1")).expect("its partition");
+        std::fs::write(disk.join("sda1/partition"), "1\n").expect("a partition");
+        std::fs::create_dir_all(sys.path().join("dev/block")).expect("dev/block");
+        symlink(disk.join("sda1"), sys.path().join("dev/block/8:1")).expect("its number");
+
+        // Act
+        let spins = rotational_in(sys.path(), 8, 1);
+
+        // Assert
+        assert_eq!(spins, Some(false));
+    }
 }
