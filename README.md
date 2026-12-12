@@ -9,6 +9,25 @@ A fast disk-usage analyser for the terminal. It shows what takes up your disk, s
   </picture>
 </p>
 
+## Speed
+
+Each tool scanning the same generated tree of about a million files and folders on GitHub's runners, the cache warm: the median of ten runs, the tools taking turns, each printing the total and keeping nothing else.
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| **tss** | **711 ms** | **5.32 s** | **758 ms** |
+| ncdu | 702 ms | 6.85 s | no Windows build |
+| dua | 1.93 s | 3.98 s | 1.48 s |
+| gdu | 1.30 s | 9.18 s | 1.27 s |
+| diskus | 992 ms | 6.03 s | 6.28 s |
+| dust | 1.47 s | 12.89 s | 7.69 s |
+| dfdu | 2.53 s | 6.01 s | 4.26 s |
+| du | 2.89 s | 9.65 s | 36.55 s |
+
+tss held 13 to 16 MiB of memory doing it, against ncdu's 45 to 48 MiB and dust's 370 to 384 MiB. [BENCHMARKS.md](BENCHMARKS.md) has the runs from a cold cache, CPU time and memory for every tool, and how each was run.
+
+## What it does
+
 tss has three tabs:
 
 - **ncdu**: every folder and file by size, as in ncdu. Browse, sort, mark, and move to the Trash or delete for good.
@@ -29,7 +48,7 @@ It also:
 cargo install --locked --git https://github.com/bn-l/tss tss
 ```
 
-It runs on macOS and Linux, and needs Rust 1.95 or later.
+It runs on macOS, Linux and Windows, and needs Rust 1.95 or later.
 
 ## Use
 

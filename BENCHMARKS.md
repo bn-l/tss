@@ -1,6 +1,6 @@
 # Benchmarks
 
-How long disk tools take to scan the same trees, and how much memory they use (plan, section 12.8). Until phase 9 everything here is measured locally, on the Mac below and in a Linux container on it. Phase 9 adds runs in GitHub Actions.
+How long disk tools take to scan the same trees, and how much memory they use (plan, section 12.8). The first results are from GitHub Actions' runners, on macOS, Linux and Windows; the rest were measured locally, on the Mac below and in a Linux container on it.
 
 Every tree comes from `tss-fakefs`'s generator, so the same commands make the same trees:
 
@@ -11,6 +11,84 @@ Every tree comes from `tss-fakefs`'s generator, so the same commands make the sa
 | 10m-wide | `just bench-linux 10m-wide`: one folder of 9,999,999 files | 9,999,999 |
 
 Fixture files are written as a short header and a hole, and benchmark trees as holes only, so a tree claiming hundreds of gigabytes takes a few: tools that count allocated bytes report small totals, which doesn't change how much work a scan does.
+
+## On GitHub Actions (12 Dec)
+
+The large fixture on GitHub's standard runners, `macos-latest` (macOS 26, Apple silicon), `ubuntu-latest` (Ubuntu 26.04, x86-64) and `windows-latest` (Windows Server 2025, x86-64), by the Benchmarks workflow (`.github/workflows/bench.yml`): `scripts/bench.sh`, every tool in each of ten interleaved rounds warm, and five cold. Run [48942565008](https://github.com/bn-l/tss/actions/runs/48942565008), at commit 1828e02. Shared runners are noisy and their disks virtual, so the numbers rank the tools against each other on each system; a local disk is faster.
+
+- `tss` is `tss -s`, totals only, as the other tools run; `tss-tree` is `tss -n -d 0`, keeping the whole tree as the interface does.
+- The tools are the versions in the table under "Tools and commands", as `cargo install` and their own builds give them; on macOS ncdu 2.9.2 and gdu 5.39.0 are Homebrew's. On Windows `du` is Git for Windows's, and ncdu has no Windows build.
+- NTFS has holes only in files marked sparse one by one, so on Windows the fixture's files are written without their length. The tree's entries, which a scan's work depends on, are the same.
+- Windows has no way to empty its file cache, so it has no cold runs, and hyperfine can't measure peak memory there.
+
+### Linux, warm
+
+| Tool | Wall time, median (range) | vs fastest | CPU, user + system | Peak memory | Runs |
+|---|---|---|---|---|---|
+| ncdu | 702 ms (677 ms–745 ms) | 1.0× | 275 ms + 2.29 s | 45 MiB | 10 |
+| tss | 711 ms (678 ms–856 ms) | 1.0× | 311 ms + 2.46 s | 16 MiB | 10 |
+| tss-tree | 765 ms (734 ms–1.04 s) | 1.1× | 497 ms + 2.46 s | 43 MiB | 10 |
+| diskus | 992 ms (962 ms–1.04 s) | 1.4× | 442 ms + 3.47 s | 23 MiB | 10 |
+| gdu | 1.30 s (1.24 s–1.47 s) | 1.9× | 1.18 s + 3.52 s | 53 MiB | 10 |
+| dust | 1.47 s (1.42 s–1.52 s) | 2.1× | 989 ms + 3.86 s | 370 MiB | 10 |
+| dua | 1.93 s (1.88 s–2.02 s) | 2.7× | 1.89 s + 4.89 s | 8 MiB | 10 |
+| dfdu | 2.53 s (2.48 s–2.62 s) | 3.6× | 1.85 s + 5.65 s | 95 MiB | 10 |
+| du | 2.89 s (2.74 s–3.03 s) | 4.1× | 753 ms + 2.34 s | 112 MiB | 10 |
+
+### Linux, cold
+
+| Tool | Wall time, median (range) | vs fastest | CPU, user + system | Peak memory | Runs |
+|---|---|---|---|---|---|
+| diskus | 3.55 s (3.53 s–3.60 s) | 1.0× | 1.01 s + 8.45 s | 22 MiB | 5 |
+| ncdu | 3.64 s (3.60 s–4.13 s) | 1.0× | 356 ms + 6.84 s | 45 MiB | 5 |
+| tss | 4.04 s (3.94 s–4.27 s) | 1.1× | 396 ms + 6.85 s | 14 MiB | 5 |
+| gdu | 4.05 s (3.94 s–4.12 s) | 1.1× | 1.64 s + 8.44 s | 44 MiB | 5 |
+| tss-tree | 4.14 s (3.96 s–4.42 s) | 1.2× | 718 ms + 6.94 s | 44 MiB | 5 |
+| dust | 4.79 s (4.60 s–4.92 s) | 1.4× | 1.19 s + 8.13 s | 370 MiB | 5 |
+| dfdu | 4.81 s (4.66 s–5.07 s) | 1.4× | 1.29 s + 8.37 s | 94 MiB | 5 |
+| dua | 4.81 s (4.70 s–5.05 s) | 1.4× | 1.60 s + 9.11 s | 8 MiB | 5 |
+| du | 15.96 s (15.77 s–16.03 s) | 4.5× | 882 ms + 6.46 s | 111 MiB | 5 |
+
+### macOS, warm
+
+| Tool | Wall time, median (range) | vs fastest | CPU, user + system | Peak memory | Runs |
+|---|---|---|---|---|---|
+| dua | 3.98 s (3.69 s–4.72 s) | 1.0× | 676 ms + 8.91 s | 15 MiB | 10 |
+| tss-tree | 5.23 s (4.80 s–6.54 s) | 1.3× | 824 ms + 7.16 s | 50 MiB | 10 |
+| tss | 5.32 s (4.91 s–6.58 s) | 1.3× | 465 ms + 7.33 s | 13 MiB | 10 |
+| dfdu | 6.01 s (5.71 s–6.80 s) | 1.5× | 1.15 s + 7.76 s | 115 MiB | 10 |
+| diskus | 6.03 s (5.74 s–7.16 s) | 1.5× | 828 ms + 13.33 s | 26 MiB | 10 |
+| ncdu | 6.85 s (6.61 s–7.23 s) | 1.7× | 538 ms + 13.16 s | 48 MiB | 10 |
+| gdu | 9.18 s (8.38 s–10.03 s) | 2.3× | 2.03 s + 13.67 s | 46 MiB | 10 |
+| du | 9.65 s (9.37 s–11.24 s) | 2.4× | 193 ms + 5.43 s | 28 MiB | 10 |
+| dust | 12.89 s (12.45 s–14.27 s) | 3.2× | 11.21 s + 13.60 s | 383 MiB | 10 |
+
+### macOS, cold
+
+| Tool | Wall time, median (range) | vs fastest | CPU, user + system | Peak memory | Runs |
+|---|---|---|---|---|---|
+| dua | 4.96 s (4.47 s–6.02 s) | 1.0× | 717 ms + 9.09 s | 15 MiB | 5 |
+| tss | 5.91 s (5.43 s–6.50 s) | 1.2× | 459 ms + 7.34 s | 13 MiB | 5 |
+| tss-tree | 6.48 s (6.09 s–6.93 s) | 1.3× | 880 ms + 7.60 s | 51 MiB | 5 |
+| dfdu | 6.71 s (6.05 s–8.07 s) | 1.4× | 1.14 s + 7.87 s | 115 MiB | 5 |
+| diskus | 7.29 s (6.61 s–9.07 s) | 1.5× | 866 ms + 13.65 s | 26 MiB | 5 |
+| ncdu | 7.70 s (7.18 s–9.26 s) | 1.6× | 563 ms + 13.33 s | 48 MiB | 5 |
+| gdu | 9.57 s (9.29 s–10.74 s) | 1.9× | 2.01 s + 13.59 s | 46 MiB | 5 |
+| du | 10.91 s (9.81 s–11.48 s) | 2.2× | 195 ms + 5.50 s | 28 MiB | 5 |
+| dust | 15.09 s (14.78 s–16.10 s) | 3.0× | 11.20 s + 14.16 s | 384 MiB | 5 |
+
+### Windows, warm
+
+| Tool | Wall time, median (range) | vs fastest | CPU, user + system | Peak memory | Runs |
+|---|---|---|---|---|---|
+| tss | 758 ms (733 ms–848 ms) | 1.0× | 562 ms + 2.08 s | not measured | 10 |
+| tss-tree | 861 ms (845 ms–878 ms) | 1.1× | 906 ms + 2.17 s | not measured | 10 |
+| gdu | 1.27 s (1.26 s–1.58 s) | 1.7× | 1.11 s + 3.16 s | not measured | 10 |
+| dua | 1.48 s (1.46 s–2.25 s) | 2.0× | 1.70 s + 3.30 s | not measured | 10 |
+| dfdu | 4.26 s (4.18 s–4.31 s) | 5.6× | 1.77 s + 12.40 s | not measured | 10 |
+| diskus | 6.28 s (6.25 s–8.54 s) | 8.3× | 2.63 s + 21.75 s | not measured | 10 |
+| dust | 7.69 s (7.63 s–8.97 s) | 10.1× | 3.98 s + 23.50 s | not measured | 10 |
+| du | 36.55 s (36.25 s–36.82 s) | 48.2× | 4.08 s + 29.78 s | not measured | 10 |
 
 ## Machines
 
