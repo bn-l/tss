@@ -677,7 +677,11 @@ fn act(path: &Path, expect: &Expect, mode: &Mode, progress: &Progress) -> Result
                 into = found
                     .ok_or_else(|| failed(fill(STRINGS.refused.no_free_name, &[("folder", &folder.display())])))?;
             }
-            fs::rename(path, &into).map_err(|e| {
+            #[cfg(windows)]
+            let moved = tss_os::moving::without_replacing(path, &into);
+            #[cfg(not(windows))]
+            let moved = fs::rename(path, &into);
+            moved.map_err(|e| {
                 failed(fill(
                     STRINGS.refused.cant_move,
                     &[("folder", &folder.display()), ("error", &e)],
