@@ -1261,3 +1261,113 @@ fn no_cache_neither_reads_nor_writes_the_scan_cache() {
     );
     assert!(!empty.exists(), "nothing made where the cache would be");
 }
+
+/// Sets the modified time of everything at and below `root` `days` back.
+fn age_all(root: &std::path::Path, days: u64) {
+    let then = std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
+    for e in fs::read_dir(root).expect("a folder").flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            age_all(&e.path(), days);
+        } else {
+            fs::File::open(e.path())
+                .and_then(|f| f.set_modified(then))
+                .expect("aged");
+        }
+    }
+    fs::File::open(root).and_then(|f| f.set_modified(then)).expect("aged");
+}
+
+/// Waits until the Smart tab has finished matching.
+fn smart_done(s: &Session) {
+    let start = Instant::now();
+    while !s.text().contains("✔ done") && start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(s.text().contains("✔ done"), "Smart never finished:\n{}", s.text());
+}
+
+#[test]
+fn smart_finds_what_lies_in_known_places_of_the_home_folder_when_the_scan_is_given_relatively() {
+    // Arrange: a home folder holding an archive in Downloads beside the
+    // folder it was extracted into, and a link to nothing. Rules find both
+    // by where they lie: in the home folder's Downloads, and anywhere in it.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let home = fs::canonicalize(dir.path()).expect("its real path").join("home");
+    fs::create_dir_all(home.join("Downloads/photos")).expect("the folders");
+    fs::write(home.join("Downloads/photos.zip"), vec![5u8; 2 << 20]).expect("the archive");
+    fs::write(home.join("Downloads/photos/a.jpg"), vec![6u8; 4_000]).expect("a photo");
+    std::os::unix::fs::symlink(home.join("gone"), home.join("old-link")).expect("a broken link");
+    let home_s = home.to_string_lossy().into_owned();
+
+    // Act and assert: tss started in the home folder with no path, which
+    // is `.`, and with a path below it given relatively. tss starts in the
+    // folder HOME names.
+    for (args, expect) in [
+        (&[][..], &["Archives already extracted", "Broken links"][..]),
+        (&["Downloads"][..], &["Archives already extracted"][..]),
+    ] {
+        let args: Vec<&str> = NO_CACHE
+            .iter()
+            .copied()
+            .chain(["--tab", "smart"])
+            .chain(args.iter().copied())
+            .collect();
+        let mut s = Session::run(tempfile::tempdir().expect("state"), &args, &[("HOME", &home_s)]);
+        smart_done(&s);
+        for what in expect {
+            assert!(s.text().contains(what), "{args:?}: no {what:?}:\n{}", s.text());
+        }
+        s.press(b"q");
+        assert_eq!(s.end(), 0, "{}", s.text());
+    }
+}
+
+#[test]
+fn smart_never_suggests_what_git_tracks_in_a_repository_above_the_folder_tss_was_started_in() {
+    // Arrange: a repository whose sub/proj tracks its node_modules, large
+    // and old enough to be suggested were it not tracked; tss started in
+    // sub, below the repository's top, scanning `.`.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let repo = fs::canonicalize(dir.path()).expect("its real path").join("repo");
+    let proj = repo.join("sub/proj");
+    fs::create_dir_all(proj.join("node_modules/x")).expect("the folders");
+    fs::write(proj.join("package.json"), b"{}").expect("package.json");
+    fs::write(proj.join("package-lock.json"), b"{}").expect("the lockfile");
+    fs::write(proj.join("node_modules/x/blob.bin"), vec![7u8; 53_000_000]).expect("a dependency");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A", "-f"]);
+    git(&["commit", "-q", "-m", "all of it"]);
+    age_all(&repo.join("sub"), 60);
+    let sub = repo.join("sub").to_string_lossy().into_owned();
+    let args: Vec<&str> = NO_CACHE.iter().copied().chain(["--tab", "smart"]).collect();
+    let mut s = Session::run(tempfile::tempdir().expect("state"), &args, &[("HOME", &sub)]);
+    smart_done(&s);
+
+    // Act: mark everything suggested.
+    s.press(b"s");
+
+    // Assert
+    s.wait_for("nothing is suggested");
+    s.press(b"q");
+    assert_eq!(s.end(), 0, "{}", s.text());
+}

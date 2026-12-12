@@ -289,7 +289,7 @@ fn work(
     since: Option<(Arc<Vec<Found>>, Changed)>,
 ) -> impl FnOnce(&Tree, &Cancel) -> Option<Matches> + Send + 'static {
     move |tree, cancel| {
-        let root = PathBuf::from(names::to_os(&tree.path(tree.root())));
+        let root = scan_root(tree);
         let (before, changed) = since.unwrap_or_else(|| (Arc::default(), Changed::whole(tree.root())));
         let before = Arc::try_unwrap(before).unwrap_or_else(|shared| (*shared).clone());
         let Refound { found, decided } = rules.refind(tree, &root, before, &changed, &|| cancel.is_cancelled())?;
@@ -966,7 +966,8 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let Some(m) = s.found.get() else {
         return;
     };
-    let top = tree.path(tree.root());
+    let top = scan_root(tree);
+    let top = names::to_bytes(top.as_os_str());
     let now = tss_os::time::unix_now();
     for (i, row) in s.rows.iter().enumerate().skip(s.scroll).take(h) {
         let y = body.y + (i - s.scroll) as u16;
@@ -1082,6 +1083,16 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
 }
 
 /// `path` below the folder at `top`, made safe to print.
+/// The folder the scan began at, as a whole path. The rules' places, such
+/// as the home folder's caches, are whole paths, and git is asked about a
+/// path in the repository found above it, so a scan of `.`, tss's default,
+/// is matched from the folder it names: else no place matches, and no
+/// repository above the folder tss was started in is found.
+fn scan_root(tree: &Tree) -> PathBuf {
+    let root = PathBuf::from(names::to_os(&tree.path(tree.root())));
+    std::path::absolute(&root).unwrap_or(root)
+}
+
 fn relative(top: &[u8], path: &Path) -> String {
     let bytes = names::to_bytes(path.as_os_str());
     let inside = bytes
