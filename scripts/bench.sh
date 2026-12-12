@@ -8,8 +8,10 @@
 #   scripts/bench.sh FIXTURE_PATH [--cold] [--runs N] [--label NAME] [--only TOOL,...]
 #
 # Writes target/bench/OS-LABEL[-cold].json and .md; LABEL is the tree's folder
-# name unless given. --only times just the tools named, such as tss,ncdu. --cold drops the page cache before every run: as root on
-# Linux; on macOS with `sudo purge`, which asks for your password.
+# name unless given. --only times just the tools named, such as tss,ncdu. --cold drops the page cache before every run: on
+# Linux as root, or through sudo; on macOS with `sudo purge`, which asks for
+# your password. Windows has no way to, so --cold isn't taken there. On
+# Windows it runs in Git's bash, as GitHub Actions runs it.
 set -euo pipefail
 # shellcheck source=lib/fixture-guard.sh
 source "$(dirname "$0")/lib/fixture-guard.sh"
@@ -32,6 +34,21 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 cd "$(dirname "$0")/.."
+
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+case $os in
+    mingw* | msys* | cygwin*)
+        os=windows
+        # The tools are Windows programs, run without a shell: they take
+        # Windows paths, not the ones Git's bash shows.
+        tree=$(cygpath -m "$tree")
+        tss=$(cygpath -m "$tss").exe
+        if [[ $cold == 1 ]]; then
+            echo "--cold isn't possible on Windows: nothing drops its file cache" >&2
+            exit 2
+        fi
+        ;;
+esac
 
 names=()
 commands=()
@@ -65,7 +82,6 @@ fi
 add diskus diskus
 add du du -s
 
-os=$(uname -s | tr '[:upper:]' '[:lower:]')
 out=target/bench/$os-$label
 # Fixtures hold unreadable folders on purpose, so tools finish with a total
 # and a non-zero status (du's 1, dfdu's 3); that isn't a failed run.
@@ -80,8 +96,10 @@ if [[ $cold == 1 ]]; then
         # The password now, not inside a run where nothing can ask for it.
         sudo -v
         args+=(--prepare "sync && sudo purge")
-    else
+    elif [[ $EUID == 0 ]]; then
         args+=(--prepare "sync && echo 3 > /proc/sys/vm/drop_caches")
+    else
+        args+=(--prepare "sync && echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null")
     fi
 else
     # Two runs of each tool fill the cache, before the first round.

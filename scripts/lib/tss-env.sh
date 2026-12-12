@@ -9,6 +9,10 @@
 
 tss_repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 tss_state=$tss_repo/target/dev-state
+# In Git's bash on Windows, tss takes Windows paths.
+if command -v cygpath >/dev/null; then
+    tss_state=$(cygpath -m "$tss_state")
+fi
 mkdir -p "$tss_state/cache" "$tss_state/trash"
 export TSS_CACHE_DIR=$tss_state/cache
 export TSS_CONFIG_PATH=$tss_state/config.json
