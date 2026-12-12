@@ -91,7 +91,15 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
             return Err(Refused::Changed(STRINGS.refused.another_folder));
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        let now = tss_os::identity::from_handle(top.as_handle()).map_err(failed)?;
+        if inode != 0 && crate::fold_inode(now.inode) != inode {
+            return Err(Refused::Changed(STRINGS.refused.another_folder));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = inode;
     let mut freed = 0;
     let mut left = Left::default();
@@ -140,7 +148,7 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
                 left.note(e);
             }
             None => {
-                let mut done = stack.pop().expect("a level");
+                let done = stack.pop().expect("a level");
                 // What it holds stays, so it stays too: not counted again.
                 if done.troubled {
                     if let Some(holder) = stack.last_mut() {
@@ -149,16 +157,37 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
                     continue;
                 }
                 let holder = stack.last().map_or(&above, |l| &l.dir);
-                match holder.remove_dir(&done.name) {
+                // Windows deletes a folder only once no handle on it is
+                // open, its own and its listing's included. On Unix they
+                // stay open: the folder listed again is then this one, not
+                // one put in its place.
+                #[cfg(windows)]
+                let (name, passes) = {
+                    let Level {
+                        dir,
+                        entries,
+                        name,
+                        passes,
+                        ..
+                    } = done;
+                    drop((entries, dir));
+                    (name, passes)
+                };
+                #[cfg(not(windows))]
+                let (name, passes) = (done.name.clone(), done.passes);
+                match holder.remove_dir(&name) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     // Entries came, or were missed: listed again.
-                    Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty && done.passes < PASSES => {
-                        match done.dir.entries() {
-                            Ok(entries) => {
-                                done.entries = entries;
-                                done.passes += 1;
-                                stack.push(done);
+                    Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty && passes < PASSES => {
+                        #[cfg(windows)]
+                        let again = holder.open_dir_nofollow(&name).and_then(|d| Level::open(d, name));
+                        #[cfg(not(windows))]
+                        let again = done.dir.entries().map(|entries| Level { entries, ..done });
+                        match again {
+                            Ok(mut level) => {
+                                level.passes = passes + 1;
+                                stack.push(level);
                             }
                             Err(e) => {
                                 left.note(e);

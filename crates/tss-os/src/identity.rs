@@ -54,6 +54,17 @@ pub fn from_file(file: &File) -> io::Result<FileIdentity> {
     }
 }
 
+/// Identity of the file or folder `handle` is open on (Windows): a folder
+/// can't be opened as a [`File`].
+///
+/// # Errors
+///
+/// If Windows cannot report its identity.
+#[cfg(windows)]
+pub fn from_handle(handle: std::os::windows::io::BorrowedHandle<'_>) -> io::Result<FileIdentity> {
+    windows_imp::from_handle(handle)
+}
+
 /// Identity of `path` itself without following a trailing symlink.
 ///
 /// # Errors

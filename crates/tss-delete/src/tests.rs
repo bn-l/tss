@@ -137,8 +137,13 @@ fn protected_paths_are_refused_whatever_is_asked() {
             None,
         ]
     );
-    assert_eq!(protect.refuses(Path::new("/")), Some("it is the top of the disk"));
-    assert!(protect.refuses(Path::new("/usr/bin/ls")).is_some());
+    if cfg!(windows) {
+        assert_eq!(protect.refuses(Path::new("/")), Some("it is the top of the drive"));
+        assert!(protect.refuses(Path::new(r"C:\Windows\System32\cmd.exe")).is_some());
+    } else {
+        assert_eq!(protect.refuses(Path::new("/")), Some("it is the top of the disk"));
+        assert!(protect.refuses(Path::new("/usr/bin/ls")).is_some());
+    }
 }
 
 #[test]
@@ -323,19 +328,27 @@ fn protect_refuses_ancestors_of_protected_folders() {
     let s = Setup::new();
     let protect = Protect::new(Some(&s.path("home")), &s.path("scan"), &[s.path("docs/taxes")]);
 
-    // Act & Assert
+    // Act & Assert: each system's own folders, and one the config names.
     assert!(
-        protect.refuses(&s.path("home/Library")).is_some(),
-        "~/Library contains Keychains / Mobile Documents / CloudStorage"
+        protect.refuses(&s.path("home/.cargo")).is_some(),
+        "~/.cargo contains ~/.cargo/bin"
     );
-    assert!(
-        protect.refuses(Path::new("/usr")).is_some(),
-        "/usr contains /usr/bin and /usr/lib"
-    );
-    assert!(
-        protect.refuses(Path::new("/private")).is_some(),
-        "/private contains /private/etc"
-    );
+    if cfg!(windows) {
+        assert!(protect.refuses(Path::new(r"C:\")).is_some(), r"C:\ contains C:\Windows");
+    } else {
+        assert!(
+            protect.refuses(&s.path("home/Library")).is_some(),
+            "~/Library contains Keychains / Mobile Documents / CloudStorage"
+        );
+        assert!(
+            protect.refuses(Path::new("/usr")).is_some(),
+            "/usr contains /usr/bin and /usr/lib"
+        );
+        assert!(
+            protect.refuses(Path::new("/private")).is_some(),
+            "/private contains /private/etc"
+        );
+    }
     assert!(
         protect.refuses(&s.path("docs")).is_some(),
         "docs contains config-protected docs/taxes"
@@ -1153,10 +1166,7 @@ fn a_folder_put_in_the_place_of_the_one_checked_is_not_deleted() {
     let result = remove::folder(&seen.path, inode, &Progress::default());
 
     // Assert
-    #[cfg(unix)]
     assert_eq!(result, Err(Refused::Changed("another folder has its name")));
-    #[cfg(not(unix))]
-    let _ = result;
     assert!(s.path("scan/stuff/new.txt").exists());
 }
 
