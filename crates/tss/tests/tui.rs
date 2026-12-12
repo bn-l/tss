@@ -1317,8 +1317,9 @@ fn smart_finds_what_lies_in_known_places_of_the_home_folder_when_the_scan_is_giv
             .collect();
         let mut s = Session::run(tempfile::tempdir().expect("state"), &args, &[("HOME", &home_s)]);
         smart_done(&s);
+        // Each waited for: the rest of the frame can arrive after the tick.
         for what in expect {
-            assert!(s.text().contains(what), "{args:?}: no {what:?}:\n{}", s.text());
+            s.wait_for(what);
         }
         s.press(b"q");
         assert_eq!(s.end(), 0, "{}", s.text());

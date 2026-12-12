@@ -636,20 +636,22 @@ impl Backend for Slow {
 
 #[test]
 fn threads_read_the_tree_and_the_watchdog_reports_a_slow_call_and_its_end() {
-    // Arrange: one folder takes 900 ms to open; the stall timeout is 400 ms,
-    // so the call is reported, but returns before it would be given up on.
+    // Arrange: one folder takes 2.2 s to open; the stall timeout is 1 s, so
+    // the call is reported, but returns before it would be given up on, at
+    // 3 s. The margins hold on a busy machine: the watchdog looks every
+    // 250 ms, so about five times before the call returns.
     let sim = Arc::new(tss_fakefs::generate(&Shape::new(6, 5_000)));
     let slow = folder_with(&sim, 2);
     let backend = Slow {
         fs: MemFs::new(Arc::clone(&sim)),
         name: sim.entry(slow).name.to_vec(),
-        delay: Duration::from_millis(900),
+        delay: Duration::from_millis(2_200),
     };
     let scan = Arc::new(Scan::new(backend, PathBuf::from("/"), ScanOptions::default()));
     let (send, receive) = tss_scan::queue::bounded(4_096);
 
     // Act
-    tss_scan::start(scan, 4, Duration::from_millis(400), send).expect("threads start");
+    tss_scan::start(scan, 4, Duration::from_secs(1), send).expect("threads start");
     let mut log: Vec<Message> = Vec::new();
     let mut taken = Vec::new();
     while receive.take(&mut taken, Duration::from_secs(60)).is_ok() {
