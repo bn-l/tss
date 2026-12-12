@@ -1264,3 +1264,52 @@ fn shift_d_deletes_the_ticked_items_for_good_once_checked_again_on_its_third_pre
     let trash = home.dir.path().join("trash");
     assert!(!trash.exists() || std::fs::read_dir(&trash).expect("the Trash").next().is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn passes_of_the_loop_while_the_first_match_runs_queue_no_second_one_behind_it() {
+    // Arrange: a home holding a tagged cache whose tag is a pipe, so the
+    // first match waits reading it, as a slow one does (on Windows each
+    // takes long enough for the loop to pass while it runs), until the
+    // test writes the tag.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    put(&root, "proj/package.json", b"{}");
+    std::fs::create_dir_all(root.join("slow")).expect("a folder");
+    let tag = root.join("slow/CACHEDIR.TAG");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&tag)
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success(), "a pipe");
+    let root = root.canonicalize().expect("its path");
+    let (engine, _) = on_disk(&root);
+    let mut app = App::new(
+        engine,
+        Options {
+            tab: Tab::Smart,
+            smart: Some(rules(&root)),
+            ..Options::default()
+        },
+    );
+
+    // Act: passes while the match waits; then the tag written, and passes
+    // until the match is in.
+    for _ in 0..5 {
+        frame(&mut app);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        app.now += 1.0;
+    }
+    let waited = app.smart.matches().is_none();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tag)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, TAG))
+        .expect("the tag written");
+    until(&mut app, |a| a.smart.matches().is_some());
+
+    // Assert: the match it waited for is the tree's whole: the tab is done,
+    // nothing more queued to work out.
+    assert!(waited, "the match waited for the tag");
+    assert!(app.smart.found.done(), "{}", app.smart.found.waiting_for());
+}

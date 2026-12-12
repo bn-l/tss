@@ -184,7 +184,10 @@ impl Kept {
         // The first scan's folders change unrecorded until it ends; then
         // what was matched of part of the tree is matched whole once more.
         let why = if self.value.is_none() {
-            Some(Whole::First)
+            // A job under way brings the first: none is queued behind it,
+            // to leave the tab spinning once it is in, then match it all
+            // again for nothing.
+            self.running.is_none().then_some(Whole::First)
         } else if pass.scanning || self.partial {
             Some(Whole::Scanning)
         } else if self.whole_at.is_none_or(|at| pass.now - at >= WHOLE_EVERY) {
