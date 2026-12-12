@@ -33,7 +33,11 @@ impl Snapshot {
             Some(id) => id,
             None => identity::from_path_nofollow(path)?,
         };
-        Ok(Some(Snapshot::with(identity, meta)))
+        Ok(Some(Snapshot::with(
+            identity,
+            meta,
+            crate::time::changed_nanos_at(path, meta),
+        )))
     }
 
     /// Of the file at `path`, not following a link: none unless it is a
@@ -56,15 +60,19 @@ impl Snapshot {
         if !meta.is_file() {
             return Ok(None);
         }
-        Ok(Some(Snapshot::with(identity::from_file(file)?, &meta)))
+        #[cfg(windows)]
+        let changed = crate::changed::times(file).ok().map(|(_, changed)| changed);
+        #[cfg(not(windows))]
+        let changed = crate::time::changed_nanos(&meta);
+        Ok(Some(Snapshot::with(identity::from_file(file)?, &meta, changed)))
     }
 
-    fn with(identity: FileIdentity, meta: &Metadata) -> Snapshot {
+    fn with(identity: FileIdentity, meta: &Metadata, changed: Option<i128>) -> Snapshot {
         Snapshot {
             identity,
             len: meta.len(),
             mtime_ns: meta.modified().ok().map(crate::time::unix_nanos),
-            ctime_ns: crate::time::changed_nanos(meta),
+            ctime_ns: changed,
         }
     }
 }

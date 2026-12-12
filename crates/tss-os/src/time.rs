@@ -33,6 +33,23 @@ pub fn unix_now() -> i64 {
     unix_seconds(SystemTime::now())
 }
 
+/// When the file at `path`, whose attributes are `meta`, last changed, its
+/// contents or its attributes, in nanoseconds since 1970: Unix's change
+/// time from `meta`; on Windows, which keeps it only for an open file, its
+/// `ChangeTime`, opening `path`. None where it can't be read.
+pub fn changed_nanos_at(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<i128> {
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        crate::changed::times_at(path).ok().map(|(_, changed)| changed)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        changed_nanos(meta)
+    }
+}
+
 /// When `meta`'s file last changed, its contents or its attributes, in
 /// nanoseconds since 1970: Unix's change time, which no program can set
 /// back. None where there is none.

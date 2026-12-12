@@ -498,7 +498,7 @@ fn check(t: &Target) -> Result<(), Refused> {
                 if ex.mtime_ns.is_some() && now_mtime_ns != ex.mtime_ns {
                     return Err(Refused::Changed(STRINGS.refused.modified));
                 }
-                let now_ctime_ns = tss_os::time::changed_nanos(&meta);
+                let now_ctime_ns = tss_os::time::changed_nanos_at(&t.path, &meta);
                 if ex.ctime_ns.is_some() && now_ctime_ns != ex.ctime_ns {
                     return Err(Refused::Changed(STRINGS.refused.modified));
                 }
@@ -627,7 +627,7 @@ fn read_exact(path: &Path) -> io::Result<Exact> {
         device: id.device,
         inode: id.inode,
         mtime_ns: meta.modified().ok().map(tss_os::time::unix_nanos),
-        ctime_ns: tss_os::time::changed_nanos(&meta),
+        ctime_ns: tss_os::time::changed_nanos_at(path, &meta),
     })
 }
 
