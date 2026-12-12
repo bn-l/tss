@@ -8,6 +8,8 @@
 //! - Linux: the idle I/O class, which gets the disk only when nobody else
 //!   wants it, and the lowest CPU priority (`nice` 19). Both apply to the
 //!   calling thread alone, so the engine and the interface stay responsive.
+//! - Windows: background processing mode, which lowers the calling
+//!   thread's CPU, disk and memory priorities together.
 
 /// How much of the machine a thread's work may take
 /// (PLAN_responsive-interface.md, 6.2).
@@ -45,6 +47,8 @@ pub fn set_this_thread(p: Priority) {
             macos::set(libc::qos_class_t::QOS_CLASS_BACKGROUND);
             #[cfg(target_os = "linux")]
             linux::background();
+            #[cfg(windows)]
+            win::background();
         }
     }
 }
@@ -70,9 +74,42 @@ pub fn of_this_thread() -> Priority {
             _ => Priority::Normal,
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        if win::in_background() {
+            Priority::Background
+        } else {
+            Priority::Normal
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Priority::Normal
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+    };
+
+    pub(super) fn background() {
+        // SAFETY: the calling thread's pseudo-handle, whose priorities are
+        // all the call changes.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+    }
+
+    /// Whether the calling thread is in background processing mode.
+    /// Windows has no call to ask, but leaving the mode fails unless the
+    /// thread is in it: so it is left, and if that worked, entered again.
+    pub(super) fn in_background() -> bool {
+        // SAFETY: as in `background`.
+        let was = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) } != 0;
+        if was {
+            background();
+        }
+        was
     }
 }
 
