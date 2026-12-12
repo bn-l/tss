@@ -156,9 +156,14 @@ pub fn join<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
 /// another. So each of them is written as an escape, the way Rust writes
 /// them: `\n`, `\x1b`, `\u{202e}`. A byte that isn't part of any character
 /// becomes `\xff`, and a backslash becomes `\\`, so an escape reads only one
-/// way. Everything tss shows, prints or logs goes through this.
+/// way. On Windows a backslash is only ever the separator, never part of a
+/// name, so it stays as it is there. Everything tss shows, prints or logs
+/// goes through this.
 pub fn escape(name: &[u8]) -> Cow<'_, str> {
-    if name.iter().all(|&b| (b' '..=b'~').contains(&b) && b != b'\\') {
+    if name
+        .iter()
+        .all(|&b| (b' '..=b'~').contains(&b) && (b != b'\\' || cfg!(windows)))
+    {
         return Cow::Borrowed(std::str::from_utf8(name).expect("printable ASCII is UTF-8"));
     }
     #[cfg(unix)]
@@ -187,7 +192,7 @@ pub fn escape(name: &[u8]) -> Cow<'_, str> {
 
 fn push(out: &mut String, c: char) {
     match c {
-        '\\' => out.push_str("\\\\"),
+        '\\' if cfg!(unix) => out.push_str("\\\\"),
         '\n' => out.push_str("\\n"),
         '\r' => out.push_str("\\r"),
         '\t' => out.push_str("\\t"),
@@ -247,6 +252,26 @@ mod tests {
             // Assert
             assert_eq!(got, want);
             assert!(!got.chars().any(|c| c.is_control()), "{got:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn on_windows_a_path_keeps_its_separators_and_the_rest_is_escaped() {
+        // Arrange: `\` is only ever the separator there.
+        let cases: [(&str, &str); 4] = [
+            (r"C:\Users\me\a.txt", r"C:\Users\me\a.txt"),
+            (r"\\?\C:\temp\home", r"\\?\C:\temp\home"),
+            ("evil\x1b[31m red", r"evil\x1b[31m red"),
+            ("gnp.\u{202e}exe", r"gnp.\u{202e}exe"),
+        ];
+
+        for (name, want) in cases {
+            // Act
+            let got = escape(name.as_bytes());
+
+            // Assert
+            assert_eq!(got, want);
         }
     }
 
