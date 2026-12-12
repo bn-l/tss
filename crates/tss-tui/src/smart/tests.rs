@@ -258,7 +258,7 @@ fn a_ticked_item_is_drawn_inverted_and_one_that_can_t_be_ticked_keeps_its_dot() 
                 let text: String = (0..AREA.width).map(|x| buf[(x, y)].symbol()).collect();
                 text.contains(what)
             })
-            .unwrap_or_else(|| panic!("{what} not on screen"))
+            .unwrap_or_else(|| panic!("{what} not on screen:\n{}", screen_rows(&buf).join("\n")))
     };
     let text = |y: u16| (0..AREA.width).map(|x| buf[(x, y)].symbol()).collect::<String>();
     let (ticked, protected) = (line(&shown("loose/node_modules")), line(&shown(".config/tool")));
@@ -312,7 +312,7 @@ fn a_category_whose_items_are_all_marked_looks_as_they_do_once_they_are() {
                 .collect::<String>()
                 .contains(&shown("loose/node_modules"))
         })
-        .expect("the item on screen");
+        .unwrap_or_else(|| panic!("the item not on screen:\n{}", screen_rows(&after).join("\n")));
     let category_y = item_y - (at(item_row) - at(category)) as u16;
     let ground = |buf: &Buffer, y: u16| buf[(AREA.width - 2, y)].bg;
     assert_eq!(app.marks.len(), 1);
