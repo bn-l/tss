@@ -1,7 +1,8 @@
 //! Turns a `scripts/bench.sh` result (hyperfine's JSON, every round's runs
 //! joined) into the table `BENCHMARKS.md` shows: each tool's median
 //! wall-clock time with its range, CPU time and peak memory, fastest first.
-//! The figures come from the runs themselves.
+//! The figures come from the runs themselves. Where peak memory wasn't
+//! measured (hyperfine can't on Windows), its column says so.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -17,7 +18,7 @@ struct Row {
     wall: [f64; 3],
     user: f64,
     system: f64,
-    memory: f64,
+    memory: Option<f64>,
 }
 
 /// The markdown table for the hyperfine JSON at `path`.
@@ -44,7 +45,7 @@ pub fn table(path: &Path) -> Result<String> {
             r.wall[0] / fastest,
             seconds(r.user),
             seconds(r.system),
-            bytes(r.memory),
+            r.memory.map_or_else(|| "not measured".to_owned(), bytes),
             r.runs
         )?;
     }
@@ -76,7 +77,7 @@ fn row(result: &Value) -> Result<Row> {
         wall: [median(&wall), wall[0], wall[wall.len() - 1]],
         user: median(&values("time_user")?),
         system: median(&values("time_system")?),
-        memory: median(&values("memory_peak_resident")?),
+        memory: values("memory_peak_resident").ok().map(|v| median(&v)),
         name,
     })
 }
@@ -114,15 +115,23 @@ mod tests {
 
     /// A tool's result as bench.sh writes it: one run per round, joined.
     fn tool(name: &str, walls: &[f64]) -> Value {
+        measured(name, walls, true)
+    }
+
+    /// The same, with peak memory measured or not.
+    fn measured(name: &str, walls: &[f64], memory: bool) -> Value {
         let runs: Vec<Value> = walls
             .iter()
             .map(|&w| {
-                serde_json::json!({
+                let mut run = serde_json::json!({
                     "time_wall_clock": { "value": w, "unit": "second" },
                     "time_user": { "value": w / 10.0, "unit": "second" },
                     "time_system": { "value": w / 2.0, "unit": "second" },
-                    "memory_peak_resident": { "value": 8.0 * 1024.0 * 1024.0, "unit": "byte" },
-                })
+                });
+                if memory {
+                    run["memory_peak_resident"] = serde_json::json!({ "value": 8.0 * 1024.0 * 1024.0, "unit": "byte" });
+                }
+                run
             })
             .collect();
         serde_json::json!({ "name": name, "measurements": runs })
@@ -148,6 +157,24 @@ mod tests {
                 "| quick | 2.00 s (1.00 s–3.00 s) | 1.0× | 200 ms + 1.00 s | 8 MiB | 3 |",
                 "| slow | 5.50 s (4.00 s–9.00 s) | 2.8× | 550 ms + 2.75 s | 8 MiB | 4 |",
             ]
+        );
+    }
+
+    #[test]
+    fn where_peak_memory_wasnt_measured_the_table_says_so() {
+        // Arrange: a run as on Windows, where hyperfine can't measure it.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let path = dir.path().join("bench.json");
+        let json = serde_json::json!({ "results": [measured("tool", &[2.0], false)] });
+        fs::write(&path, json.to_string()).expect("the results");
+
+        // Act
+        let table = table(&path).expect("a table");
+
+        // Assert
+        assert_eq!(
+            table.lines().nth(2),
+            Some("| tool | 2.00 s (2.00 s–2.00 s) | 1.0× | 200 ms + 1.00 s | not measured | 1 |")
         );
     }
 }

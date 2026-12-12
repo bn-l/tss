@@ -36,13 +36,18 @@ done
 cd "$(dirname "$0")/.."
 
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
+metrics=time_wall_clock,time_user,time_system,memory_peak_resident
 case $os in
     mingw* | msys* | cygwin*)
         os=windows
         # The tools are Windows programs, run without a shell: they take
-        # Windows paths, not the ones Git's bash shows.
+        # Windows paths, not the ones Git's bash shows. cygpath adds the
+        # .exe itself.
         tree=$(cygpath -m "$tree")
-        tss=$(cygpath -m "$tss").exe
+        tss=$(cygpath -m "$tss")
+        [[ $tss == *.exe ]] || tss+=.exe
+        # hyperfine can't measure peak memory on Windows.
+        metrics=time_wall_clock,time_user,time_system
         if [[ $cold == 1 ]]; then
             echo "--cold isn't possible on Windows: nothing drops its file cache" >&2
             exit 2
@@ -86,7 +91,7 @@ out=target/bench/$os-$label
 # Fixtures hold unreadable folders on purpose, so tools finish with a total
 # and a non-zero status (du's 1, dfdu's 3); that isn't a failed run.
 warm=()
-args=(--ignore-failure --metrics "time_wall_clock,time_user,time_system,memory_peak_resident" --style basic)
+args=(--ignore-failure --metrics "$metrics" --style basic)
 if [[ $cold == 1 ]]; then
     out+=-cold
     # hyperfine 2 runs commands without a shell unless asked, and these
