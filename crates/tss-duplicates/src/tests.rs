@@ -1058,6 +1058,16 @@ mod caching {
         }
         fs::write(at("d.bin"), vec![8u8; 3 << 20]).expect("another file");
         let paths: Vec<PathBuf> = ["a.bin", "b.bin", "c.bin", "d.bin"].iter().map(|n| at(n)).collect();
+        // Written out first: ext4 places a file's data only when it is
+        // written out, and until then can't say where it lies, so the two
+        // looks would see it differently.
+        for path in &paths {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|f| f.sync_all())
+                .expect("written out");
+        }
         let file = dir.path().join("hashes.bin");
         let (first, first_opens, _) = hash_group(&paths, &file);
 

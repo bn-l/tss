@@ -59,7 +59,8 @@ mod tests {
     fn preserves_pre_and_post_epoch_timestamps() {
         // Arrange
         let before = UNIX_EPOCH - Duration::from_secs(86_400);
-        let sub_before = UNIX_EPOCH - Duration::from_nanos(1);
+        // 100 ns: the smallest step Windows keeps a time in.
+        let sub_before = UNIX_EPOCH - Duration::from_nanos(100);
         let after = UNIX_EPOCH + Duration::from_secs(123_456);
 
         // Act & Assert
@@ -67,7 +68,7 @@ mod tests {
         assert_eq!(unix_seconds(before), -86_400);
         assert_eq!(unix_seconds(sub_before), -1);
         assert_eq!(unix_seconds(after), 123_456);
-        assert_eq!(unix_nanos(sub_before), -1);
+        assert_eq!(unix_nanos(sub_before), -100);
         assert_eq!(unix_nanos(before), -86_400_000_000_000);
     }
 }

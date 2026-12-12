@@ -249,7 +249,10 @@ mod tests {
         assert_eq!(l.trash, None, "the system's Trash");
     }
 
+    // Whether `/x/config` is absolute depends on the system running the
+    // test: on Windows it has no drive, so it isn't.
     #[test]
+    #[cfg(unix)]
     fn unix_follows_the_xdg_variables_when_they_hold_absolute_paths() {
         // Arrange
         let vars = [

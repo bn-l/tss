@@ -1612,9 +1612,7 @@ fn d_and_y_move_the_marked_file_and_folder_to_the_trash_and_the_tree_is_left_as_
     // anything the scan saw, whatever second the test runs in.
     let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
     for p in ["a.bin", "keep.bin", "folder/inner/x", "folder/inner", "folder", ""] {
-        std::fs::File::open(root.join(p))
-            .and_then(|f| f.set_modified(hour_ago))
-            .expect("an hour back");
+        tss_os::fs::set_modified(&root.join(p), hour_ago).expect("an hour back");
     }
     let deleter = tss_delete::Deleter::new(
         tss_delete::Mode::Folder(dir.path().join("trash")),
@@ -2857,9 +2855,7 @@ fn deleting_on_disk(dir: &tempfile::TempDir, files: &[&str]) -> (App, std::path:
     }
     let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
     for f in files {
-        std::fs::File::open(root.join(f))
-            .and_then(|h| h.set_modified(hour_ago))
-            .expect("an hour back");
+        tss_os::fs::set_modified(&root.join(f), hour_ago).expect("an hour back");
     }
     let deleter = tss_delete::Deleter::new(
         tss_delete::Mode::Folder(dir.path().join("trash")),
@@ -2922,9 +2918,7 @@ fn a_file_rewritten_after_the_dialog_opened_is_refused_though_its_size_and_time_
     // Act: rewritten with as many bytes, its time put back, then confirmed.
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(&path, vec![9u8; 20_000]).expect("rewritten");
-    std::fs::File::open(&path)
-        .and_then(|f| f.set_modified(seen))
-        .expect("its time back");
+    tss_os::fs::set_modified(&path, seen).expect("its time back");
     press(&mut app, KeyCode::Char('y'));
     let start = std::time::Instant::now();
     while crate::delete::poll(&mut app) && start.elapsed() < std::time::Duration::from_secs(5) {

@@ -49,9 +49,7 @@ fn home() -> Home {
     put(&root, "keep.txt", b"kept");
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 86_400);
     for e in walk(&root) {
-        std::fs::File::open(&e)
-            .and_then(|f| f.set_modified(old))
-            .expect("two months back");
+        tss_os::fs::set_modified(&e, old).expect("two months back");
     }
     let root = root.canonicalize().expect("its path");
     Home { dir, root }
@@ -684,9 +682,7 @@ fn busy_home(seed: u64) -> Home {
     }
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 86_400);
     for e in walk(&root) {
-        std::fs::File::open(&e)
-            .and_then(|f| f.set_modified(old))
-            .expect("two months back");
+        tss_os::fs::set_modified(&e, old).expect("two months back");
     }
     let root = root.canonicalize().expect("its path");
     Home { dir, root }

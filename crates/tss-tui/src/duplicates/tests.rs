@@ -244,9 +244,11 @@ fn r_makes_the_chosen_copys_folder_hold_originals_and_o_changes_what_comes_first
     std::fs::create_dir_all(root.join("keep")).expect("a folder");
     std::fs::write(root.join("a.bin"), bytes(5, 2 << 20)).expect("a file");
     std::fs::write(root.join("keep/b.bin"), bytes(5, 2 << 20)).expect("a file");
-    std::fs::File::open(root.join("a.bin"))
-        .and_then(|f| f.set_modified(std::time::SystemTime::now() - Duration::from_secs(86_400)))
-        .expect("older");
+    tss_os::fs::set_modified(
+        &root.join("a.bin"),
+        std::time::SystemTime::now() - Duration::from_secs(86_400),
+    )
+    .expect("older");
     let config = dir.path().join("config.json");
     let mut app = App::new(
         scan(&root),
@@ -451,13 +453,27 @@ fn inode(path: &Path) -> u64 {
     std::fs::metadata(path).expect("a file").ino()
 }
 
+/// Whether the file system holding `dir` clones files. A test of what `c`
+/// shows while cloning is skipped, saying so, where it doesn't (ext4,
+/// NTFS): there `c` only says it can't.
+fn clones_here(dir: &Path) -> bool {
+    let (probe, clone) = (dir.join(".probe"), dir.join(".probe-clone"));
+    std::fs::write(&probe, b"probe").expect("a probe file");
+    let clones = reflink_copy::reflink(&probe, &clone).is_ok();
+    for p in [probe, clone] {
+        let _ = std::fs::remove_file(p);
+    }
+    if !clones {
+        eprintln!("skipped: {} can't clone files", dir.display());
+    }
+    clones
+}
+
 /// Sets `paths` below `root` a day back, so they are the originals.
 fn older(root: &Path, paths: &[&str]) {
     let day_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
     for p in paths {
-        std::fs::File::open(root.join(p))
-            .and_then(|f| f.set_modified(day_ago))
-            .expect("a day back");
+        tss_os::fs::set_modified(&root.join(p), day_ago).expect("a day back");
     }
 }
 
@@ -538,9 +554,7 @@ fn files_modified_before_1970_or_far_ahead_are_ordered_by_when_on_every_tab_the_
     ];
     for (name, at) in times {
         std::fs::write(root.join(name), bytes(3, 1 << 20)).expect("a file");
-        std::fs::File::open(root.join(name))
-            .and_then(|f| f.set_modified(at))
-            .expect("its time");
+        tss_os::fs::set_modified(&root.join(name), at).expect("its time");
     }
     let mut app = settled(&root, &dir.path().join("trash"));
 
@@ -596,9 +610,7 @@ fn once_c_has_cloned_a_copy_tss_shows_every_folder_as_a_fresh_scan_of_the_disk_d
     std::fs::write(root.join("sub/b.bin"), bytes(1, 2 << 20)).expect("a file");
     let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3_600);
     for p in ["sub/b.bin", "sub", ""] {
-        std::fs::File::open(root.join(p))
-            .and_then(|f| f.set_modified(hour_ago))
-            .expect("an hour back");
+        tss_os::fs::set_modified(&root.join(p), hour_ago).expect("an hour back");
     }
     older(&root, &["a.bin"]);
     let mut app = settled(&root, &dir.path().join("trash"));
@@ -1950,6 +1962,9 @@ mod progress_shown {
         // Arrange: a folder and its copy of four files, the replacing
         // thread held.
         let dir = tempfile::tempdir().expect("a temporary folder");
+        if !clones_here(dir.path()) {
+            return;
+        }
         let root = dir.path().join("home");
         for folder in ["photos", "photos-copy"] {
             std::fs::create_dir_all(root.join(folder)).expect("a folder");

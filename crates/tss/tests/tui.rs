@@ -541,10 +541,11 @@ fn a_folder_that_never_answers_is_skipped_the_rest_is_read_and_q_still_quits_at_
         &["--entries", "3000", "--rate", "0", "--stall-timeout", "1"],
         &[("TSS_TEST_HANG", "Music")],
     );
-    s.wait_for("scanning");
 
-    // Act: the scan ends without Music; the errors say why.
-    s.wait_gone("scanning");
+    // Act: the scan ends without Music; the errors say why. Its end is
+    // waited for in the log: on a busy machine the scan can be over before
+    // the first look at the screen, so "scanning" may never be seen.
+    wait_logged(&s, "the scan finished");
     s.press(b"!");
     s.wait_for("Timed out");
     let errors = s.text();

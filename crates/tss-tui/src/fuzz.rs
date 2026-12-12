@@ -623,9 +623,7 @@ impl World {
 }
 
 fn set_modified(path: &Path, at: SystemTime) {
-    std::fs::File::open(path)
-        .and_then(|f| f.set_modified(at))
-        .expect("its time set");
+    tss_os::fs::set_modified(path, at).expect("its time set");
 }
 
 /// Whether tss has settled: the last input drawn, nothing being checked,
