@@ -77,8 +77,15 @@ fn named(found: &[Found], root: &Path) -> Vec<Named> {
     let mut out: Vec<Named> = found
         .iter()
         .map(|f| {
-            let below = f.path.strip_prefix(root).expect("below the root");
-            (f.rule.id, below.to_string_lossy().into_owned(), f.safety, f.degraded)
+            // Its names joined by `/`, as the tests write paths, on any system.
+            let below: Vec<String> = f
+                .path
+                .strip_prefix(root)
+                .expect("below the root")
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            (f.rule.id, below.join("/"), f.safety, f.degraded)
         })
         .collect();
     out.sort();
@@ -584,25 +591,35 @@ fn git_is_asked_about_many_paths_in_several_repositories_at_once_and_each_answer
             want.insert(root.join(format!("outer/d{i}")));
         }
     }
+    // Names git could read as a pattern or as magic: Windows allows
+    // neither `*` nor `:` in a name, so there they can't arise.
+    let odd = !cfg!(windows);
     put(&root, "outer/tracked.log", b"x");
-    put(&root, "outer/[ab]*/f.txt", b"x");
     put(&root, "outer/a/f.txt", b"x");
-    put(&root, "outer/:(odd)/f.txt", b"x");
+    if odd {
+        put(&root, "outer/[ab]*/f.txt", b"x");
+        put(&root, "outer/:(odd)/f.txt", b"x");
+    }
     put(&root, "outer/inner/kept/f.txt", b"x");
     git("outer", &["init", "-q"]);
     for i in (0..300).step_by(3) {
         git("outer", &["add", &format!("d{i}/f.txt")]);
     }
     git("outer", &["add", "tracked.log", "a/f.txt"]);
-    git("outer", &["--literal-pathspecs", "add", ":(odd)/f.txt"]);
+    if odd {
+        git("outer", &["--literal-pathspecs", "add", ":(odd)/f.txt"]);
+    }
     git("outer/inner", &["init", "-q"]);
     git("outer/inner", &["add", "kept/f.txt"]);
-    for p in ["outer/tracked.log", "outer/[ab]*", "outer/:(odd)", "outer/inner/kept"] {
+    for p in ["outer/tracked.log", "outer/inner/kept"] {
         paths.push(root.join(p));
     }
     want.insert(root.join("outer/tracked.log"));
-    want.insert(root.join("outer/:(odd)"));
     want.insert(root.join("outer/inner/kept"));
+    if odd {
+        paths.extend([root.join("outer/[ab]*"), root.join("outer/:(odd)")]);
+        want.insert(root.join("outer/:(odd)"));
+    }
 
     // Act
     let asking: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();

@@ -144,7 +144,7 @@ impl<'a> Pass<'a> {
             return None;
         }
         self.decided += 1;
-        let text = String::from_utf8_lossy(&at.path);
+        let text = text_of(&at.path);
         let (tree, blind) = (self.tree, self.blind);
         self.dir_rules
             .iter()
@@ -154,7 +154,7 @@ impl<'a> Pass<'a> {
 
     /// The matches among the files of folder `dir`, at `path`.
     fn files(&self, dir: DirId, path: &[u8], found: &mut Vec<Found>) {
-        let text = String::from_utf8_lossy(path);
+        let text = text_of(path);
         let here: Vec<&Ready> = self
             .file_rules
             .iter()
@@ -299,7 +299,13 @@ impl Rules {
     /// left with no paths where it had some can't match.
     pub fn new(rules: &'static [Rule], os: Os, places: &Places) -> Rules {
         let case_blind = os != Os::Linux;
-        let filled = |patterns: &[&str]| -> Vec<String> { patterns.iter().filter_map(|p| places.fill(p)).collect() };
+        let filled = |patterns: &[&str]| -> Vec<String> {
+            patterns
+                .iter()
+                .filter_map(|p| places.fill(p))
+                .map(|p| slashed(&p).into_owned())
+                .collect()
+        };
         let mut ready: Vec<Ready> = rules
             .iter()
             .enumerate()
@@ -528,7 +534,7 @@ impl Ready {
     /// and, for a link, whether its target is there.
     fn matches_file(&self, tree: &Tree, dir: DirId, stats: &Stats, name: &[u8], path: &[u8], blind: bool) -> bool {
         let m = &self.rule.matcher;
-        let text = String::from_utf8_lossy(path);
+        let text = text_of(path);
         let placed = self.paths.as_ref().is_none_or(|g| g.is_match(&*text));
         if !placed || self.exclude.is_match(&*text) || self.not_inside.is_match(&*text) {
             return false;
@@ -575,6 +581,27 @@ impl Ready {
 
 /// Seconds in a day.
 const DAY: i64 = 86_400;
+
+/// `path` as the text the rules' places are matched against: on Windows
+/// with `/` between its names, as the places are written, `\` being only a
+/// separator there.
+fn text_of(path: &[u8]) -> std::borrow::Cow<'_, str> {
+    match String::from_utf8_lossy(path) {
+        std::borrow::Cow::Borrowed(text) => slashed(text),
+        std::borrow::Cow::Owned(text) => std::borrow::Cow::Owned(slashed(&text).into_owned()),
+    }
+}
+
+/// `text` with `/` for every `\` on Windows, where a place filled in from
+/// the home folder (`C:\Users\me`) and the rule's own `/` would otherwise
+/// mix; unchanged elsewhere, where `\` may be part of a name.
+fn slashed(text: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) && text.contains('\\') {
+        std::borrow::Cow::Owned(text.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
 
 /// Whether `path` is `root` or below it.
 fn under(path: &str, root: &str) -> bool {
