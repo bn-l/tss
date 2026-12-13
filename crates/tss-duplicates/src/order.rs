@@ -32,7 +32,11 @@ pub fn readers() -> usize {
 
 /// True when `path` is on a spinning disk, as far as can be told.
 pub fn spinning(path: &Path) -> bool {
-    tss_os::disk::is_rotational(path)
+    let spins = tss_os::disk::is_rotational(path);
+    if spins {
+        tracing::info!(?path, "the disk spins: one reader, in the order the data lies on it");
+    }
+    spins
 }
 
 /// What the sysfs at `sys` says of block device `major`:`minor`: whether it

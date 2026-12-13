@@ -429,11 +429,6 @@ fn kind(t: FileType) -> EntryKind {
     }
 }
 
-#[cfg(test)]
-fn rotational(sys: &Path, major: u32, minor: u32) -> bool {
-    tss_os::disk::rotational_in(sys, major, minor).unwrap_or(false)
-}
-
 /// True when `path` is on a spinning disk, where one thread reads fastest
 /// (plan, section 4.5).
 pub(crate) fn spins(path: &Path) -> bool {
