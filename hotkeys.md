@@ -1,136 +1,138 @@
-# tss keys
+# tss keyboard and mouse shortcuts
 
-Every key tss responds to. A key that isn't listed does nothing. `cargo xtask hotkeys` writes this file from the key bindings; don't edit it by hand.
+Press `?` in tss to search these shortcuts. Unlisted keys have no effect.
+
+<!-- Generated from the key bindings by `cargo xtask hotkeys`. Edit the source, then regenerate this file. -->
 
 ## Every tab
 
 | Key | What it does |
 |---|---|
-| `1` `2` `3` | Switch to the ncdu, Smart or Duplicates tab. With `--show-only`, they do nothing. |
-| `o` | Open the options. Without colour or braille there's nothing to set, so it does nothing. |
+| `1` `2` `3` | Switch to ncdu, Smart or Duplicates. Disabled with `--show-only`. |
+| `o` | Open Options. Available when you can change the theme or the ncdu bars. |
 | `f` | Open the filter. |
 | `x` | Clear the filter. |
-| `!` | Open the errors and warnings. |
+| `!` | Show errors and warnings. |
 | `i` | Show or hide the info panel. |
-| `Esc` | Close the info panel when it's open; with it closed, clear all marks, which are the same on every tab. |
+| `Esc` | Close the info panel. If it's already closed, clear all marks across all tabs. |
 | `r` | Rescan the selected folder. |
 | `b` | Open a shell in the current folder. |
-| `Ctrl-r` `⌘r` | Show the selected item in Finder, or the system's file manager. |
-| `y` | Copy the paths of the marked items, or of the chosen item when nothing is marked; on Smart and Duplicates, a group's line copies every item in it. |
-| `Y` | Copy the path of the folder open on the ncdu tab; on Smart and Duplicates, of the folders holding what `y` copies. |
-| `?` | Show or hide the help. |
-| `q`, `Ctrl-c` | Quit; while a delete or replace runs, ask first. |
+| `Ctrl-r` `⌘r` | Show the selected item in Finder or your system's file manager. |
+| `y` | Copy the paths of all marked items. If nothing is marked, copy the selected path or all paths in the selected group. |
+| `Y` | In ncdu, copy the current folder's path. In Smart and Duplicates, copy the parent folders of the items `y` would copy. |
+| `?` | Show or hide help. |
+| `q`, `Ctrl-c` | Quit. If tss is deleting or replacing files, it asks you to confirm. |
 | Click a tab | Switch to it. |
 | Click a folder in the path | Go to that folder. |
-| Click the unreadable count | Open the errors and warnings. |
+| Click the unreadable count | Show errors and warnings. |
 
 ## ncdu
 
 | Key | What it does |
 |---|---|
-| `↑` `↓`, `j` `k` | Navigate. |
+| `↑` `↓`, `j` `k` | Move up or down one row. |
 | `Page Up` `Page Down` | Move a page up or down. |
 | `Home` `End` | Go to the first or last row. |
 | Click | Select the row. |
 | `Enter`, `→`, `l`, double-click | Open the selected folder. |
-| `←`, `h` `<`, `Backspace` | Go up to the folder above. |
-| `s` | Sort by size; again to reverse. |
-| `n` | Sort by name; again to reverse. |
-| `C` | Sort by number of items; again to reverse. |
-| `M` | Sort by date modified; again to reverse. |
-| `t` | Folders first, or mixed in with files. |
-| `c` | Show or hide the number of items. |
-| `m` | Show or hide the date modified. |
+| `←`, `h` `<`, `Backspace` | Go to the parent folder. |
+| `s` | Sort by size. Press again to reverse the order. |
+| `n` | Sort by name. Press again to reverse the order. |
+| `C` | Sort by item count. Press again to reverse the order. |
+| `M` | Sort by modification date. Press again to reverse the order. |
+| `t` | Toggle between listing folders first and mixing them with files. |
+| `c` | Show or hide item counts. |
+| `m` | Show or hide modification dates. |
 | `e` | Show or hide hidden files. |
-| `F` | List the largest files in and below this folder; again to go back. |
-| `Space` | Mark or unmark the selected item, and move to the next. |
-| `d` | Move the marked items, or the selected item when nothing is marked, to the Trash; what is in the Trash already is deleted for good. |
-| `D` | Delete the marked items, or the selected item when nothing is marked, for good: press D twice more to be sure. |
+| `F` | List the largest files in this folder and its subfolders. Press again to return. |
+| `Space` | Mark or unmark the selected item, then move down one row. |
+| `d` | Move marked items to the Trash, or the selected item if nothing is marked. Items already in the Trash are deleted permanently. |
+| `D` | Permanently delete marked items, or the selected item if nothing is marked. Press `D` twice more to confirm. |
 
 ## Smart
 
 | Key | What it does |
 |---|---|
-| `↑` `↓`, `j` `k` | Navigate. |
+| `↑` `↓`, `j` `k` | Move up or down one row. |
 | `Page Up` `Page Down` | Move a page up or down. |
 | `Home` `End` | Go to the first or last row. |
-| `→`, `l` | Open the chosen group. |
-| `←`, `h` | Close the chosen group, or go up to it from one of its items. |
-| `Enter` | On a group, open or close it; on an item, show it on the ncdu tab. |
-| `Space` | Mark or unmark the chosen item, or every item of the chosen group, and move to the next row. |
-| `s` | Mark every suggested item. |
-| `d` | Move the marked items, or the chosen one when nothing is marked, to the Trash, once each is checked again: still not tracked by git, and its program not running. |
-| `D` | Delete the marked items, or the chosen one when nothing is marked, for good, once each is checked again: press D twice more to be sure. |
+| `→`, `l` | Expand the selected group. |
+| `←`, `h` | Collapse the selected group. From an item, move up to its group heading. |
+| `Enter` | Expand or collapse a group, or show the selected item in ncdu. |
+| `Space` | Mark or unmark the selected item or group, then move down one row. |
+| `s` | Mark all suggested items. |
+| `d` | Recheck marked items and move them to the Trash. If nothing is marked, use the selected item. |
+| `D` | Recheck marked items before deleting them permanently. If nothing is marked, use the selected item. Press `D` twice more to confirm. |
 
-Marks are the same on every tab, so what is marked here shows marked on the others too. Protected items, and those only their own tool can clean, can't be marked.
+Marks carry over to every tab. You can't mark protected items or items that require their own cleanup tool. Before deleting anything, tss checks again whether Git tracks it or the program that uses it is running.
 
 ## Duplicates
 
 | Key | What it does |
 |---|---|
-| `↑` `↓`, `j` `k` | Navigate. |
+| `↑` `↓`, `j` `k` | Move up or down one row. |
 | `Enter` | Show or hide a group's copies. |
-| `Space` | Mark or unmark the chosen copy, or every copy of the chosen group that may go, and move to the next row: d, D, c and L then act on everything marked. |
-| `→`, `l` | Open the chosen group. |
-| `←`, `h` | Hide a group's copies, from its line or one of them. |
+| `Space` | Mark or unmark the selected copy or all eligible copies in the group, then move down one row. |
+| `→`, `l` | Expand the selected group. |
+| `←`, `h` | Collapse the group from its heading or any of its copies. |
 | `p` | Pause or resume reading files. |
-| `R` | Mark the folder holding the chosen copy as a reference folder: it holds originals, so nothing in it is ever proposed for removal. |
-| `O` | Change how each group's original is chosen: the oldest, the one fewest folders deep, or the one with the shortest name. A file in a reference folder always comes first. |
-| `K` | Make the chosen copy its group's original, which stays, for this session: a copy in a reference folder still comes first. |
-| `c` | Replace the chosen copy, or every copy of the chosen group, with a clone of its original: a separate file that shares the original's data on disk, so changing one leaves the other alone. Where the file system has no clones, it says so and does nothing. |
-| `L` | Replace the chosen copy, or every copy of the chosen group, with a hard link to its original: both paths become one file, so changing either changes both. |
-| `d` | Move the chosen copy, or every copy of the chosen group, to the Trash. |
-| `D` | Delete the chosen copy, or every copy of the chosen group, for good: press D twice more to be sure. |
+| `R` | Set the selected copy's parent folder as a reference folder. tss treats its files as originals and never suggests removing them. |
+| `O` | Keep the oldest item, the one closest to the root or the one with the shortest name in each group. Reference folders take priority. |
+| `K` | Keep the selected copy as the original for this session. Reference folders still take priority. |
+| `c` | Replace the selected copy or group of copies with clones of the original. Clones share disk space, but you can edit each file independently. If the file system doesn't support clones, tss warns you and leaves the files alone. |
+| `L` | Replace the selected copy or group of copies with hard links to the original. All paths point to the same file, so edits through any path affect them all. |
+| `d` | Move the selected copy or group of copies to the Trash. |
+| `D` | Permanently delete the selected copy or group of copies. Press `D` twice more to confirm. |
 
-A group's copies are all its files or folders except its original, which is marked ★.
+The star (★) marks the original in each group. All other files or folders in the group are copies. If you've marked any items, `d`, `D`, `c` and `L` apply to those marks instead of the current selection.
 
 ## Delete and replace dialogs
 
 | Key | What it does |
 |---|---|
-| `y`, `Enter` | Do what the dialog asks: move to the Trash, delete what is in it already, or replace. |
-| `n` `q`, `Esc` | Keep. |
+| `y`, `Enter` | Confirm the move to Trash, permanent deletion of items already in the Trash, or replacement. |
+| `n` `q`, `Esc` | Cancel without changing any files. |
 
-When deleting for good (`D`), press `D` twice more, each time once the dialog shows; `y` and `Enter` do nothing there.
+If you start a permanent deletion with `D`, press `D` at each of the next two prompts. `y` and `Enter` won't work.
 
-## Quitting while a delete or replace runs
+## Quitting during a deletion or replacement
 
 | Key | What it does |
 |---|---|
-| `q` `y`, `Enter`, `Ctrl-c` | Stop it as soon as it safely can, then quit: an item in hand is finished, except a folder being deleted for good, which stops part way. The rest are left as they are, and nothing is done to them later. |
-| `n`, `Esc` | Carry on, and don't quit. |
+| `q` `y`, `Enter`, `Ctrl-c` | Finish the current item and quit. A permanent folder deletion can stop partway through, leaving some files in place. tss skips all remaining items and won't resume later. |
+| `n`, `Esc` | Continue the operation and keep tss open. |
 
 ## Options
 
 | Key | What it does |
 |---|---|
 | `↑` `↓`, `j` `k` | Choose a setting. |
-| `←` `→`, `h` `l` | Change it. |
-| `1` `2` `3` | Switch tab, with this still open. |
+| `←` `→`, `h` `l` | Change the selected setting. |
+| `1` `2` `3` | Switch tabs without closing this panel. |
 | `Enter`, `q` `o`, `Esc` | Close. |
 
-Every change is saved as it's made. `Space` does nothing.
+tss saves changes immediately. `Space` has no effect.
 
 ## Filter
 
 | Key | What it does |
 |---|---|
-| `↑` `↓`, `j` `k` | Choose a row; on Include and Exclude, `j` and `k` are typed. |
-| `←` `→`, `h` `l` | Change the chosen row's value; on Include and Exclude, `h` and `l` are typed. |
-| `Backspace` | Set the row back to "any". |
+| `↑` `↓`, `j` `k` | Select a row. In Include and Exclude, `j` and `k` are part of the pattern. |
+| `←` `→`, `h` `l` | Change the selected value. In Include and Exclude, `h` and `l` are part of the pattern. |
+| `Backspace` | Reset the selected row to "any". |
 | `x` | Clear the filter. |
-| `1` `2` `3` | Switch tab, with the filter still open, except on Include and Exclude. |
-| `q` `f`, `Esc` | Close; on Include and Exclude, `q` and `f` are typed. |
+| `1` `2` `3` | Switch tabs and leave the filter open. In Include and Exclude, numbers are part of the pattern. |
+| `q` `f`, `Esc` | Close the filter. In Include and Exclude, `q` and `f` are part of the pattern. Use `Esc` to close. |
 
-On Include and Exclude, letters, numbers and `Space` are typed, `Backspace` deletes a letter, and `Ctrl-Backspace`, `⌘Backspace` or `Ctrl-u` clears the pattern. `Enter` does nothing.
+In Include and Exclude, type letters, numbers and spaces to enter a pattern. `Backspace` deletes one character. `Ctrl-Backspace`, `⌘Backspace` or `Ctrl-u` clears the pattern. `Enter` has no effect.
 
 ## Errors and warnings
 
 | Key | What it does |
 |---|---|
 | `↑` `↓`, `j` `k` | Choose a problem. |
-| `r` | Try the chosen one again. |
-| `1` `2` `3` | Switch tab, with this still open. |
+| `r` | Retry the selected item. |
+| `1` `2` `3` | Switch tabs without closing this panel. |
 | `q` `!`, `Esc` | Close. |
 
 ## Help
@@ -140,7 +142,7 @@ On Include and Exclude, letters, numbers and `Space` are typed, `Backspace` dele
 | `↑` `↓` | Scroll a line. |
 | `Page Up` `Page Down` | Scroll a page. |
 | `Home` `End` | Go to the top or bottom. |
-| `Esc` | Clear the search; with nothing searched for, close the help. |
+| `Esc` | Clear the search. If the search is empty, close help. |
 | `Enter` | Close. |
 
-Type to search: only the keys whose keys or description hold what you type are listed. Backspace deletes a letter, and Ctrl-Backspace, ⌘Backspace or Ctrl-u clears the search.
+Type to filter shortcuts by key or description. `Backspace` deletes one character. `Ctrl-Backspace`, `⌘Backspace` or `Ctrl-u` clears the search.
