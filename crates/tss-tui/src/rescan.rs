@@ -2,7 +2,8 @@
 //! again for the interface (plan, section 8.7), with the first scan's
 //! settings, its ids, and into its queue, on whatever backend the first
 //! scan read with: the disk, or the in-memory tree of demo mode and the
-//! benchmarks.
+//! benchmarks. One started while another runs joins it, sharing its
+//! threads.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -48,6 +49,10 @@ pub struct ScanRescanner<B: Backend> {
     setup: ScanSetup<B>,
     /// The first scan and every rescan still running, for the user's focus.
     scans: Mutex<Vec<Arc<Scan<B>>>>,
+    /// The rescan the next joins while it runs ([`Scan::add`]): a folder
+    /// gaining a thousand new ones costs one scan's threads, not a
+    /// thousand scans'.
+    joining: Mutex<Option<Arc<Scan<B>>>>,
     /// The threads reading changed folders, once one has been asked for.
     listers: OnceLock<Option<Sender<ListRequest>>>,
 }
@@ -60,6 +65,7 @@ impl<B: Backend> ScanRescanner<B> {
             send,
             setup,
             scans: Mutex::new(vec![Arc::clone(first)]),
+            joining: Mutex::default(),
             listers: OnceLock::new(),
         }
     }
@@ -72,6 +78,7 @@ impl<B: Backend> ScanRescanner<B> {
             send,
             setup,
             scans: Mutex::default(),
+            joining: Mutex::default(),
             listers: OnceLock::new(),
         }
     }
@@ -100,9 +107,16 @@ where
 
     fn start(&self, path: PathBuf, root: DirId) -> io::Result<()> {
         let s = &self.setup;
+        let mut joining = self.joining.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(scan) = joining.as_ref()
+            && scan.add((s.backends)(&path)?, path.clone(), root)
+        {
+            return Ok(());
+        }
         let backend = (s.backends)(&path)?;
         let scan = Arc::new(Scan::under(backend, path, s.options.clone(), self.ids(), root));
         tss_scan::start(Arc::clone(&scan), s.threads, s.stall, self.send.clone())?;
+        *joining = Some(Arc::clone(&scan));
         self.keep(scan);
         Ok(())
     }
@@ -150,6 +164,9 @@ where
         let scan = Arc::new(Scan::new(backend, s.path.clone(), s.options.clone()));
         tss_scan::start(Arc::clone(&scan), s.threads, s.stall, self.send.clone())?;
         *self.ids.lock().unwrap_or_else(PoisonError::into_inner) = scan.ids();
+        // A rescan under way takes its folders' ids from the tree before:
+        // the next starts afresh, with the fresh scan's.
+        *self.joining.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let mut engine = Engine::new(&s.root, Keep::Tree).with_limit(s.limit);
         // Straight to the engine: the queue's only reader is the thread
         // asking, which a blocking send into a full queue would hang.

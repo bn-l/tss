@@ -944,6 +944,57 @@ fn a_file_written_into_the_watched_folder_shows_on_screen_within_a_second() {
 }
 
 #[test]
+fn keys_are_answered_at_once_while_hundreds_of_folders_moved_into_a_watched_one_are_read_in() {
+    // Arrange: tss on a tree whose pkgs/ holds one folder, the scan done;
+    // beside the tree, 1,000 folders of 10 folders each, made ahead, as an
+    // install unpacks them.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = std::fs::canonicalize(dir.path()).expect("its real path");
+    let (tree, made) = (root.join("tree"), root.join("made"));
+    fs::create_dir_all(tree.join("pkgs/old")).expect("a folder");
+    let names: Vec<String> = (0..1_000).map(|p| format!("p{p}")).collect();
+    for name in &names {
+        for s in 0..10 {
+            fs::create_dir_all(made.join(name).join(format!("s{s}"))).expect("a folder");
+        }
+    }
+    let path = tree.to_string_lossy().into_owned();
+    let mut s = Session::run(
+        tempfile::tempdir().expect("state"),
+        &[NO_CACHE, &[path.as_str()]].concat(),
+        &[],
+    );
+    s.wait_for("2 items");
+    s.wait_for("● live");
+
+    // Act: all moved into pkgs/ at once; keys pressed until they are in.
+    for name in &names {
+        fs::rename(made.join(name), tree.join("pkgs").join(name)).expect("moved in");
+    }
+    let start = Instant::now();
+    while !s.text().contains("11,002 items") && start.elapsed() < Duration::from_secs(60) {
+        s.press(b"j");
+        s.press(b"k");
+    }
+    let after = s.text();
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert: every folder read in, and no key waited for it.
+    assert_eq!(code, 0, "{after}");
+    assert!(after.contains("11,002 items"), "{after}");
+    let log = s.log();
+    let summary = log
+        .lines()
+        .filter(|l| l.contains("time on the interface thread") && l.contains("job=\"key to frame\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let worst = logged(&summary, "key to frame", "max_ms").expect("key-to-frame times logged");
+    assert!(worst < 1_000.0, "a key waited {worst} ms:\n{log}");
+    s.assert_given_back();
+}
+
+#[test]
 fn a_delete_killed_part_way_is_finished_by_recover_and_no_file_is_lost_or_kept_twice() {
     for (round, delay_ms) in [0u64, 3, 8, 20].into_iter().enumerate() {
         // Arrange: a folder of 60 files, all marked in the ncdu list.
