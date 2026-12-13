@@ -22,7 +22,6 @@ pub mod alloc;
 pub mod bulk;
 #[cfg(windows)]
 pub mod changed;
-pub mod cpu;
 pub mod disk;
 pub mod errno;
 #[cfg(target_os = "linux")]

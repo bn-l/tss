@@ -710,7 +710,7 @@ fn start_native(path: &Path, root: &[u8], settings: &Settings, keep: Keep) -> Re
         root,
         settings,
         keep,
-        threads(path, settings),
+        threads(settings),
     )
 }
 
@@ -733,10 +733,10 @@ fn native_backends(settings: &Settings) -> Backends<Native> {
     Arc::new(move |_: &Path| Ok(Native::default().exclusive_size(exclusive)))
 }
 
-/// The threads a scan of `path` reads with.
-fn threads(path: &Path, settings: &Settings) -> usize {
+/// The threads a scan reads with.
+fn threads(settings: &Settings) -> usize {
     match settings.get(&THREADS) {
-        Threads::Auto => tss_scan::default_threads(path),
+        Threads::Auto => tss_scan::default_threads(),
         Threads::Count(n) => n.get(),
     }
 }
@@ -762,7 +762,7 @@ fn rescans_of_loaded(
 ) -> (ScanRescanner<Native>, queue::Receiver) {
     let (send, receive) = queue::bounded(QUEUE);
     let next = DirId(u32::try_from(tree.dir_capacity()).unwrap_or(u32::MAX));
-    let setup = scan_setup(settings, native_backends(settings), threads(path, settings), path, root);
+    let setup = scan_setup(settings, native_backends(settings), threads(settings), path, root);
     (ScanRescanner::loaded(next, send, setup), receive)
 }
 

@@ -7,7 +7,6 @@
 //! watchdog also logs the scan's progress ([`crate::report`]).
 
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,33 +28,34 @@ pub const GIVE_UP: u32 = 3;
 /// few times has found none.
 const IDLE: Duration = Duration::from_micros(200);
 
-/// The scan threads to use on `root` when the user doesn't say (plan,
-/// section 4.5): one on a spinning disk, where more would make the head
-/// seek between them; otherwise as [`threads_for`] says.
-pub fn default_threads(root: &Path) -> usize {
-    #[cfg(target_os = "linux")]
-    if crate::linux::spins(root) {
-        return 1;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = root;
+/// The scan threads to use when the user doesn't say: as [`threads_for`]
+/// says for this machine's cores.
+///
+/// A spinning disk gets as many. A scan's reads are small, of folders and
+/// inode tables, and a disk with many waiting orders them into fewer
+/// seeks; a scan again, of what the cache holds, waits on no disk at all.
+/// Nor can a spinning disk be told reliably: a cloud machine's virtual
+/// disk often claims to spin. One of GitHub's runners did, and one thread
+/// scanned ten million entries in 174 s where twelve took 34 s (13 Dec).
+pub fn default_threads() -> usize {
     let cores = thread::available_parallelism().map_or(1, |n| n.get());
-    threads_for(cores, tss_os::cpu::performance_cores(), cfg!(target_os = "macos"))
+    threads_for(cores, cfg!(target_os = "macos"))
 }
 
-/// The scan threads for a machine of `cores`, `performance` of them
-/// performance cores where it says so. On macOS, the performance cores
-/// and two more, up to 8 (PLAN_responsive-interface.md, 7.1): the scan
-/// waits on the kernel, which past that only spins, and 8 threads were up
-/// to 47% slower than 4 on a Mac of 4 performance cores, using twice the
-/// processor. Where the count is missing, as on an Intel Mac, every core
-/// up to 8; elsewhere every core up to 16, as ncdu does.
-pub fn threads_for(cores: usize, performance: Option<usize>, macos: bool) -> usize {
-    match (macos, performance) {
-        (true, Some(p)) => (p + 2).min(cores).min(8),
-        (true, None) => cores.min(8),
-        (false, _) => cores.min(16),
-    }
+/// The scan threads for a machine of `cores`, the fastest measured: more
+/// than the cores, as a thread spends much of its time waiting on the
+/// kernel or the disk, and another can run meanwhile. The interface's
+/// thread goes first whatever runs ([`tss_os::priority`]), so the scan
+/// takes all the processor it can use.
+///
+/// On GitHub's runners (13 Dec), macOS on 3 cores was fastest at 16
+/// threads, of 2 to 16, on the large fixture warm and cold: 4.34 s and
+/// 6.10 s, against 8.38 s and 10.21 s at 3. Linux on 4 was fastest at 8 to
+/// 16 there, and on ten million entries 16 beat 8 by 3–6%, level with
+/// diskus, which runs three a core. So 16 on macOS, and elsewhere three a
+/// core, at least 4 and at most 48.
+pub fn threads_for(cores: usize, macos: bool) -> usize {
+    if macos { 16 } else { (3 * cores).clamp(4, 48) }
 }
 
 /// Starts `threads` workers on `scan`, and a watchdog that reports calls
@@ -187,14 +187,13 @@ mod tests {
     use super::threads_for;
 
     #[test]
-    fn a_mac_scans_with_its_performance_cores_and_two_more_up_to_eight_elsewhere_every_core_up_to_sixteen() {
-        // Act and assert: this Mac (4 + 6 cores), a bigger one, one that
-        // doesn't say, a small one, and Linux.
-        assert_eq!(threads_for(10, Some(4), true), 6);
-        assert_eq!(threads_for(16, Some(12), true), 8);
-        assert_eq!(threads_for(12, None, true), 8);
-        assert_eq!(threads_for(2, Some(2), true), 2);
-        assert_eq!(threads_for(32, None, false), 16);
-        assert_eq!(threads_for(4, None, false), 4);
+    fn a_mac_scans_with_sixteen_threads_elsewhere_three_a_core_from_four_to_forty_eight() {
+        // Act and assert: Macs small and large; one core, GitHub's Linux
+        // runner, and a big server.
+        assert_eq!(threads_for(3, true), 16);
+        assert_eq!(threads_for(24, true), 16);
+        assert_eq!(threads_for(1, false), 4);
+        assert_eq!(threads_for(4, false), 12);
+        assert_eq!(threads_for(64, false), 48);
     }
 }

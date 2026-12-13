@@ -429,11 +429,5 @@ fn kind(t: FileType) -> EntryKind {
     }
 }
 
-/// True when `path` is on a spinning disk, where one thread reads fastest
-/// (plan, section 4.5).
-pub(crate) fn spins(path: &Path) -> bool {
-    tss_os::disk::is_rotational(path)
-}
-
 #[cfg(test)]
 mod tests;

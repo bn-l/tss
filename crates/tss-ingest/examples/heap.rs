@@ -27,10 +27,9 @@ fn mib(bytes: usize) -> f64 {
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let path = PathBuf::from(args.next().expect("usage: heap PATH [THREADS]"));
-    let threads = args.next().map_or_else(
-        || tss_scan::default_threads(&path),
-        |t| t.to_str().and_then(|t| t.parse().ok()).expect("THREADS is a number"),
-    );
+    let threads = args.next().map_or_else(tss_scan::default_threads, |t| {
+        t.to_str().and_then(|t| t.parse().ok()).expect("THREADS is a number")
+    });
     let root = names::to_bytes(path.as_os_str()).into_owned();
     let scan = Arc::new(Scan::new(Native::default(), path, ScanOptions::default()));
     let (send, receive) = tss_scan::queue::bounded(16 * 1024);

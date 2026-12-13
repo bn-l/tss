@@ -56,7 +56,7 @@ where
     let root = names::to_bytes(path.as_os_str()).into_owned();
     let scan = Arc::new(Scan::new(backend, path.to_owned(), ScanOptions::default()));
     let (send, receive) = queue::bounded(16_384);
-    tss_scan::start(scan, tss_scan::default_threads(path), Duration::from_secs(10), send)?;
+    tss_scan::start(scan, tss_scan::default_threads(), Duration::from_secs(10), send)?;
     let mut engine = Engine::new(&root, Keep::Tree);
     engine.run(&receive, Duration::from_secs(1), |_| {});
     match engine.finish()?.kept {

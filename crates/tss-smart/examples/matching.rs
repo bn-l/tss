@@ -28,7 +28,7 @@ fn main() {
     let scan = Arc::new(Scan::new(Native::default(), path.clone(), ScanOptions::default()));
     let (send, receive) = tss_scan::queue::bounded(16 * 1024);
     let batches = scan.batches();
-    tss_scan::start(scan, tss_scan::default_threads(&path), Duration::from_secs(10), send).expect("threads start");
+    tss_scan::start(scan, tss_scan::default_threads(), Duration::from_secs(10), send).expect("threads start");
     let mut engine = Engine::new(&root, Keep::Tree);
     engine.give_batches_back(batches);
     engine.run(&receive, Duration::from_secs(1), |_| {});
