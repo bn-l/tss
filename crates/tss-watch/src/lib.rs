@@ -20,15 +20,16 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::{Receiver, Sender};
 use tracing::{info, warn};
 
-/// Bounded event queue capacity: prevents unbounded RAM growth under massive
-/// filesystem bursts. Overflow triggers `Changes::rescan_all`.
-const CHANNEL_CAP: usize = 4_096;
+/// Different folders the watch keeps, changed and not yet looked at, at
+/// most: past it they are dropped and everything is read again, which a
+/// change to this many folders costs anyway (the interface reads 5,000 one
+/// by one at most). It bounds the memory a burst of changes takes.
+const MOST_FOLDERS: usize = 65_536;
 
 /// What the OS can watch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +63,38 @@ impl Changes {
             && !self.rescan_all
             && !self.history_done
             && self.cursor.is_none()
+    }
+}
+
+/// What the OS has said changed and nobody has looked at yet, gathered by
+/// folder in the OS's spelling as it comes: a set, not a queue of events,
+/// so a burst names each folder once and an interface that takes a while
+/// to look ([`Watch::changed`]) loses nothing.
+#[derive(Clone, Default)]
+struct Gathered(Arc<Mutex<Changes>>);
+
+impl Gathered {
+    /// Notes what `note` adds. Past [`MOST_FOLDERS`], or once everything is
+    /// to be read again anyway, the folders are dropped.
+    fn note(&self, note: impl FnOnce(&mut Changes)) {
+        let mut c = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        note(&mut c);
+        if !c.rescan_all && c.dirs.len() + c.subtrees.len() > MOST_FOLDERS {
+            warn!(
+                folders = MOST_FOLDERS,
+                "more folders changed than the watch keeps; the whole tree will be read again"
+            );
+            c.rescan_all = true;
+        }
+        if c.rescan_all {
+            c.dirs.clear();
+            c.subtrees.clear();
+        }
+    }
+
+    /// What is gathered, taken.
+    fn take(&self) -> Changes {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 }
 
@@ -118,14 +151,12 @@ enum Backend {
     #[cfg(target_os = "macos")]
     Mac {
         _stream: tss_os::fsevents::Stream,
-        events: Receiver<tss_os::fsevents::Event>,
-        overflow: Arc<AtomicBool>,
+        gathered: Gathered,
     },
     #[cfg(not(target_os = "macos"))]
     Notify {
         watcher: notify::RecommendedWatcher,
-        events: Receiver<notify::Result<notify::Event>>,
-        overflow: Arc<AtomicBool>,
+        gathered: Gathered,
         followed: HashSet<PathBuf>,
     },
     Manual {
@@ -178,25 +209,37 @@ impl Watch {
     /// If the FSEvents stream cannot be started.
     #[cfg(target_os = "macos")]
     pub fn start_from(root: &Path, since: Option<u64>) -> io::Result<Watch> {
+        use tss_os::fsevents::Event;
+
         let canonical_root = canonical_or_abs(root);
-        let (send, events) = crossbeam_channel::bounded(CHANNEL_CAP);
-        let overflow = Arc::new(AtomicBool::new(false));
+        let gathered = Gathered::default();
         let wake: Wake = Arc::default();
-        let waking = Arc::clone(&wake);
-        let overflow_cb = Arc::clone(&overflow);
+        let (waking, gathering) = (Arc::clone(&wake), gathered.clone());
 
         let stream = tss_os::fsevents::Stream::start(
             &canonical_root,
             since,
             std::time::Duration::from_millis(200),
             move |event| {
-                match send.try_send(event) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {
-                        overflow_cb.store(true, Ordering::Release);
+                gathering.note(|c| match event {
+                    Event::Dir { path, id } => {
+                        bump_cursor(&mut c.cursor, id);
+                        c.dirs.insert(path);
                     }
-                    Err(TrySendError::Disconnected(_)) => return,
-                }
+                    Event::Subtree { path, id } => {
+                        bump_cursor(&mut c.cursor, id);
+                        c.subtrees.insert(path);
+                    }
+                    Event::RescanAll { id } => {
+                        bump_cursor(&mut c.cursor, id);
+                        warn!("FSEvents reported lost/wrapped/root-changed events; the whole tree will be read again");
+                        c.rescan_all = true;
+                    }
+                    Event::HistoryDone { id } => {
+                        bump_cursor(&mut c.cursor, id);
+                        c.history_done = true;
+                    }
+                });
                 fire_wake(&waking);
             },
         )?;
@@ -210,8 +253,7 @@ impl Watch {
         Ok(Watch {
             backend: Backend::Mac {
                 _stream: stream,
-                events,
-                overflow,
+                gathered,
             },
             wake,
             display_root: root.to_owned(),
@@ -225,25 +267,29 @@ impl Watch {
         use notify::{RecursiveMode, Watcher};
 
         let canonical_root = canonical_or_abs(root);
-        let (send, events) = crossbeam_channel::bounded(CHANNEL_CAP);
-        let overflow = Arc::new(AtomicBool::new(false));
+        let gathered = Gathered::default();
         let wake: Wake = Arc::default();
-        let waking = Arc::clone(&wake);
-        let overflow_cb = Arc::clone(&overflow);
+        let (waking, gathering) = (Arc::clone(&wake), gathered.clone());
+        let roots = [canonical_root.clone(), root.to_owned()];
 
         let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if let Ok(ref e) = event
-                && !e.need_rescan()
-                && !is_mutation_event(&e.kind)
-            {
-                return;
-            }
-            match send.try_send(event) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    overflow_cb.store(true, Ordering::Release);
+            match event {
+                Ok(e) if e.need_rescan() => gathering.note(|c| {
+                    warn!("the OS lost change events; the whole tree will be read again");
+                    c.rescan_all = true;
+                }),
+                Ok(e) if !is_mutation_event(&e.kind) => return,
+                // The folder holding what changed; the top folder, itself.
+                Ok(e) => gathering.note(|c| {
+                    c.dirs.extend(e.paths.into_iter().map(|p| match p.parent() {
+                        Some(up) if !roots.contains(&p) => up.to_path_buf(),
+                        _ => p,
+                    }));
+                }),
+                Err(e) => {
+                    warn!("a change event couldn't be read: {e}");
+                    return;
                 }
-                Err(TrySendError::Disconnected(_)) => return,
             }
             fire_wake(&waking);
         })
@@ -264,8 +310,7 @@ impl Watch {
         Ok(Watch {
             backend: Backend::Notify {
                 watcher,
-                events,
-                overflow,
+                gathered,
                 followed: HashSet::new(),
             },
             wake,
@@ -358,77 +403,31 @@ impl Watch {
         let mut out = Changes::default();
         match &self.backend {
             #[cfg(target_os = "macos")]
-            Backend::Mac { events, overflow, .. } => {
-                if overflow.swap(false, Ordering::AcqRel) {
-                    warn!("the change event queue overflowed; the whole tree will be read again");
-                    out.rescan_all = true;
-                }
-                for event in events.try_iter() {
-                    match event {
-                        tss_os::fsevents::Event::Dir { path, id } => {
-                            bump_cursor(&mut out.cursor, id);
-                            if let Some(translated) = self.translate(&path) {
-                                out.dirs.insert(translated);
-                            }
+            Backend::Mac { gathered, .. } => {
+                let raw = gathered.take();
+                (out.rescan_all, out.history_done, out.cursor) = (raw.rescan_all, raw.history_done, raw.cursor);
+                out.dirs.extend(raw.dirs.iter().filter_map(|p| self.translate(p)));
+                for path in raw.subtrees {
+                    match self.translate(&path) {
+                        Some(t) if t == self.display_root => out.rescan_all = true,
+                        Some(t) => {
+                            out.subtrees.insert(t);
                         }
-                        tss_os::fsevents::Event::Subtree { path, id } => {
-                            bump_cursor(&mut out.cursor, id);
-                            if let Some(translated) = self.translate(&path) {
-                                if translated == self.display_root {
-                                    out.rescan_all = true;
-                                } else {
-                                    out.subtrees.insert(translated);
-                                }
-                            } else if self.canonical_root.starts_with(&path) {
-                                out.rescan_all = true;
-                            }
-                        }
-                        tss_os::fsevents::Event::RescanAll { id } => {
-                            bump_cursor(&mut out.cursor, id);
-                            warn!(
-                                "FSEvents reported lost/wrapped/root-changed events; the whole tree will be read again"
-                            );
-                            out.rescan_all = true;
-                        }
-                        tss_os::fsevents::Event::HistoryDone { id } => {
-                            bump_cursor(&mut out.cursor, id);
-                            out.history_done = true;
-                        }
+                        None if self.canonical_root.starts_with(&path) => out.rescan_all = true,
+                        None => {}
                     }
                 }
             }
             #[cfg(not(target_os = "macos"))]
-            Backend::Notify { events, overflow, .. } => {
-                if overflow.swap(false, Ordering::AcqRel) {
-                    warn!("the change event queue overflowed; the whole tree will be read again");
-                    out.rescan_all = true;
-                }
-                for event in events.try_iter() {
-                    match event {
-                        Ok(e) if e.need_rescan() => {
-                            warn!("the OS lost change events; the whole tree will be read again");
-                            out.rescan_all = true;
-                        }
-                        Ok(e) => {
-                            for path in e.paths {
-                                let Some(translated) = self.translate(&path) else {
-                                    continue;
-                                };
-                                let folder = if translated == self.display_root {
-                                    translated
-                                } else {
-                                    translated
-                                        .parent()
-                                        .map_or_else(|| self.display_root.clone(), Path::to_path_buf)
-                                };
-                                if folder.starts_with(&self.display_root) {
-                                    out.dirs.insert(folder);
-                                }
-                            }
-                        }
-                        Err(e) => warn!("a change event couldn't be read: {e}"),
-                    }
-                }
+            Backend::Notify { gathered, .. } => {
+                let raw = gathered.take();
+                out.rescan_all = raw.rescan_all;
+                out.dirs.extend(
+                    raw.dirs
+                        .iter()
+                        .filter_map(|p| self.translate(p))
+                        .filter(|f| f.starts_with(&self.display_root)),
+                );
             }
             Backend::Manual { events } => {
                 for batch in events.try_iter() {
@@ -471,6 +470,7 @@ fn is_mutation_event(kind: &notify::EventKind) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -536,28 +536,46 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn more_changes_than_the_queue_holds_before_they_are_read_ask_for_everything_again() {
-        // Arrange: a followed folder, nothing read from the watch.
+    fn changes_to_thousands_of_folders_made_while_nobody_looks_are_all_kept_and_nothing_more_is_asked() {
+        // Arrange: 5,000 folders, watched (followed, where the OS watches
+        // only those), and nothing read from the watch, as when the
+        // interface is busy.
         let dir = tempfile::tempdir().expect("a temporary folder");
         let root = std::fs::canonicalize(dir.path()).expect("its real path");
-        let mut watch = Watch::start(&root).expect("watching");
-        watch.follow(std::slice::from_ref(&root));
-        std::thread::sleep(Duration::from_millis(200));
-
-        // Act: more files made than the queue between inotify and tss
-        // holds, then the watch read once they have all arrived.
-        for i in 0..(2 * CHANNEL_CAP) {
-            std::fs::write(root.join(format!("f{i}")), b"x").expect("a file");
+        let folders: Vec<PathBuf> = (0..5_000).map(|i| root.join(format!("d{i}"))).collect();
+        for f in &folders {
+            std::fs::create_dir(f).expect("a folder");
         }
-        std::thread::sleep(Duration::from_millis(500));
-        let first = watch.changed();
-        let second = watch.changed();
+        let mut watch = Watch::start(&root).expect("watching");
+        watch.follow(&[std::slice::from_ref(&root), &folders].concat());
+        std::thread::sleep(Duration::from_millis(300));
 
-        // Assert: the overflow asks for everything once, then is over.
-        assert!(first.rescan_all, "{first:?}");
-        assert!(!second.rescan_all);
+        // Act: a file written in each, and in one of them a thousand more;
+        // the watch read only once they have all come.
+        for f in &folders {
+            std::fs::write(f.join("new"), b"x").expect("a file");
+        }
+        for i in 0..1_000 {
+            std::fs::write(folders[0].join(format!("more{i}")), b"x").expect("a file");
+        }
+        std::thread::sleep(Duration::from_millis(1_500));
+        let first = watch.changed();
+        let mut seen = first.dirs.clone();
+        let mut everything = first.rescan_all;
+        let start = Instant::now();
+        while seen.len() < folders.len() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+            let later = watch.changed();
+            everything |= later.rescan_all;
+            seen.extend(later.dirs);
+        }
+
+        // Assert: each folder named, none lost, so nothing to read again
+        // whole.
+        assert!(!everything, "the watch asked for everything again");
+        let missing: Vec<&PathBuf> = folders.iter().filter(|f| !seen.contains(*f)).collect();
+        assert!(missing.is_empty(), "{} folders never named", missing.len());
     }
 
     #[cfg(target_os = "linux")]
@@ -620,6 +638,33 @@ mod tests {
         assert!(history_done, "expected HistoryDone");
         assert!(dirs.contains(&deep), "expected {:?} in {dirs:?}", deep);
         assert!(last_cursor.is_some_and(|id| id >= cursor));
+    }
+
+    #[test]
+    fn past_the_folders_the_watch_keeps_it_asks_for_everything_once_keeping_its_place_then_starts_over() {
+        // Arrange
+        let gathered = Gathered::default();
+
+        // Act: one folder more than it keeps, each as the OS says it, the
+        // OS's cursor moving on; then one more after the first look.
+        for i in 0..=MOST_FOLDERS {
+            gathered.note(|c| {
+                c.dirs.insert(PathBuf::from(format!("/d{i}")));
+                bump_cursor(&mut c.cursor, i as u64 + 1);
+            });
+        }
+        let first = gathered.take();
+        gathered.note(|c| {
+            c.dirs.insert(PathBuf::from("/after"));
+        });
+        let second = gathered.take();
+
+        // Assert
+        assert!(first.rescan_all);
+        assert!(first.dirs.is_empty(), "everything is read again instead");
+        assert_eq!(first.cursor, Some(MOST_FOLDERS as u64 + 1));
+        assert!(!second.rescan_all);
+        assert_eq!(second.dirs, HashSet::from([PathBuf::from("/after")]));
     }
 
     #[test]
