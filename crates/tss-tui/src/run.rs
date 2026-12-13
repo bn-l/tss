@@ -148,6 +148,10 @@ pub trait Surface {
 ///
 /// If the terminal can't be set up or drawn to.
 pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
+    // The interface goes before the scan's threads, however many keep the
+    // processor busy: they use it all, and a key is still answered at once.
+    // Threads it starts don't take its priority.
+    tss_os::priority::set_this_thread(tss_os::priority::Priority::Interactive);
     // Asked before the thread reading the keyboard starts, the terminal's
     // answer can't be read by it, so nothing waits for that thread to
     // pause, and the first frame is drawn in the theme found. A terminal
@@ -472,6 +476,8 @@ fn read_input(waker: queue::Waker) -> io::Result<Input> {
     let idle = Arc::new(AtomicBool::new(false));
     let (p, i) = (Arc::clone(&paused), Arc::clone(&idle));
     std::thread::Builder::new().name("tss-input".into()).spawn(move || {
+        // A key is read at once, however busy the scan keeps the processor.
+        tss_os::priority::set_this_thread(tss_os::priority::Priority::Interactive);
         // However the thread ends, it is idle from then on, so pausing
         // never waits for it.
         let _idle_at_end = SetOnDrop(Arc::clone(&i));

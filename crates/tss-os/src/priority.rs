@@ -1,5 +1,17 @@
-//! Background priority for scan threads (`--background`, plan section 4.5):
-//! the scan yields the disk and the processor to everything else.
+//! Thread priorities. The interface's thread goes first, so keys are
+//! answered at once however many scan threads keep the processor busy; and
+//! with `--background` (plan, section 4.5) the scan yields the disk and the
+//! processor to everything else.
+//!
+//! The interface's, above every other thread of the user's:
+//!
+//! - macOS: the user-interactive quality-of-service class, an app's main
+//!   thread's.
+//! - Windows: the highest priority within the process's class.
+//! - Linux: none, as only a privileged process may raise a thread's
+//!   priority; the scan threads share the processor with it as equals.
+//!
+//! Background:
 //!
 //! - macOS: the background quality-of-service class, which throttles the
 //!   thread's disk I/O as well and keeps it off the performance cores.
@@ -15,6 +27,9 @@
 /// (PLAN_responsive-interface.md, 6.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Priority {
+    /// The interface's: run before any other of the user's threads, as it
+    /// only ever works briefly, for a key or a frame.
+    Interactive,
     /// As any other thread: work the user waits on (`--duplicates`).
     #[default]
     Normal,
@@ -37,6 +52,12 @@ pub fn background_this_thread() {
 /// Sets the calling thread's priority to `p`, as far as the OS allows.
 pub fn set_this_thread(p: Priority) {
     match p {
+        Priority::Interactive => {
+            #[cfg(target_os = "macos")]
+            macos::set(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE);
+            #[cfg(windows)]
+            win::highest();
+        }
         Priority::Normal => {}
         Priority::Utility => {
             #[cfg(target_os = "macos")]
@@ -62,6 +83,7 @@ pub fn of_this_thread() -> Priority {
         // SAFETY: both pointers are to locals that live through the call.
         unsafe { libc::pthread_get_qos_class_np(libc::pthread_self(), &raw mut class, &raw mut relative) };
         match class {
+            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE => Priority::Interactive,
             libc::qos_class_t::QOS_CLASS_BACKGROUND => Priority::Background,
             libc::qos_class_t::QOS_CLASS_UTILITY => Priority::Utility,
             _ => Priority::Normal,
@@ -92,7 +114,14 @@ pub fn of_this_thread() -> Priority {
 mod win {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+        THREAD_PRIORITY_HIGHEST,
     };
+
+    pub(super) fn highest() {
+        // SAFETY: the calling thread's pseudo-handle, whose priority is all
+        // the call changes.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    }
 
     pub(super) fn background() {
         // SAFETY: the calling thread's pseudo-handle, whose priorities are
@@ -168,9 +197,29 @@ mod tests {
         // Assert
         assert_eq!(class(Priority::Normal), at_first, "normal leaves it as it was");
         #[cfg(target_os = "macos")]
-        assert_eq!(class(Priority::Utility), libc::qos_class_t::QOS_CLASS_UTILITY as u32);
+        {
+            assert_eq!(class(Priority::Utility), libc::qos_class_t::QOS_CLASS_UTILITY as u32);
+            assert_eq!(
+                class(Priority::Interactive),
+                libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
+            );
+            // The scan threads the interface starts don't take its class.
+            let started_by_interface = std::thread::spawn(|| {
+                set_this_thread(Priority::Interactive);
+                std::thread::spawn(current).join().expect("the thread ran")
+            })
+            .join()
+            .expect("the thread ran");
+            assert_ne!(
+                started_by_interface,
+                libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
+            );
+        }
         #[cfg(target_os = "linux")]
-        assert_eq!(class(Priority::Utility), at_first, "no class on Linux");
+        {
+            assert_eq!(class(Priority::Utility), at_first, "no class on Linux");
+            assert_eq!(class(Priority::Interactive), at_first, "nothing to raise it on Linux");
+        }
     }
 
     #[test]
