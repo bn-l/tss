@@ -158,6 +158,9 @@ struct Opened<D> {
     handles: Arc<AtomicUsize>,
     /// With `-L`, it and the directories above it.
     lineage: Option<Arc<Lineage>>,
+    /// The device of the root it was reached from: with `-x`, a folder in
+    /// it on another is left out.
+    root_device: u64,
 }
 
 impl<D> Drop for Opened<D> {
@@ -295,10 +298,15 @@ pub struct Scan<B: Backend> {
     waiting: [Register<B::Dir>; SHARDS],
     /// The user's current focus, counted from 1; 0 before any.
     focus: AtomicU64,
-    /// Tasks made but not yet finished; the scan is done when it reaches 0.
+    /// Tasks made but not yet finished; the scan is done when it reaches 0,
+    /// and never rises from it.
     outstanding: AtomicU64,
-    /// The root's device, for `-x`; set when the root is opened.
-    root_device: AtomicU64,
+    /// Roots added to the scan under way ([`Scan::add`]), each with the
+    /// backend that opens it, until it is opened.
+    openers: Mutex<HashMap<DirId, B>>,
+    /// Calls stuck past the stall timeout now, as the watchdog reports
+    /// them.
+    stuck: AtomicUsize,
     workers: RwLock<Vec<Member<B::Dir>>>,
     /// Workers not currently abandoned in a hung syscall; used by `may_open`
     /// so abandoned workers never livelock handle-cap throttling.
@@ -353,7 +361,8 @@ impl<B: Backend> Scan<B> {
             waiting,
             focus: AtomicU64::new(0),
             outstanding: AtomicU64::new(1),
-            root_device: AtomicU64::new(u64::MAX),
+            openers: Mutex::new(HashMap::new()),
+            stuck: AtomicUsize::new(0),
             workers: RwLock::new(Vec::new()),
             live_workers: AtomicUsize::new(0),
             batches: Batches::new(SPARE_BATCHES),
@@ -392,6 +401,44 @@ impl<B: Backend> Scan<B> {
             }
         }
         *self.focused.write().expect("no worker panics holding the focus") = listing;
+    }
+
+    /// Adds `path`, its root given `root`, to the scan under way, opened
+    /// with `opener`: a rescan joining another, read by its workers, so
+    /// however many folders are scanned again at once they share its
+    /// threads. False, and nothing added, once the scan is done, its
+    /// workers gone; or while a call of it is stuck, as on a hung mount,
+    /// which would hold the new one up.
+    pub fn add(&self, opener: B, path: PathBuf, root: DirId) -> bool {
+        if self.stuck.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        if self
+            .outstanding
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then_some(n + 1))
+            .is_err()
+        {
+            return false;
+        }
+        self.openers
+            .lock()
+            .expect("no worker panics holding the openers")
+            .insert(root, opener);
+        self.shared.push(Task::Open(self.waiting(root, 0, From::Root(path), 0)));
+        true
+    }
+
+    /// Counts the calls stuck now from what the watchdog says, `m`.
+    pub(crate) fn note_stall(&self, m: &Message) {
+        match m {
+            Message::Stalled { .. } => {
+                self.stuck.fetch_add(1, Ordering::AcqRel);
+            }
+            Message::Resumed { .. } => {
+                self.stuck.fetch_sub(1, Ordering::AcqRel);
+            }
+            _ => {}
+        }
     }
 
     /// A task to open `dir`, registered as waiting.
@@ -710,8 +757,21 @@ impl<B: Backend> Worker<B> {
         send: &mut dyn FnMut(Message),
     ) {
         let mut identity = (0, 0);
+        // A root added to the scan under way opens with a backend of its own.
+        let own = match &from {
+            From::Root(_) => scan
+                .openers
+                .lock()
+                .expect("no worker panics holding the openers")
+                .remove(&id),
+            From::Parent { .. } => None,
+        };
         let (opened, abandoned) = call(&self.slot, id, Operation::Open, false, || match &from {
-            From::Root(path) => scan.backend.open_root(path).map(|(dir, entry)| (dir, Some(entry))),
+            From::Root(path) => own
+                .as_ref()
+                .unwrap_or(&scan.backend)
+                .open_root(path)
+                .map(|(dir, entry)| (dir, Some(entry))),
             From::Parent {
                 parent,
                 name,
@@ -736,7 +796,6 @@ impl<B: Backend> Worker<B> {
             Err(error) => return finish(scan, id, unreadable(error, Operation::Open), send),
         };
         if let Some(entry) = root_entry {
-            scan.root_device.store(entry.device, Ordering::Relaxed);
             identity = (entry.device, entry.inode);
             if scan
                 .sending(id, focus, || send(Message::Root { dir: id, entry }))
@@ -759,6 +818,10 @@ impl<B: Backend> Worker<B> {
                 }
                 let open = scan.handles.fetch_add(1, Ordering::Relaxed) + 1;
                 scan.peak_handles.fetch_max(open, Ordering::Relaxed);
+                let root_device = match &from {
+                    From::Parent { parent, .. } => parent.root_device,
+                    From::Root(_) => identity.0,
+                };
                 let dir = Arc::new(Opened {
                     id,
                     depth,
@@ -778,6 +841,7 @@ impl<B: Backend> Worker<B> {
                             up,
                         })
                     }),
+                    root_device,
                 });
                 self.current = Some(Current { dir, listing });
             }
@@ -885,7 +949,7 @@ impl<B: Backend> Worker<B> {
         if scan.options.follow_symlinks && self.follow_symlinks(scan, dir, in_stat_task) {
             return true;
         }
-        let root_device = scan.root_device.load(Ordering::Relaxed);
+        let root_device = dir.root_device;
         let mut subdirs = Vec::new();
         let mut tasks = Vec::new();
         let mut closed = Vec::new();

@@ -144,6 +144,7 @@ fn watch<B>(
         let now = start.elapsed();
         report.tick(scan.standing(), &slots, send.load());
         for m in dog.check(&slots, now) {
+            scan.note_stall(&m);
             if send.send(m).is_err() {
                 return;
             }

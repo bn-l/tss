@@ -12,7 +12,7 @@ use std::time::Duration;
 use tss_fakefs::memfs::{EACCES, EIO, Fault, Faults, MemDir, MemFs, MemListing};
 use tss_fakefs::{EntryId, Kind, Shape, Tree, run_scan};
 use tss_scan::{
-    Backend, Child, DirId, DirStatus, EntryBatch, EntryFlags, EntryKind, Message, Operation, RawEntry, Scan,
+    Backend, Child, DirId, DirIds, DirStatus, EntryBatch, EntryFlags, EntryKind, Message, Operation, RawEntry, Scan,
     ScanOptions,
 };
 
@@ -44,8 +44,6 @@ impl Read {
 /// it; an id is given once, to each directory entry that didn't vanish; no
 /// chunk follows a directory's close; every directory is closed once.
 fn check(sim: &Tree, log: &[Message]) -> Read {
-    let mut read = Read::default();
-    read.entry.insert(DirId::ROOT, EntryId::ROOT);
     assert!(
         matches!(
             log.first(),
@@ -53,10 +51,26 @@ fn check(sim: &Tree, log: &[Message]) -> Read {
         ),
         "the first message is about the root"
     );
+    check_from(sim, log, &[(DirId::ROOT, EntryId::ROOT)])
+}
+
+/// The same for a scan of `roots`, each with its folder in the generated
+/// tree: a root's attributes come once, before anything from inside it.
+fn check_from(sim: &Tree, log: &[Message], roots: &[(DirId, EntryId)]) -> Read {
+    let mut read = Read::default();
+    read.entry.extend(roots.iter().copied());
+    let mut rooted = std::collections::HashSet::new();
     for (at, m) in log.iter().enumerate() {
         match m {
-            Message::Root { entry, .. } => {
-                assert_eq!(at, 0, "the root's attributes come once, first");
+            Message::Root { dir, entry } => {
+                assert!(
+                    roots.iter().any(|(r, _)| r == dir),
+                    "message {at}: attributes of {dir:?}, no root"
+                );
+                assert!(
+                    !read.names.contains_key(dir) && !read.status.contains_key(dir) && rooted.insert(*dir),
+                    "message {at}: {dir:?}'s attributes come once, first"
+                );
                 assert_eq!(entry.kind, EntryKind::Dir);
             }
             Message::Chunk { dir, batch, subdirs } => {
@@ -593,6 +607,114 @@ fn one_file_system_stops_at_a_mount_and_reads_everything_else() {
     let (dir, _) = stayed.entry.iter().find(|&(_, &e)| e == mounted).expect("named");
     assert!(!stayed.names.contains_key(dir), "nothing was read inside the mount");
     check_contents(&sim, &check(&sim, &crossed));
+}
+
+/// Scans folders `roots` of `fs` as one scan, as rescans join one under
+/// way: begun with the first, the rest added as its first message comes,
+/// and one more once it is done. Its messages, each root with its id, and
+/// whether the scan took the last.
+fn joined(
+    fs: &MemFs,
+    roots: &[EntryId],
+    options: ScanOptions,
+    workers: usize,
+    seed: u64,
+) -> (Vec<Message>, Vec<(DirId, EntryId)>, bool) {
+    let ids = Arc::new(DirIds::default());
+    let first = ids.next();
+    // MemFs opens the folder it is rooted at, whatever the path.
+    let path = |e: EntryId| PathBuf::from(format!("/{e:?}"));
+    let scan = Scan::under(
+        fs.clone().rooted_at(roots[0]),
+        path(roots[0]),
+        options,
+        Arc::clone(&ids),
+        first,
+    );
+    let mut ided = vec![(first, roots[0])];
+    let mut log = Vec::new();
+    run_scan(&scan, workers, seed, |m| {
+        if log.is_empty() {
+            for &e in &roots[1..] {
+                let id = ids.next();
+                assert!(
+                    scan.add(fs.clone().rooted_at(e), path(e), id),
+                    "a scan under way takes more"
+                );
+                ided.push((id, e));
+            }
+        }
+        log.push(m);
+    });
+    let late = scan.add(fs.clone().rooted_at(roots[0]), path(roots[0]), ids.next());
+    (log, ided, late)
+}
+
+/// The folders at the top of `sim` that can be read.
+fn tops(sim: &Tree) -> Vec<EntryId> {
+    sim.children(EntryId::ROOT)
+        .iter()
+        .copied()
+        .filter(|&c| matches!(&sim.entry(c).kind, Kind::Dir(d) if !d.unreadable))
+        .collect()
+}
+
+#[test]
+fn folders_added_to_a_scan_under_way_are_each_read_whole_and_a_scan_done_takes_none() {
+    for seed in 0..16 {
+        // Arrange
+        let sim = Arc::new(tss_fakefs::generate(&Shape::new(seed, 3_000)));
+        let roots = tops(&sim);
+        assert!(roots.len() >= 3, "seed {seed}: folders to add");
+
+        // Act
+        let (log, ided, late) = joined(
+            &MemFs::new(Arc::clone(&sim)),
+            &roots,
+            ScanOptions::default(),
+            1 + (seed % 4) as usize,
+            seed,
+        );
+
+        // Assert: every folder below each named once and read, as many as
+        // each root's own scan would name; nothing taken once done.
+        let read = check_from(&sim, &log, &ided);
+        check_contents(&sim, &read);
+        let folders: usize = roots.iter().map(|&r| subtree(&sim, r).len()).sum();
+        assert_eq!(read.entry.len(), folders, "seed {seed}");
+        assert!(!late, "seed {seed}: a scan done took another folder");
+    }
+}
+
+#[test]
+fn with_one_file_system_each_folder_added_to_a_scan_keeps_to_its_own() {
+    for seed in 0..16 {
+        // Arrange: a file system mounted on a folder; it, and a top folder
+        // not holding it, scanned as one with -x.
+        let sim = Arc::new(tss_fakefs::generate(&Shape::new(seed, 3_000)));
+        let mounted = folder_with(&sim, 3);
+        let other = *tops(&sim)
+            .iter()
+            .find(|&&t| !within(&sim, mounted, t) && subtree(&sim, t).len() > 1)
+            .expect("a top folder beside the mount");
+        let fs = MemFs::new(Arc::clone(&sim)).mount(mounted);
+        let x = ScanOptions {
+            one_file_system: true,
+            ..ScanOptions::default()
+        };
+
+        // Act: each order, the mount first and last.
+        for roots in [[mounted, other], [other, mounted]] {
+            let (log, ided, _) = joined(&fs, &roots, x.clone(), 3, seed);
+
+            // Assert: each read whole, none left out as on another file
+            // system than its own root's.
+            let read = check_from(&sim, &log, &ided);
+            check_contents(&sim, &read);
+            let folders = subtree(&sim, mounted).len() + subtree(&sim, other).len();
+            assert_eq!(read.entry.len(), folders, "seed {seed}, {roots:?}");
+        }
+    }
 }
 
 /// [`MemFs`], except that opening one folder takes `delay`.
