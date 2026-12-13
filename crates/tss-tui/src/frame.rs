@@ -253,7 +253,7 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
     }
     let free = app.tree().and_then(|t| app.space.free(t.dir_device(app.cwd)));
     if let Some(bytes) = free {
-        let s = tss_strings::fill(words.status.free, &[("size", &text::size(bytes))]);
+        let s = tss_strings::fill(words.status.available, &[("size", &text::size(bytes))]);
         x = ui::put(buf, x + 2, r.y, &s, 20, Ink::new(th.dim, th.chrome));
     }
     if let Some(usage) = app.telemetry.usage() {

@@ -2438,7 +2438,7 @@ fn the_status_bar_says_how_much_room_is_left_on_the_volume_of_the_folder_on_scre
 
     // Assert: what the volume says, as the status bar puts it.
     let free = app.space.free(device).expect("asked");
-    let said = tss_strings::fill(STRINGS.status.free, &[("size", &crate::text::size(free))]);
+    let said = tss_strings::fill(STRINGS.status.available, &[("size", &crate::text::size(free))]);
     assert!(shown.contains(&said), "{said:?} not in {shown}");
     let close = tss_os::space::free(&root).expect("the volume says");
     assert!(free.abs_diff(close) < 1 << 30, "{free} against {close}");

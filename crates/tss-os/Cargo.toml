@@ -19,6 +19,8 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
     "std",
     "CFArray",
     "CFBase",
+    "CFError",
+    "CFNumber",
     "CFRunLoop",
     "CFString",
     "CFURL",

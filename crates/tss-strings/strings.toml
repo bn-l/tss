@@ -51,8 +51,9 @@ linking = "linking · {done} of {count} files"
 stopping = "stopping · {job}"
 # How many folders couldn't be read; clicking it opens the errors.
 unreadable = "! {count} unreadable"
-# Free space on the disk scanned.
-free = "{size} free"
+# The space available on the disk scanned, as the system counts it for its
+# own file manager (Finder on a Mac).
+available = "{size} available"
 # The memory tss itself takes.
 memory = "{size} MEM"
 # Past --memory-limit: a folder being read holds more than fits.
