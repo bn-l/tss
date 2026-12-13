@@ -1,5 +1,6 @@
-# Times tss and the other disk tools scanning the same generated tree, about
-# a million entries, on macOS, Linux and Windows: scripts/bench.sh, the script
+# Times tss and the other disk tools scanning the same generated tree, shaped
+# like a large home folder, about ten million entries, on macOS, Linux and
+# Windows, from a cold cache and a warm one: scripts/bench.sh, the script
 # BENCHMARKS.md's local runs use. Started by hand. Each job's summary shows
 # its tables, the machine and the tools' versions; the JSON is an artifact.
 name: Benchmarks
@@ -8,15 +9,25 @@ on:
   workflow_dispatch:
     inputs:
       runs:
-        description: Rounds, each running every tool once
-        default: "10"
+        description: Rounds from a warm cache, at most 3 on Windows
+        default: "5"
+      cold:
+        description: Rounds from a cold cache
+        default: "3"
+      systems:
+        description: The runners, as a JSON list
+        default: '["ubuntu-latest", "macos-latest", "windows-latest"]'
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  RUNS: ${{ inputs.runs || '10' }}
+  RUNS: ${{ inputs.runs || '5' }}
+  COLD_RUNS: ${{ inputs.cold || '3' }}
+  # About ten million entries: the generator makes fewer than asked at this
+  # size. Its files are holes, so they take no room.
+  ENTRIES: "12000000"
 
 jobs:
   scan:
@@ -24,9 +35,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(inputs.systems || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 360
     defaults:
       run:
         shell: bash
@@ -76,8 +87,19 @@ jobs:
           Expand-Archive "$env:RUNNER_TEMP\gdu.zip" -DestinationPath "$env:RUNNER_TEMP\gdu"
           Copy-Item "$env:RUNNER_TEMP\gdu\gdu_windows_amd64.exe" "$env:USERPROFILE\.cargo\bin\gdu.exe"
 
-      - name: Write the fixture
-        run: cargo xtask fixture --size large
+      - name: RAMMap, to empty Windows' file cache
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://download.sysinternals.com/files/RAMMap.zip -OutFile "$env:RUNNER_TEMP\RAMMap.zip"
+          Expand-Archive "$env:RUNNER_TEMP\RAMMap.zip" -DestinationPath "$env:RUNNER_TEMP\RAMMap"
+          "RAMMAP=$env:RUNNER_TEMP\RAMMap\RAMMap64.exe" >> $env:GITHUB_ENV
+          # Writing ten million files, each checked as it is made, takes
+          # hours; no scan opens a file, so scans don't change.
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE
+
+      - name: Write the tree
+        run: cargo xtask gen --entries "$ENTRIES" --name big
 
       - name: The machine and the tools
         continue-on-error: true
@@ -97,11 +119,16 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Scan, warm
-        run: scripts/bench.sh fixtures/large --runs "$RUNS"
       - name: Scan, cold
-        if: runner.os != 'Windows'
-        run: scripts/bench.sh fixtures/large --cold --runs 5
+        run: scripts/bench.sh fixtures/big --cold --runs "$COLD_RUNS"
+      # At most three rounds on Windows: there each round's two scans by
+      # every tool take about 40 minutes, du's and dust's most of it, and
+      # five rounds outlast the six hours a job may take.
+      - name: Scan, warm
+        run: |
+          runs=$RUNS
+          [[ $RUNNER_OS != Windows ]] || runs=$((RUNS < 3 ? RUNS : 3))
+          scripts/bench.sh fixtures/big --runs "$runs"
 
       - name: Tables
         if: always()
@@ -115,4 +142,6 @@ jobs:
         if: always()
         with:
           name: bench-${{ runner.os }}
-          path: target/bench/
+          path: |
+            target/bench/
+            target/dev-state/tss.log
