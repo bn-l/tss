@@ -687,7 +687,8 @@ fn on_the_duplicates_tab_shift_l_and_c_replace_copies_on_disk_through_the_dialog
     let inode = |name: &str| std::os::unix::fs::MetadataExt::ino(&fs::metadata(tree.join(name)).expect("a file"));
     let state = dir.path().join("cache");
     let path = tree.to_string_lossy().into_owned();
-    let mut s = Session::run(dir, &["--tab", "duplicates", &path], &[]);
+    // At debug, the log says each time a folder is read again.
+    let mut s = Session::run(dir, &["--tab", "duplicates", "--log-level", "debug", &path], &[]);
     // Done: hashing runs at background priority, slow on a busy machine.
     let start = Instant::now();
     while !s.text().contains("groups · read") && start.elapsed() < Duration::from_secs(60) {
@@ -701,6 +702,8 @@ fn on_the_duplicates_tab_shift_l_and_c_replace_copies_on_disk_through_the_dialog
     s.press(b"y");
     s.wait_for("with hard links ·");
     s.wait_gone("Updating after the change");
+    let read_again = |s: &Session| s.log().matches("a folder listed again").count();
+    let before = read_again(&s);
     s.press(b"c");
     s.wait_for("Replace with clones");
     s.press(b"y");
@@ -710,8 +713,13 @@ fn on_the_duplicates_tab_shift_l_and_c_replace_copies_on_disk_through_the_dialog
     {
         std::thread::sleep(Duration::from_millis(20));
     }
-    // APFS clones: the pair is listed again, as clones, once the tab has
-    // caught up with the change, which a slow machine takes a moment to.
+    // The watch reads the folder the clone changed again, as a slow
+    // machine does at once: the pair stays, as clones (APFS).
+    let start = Instant::now();
+    while read_again(&s) == before && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(read_again(&s) > before, "the folder was never read again");
     if cfg!(target_os = "macos") {
         s.wait_for("already clones, frees nothing");
     }

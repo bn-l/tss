@@ -994,6 +994,54 @@ fn a_delete_or_a_change_takes_off_exactly_the_copies_and_folders_it_makes_uncert
 }
 
 #[test]
+fn a_folder_read_again_keeps_the_copies_in_it_as_they_were_and_takes_off_one_changed() {
+    // Arrange: the group of x.bin in a, a/b and c, each as the scan saw it;
+    // then a/b's rewritten, a byte longer, and a/b read again.
+    let (dir, engine, [a, b, _]) = nested();
+    let root = dir.path().join("home");
+    let tree = engine.tree().expect("a tree");
+    let mtime = |d: DirId| {
+        let files = tree.files(d);
+        files.iter().find(|f| *f.name == *b"x.bin").expect("x.bin").mtime
+    };
+    let (a_at, b_at) = (mtime(a), mtime(b));
+    // The group as found, its folders' ids those of `in_tree`.
+    let found = |in_tree: &Tree, [a, b]: [DirId; 2]| {
+        let mut r = Results::default();
+        r.add_groups(vec![Group {
+            size: 4_096,
+            hash: blake3::hash(b"x.bin"),
+            members: vec![
+                Candidate {
+                    mtime: a_at,
+                    ..copy_in(in_tree, a)
+                },
+                Candidate {
+                    mtime: b_at,
+                    ..copy_in(in_tree, b)
+                },
+            ],
+        }]);
+        r
+    };
+    let mut before = found(tree, [a, b]);
+    std::fs::write(root.join("a/b/x.bin"), bytes(9, 4_097)).expect("rewritten");
+    let rescanned = scan(&root);
+    let now = rescanned.tree().expect("a tree");
+    let a2 = now.children(DirId::ROOT).find(|&c| now.name(c) == b"a").expect("a");
+    let b2 = now.children(a2).find(|&c| now.name(c) == b"b").expect("a/b");
+    let mut after = found(now, [a2, b2]);
+
+    // Act: a/b read again, first as it was, then once x.bin there changed.
+    let same = before.apply(tree, &Edit::Changed(b));
+    let other = after.apply(now, &Edit::Changed(b2));
+
+    // Assert
+    assert!(same.files.is_empty(), "{same:?}");
+    assert_eq!(other.files.len(), 1, "{other:?}");
+}
+
+#[test]
 fn a_group_left_with_one_copy_leaves_the_list_and_one_left_with_more_is_weighed_again() {
     // Arrange: two groups of three: one in a, a/b and c; one in a/b and two
     // copies of it elsewhere in c.
@@ -1135,7 +1183,10 @@ fn found_in_half() -> (App, crate::testing::SimRescanner, Vec<DirId>, Vec<DirId>
                     path: PathBuf::from(names::to_os(&names::join([folder.as_slice(), &f.name]))),
                     size: f.apparent,
                     allocated: f.allocated,
-                    mtime: f.mtime,
+                    // The first folder's copies were found before their
+                    // files were last written: read again, they aren't as
+                    // found.
+                    mtime: f.mtime - i64::from(dir == holding[0]),
                     data: None,
                 })
                 .collect::<Vec<_>>()
@@ -1219,7 +1270,8 @@ fn a_folder_read_again_costs_the_tab_only_what_it_holds_however_much_was_found()
 
     // Assert: each change looked at what lies in its folder and above it,
     // and no more; nothing changed, so nothing was weighed again. The
-    // folder holding copies took them off the list at once.
+    // folder holding copies changed since they were found took them off
+    // the list at once.
     assert!(
         looked <= 20 * 64,
         "{looked} things looked at for 20 folders holding nothing"

@@ -176,7 +176,20 @@ impl Results {
                 self.take_folders_from(tree, Some(*dir), &mut taken);
             }
             Edit::Changed(dir) => {
-                self.take_files(*dir, |_| false, &mut taken);
+                // A copy there as it was, its length and time the same, is
+                // still a copy: a file beside it came or went, or it was
+                // cloned in place, which keeps them. What acts on a copy
+                // checks it again first.
+                let as_was: HashMap<Vec<u8>, (u64, i64)> = if self.file_at.contains_key(dir) {
+                    tree.files(*dir)
+                        .into_iter()
+                        .filter(|f| f.kind == tss_tree::FileKind::File)
+                        .map(|f| (f.name.to_vec(), (f.apparent, f.mtime)))
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
+                self.take_files(*dir, |c| as_was.get(&c.name) == Some(&(c.size, c.mtime)), &mut taken);
                 self.take_folders_from(tree, Some(*dir), &mut taken);
                 self.examined += self.hashes.forget(*dir) as u64;
             }
