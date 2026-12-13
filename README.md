@@ -1,48 +1,71 @@
 # tss
 
-A fast disk-usage analyser for the terminal. It shows what takes up your disk, suggests what can safely go, and finds duplicate files and folders.
+tss shows you what’s taking up space on your disk. Browse folders by size, find duplicates and review cleanup suggestions from your terminal.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.svg">
-    <img alt="tss scanning a home folder, moving the caches and build output it suggests to the Trash, and finding duplicates" src="assets/demo-light.svg" width="100%">
+    <img alt="A home folder scan in tss. The user moves caches and build output to the Trash, then checks for duplicates." src="assets/demo-light.svg" width="100%">
   </picture>
 </p>
 
 ## Speed
 
-Each tool scanning the same generated tree on GitHub's runners: 864,649 files and folders, 61,316 of them folders, the files 1.85 TiB long in all but mostly holes, 3 GiB on disk. The cache warm: the median time of ten runs, and the most memory the tool held at once, the tools taking turns, each printing the total and keeping nothing else.
+Each tool scanned the same directory tree on GitHub Actions. It was laid out like a large home folder and contained 10.2 million entries, including 539,000 folders. The files were sparse, so they used almost no disk space.
+
+The tools took turns. Each printed a total and exited. The tables show median scan time and peak memory.
+
+### First scan
+
+The file cache was emptied before each run, so every tool read the tree from disk. Each tool ran three times.
 
 <table>
   <tr><th rowspan="2"></th><th colspan="2">Linux</th><th colspan="2">macOS</th><th>Windows</th></tr>
   <tr><th>time</th><th>memory</th><th>time</th><th>memory</th><th>time</th></tr>
-  <tr><td>tss</td><td>711 ms</td><td>16 MiB</td><td>5.32 s</td><td><b>13 MiB</b></td><td><b>758 ms</b></td></tr>
-  <tr><td>ncdu</td><td><b>702 ms</b></td><td>45 MiB</td><td>6.85 s</td><td>48 MiB</td><td>no Windows build</td></tr>
-  <tr><td>dua</td><td>1.93 s</td><td><b>8 MiB</b></td><td><b>3.98 s</b></td><td>15 MiB</td><td>1.48 s</td></tr>
-  <tr><td>gdu</td><td>1.30 s</td><td>53 MiB</td><td>9.18 s</td><td>46 MiB</td><td>1.27 s</td></tr>
-  <tr><td>diskus</td><td>992 ms</td><td>23 MiB</td><td>6.03 s</td><td>26 MiB</td><td>6.28 s</td></tr>
-  <tr><td>dust</td><td>1.47 s</td><td>370 MiB</td><td>12.89 s</td><td>383 MiB</td><td>7.69 s</td></tr>
-  <tr><td>dfdu</td><td>2.53 s</td><td>95 MiB</td><td>6.01 s</td><td>115 MiB</td><td>4.26 s</td></tr>
-  <tr><td>du</td><td>2.89 s</td><td>112 MiB</td><td>9.65 s</td><td>28 MiB</td><td>36.55 s</td></tr>
+  <tr><td>tss</td><td>33.6 s</td><td><b>22 MiB</b></td><td><b>54.0 s</b></td><td><b>29 MiB</b></td><td>148 s</td></tr>
+  <tr><td>ncdu</td><td>32.6 s</td><td>480 MiB</td><td>106 s</td><td>484 MiB</td><td>no Windows build</td></tr>
+  <tr><td>dua</td><td>53.5 s</td><td>40 MiB</td><td>70.1 s</td><td>51 MiB</td><td>152 s</td></tr>
+  <tr><td>gdu</td><td>39.7 s</td><td>103 MiB</td><td>146 s</td><td>94 MiB</td><td><b>146 s</b></td></tr>
+  <tr><td>diskus</td><td><b>30.7 s</b></td><td>30 MiB</td><td>109 s</td><td>34 MiB</td><td>463 s</td></tr>
+  <tr><td>dust</td><td>49.8 s</td><td>3.66 GiB</td><td>221 s</td><td>3.69 GiB</td><td>494 s</td></tr>
+  <tr><td>dfdu</td><td>52.5 s</td><td>910 MiB</td><td>101 s</td><td>946 MiB</td><td>411 s</td></tr>
+  <tr><td>du</td><td>151 s</td><td>805 MiB</td><td>215 s</td><td>38 MiB</td><td>1,181 s</td></tr>
 </table>
 
-The best in each column is in bold. The benchmark tool can't measure memory on Windows. [BENCHMARKS.md](BENCHMARKS.md) has the runs from a cold cache, CPU time for every tool, and how each was run.
+### Scanning again
 
-## What it does
+Each tool scanned the tree once more just before each timed run. Each tool ran five times, or four on Windows.
 
-tss has three tabs:
+<table>
+  <tr><th rowspan="2"></th><th colspan="2">Linux</th><th colspan="2">macOS</th><th>Windows</th></tr>
+  <tr><th>time</th><th>memory</th><th>time</th><th>memory</th><th>time</th></tr>
+  <tr><td>tss</td><td><b>29.8 s</b></td><td><b>23 MiB</b></td><td><b>55.3 s</b></td><td><b>28 MiB</b></td><td><b>10.3 s</b></td></tr>
+  <tr><td>ncdu</td><td>34.0 s</td><td>480 MiB</td><td>114 s</td><td>484 MiB</td><td>no Windows build</td></tr>
+  <tr><td>dua</td><td>49.4 s</td><td>40 MiB</td><td>68.4 s</td><td>51 MiB</td><td>18.8 s</td></tr>
+  <tr><td>gdu</td><td>40.6 s</td><td>112 MiB</td><td>151 s</td><td>95 MiB</td><td>18.3 s</td></tr>
+  <tr><td>diskus</td><td>34.6 s</td><td>30 MiB</td><td>110 s</td><td>36 MiB</td><td>147 s</td></tr>
+  <tr><td>dust</td><td>47.7 s</td><td>3.65 GiB</td><td>230 s</td><td>3.53 GiB</td><td>281 s</td></tr>
+  <tr><td>dfdu</td><td>46.8 s</td><td>909 MiB</td><td>105 s</td><td>946 MiB</td><td>60.0 s</td></tr>
+  <tr><td>du</td><td>98.4 s</td><td>804 MiB</td><td>207 s</td><td>38 MiB</td><td>584 s</td></tr>
+</table>
 
-- **ncdu**: every folder and file by size, as in ncdu. Browse, sort, mark, and move to the Trash or delete for good.
-- **Smart**: caches, build output, dependencies, old installers and large videos, grouped by how safe they are to delete. Each item says what deleting it loses. Before anything goes, it is checked again: not tracked by git, and its program not running.
-- **Duplicates**: identical files and folders. Each file is read at most once, and a group splits the moment its copies differ. Copies can go to the Trash, or be replaced by clones or hard links.
+The lowest value in each column is in bold. The benchmark tool can’t measure peak memory on Windows. The Linux and macOS runners don’t have enough memory to cache the whole tree, so scanning again there takes about as long as the first scan. GitHub’s runners use virtual disks, so every tool is slower there than on a local SSD. See [the full benchmarks](BENCHMARKS.md) for CPU times, the machines and the commands used.
 
-It also:
+## Browsing and cleanup
 
-- keeps watching the disk after the scan, so changes show as they happen;
-- on macOS, keeps each scan, so opening a folder again reads only what changed;
-- keeps its memory under a limit, 1 GiB by default, however large the disk: past it, finished folders are folded to their totals, which stay exact;
-- prints its results without the interface (`tss -n`): sizes, the largest files or duplicates, as text, JSON or CSV, or as an ncdu export;
-- opens ncdu and gdu exports.
+The three tabs share the same marks. You can mark files in one tab and review them in another.
+
+- **ncdu** lists files and folders by size. Sort the list, open a folder or mark items to move to the Trash or delete permanently.
+- **Smart** groups caches, build output, dependencies, old installers and large videos by how safe they are to remove. Each suggestion explains what you’d lose. Before deleting anything, tss checks again whether Git tracks it or the program that uses it is running.
+- **Duplicates** groups identical files and folders. It reads each file at most once and splits a group as soon as it finds a difference. You can move extra copies to the Trash or replace them with clones or hard links.
+
+## Scans and reports
+
+tss keeps the results up to date as files change. On macOS it also saves the scan. When you reopen a folder, tss only scans what’s changed.
+
+The default memory limit is 1 GiB. When tss reaches it, it keeps just the totals for some folders it’s finished scanning. The totals stay exact.
+
+Use `tss -n` to print sizes, the largest files or duplicates as text, JSON or CSV. You can also save a scan in ncdu format or open a scan from ncdu or gdu.
 
 ## Install
 
@@ -50,7 +73,7 @@ It also:
 cargo install --locked --git https://github.com/bn-l/tss tss
 ```
 
-It runs on macOS, Linux and Windows, and needs Rust 1.95 or later.
+tss runs on macOS, Linux and Windows. Building it requires Rust 1.95 or later.
 
 ## Use
 
@@ -58,4 +81,4 @@ It runs on macOS, Linux and Windows, and needs Rust 1.95 or later.
 tss [PATH]...
 ```
 
-With no path, it scans the current folder. `tss --help` lists the options. See [hotkeys](hotkeys.md).
+Run `tss` on its own to scan the current folder. Use `tss --help` for command-line options or press `?` while browsing to see the [keyboard shortcuts](hotkeys.md).
