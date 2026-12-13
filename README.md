@@ -11,20 +11,22 @@ A fast disk-usage analyser for the terminal. It shows what takes up your disk, s
 
 ## Speed
 
-Each tool scanning the same generated tree of about a million files and folders on GitHub's runners, the cache warm: the median of ten runs, the tools taking turns, each printing the total and keeping nothing else.
+Each tool scanning the same generated tree on GitHub's runners: 864,649 files and folders, 61,316 of them folders, the files 1.85 TiB long in all but mostly holes, 3 GiB on disk. The cache warm: the median time of ten runs, and the most memory the tool held at once, the tools taking turns, each printing the total and keeping nothing else.
 
-| | Linux | macOS | Windows |
-|---|---|---|---|
-| **tss** | **711 ms** | **5.32 s** | **758 ms** |
-| ncdu | 702 ms | 6.85 s | no Windows build |
-| dua | 1.93 s | 3.98 s | 1.48 s |
-| gdu | 1.30 s | 9.18 s | 1.27 s |
-| diskus | 992 ms | 6.03 s | 6.28 s |
-| dust | 1.47 s | 12.89 s | 7.69 s |
-| dfdu | 2.53 s | 6.01 s | 4.26 s |
-| du | 2.89 s | 9.65 s | 36.55 s |
+<table>
+  <tr><th rowspan="2"></th><th colspan="2">Linux</th><th colspan="2">macOS</th><th>Windows</th></tr>
+  <tr><th>time</th><th>memory</th><th>time</th><th>memory</th><th>time</th></tr>
+  <tr><td>tss</td><td>711 ms</td><td>16 MiB</td><td>5.32 s</td><td><b>13 MiB</b></td><td><b>758 ms</b></td></tr>
+  <tr><td>ncdu</td><td><b>702 ms</b></td><td>45 MiB</td><td>6.85 s</td><td>48 MiB</td><td>no Windows build</td></tr>
+  <tr><td>dua</td><td>1.93 s</td><td><b>8 MiB</b></td><td><b>3.98 s</b></td><td>15 MiB</td><td>1.48 s</td></tr>
+  <tr><td>gdu</td><td>1.30 s</td><td>53 MiB</td><td>9.18 s</td><td>46 MiB</td><td>1.27 s</td></tr>
+  <tr><td>diskus</td><td>992 ms</td><td>23 MiB</td><td>6.03 s</td><td>26 MiB</td><td>6.28 s</td></tr>
+  <tr><td>dust</td><td>1.47 s</td><td>370 MiB</td><td>12.89 s</td><td>383 MiB</td><td>7.69 s</td></tr>
+  <tr><td>dfdu</td><td>2.53 s</td><td>95 MiB</td><td>6.01 s</td><td>115 MiB</td><td>4.26 s</td></tr>
+  <tr><td>du</td><td>2.89 s</td><td>112 MiB</td><td>9.65 s</td><td>28 MiB</td><td>36.55 s</td></tr>
+</table>
 
-tss held 13 to 16 MiB of memory doing it, against ncdu's 45 to 48 MiB and dust's 370 to 384 MiB. [BENCHMARKS.md](BENCHMARKS.md) has the runs from a cold cache, CPU time and memory for every tool, and how each was run.
+The best in each column is in bold. The benchmark tool can't measure memory on Windows. [BENCHMARKS.md](BENCHMARKS.md) has the runs from a cold cache, CPU time for every tool, and how each was run.
 
 ## What it does
 
