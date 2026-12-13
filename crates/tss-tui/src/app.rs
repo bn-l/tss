@@ -1420,6 +1420,11 @@ impl App {
         if self.space.take() {
             self.dirty = true;
         }
+        if let Some(tree) = self.engine.tree() {
+            let (cwd, waker) = (self.cwd, self.waker());
+            let path = || PathBuf::from(tss_scan::names::to_os(&tree.path(cwd)));
+            self.space.ask(self.now, tree.dir_device(cwd), path, waker);
+        }
         if self
             .message
             .as_ref()
@@ -1581,6 +1586,7 @@ impl App {
             self.smart.wake_in(self.now),
             self.info_breakdown.wake_in(self.now),
             self.list.wake_in(self.now),
+            self.space.wake_in(self.now),
         ]
         .into_iter()
         .flatten()

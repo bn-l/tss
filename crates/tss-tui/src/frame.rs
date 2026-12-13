@@ -201,11 +201,6 @@ fn breadcrumb(app: &mut App, buf: &mut Buffer, r: Rect) {
 /// or the item count; what couldn't be read, a passing message, and the
 /// tab's main keys.
 fn status_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
-    if let Some(tree) = app.engine.tree() {
-        let (cwd, waker) = (app.cwd, app.waker());
-        let path = || std::path::PathBuf::from(names::to_os(&tree.path(cwd)));
-        app.space.ask(app.now, tree.dir_device(cwd), path, waker);
-    }
     let mut unreadable = None;
     status_bar_text(app, buf, r, &mut unreadable);
     app.regions.unreadable = unreadable.map(|(a, b)| (a, b, r.y));

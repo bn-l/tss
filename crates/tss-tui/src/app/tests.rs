@@ -1359,10 +1359,12 @@ fn with_no_watch_a_scan_of_everything_asked_for_runs_and_then_nothing_is_due() {
     app.scan_finished();
     until(&mut app, |a| a.incoming.is_none());
 
-    // Assert: it ran, and with it done nothing is left to wake for.
+    // Assert: it ran, and with it done nothing is left to wake for but the
+    // room left on the volume, asked every few seconds: the loop sleeps.
     assert_eq!(due, Some(0.0));
     assert!(!app.scanning(), "the scan of everything took the tree's place");
-    assert_eq!(app.wake_in(), None, "nothing to wake for: the loop sleeps");
+    let next = app.wake_in();
+    assert!(next.is_none_or(|w| w >= 1.0), "woken again in {next:?}");
 }
 
 #[test]
@@ -2442,6 +2444,30 @@ fn the_status_bar_says_how_much_room_is_left_on_the_volume_of_the_folder_on_scre
     assert!(shown.contains(&said), "{said:?} not in {shown}");
     let close = tss_os::space::free(&root).expect("the volume says");
     assert!(free.abs_diff(close) < 1 << 30, "{free} against {close}");
+}
+
+#[test]
+fn left_idle_the_interface_still_wakes_every_few_seconds_to_ask_how_much_room_is_left() {
+    // Arrange: a folder on disk, scanned, and the room left known; then
+    // nothing to draw, as when tss is left open while the disk changes.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    let (engine, _) = crate::testing::on_disk(&root);
+    let mut app = App::new(engine, Options::default());
+    let device = app.tree().expect("a tree").dir_device(DirId::ROOT);
+    until(&mut app, |a| a.space.free(device).is_some());
+    let asked = app.space.asked_at();
+
+    // Act: the loop sleeps as long as it says it may, then makes a pass,
+    // drawing nothing.
+    let wait = app.wake_in();
+    app.now += wait.unwrap_or(3_600.0);
+    app.tick();
+
+    // Assert: woken within seconds, and asked again.
+    assert!(wait.is_some_and(|w| w <= 5.0), "{wait:?}");
+    assert!(app.space.asked_at() > asked, "not asked again");
 }
 
 #[test]

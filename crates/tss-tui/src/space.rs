@@ -1,10 +1,9 @@
 //! The room left on the volume of the folder on screen, for the status bar
 //! (plan, section 8.1). It is asked on a thread of its own, as the call
-//! blocks for as long as the volume does: when a frame is drawn and the
-//! last answer is a few seconds old, at once when the folder on screen is
-//! on another volume, and after a delete or replacement. An answer asks
-//! for a frame only if the figure shown changes, so a tss left idle stays
-//! idle.
+//! blocks for as long as the volume does: every few seconds, drawn or not,
+//! at once when the folder on screen is on another volume, and after a
+//! delete or replacement. An answer asks for a frame only if the figure
+//! shown changes, so a tss left idle draws nothing.
 
 use std::path::PathBuf;
 
@@ -52,9 +51,24 @@ impl Space {
         self.stale = true;
     }
 
-    /// For a frame at `now` showing a folder on `device`, at `path`: asks
-    /// how much room its volume has, if the last answer is old, for
-    /// another volume, or stale; `waker` wakes the loop with the answer.
+    /// When, from `now`, the loop must wake to ask again: the space left
+    /// changes with nothing drawn, as other programs write and APFS frees
+    /// what a delete gave back. None while an answer is coming, which
+    /// wakes the loop itself, or before the first ask.
+    pub fn wake_in(&self, now: f64) -> Option<f64> {
+        (self.coming.is_none() && self.asked.0.is_finite()).then(|| (self.asked.0 + ASK_EVERY - now).max(0.0))
+    }
+
+    /// When it was last asked, in the interface's seconds.
+    #[cfg(test)]
+    pub fn asked_at(&self) -> f64 {
+        self.asked.0
+    }
+
+    /// For a pass of the loop at `now` with a folder on `device` on screen,
+    /// at `path`: asks how much room its volume has, if the last answer is
+    /// old, for another volume, or stale; `waker` wakes the loop with the
+    /// answer.
     pub fn ask(&mut self, now: f64, device: u64, path: impl FnOnce() -> PathBuf, waker: Option<Waker>) {
         let due = self.stale || now - self.asked.0 >= ASK_EVERY || self.asked.1 != device;
         if self.coming.is_some() || !due {
