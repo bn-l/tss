@@ -1,10 +1,10 @@
 # Third-party notices
 
-tss includes material from the projects below, under their licences.
+The licence below covers the material tss uses from dfdu.
 
 ## dfdu
 
-The Smart tab's cleanup rules (`crates/tss-smart/src/builtin.rs`), and their words (the `[smart_rules]` section of `crates/tss-strings/strings.toml`), were ported from dfdu's built-in rules.
+The Smart tab uses cleanup rules and descriptions adapted from dfdu. The rules are in `crates/tss-smart/src/builtin.rs` and the descriptions are in the `[smart_rules]` section of `crates/tss-strings/strings.toml`.
 
 ```text
 MIT License
