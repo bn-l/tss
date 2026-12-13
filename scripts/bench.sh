@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Times disk tools scanning one fixture tree with hyperfine (plan, section 12.8):
-# wall-clock, user and system time, and peak memory. Warm by default: two
-# runs first fill the cache. Each tool runs as dfdu's published benchmarks run
+# wall-clock, user and system time, and peak memory. Warm by default: each
+# timed run comes straight after an untimed run of the same tool, as when a
+# tree is scanned again. Each tool runs as dfdu's published benchmarks run
 # it: scan, print the total, keep nothing else; tss runs a second time as
 # tss-tree, keeping the whole tree as its interface does.
 #
 #   scripts/bench.sh FIXTURE_PATH [--cold] [--runs N] [--label NAME] [--only TOOL,...]
 #
 # Writes target/bench/OS-LABEL[-cold].json and .md; LABEL is the tree's folder
-# name unless given. --only times just the tools named, such as tss,ncdu. --cold drops the page cache before every run: on
-# Linux as root, or through sudo; on macOS with `sudo purge`, which asks for
-# your password. Windows has no way to, so --cold isn't taken there. On
-# Windows it runs in Git's bash, as GitHub Actions runs it.
+# name unless given. --only times just the tools named, such as tss,ncdu.
+# --cold empties the file cache before every run: on Linux as root, or
+# through sudo; on macOS with `sudo purge`, which asks for your password; on
+# Windows with Sysinternals' RAMMap, its path in RAMMAP, as an administrator.
+# On Windows it runs in Git's bash, as GitHub Actions runs it.
 set -euo pipefail
 # shellcheck source=lib/fixture-guard.sh
 source "$(dirname "$0")/lib/fixture-guard.sh"
@@ -48,8 +50,8 @@ case $os in
         [[ $tss == *.exe ]] || tss+=.exe
         # hyperfine can't measure peak memory on Windows.
         metrics=time_wall_clock,time_user,time_system
-        if [[ $cold == 1 ]]; then
-            echo "--cold isn't possible on Windows: nothing drops its file cache" >&2
+        if [[ $cold == 1 && ! -x ${RAMMAP:-} ]]; then
+            echo "--cold on Windows needs RAMMap: its path in RAMMAP" >&2
             exit 2
         fi
         ;;
@@ -90,47 +92,58 @@ add du du -s
 out=target/bench/$os-$label
 # Fixtures hold unreadable folders on purpose, so tools finish with a total
 # and a non-zero status (du's 1, dfdu's 3); that isn't a failed run.
-warm=()
 args=(--ignore-failure --metrics "$metrics" --style basic)
 if [[ $cold == 1 ]]; then
     out+=-cold
     # hyperfine 2 runs commands without a shell unless asked, and these
     # need one; asking costs every tool the same, and hyperfine subtracts it.
-    args+=(--shell=bash)
+    # Windows's needs none: there, `bash` is Windows's own, for its Linux
+    # subsystem, which a runner hasn't got.
+    [[ $os == windows ]] || args+=(--shell=bash)
     if [[ $os == darwin ]]; then
         # The password now, not inside a run where nothing can ask for it.
         sudo -v
         args+=(--prepare "sync && sudo purge")
+    elif [[ $os == windows ]]; then
+        # Every process's pages, then the cache's: the modified pages
+        # written out and the standby list, which holds what was read.
+        rammap=$(cygpath -m "$RAMMAP")
+        args+=(--prepare "powershell -NoProfile -Command \"foreach (\$e in '-Ew', '-Es', '-Em', '-Et') { Start-Process '$rammap' -ArgumentList '-accepteula', \$e -Wait }\"")
     elif [[ $EUID == 0 ]]; then
         args+=(--prepare "sync && echo 3 > /proc/sys/vm/drop_caches")
     else
         args+=(--prepare "sync && echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null")
     fi
 else
-    # Two runs of each tool fill the cache, before the first round.
-    warm=(--warmup 2)
+    # Every round, not just the first: once the other tools have scanned a
+    # tree larger than the cache holds, a tool's own last run is gone, and
+    # its timed run would start part cold. hyperfine runs a command's
+    # warm-up just before that command's timed run.
+    args+=(--warmup 1)
 fi
 mkdir -p target/bench
-for i in "${!names[@]}"; do
-    args+=(--command-name "${names[$i]}" "${commands[$i]}")
-done
 # The tools take turns (plan, section 14): each round runs every tool once,
 # so whatever else changes on the machine, such as the page cache or another
 # program waking, falls on every tool alike. In blocks, one tool's ten runs
-# could all land in a slow minute. Each round's runs join the ones before.
+# could all land in a slow minute. Each round starts one tool further on,
+# so no tool always runs first, after the last tool's long run. Each
+# round's runs join the ones before, by tool, in the first round's order.
 round=$out.round.json
 next=$out.next.json
 echo '{"results": []}' >"$out.json"
 for i in $(seq "$runs"); do
     echo "round $i of $runs" >&2
-    first=()
-    if [[ $i == 1 ]]; then
-        first=(${warm[@]+"${warm[@]}"})
-    fi
-    hyperfine "${args[@]}" ${first[@]+"${first[@]}"} --runs 1 --export-json "$round"
+    turns=()
+    for j in "${!names[@]}"; do
+        k=$(((i - 1 + j) % ${#names[@]}))
+        turns+=(--command-name "${names[$k]}" "${commands[$k]}")
+    done
+    hyperfine "${args[@]}" "${turns[@]}" --runs 1 --export-json "$round"
     jq -s '.[0].results as $all | .[1].results as $new
-        | {results: [range($new | length) as $t
-            | $new[$t] + {measurements: (($all[$t].measurements // []) + $new[$t].measurements)}
+        | ($all + $new | reduce .[].name as $n ([]; if index([$n]) then . else . + [$n] end)) as $order
+        | {results: [$order[] as $name
+            | $new[] | select(.name == $name)
+            | . + {measurements: ((first($all[] | select(.name == $name) | .measurements) // []) + .measurements)}
             | del(.summary)]}' \
         "$out.json" "$round" >"$next"
     cp "$next" "$out.json"
