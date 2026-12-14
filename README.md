@@ -20,36 +20,36 @@ The tools took turns. Each printed a total and exited. The tables show median sc
 The file cache was emptied before each run, so every tool read the tree from disk. Each tool ran three times.
 
 <table>
-  <tr><th rowspan="2"></th><th colspan="2">Linux</th><th colspan="2">macOS</th><th>Windows</th></tr>
-  <tr><th>time</th><th>memory</th><th>time</th><th>memory</th><th>time</th></tr>
-  <tr><td>tss</td><td>33.6 s</td><td><b>22 MiB</b></td><td><b>54.0 s</b></td><td><b>29 MiB</b></td><td>148 s</td></tr>
-  <tr><td>ncdu</td><td>32.6 s</td><td>480 MiB</td><td>106 s</td><td>484 MiB</td><td>no Windows build</td></tr>
-  <tr><td>dua</td><td>53.5 s</td><td>40 MiB</td><td>70.1 s</td><td>51 MiB</td><td>152 s</td></tr>
-  <tr><td>gdu</td><td>39.7 s</td><td>103 MiB</td><td>146 s</td><td>94 MiB</td><td><b>146 s</b></td></tr>
-  <tr><td>diskus</td><td><b>30.7 s</b></td><td>30 MiB</td><td>109 s</td><td>34 MiB</td><td>463 s</td></tr>
-  <tr><td>dust</td><td>49.8 s</td><td>3.66 GiB</td><td>221 s</td><td>3.69 GiB</td><td>494 s</td></tr>
-  <tr><td>dfdu</td><td>52.5 s</td><td>910 MiB</td><td>101 s</td><td>946 MiB</td><td>411 s</td></tr>
-  <tr><td>du</td><td>151 s</td><td>805 MiB</td><td>215 s</td><td>38 MiB</td><td>1,181 s</td></tr>
+  <tr><th rowspan="2"></th><th colspan="2">Linux</th><th colspan="2">macOS</th><th colspan="2">Windows</th></tr>
+  <tr><th>time</th><th>memory</th><th>time</th><th>memory</th><th>time</th><th>memory</th></tr>
+  <tr><td>tss</td><td>33.6 s</td><td><b>22 MiB</b></td><td><b>54.0 s</b></td><td><b>29 MiB</b></td><td><b>72.6 s</b></td><td><b>23 MiB</b></td></tr>
+  <tr><td>ncdu</td><td>32.6 s</td><td>480 MiB</td><td>106 s</td><td>484 MiB</td><td colspan="2">no Windows build</td></tr>
+  <tr><td>dua</td><td>53.5 s</td><td>40 MiB</td><td>70.1 s</td><td>51 MiB</td><td>75.6 s</td><td>610 MiB</td></tr>
+  <tr><td>gdu</td><td>39.7 s</td><td>103 MiB</td><td>146 s</td><td>94 MiB</td><td>73.4 s</td><td>57 MiB</td></tr>
+  <tr><td>diskus</td><td><b>30.7 s</b></td><td>30 MiB</td><td>109 s</td><td>34 MiB</td><td>232 s</td><td>28 MiB</td></tr>
+  <tr><td>dust</td><td>49.8 s</td><td>3.66 GiB</td><td>221 s</td><td>3.69 GiB</td><td>250 s</td><td>3.06 GiB</td></tr>
+  <tr><td>dfdu</td><td>52.5 s</td><td>910 MiB</td><td>101 s</td><td>946 MiB</td><td>231 s</td><td>919 MiB</td></tr>
+  <tr><td>du</td><td>151 s</td><td>805 MiB</td><td>215 s</td><td>38 MiB</td><td>536 s</td><td>38 MiB</td></tr>
 </table>
 
 ### Scanning again
 
-Each tool scanned the tree once more just before each timed run. Each tool ran five times, or four on Windows.
+Each tool scanned the tree once more just before each timed run. Each tool ran five times, or three on Windows.
 
 <table>
-  <tr><th rowspan="2"></th><th colspan="2">Linux</th><th colspan="2">macOS</th><th>Windows</th></tr>
-  <tr><th>time</th><th>memory</th><th>time</th><th>memory</th><th>time</th></tr>
-  <tr><td>tss</td><td><b>29.8 s</b></td><td><b>23 MiB</b></td><td><b>55.3 s</b></td><td><b>28 MiB</b></td><td><b>10.3 s</b></td></tr>
-  <tr><td>ncdu</td><td>34.0 s</td><td>480 MiB</td><td>114 s</td><td>484 MiB</td><td>no Windows build</td></tr>
-  <tr><td>dua</td><td>49.4 s</td><td>40 MiB</td><td>68.4 s</td><td>51 MiB</td><td>18.8 s</td></tr>
-  <tr><td>gdu</td><td>40.6 s</td><td>112 MiB</td><td>151 s</td><td>95 MiB</td><td>18.3 s</td></tr>
-  <tr><td>diskus</td><td>34.6 s</td><td>30 MiB</td><td>110 s</td><td>36 MiB</td><td>147 s</td></tr>
-  <tr><td>dust</td><td>47.7 s</td><td>3.65 GiB</td><td>230 s</td><td>3.53 GiB</td><td>281 s</td></tr>
-  <tr><td>dfdu</td><td>46.8 s</td><td>909 MiB</td><td>105 s</td><td>946 MiB</td><td>60.0 s</td></tr>
-  <tr><td>du</td><td>98.4 s</td><td>804 MiB</td><td>207 s</td><td>38 MiB</td><td>584 s</td></tr>
+  <tr><th rowspan="2"></th><th colspan="2">Linux</th><th colspan="2">macOS</th><th colspan="2">Windows</th></tr>
+  <tr><th>time</th><th>memory</th><th>time</th><th>memory</th><th>time</th><th>memory</th></tr>
+  <tr><td>tss</td><td><b>29.8 s</b></td><td><b>23 MiB</b></td><td><b>55.3 s</b></td><td><b>28 MiB</b></td><td><b>6.09 s</b></td><td><b>22 MiB</b></td></tr>
+  <tr><td>ncdu</td><td>34.0 s</td><td>480 MiB</td><td>114 s</td><td>484 MiB</td><td colspan="2">no Windows build</td></tr>
+  <tr><td>dua</td><td>49.4 s</td><td>40 MiB</td><td>68.4 s</td><td>51 MiB</td><td>22.7 s</td><td>610 MiB</td></tr>
+  <tr><td>gdu</td><td>40.6 s</td><td>112 MiB</td><td>151 s</td><td>95 MiB</td><td>8.76 s</td><td>52 MiB</td></tr>
+  <tr><td>diskus</td><td>34.6 s</td><td>30 MiB</td><td>110 s</td><td>36 MiB</td><td>191 s</td><td>27 MiB</td></tr>
+  <tr><td>dust</td><td>47.7 s</td><td>3.65 GiB</td><td>230 s</td><td>3.53 GiB</td><td>244 s</td><td>3.05 GiB</td></tr>
+  <tr><td>dfdu</td><td>46.8 s</td><td>909 MiB</td><td>105 s</td><td>946 MiB</td><td>190 s</td><td>925 MiB</td></tr>
+  <tr><td>du</td><td>98.4 s</td><td>804 MiB</td><td>207 s</td><td>38 MiB</td><td>539 s</td><td>38 MiB</td></tr>
 </table>
 
-The lowest value in each column is in bold. The benchmark tool can’t measure peak memory on Windows. The Linux and macOS runners don’t have enough memory to cache the whole tree, so scanning again there takes about as long as the first scan. GitHub’s runners use virtual disks, so every tool is slower there than on a local SSD. On a first scan, differences of a few percent between tools are within how much these machines vary from run to run. See [the full benchmarks](BENCHMARKS.md) for CPU times, the machines and the commands used.
+The lowest value in each column is in bold. The Linux and macOS runners don’t have enough memory to cache the whole tree, so scanning again there takes about as long as the first scan. On Windows, that was also true of du, and of diskus, dust and dfdu in two of their three runs. GitHub’s runners use virtual disks, so every tool is slower there than on a local SSD. On a first scan, differences of a few percent between tools are within how much these machines vary from run to run. See [the full benchmarks](BENCHMARKS.md) for CPU times, the machines and the commands used.
 
 ## Browsing and cleanup
 

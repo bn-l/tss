@@ -17,15 +17,16 @@ The files are sparse. Each fixture file starts with a short header followed by a
 
 The Benchmarks workflow (`.github/workflows/bench.yml`) wrote the big tree on each runner and scanned it. The tree is laid out like a large home folder: projects with their build output, `Library` with caches and app data, media, downloads and dot folders. Most folders hold 20 entries or fewer and one holds 100,000. tss counted 10,200,996 entries in 538,984 folders on Linux.
 
-These results come from [run 49107763139](https://github.com/bn-l/tss/actions/runs/49107763139). The runners were `ubuntu-latest` (4 cores, 16 GB, ext4), `macos-latest` (3 cores, 7 GB, APFS) and `windows-latest` (4 cores, 16 GB, NTFS), all on virtual disks.
+These results come from [run 49107763139](https://github.com/bn-l/tss/actions/runs/49107763139), except Windows’s, which come from [run 49187297629](https://github.com/bn-l/tss/actions/runs/49187297629) with the same scanner. The runners were `ubuntu-latest` (4 cores, 16 GB, ext4), `macos-latest` (3 cores, 7 GB, APFS) and `windows-latest` (4 cores, 16 GB, NTFS), all on virtual disks.
 
 - **First scan (cold):** the file cache was emptied before every run: `drop_caches` on Linux, `sudo purge` on macOS, and RAMMap on Windows, which empties every working set, the modified pages and the standby list.
 - **Scanning again (warm):** each timed run came straight after an untimed run of the same tool. Before 13 Dec, two warm-up runs came only before the first round. At this size, the other tools’ scans pushed a tool’s own scan out of the cache, so later rounds started partly cold: tss took 6.0 s in the first round on Windows and 33–38 s in the rest.
 - Each round started one tool further on, so no tool always ran first. On Windows, tss had run 18 s slower than tss-tree from a cold cache when it always ran first, right after du.
-- Windows finished four of its five warm rounds before the job reached GitHub’s six-hour limit. The workflow now runs at most three there.
+- In the first run, Windows finished four of its five warm rounds before the job reached GitHub’s six-hour limit. The workflow now runs at most three there.
+- The second Windows run was the first to measure memory there. hyperfine reports none on Windows, so after the timed rounds each tool ran once more under `cargo xtask peak-memory`, which reads the peak working set Windows keeps for a finished process. Its runner was faster than the first run’s: tss’s first scan took 72.6 s against 148 s, and the tools ranked about the same.
 - The Linux and macOS runners can’t cache ten million entries, so scanning again takes about as long as the first scan there.
 
-On Linux, diskus, ncdu and tss finish a cold scan within 10% of each other: all three spend it waiting on the same virtual disk. Two of eight Linux runners have an Azure disk that reports itself as spinning, on a bus tss didn’t recognise as virtual. tss used one thread there and took 174 s instead of 34 s. It now uses every thread on any disk and recognises that disk as virtual.
+On Linux, diskus, ncdu and tss finish a cold scan within 10% of each other. All three make the same reads, and which leads depends on the runner’s virtual disk: see [Why diskus leads some first scans on Linux](#why-diskus-leads-some-first-scans-on-linux-14-dec). Two of eight Linux runners have an Azure disk that reports itself as spinning, on a bus tss didn’t recognise as virtual. tss used one thread there and took 174 s instead of 34 s. It now uses every thread on any disk and recognises that disk as virtual.
 
 tss’s threads were chosen on these runners. On the large fixture, macOS on 3 cores was fastest with 16 threads: 4.34 s warm and 6.10 s cold, against 8.38 s and 10.21 s with 3. Linux on 4 cores was fastest with 8 to 16, and on ten million entries 16 beat 8 by 3–6%. tss now uses 16 threads on macOS and three a core elsewhere, from 4 to 48.
 
@@ -89,27 +90,51 @@ tss’s threads were chosen on these runners. On the large fixture, macOS on 3 c
 
 | Tool | Wall time, median (range) | vs fastest | CPU, user + system | Peak memory | Runs |
 |---|---|---|---|---|---|
-| tss-tree | 142.31 s (141.82 s–148.51 s) | 1.0× | 16.66 s + 67.56 s | not measured | 3 |
-| gdu | 145.63 s (144.58 s–152.43 s) | 1.0× | 18.31 s + 84.02 s | not measured | 3 |
-| tss | 147.92 s (144.56 s–153.20 s) | 1.0× | 11.23 s + 66.84 s | not measured | 3 |
-| dua | 151.91 s (149.65 s–153.95 s) | 1.1× | 22.53 s + 77.86 s | not measured | 3 |
-| dfdu | 410.63 s (405.36 s–412.47 s) | 2.9× | 25.56 s + 192.84 s | not measured | 3 |
-| diskus | 463.49 s (462.16 s–471.82 s) | 3.3× | 113.61 s + 738.66 s | not measured | 3 |
-| dust | 493.91 s (493.71 s–498.95 s) | 3.5× | 73.48 s + 510.95 s | not measured | 3 |
-| du | 1180.83 s (1171.93 s–1266.53 s) | 8.3× | 90.89 s + 630.22 s | not measured | 3 |
+| tss-tree | 72.06 s (69.77 s–78.17 s) | 1.0× | 8.73 s + 24.48 s | 294 MiB | 3 |
+| tss | 72.63 s (68.98 s–78.71 s) | 1.0× | 5.98 s + 24.23 s | 23 MiB | 3 |
+| gdu | 73.39 s (72.25 s–75.08 s) | 1.0× | 8.86 s + 30.00 s | 57 MiB | 3 |
+| dua | 75.59 s (73.82 s–76.68 s) | 1.0× | 12.97 s + 27.75 s | 610 MiB | 3 |
+| dfdu | 231.17 s (229.75 s–234.96 s) | 3.2× | 12.53 s + 91.89 s | 919 MiB | 3 |
+| diskus | 232.12 s (177.37 s–237.35 s) | 3.2× | 67.64 s + 273.80 s | 28 MiB | 3 |
+| dust | 250.00 s (243.80 s–256.09 s) | 3.5× | 32.66 s + 210.59 s | 3.06 GiB | 3 |
+| du | 536.07 s (533.78 s–540.49 s) | 7.4× | 35.05 s + 269.34 s | 38 MiB | 3 |
 
 ### Windows, scanning again
 
 | Tool | Wall time, median (range) | vs fastest | CPU, user + system | Peak memory | Runs |
 |---|---|---|---|---|---|
-| tss | 10.27 s (9.90 s–10.62 s) | 1.0× | 7.94 s + 27.88 s | not measured | 4 |
-| tss-tree | 11.94 s (11.87 s–12.78 s) | 1.2× | 11.70 s + 28.24 s | not measured | 4 |
-| gdu | 18.25 s (17.83 s–19.07 s) | 1.8× | 17.53 s + 45.34 s | not measured | 4 |
-| dua | 18.75 s (18.65 s–20.90 s) | 1.8× | 22.25 s + 41.53 s | not measured | 4 |
-| dfdu | 60.03 s (52.42 s–68.03 s) | 5.8× | 25.13 s + 165.82 s | not measured | 4 |
-| diskus | 147.36 s (146.11 s–150.48 s) | 14.3× | 46.70 s + 449.18 s | not measured | 4 |
-| dust | 280.64 s (248.78 s–283.42 s) | 27.3× | 78.73 s + 522.67 s | not measured | 4 |
-| du | 583.73 s (579.01 s–594.14 s) | 56.8× | 78.81 s + 499.36 s | not measured | 4 |
+| tss | 6.09 s (5.56 s–6.14 s) | 1.0× | 4.02 s + 15.39 s | 22 MiB | 3 |
+| tss-tree | 7.28 s (6.87 s–7.44 s) | 1.2× | 6.91 s + 15.02 s | 294 MiB | 3 |
+| gdu | 8.76 s (8.15 s–8.85 s) | 1.4× | 8.30 s + 21.09 s | 52 MiB | 3 |
+| dua | 22.74 s (10.46 s–25.01 s) | 3.7× | 15.05 s + 27.16 s | 610 MiB | 3 |
+| dfdu | 190.20 s (29.43 s–198.20 s) | 31.2× | 12.88 s + 90.98 s | 925 MiB | 3 |
+| diskus | 190.90 s (79.26 s–197.77 s) | 31.3× | 60.58 s + 273.53 s | 27 MiB | 3 |
+| dust | 243.53 s (101.18 s–249.05 s) | 40.0× | 33.59 s + 219.12 s | 3.05 GiB | 3 |
+| du | 539.21 s (525.84 s–541.09 s) | 88.5× | 34.67 s + 272.30 s | 38 MiB | 3 |
+
+tss, tss-tree and gdu were as fast in every round. dfdu, diskus, dust and dua were fastest in the first round, at 29 s, 79 s, 101 s and 10.5 s. In the other two rounds, dfdu, diskus and dust were about as slow as a first scan, and dua took 23–25 s. du was as slow as a first scan in every round.
+
+### Why diskus leads some first scans on Linux (14 Dec)
+
+Three probe runs on GitHub’s Linux runners timed cold scans of the big tree and counted the disk’s own reads from `/sys/block/DEV/stat` ([49176121120](https://github.com/bn-l/tss/actions/runs/49176121120), [49179262721](https://github.com/bn-l/tss/actions/runs/49179262721) and [49183790295](https://github.com/bn-l/tss/actions/runs/49183790295)).
+
+- tss, diskus and ncdu made the same reads: about 605,000 reads of 8 KB, 4.7 GB in all. The disk was busy for about 21 s of a 38 s scan. The kernel used about three of the four cores loading the files’ records.
+- `ubuntu-latest` ran on three kinds of machine: Azure with a SCSI virtual disk, Azure with an NVMe virtual disk, and Amazon EC2 with local NVMe storage. The gap depended on the machine, not the tools.
+- More threads didn’t close it. With 24 or 32 threads, tss was 2–5% faster from a cold cache and 2–6% slower from a warm one than with its default of 12.
+- Changing the order tss reads in didn’t close it either. Depth-first from the top was 2% faster on average, which is within the noise. Breadth-first to six levels was slower. Sharing a folder’s lookups across threads, as diskus does, made no difference.
+
+Medians of three cold scans, in seconds, from the last run:
+
+| Machine (disk) | tss | tss, depth-first | tss, breadth-first to 6 | tss, lookups shared from 16 | diskus |
+|---|---|---|---|---|---|
+| Amazon EC2 (local NVMe) | 18.5 | 18.1 | 19.2 | 18.5 | 18.7 |
+| Azure (NVMe) | 33.9 | 32.2 | 33.7 | 35.1 | 31.2 |
+| Azure (NVMe) | 36.1 | 36.0 | 35.8 | 37.4 | 34.9 |
+| Azure (SCSI) | 37.4 | 37.8 | 39.9 | 37.8 | 37.7 |
+| Azure (SCSI) | 38.6 | 37.4 | 40.1 | 38.6 | 38.1 |
+| Azure (SCSI) | 40.1 | 39.9 | 43.2 | 39.7 | 38.7 |
+
+diskus was 3–9% ahead on Azure’s NVMe disks. The tools were level on the SCSI disks. On local NVMe storage, which is the closest to a real SSD, tss was ahead. tss is unchanged. A few percent between tools on a first scan here comes from the virtual disks and says little about a local SSD.
 
 ## GitHub Actions (12 Dec)
 
