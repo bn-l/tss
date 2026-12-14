@@ -48,7 +48,7 @@ case $os in
         tree=$(cygpath -m "$tree")
         tss=$(cygpath -m "$tss")
         [[ $tss == *.exe ]] || tss+=.exe
-        # hyperfine can't measure peak memory on Windows.
+        # hyperfine can't measure peak memory on Windows: see below.
         metrics=time_wall_clock,time_user,time_system
         if [[ $cold == 1 && ! -x ${RAMMAP:-} ]]; then
             echo "--cold on Windows needs RAMMap: its path in RAMMAP" >&2
@@ -148,5 +148,22 @@ for i in $(seq "$runs"); do
         "$out.json" "$round" >"$next"
     cp "$next" "$out.json"
 done
+if [[ $os == windows ]]; then
+    # hyperfine can't measure peak memory on Windows, so each tool runs once
+    # more, under xtask's peak-memory, which reads the peak working set
+    # Windows keeps for a process; each of the tool's runs is given it. A
+    # scan holds about as much from a cold cache as from a warm one.
+    cargo build --release --quiet --locked -p xtask
+    for i in "${!names[@]}"; do
+        # The command as its words again: `add` quoted each for hyperfine.
+        words=()
+        eval "words=(${commands[$i]})"
+        peak=$(target/release/xtask.exe peak-memory -- "${words[@]}")
+        jq --arg name "${names[$i]}" --argjson peak "$peak" \
+            '(.results[] | select(.name == $name) | .measurements[]) += {memory_peak_resident: {value: $peak, unit: "byte"}}' \
+            "$out.json" >"$next"
+        cp "$next" "$out.json"
+    done
+fi
 cargo run --release --quiet --locked -p xtask -- bench-table "$out.json" | tee "$out.md"
 echo "$out.json"

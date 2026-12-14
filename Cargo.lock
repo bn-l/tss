@@ -3968,6 +3968,7 @@ dependencies = [
  "tempfile",
  "tss-fakefs",
  "tss-ingest",
+ "tss-os",
  "tss-scan",
  "tss-strings",
  "tss-tree",

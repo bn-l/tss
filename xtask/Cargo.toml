@@ -26,6 +26,10 @@ reflink-copy = "0.1.34"
 xattr = "1.7"
 zstd = "0.14.5"
 
+# A program's peak memory, which hyperfine doesn't measure on Windows.
+[target.'cfg(windows)'.dependencies]
+tss-os.workspace = true
+
 # The download-origin attribute on macOS is a binary property list.
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "1.10"

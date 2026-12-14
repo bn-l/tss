@@ -57,6 +57,14 @@ enum Task {
     Crosscheck { path: PathBuf },
     /// Print a scripts/bench.sh result as the table BENCHMARKS.md shows.
     BenchTable { json: PathBuf },
+    /// Run PROGRAM with its ARGS, its output thrown away, and print the
+    /// most memory it had resident, in bytes: its peak working set, which
+    /// scripts/bench.sh measures this way where hyperfine can't. Windows
+    /// only.
+    PeakMemory {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Write hotkeys.md from the key bindings and their words (plan, section
     /// 8.9). With --check, write nothing, and fail if the file is out of date.
     Hotkeys {
@@ -152,6 +160,25 @@ fn main() -> Result<ExitCode> {
         #[cfg(not(unix))]
         Task::Copies { .. } | Task::List { .. } | Task::Names { .. } => {
             eprintln!("This task runs on macOS and Linux only.");
+            return Ok(ExitCode::from(2));
+        }
+        // The program's own exit status isn't this task's: the tools exit
+        // non-zero on the fixture's unreadable folders, as bench.sh allows.
+        #[cfg(windows)]
+        Task::PeakMemory { command } => {
+            let mut child = std::process::Command::new(&command[0])
+                .args(&command[1..])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            child.wait()?;
+            let peak = tss_os::usage::peak_resident_of(&child).ok_or_else(|| eyre::eyre!("Windows didn't say"))?;
+            println!("{peak}");
+        }
+        #[cfg(not(windows))]
+        Task::PeakMemory { .. } => {
+            eprintln!("This task runs on Windows only; elsewhere hyperfine measures memory.");
             return Ok(ExitCode::from(2));
         }
     }

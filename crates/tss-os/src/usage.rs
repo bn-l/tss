@@ -157,6 +157,73 @@ fn imp() -> Option<Usage> {
     None
 }
 
+/// The most memory `child` ever had resident, its peak working set, which
+/// Windows keeps after the process ends while its handle is open, as
+/// `child`'s is until dropped: for timing another program, as
+/// `scripts/bench.sh` does where hyperfine can't measure memory.
+#[cfg(windows)]
+pub fn peak_resident_of(child: &std::process::Child) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?;
+    // SAFETY: `counters` is the struct the call fills, its size given; the
+    // handle is the child's, open with full access while `child` lives.
+    if unsafe { GetProcessMemoryInfo(child.as_raw_handle(), &raw mut counters, size) } == 0 {
+        return None;
+    }
+    Some(counters.PeakWorkingSetSize as u64)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// Set for the run of [`a_child_holding_64_mib`] that holds it.
+    const HOLD: &str = "TSS_TEST_HOLD_64_MIB";
+
+    #[test]
+    fn a_child_holding_64_mib() {
+        // Only as the child of the test below: 64 MiB written, so every
+        // page of it is resident, then let go.
+        if std::env::var_os(HOLD).is_some() {
+            let held = vec![1u8; 64 << 20];
+            assert_eq!(held.iter().map(|&b| u64::from(b)).sum::<u64>(), 64 << 20);
+        }
+    }
+
+    #[test]
+    fn a_child_s_peak_memory_is_read_once_it_has_exited_and_counts_what_it_held() {
+        // Arrange: this test binary run again for the test above alone,
+        // once holding 64 MiB and once not.
+        let run = |hold: bool| {
+            let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+            child
+                .args([
+                    "--exact",
+                    "usage::windows_tests::a_child_holding_64_mib",
+                    "--test-threads=1",
+                ])
+                .stdout(std::process::Stdio::null());
+            if hold {
+                child.env(HOLD, "1");
+            }
+            let mut child = child.spawn().expect("the child starts");
+
+            // Act
+            assert!(child.wait().expect("it ends").success());
+            peak_resident_of(&child).expect("Windows says")
+        };
+        let (holding, not) = (run(true), run(false));
+
+        // Assert
+        assert!(holding >= 64 << 20, "{holding} bytes at most");
+        assert!(holding - not >= 48 << 20, "{holding} holding, {not} not");
+    }
+}
+
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
