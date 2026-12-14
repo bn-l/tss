@@ -79,32 +79,85 @@ pub struct Invalid(pub &'static str);
 impl Tree {
     /// The tree as sections; none while it is still being scanned.
     pub fn to_sections(&self) -> Option<Sections> {
+        self.sections_from(DirId::ROOT)
+    }
+
+    /// The part of the tree from folder `top` down, as the sections of a
+    /// tree of its own with `top` at its root, named by its path: what a
+    /// scan of that folder finds, so it can open from a scan of a folder
+    /// above it. None while the tree is being scanned, or if `top` isn't in
+    /// it or was folded, its contents gone. Reading the sections back
+    /// checks the part as it checks any snapshot.
+    pub fn sections_from(&self, top: DirId) -> Option<Sections> {
         if self.dirs[0].flags.contains(DirFlags::SCANNING) || !self.staging.is_empty() {
             return None;
         }
+        // A folder not read whole is no scan of it: folded, unreadable, or
+        // not entered, as another file system or a firmlink's target.
+        let unread =
+            DirFlags::FOLDED | DirFlags::UNREADABLE | DirFlags::OTHER_FS | DirFlags::EXCLUDED | DirFlags::FIRMLINK;
+        if top.index() >= self.dirs.len() || (top != DirId::ROOT && self.dirs[top.index()].flags.intersects(unread)) {
+            return None;
+        }
         // Reachable folders, breadth first, and each one's new number.
-        let order = self.top_down(DirId::ROOT);
+        let order = self.top_down(top);
+        if order.is_empty() {
+            return None;
+        }
         let mut new = vec![NONE; self.dirs.len()];
         for (i, &d) in order.iter().enumerate() {
             new[d.index()] = i as u32;
         }
+        // The whole tree's arena is written as it is. A part's folders'
+        // files are copied into an arena of their own, so the part holds
+        // nothing of the rest of the tree.
+        let part = (top != DirId::ROOT).then(|| {
+            let mut arena = crate::fold::Compacted::empty();
+            let starts: Vec<u32> = order
+                .iter()
+                .map(|&d| {
+                    let r = &self.dirs[d.index()];
+                    if r.files_len == 0 {
+                        0
+                    } else {
+                        arena.copy(self, r.files_start, r.files_len)
+                    }
+                })
+                .collect();
+            (arena.into_arena(), starts)
+        });
+        let (files, file_names, big_map) = match &part {
+            Some(((files, names, big), _)) => (files, names, big),
+            None => (&self.files, &self.file_names, &self.big),
+        };
+        let root_name = self.path(top);
+        let name_of = |d: DirId| {
+            if d == top {
+                &root_name[..]
+            } else {
+                self.dir_names.plain(self.dirs[d.index()].name_at)
+            }
+        };
         // Each section sized exactly first: grown as it filled, it held up
         // to twice its bytes, and while moving, its old copy too.
-        let dir_names: usize = order
-            .iter()
-            .map(|&d| named(self.dir_names.plain(self.dirs[d.index()].name_at)))
-            .sum();
+        let dir_names: usize = order.iter().map(|&d| named(name_of(d))).sum();
         let mut s = Sections {
             dirs: Vec::with_capacity(4 + order.len() * DIR_BYTES),
             dir_names: Vec::with_capacity(dir_names),
-            files: Vec::with_capacity(self.files.len() * 16),
-            file_names: self.file_names.snapshot(),
+            files: Vec::with_capacity(files.len() * 16),
+            file_names: file_names.snapshot(),
             rest: Vec::new(),
         };
         put_u32(&mut s.dirs, order.len() as u32);
-        for &d in &order {
+        for (i, &d) in order.iter().enumerate() {
             let r = &self.dirs[d.index()];
-            put_u32(&mut s.dirs, r.parent().map_or(NONE, |p| new[p.index()]));
+            let parent = if d == top {
+                NONE
+            } else {
+                r.parent().map_or(NONE, |p| new[p.index()])
+            };
+            let start = part.as_ref().map_or(r.files_start, |(_, starts)| starts[i]);
+            put_u32(&mut s.dirs, parent);
             put_u32(&mut s.dirs, r.files_len);
             put_u32(&mut s.dirs, r.newest);
             put_u64(&mut s.dirs, r.allocated);
@@ -113,15 +166,15 @@ impl Tree {
             put_u64(&mut s.dirs, r.inode);
             s.dirs.extend_from_slice(&r.device.to_le_bytes());
             s.dirs.extend_from_slice(&r.flags.bits().to_le_bytes());
-            put_u32(&mut s.dirs, if r.files_len == 0 { 0 } else { r.files_start });
-            put_name(&mut s.dir_names, self.dir_names.plain(r.name_at));
+            put_u32(&mut s.dirs, if r.files_len == 0 { 0 } else { start });
+            put_name(&mut s.dir_names, name_of(d));
         }
-        for place in 0..self.files.len() {
-            let (lo, hi) = self.files[place].to_raw();
+        for place in 0..files.len() {
+            let (lo, hi) = files[place].to_raw();
             put_u64(&mut s.files, lo);
             put_u64(&mut s.files, hi);
         }
-        let mut big: Vec<(&u32, &Big)> = self.big.iter().collect();
+        let mut big: Vec<(&u32, &Big)> = big_map.iter().collect();
         big.sort_unstable_by_key(|b| b.0);
         let rest = &mut s.rest;
         put_u32(rest, self.devices.len() as u32);
@@ -172,7 +225,9 @@ impl Tree {
                 Operation::Stat => 2,
             });
         }
-        put_u64(rest, self.vanished);
+        // Entries that went mid-scan were counted for the whole scan, not
+        // by folder.
+        put_u64(rest, if top == DirId::ROOT { self.vanished } else { 0 });
         Some(s)
     }
 

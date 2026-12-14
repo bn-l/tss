@@ -38,9 +38,26 @@ pub struct Compacted {
 }
 
 impl Compacted {
+    /// An arena of no files, to copy folders' files into.
+    pub(crate) fn empty() -> Compacted {
+        Compacted {
+            files: Chunked::default(),
+            names: Names::packed(),
+            big: BigMap::new(),
+            order: Chunked::default(),
+            moved: Vec::new(),
+            covered: 0,
+        }
+    }
+
+    /// The copied files' records, names and oversized values.
+    pub(crate) fn into_arena(self) -> (Chunked<FileRec, ARENA_CHUNK>, Names, BigMap) {
+        (self.files, self.names, self.big)
+    }
+
     /// Adds the `len` files from `start` of `tree`'s arena to the end:
     /// where they now start.
-    fn copy(&mut self, tree: &Tree, start: u32, len: u32) -> u32 {
+    pub(crate) fn copy(&mut self, tree: &Tree, start: u32, len: u32) -> u32 {
         let at = u32::try_from(self.files.len()).expect("fewer than 2^32 files");
         for (place, name) in (start..start + len).zip(tree.file_names.from(start)) {
             self.files.push(tree.files[place as usize]);
@@ -156,12 +173,8 @@ impl Tree {
             return None;
         }
         let mut out = Compacted {
-            files: Chunked::default(),
-            names: Names::packed(),
-            big: BigMap::new(),
-            order: Chunked::default(),
-            moved: Vec::new(),
             covered: self.close_order.len(),
+            ..Compacted::empty()
         };
         for i in 0..self.close_order.len() {
             let (start, d) = self.close_order[i];

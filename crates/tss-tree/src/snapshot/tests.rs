@@ -113,6 +113,117 @@ fn a_tree_with_folders_taken_out_and_scanned_again_and_files_deleted_reads_back_
     );
 }
 
+/// A fresh scan of the generated folder `top` alone, its root named `name`.
+fn scanned_alone(sim: &tss_fakefs::Tree, top: EntryId, name: &[u8], seed: u64) -> Tree {
+    let scan = Scan::new(
+        MemFs::new(Arc::new(sim.clone())).rooted_at(top),
+        PathBuf::from("/"),
+        ScanOptions::default(),
+    );
+    let mut tree = None;
+    run_scan(&scan, 1 + (seed % 4) as usize, seed, |m| match m {
+        Message::Root { entry, .. } => tree = Some(Tree::new(name, &entry)),
+        Message::Chunk { dir, batch, subdirs } => tree.as_mut().expect("the root").apply_chunk(dir, &batch, &subdirs),
+        Message::Close { dir, status } => tree.as_mut().expect("the root").close_dir(dir, status),
+        Message::Stalled { .. } | Message::Resumed { .. } | Message::Total { .. } => {}
+    });
+    let mut tree = tree.expect("the root opened");
+    tree.finish();
+    tree
+}
+
+#[test]
+fn a_folder_cut_from_a_scan_of_a_folder_above_it_is_what_a_scan_of_it_alone_finds() {
+    let (mut parts, mut linked_across) = (0, 0);
+    for seed in 0..8 {
+        // Arrange: a scanned tree; every folder at its top two levels; and
+        // for each hard link, the folder holding the link's name but not
+        // the file's other name, so the file has names outside the part.
+        let sim = tss_fakefs::generate(&Shape::new(seed, 3_000));
+        let (tree, of) = scan(&sim, seed);
+        let above =
+            |e: EntryId| std::iter::successors(sim.entry(e).parent, |&p| sim.entry(p).parent).collect::<Vec<_>>();
+        let across = sim.ids().filter_map(|e| match sim.entry(e).kind {
+            Kind::HardLink(to) => {
+                let theirs = above(to);
+                let ours = above(e);
+                let common = ours.iter().position(|a| theirs.contains(a))?;
+                common.checked_sub(1).map(|i| ours[i])
+            }
+            _ => None,
+        });
+        let mut tops: Vec<EntryId> = sim
+            .children(EntryId::ROOT)
+            .iter()
+            .flat_map(|&c| std::iter::once(c).chain(sim.children(c).iter().copied()))
+            .chain(across)
+            .filter(|&c| matches!(&sim.entry(c).kind, Kind::Dir(d) if !d.unreadable) && of.contains_key(&c))
+            .collect();
+        tops.sort_unstable();
+        tops.dedup();
+        for top in tops {
+            let dir = of[&top];
+            let name = tree.path(dir);
+
+            // Act
+            let s = tree.sections_from(dir).expect("a finished folder");
+            let part = Tree::from_sections(&s).unwrap_or_else(|e| panic!("seed {seed}, {}: {e}", name.escape_ascii()));
+
+            // Assert
+            let alone = scanned_alone(&sim, top, &name, seed);
+            assert_same(&part, &alone, &format!("seed {seed}, {}", name.escape_ascii()));
+            assert_eq!(part.dead_files(), 0, "only the part's files, none of the rest");
+            parts += 1;
+            linked_across += usize::from(tree.shared(dir) > 0);
+        }
+    }
+    assert!(
+        parts > 50 && linked_across > 0,
+        "{parts} parts, {linked_across} sharing a file with names outside them"
+    );
+}
+
+#[test]
+fn a_folder_not_read_whole_isnt_cut_out_but_one_holding_a_folded_folder_keeps_it_folded() {
+    // Arrange: a scanned tree; at its top, its largest folder, one of that
+    // folder's folders folded, and an unreadable folder.
+    let sim = tss_fakefs::generate(&Shape::new(3, 3_000));
+    let (mut tree, of) = scan(&sim, 3);
+    let readable_dirs = |e: EntryId| -> Vec<EntryId> {
+        sim.children(e)
+            .iter()
+            .copied()
+            .filter(|&c| matches!(&sim.entry(c).kind, Kind::Dir(d) if !d.unreadable))
+            .collect()
+    };
+    let largest = readable_dirs(EntryId::ROOT)
+        .into_iter()
+        .max_by_key(|&c| tree.totals(of[&c]).items)
+        .expect("a folder at the top");
+    let inside = *readable_dirs(largest).first().expect("a folder inside it");
+    assert!(tree.fold(of[&inside]), "folded");
+    let unreadable = sim
+        .ids()
+        .find(|&e| matches!(&sim.entry(e).kind, Kind::Dir(d) if d.unreadable) && of.contains_key(&e))
+        .expect("an unreadable folder");
+
+    // Act
+    let folded = tree.sections_from(of[&inside]);
+    let unread = tree.sections_from(of[&unreadable]);
+    let holding = Tree::from_sections(&tree.sections_from(of[&largest]).expect("a folder read whole"))
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    // Assert
+    assert!(folded.is_none(), "a folded folder's contents aren't in the tree");
+    assert!(unread.is_none(), "an unreadable folder's contents aren't in the tree");
+    let kept = holding
+        .dir_at([sim.entry(inside).name.as_ref()])
+        .expect("the folded folder, by its name");
+    assert!(holding.flags(kept).contains(DirFlags::FOLDED));
+    assert_eq!(holding.totals(kept), tree.totals(of[&inside]), "its totals kept");
+    assert_eq!(holding.totals(DirId::ROOT), tree.totals(of[&largest]));
+}
+
 #[test]
 fn a_tree_still_being_scanned_isnt_written() {
     // Arrange: the root opened, its listing not yet closed.

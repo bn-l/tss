@@ -1749,6 +1749,14 @@ impl Tree {
         self.dir_names.plain(self.dirs[dir.index()].name_at)
     }
 
+    /// The folder below the root that the names in `relative` lead to, one
+    /// folder's name each: none if one isn't in the tree.
+    pub fn dir_at<'a>(&self, relative: impl IntoIterator<Item = &'a [u8]>) -> Option<DirId> {
+        relative.into_iter().try_fold(DirId::ROOT, |at, name| {
+            self.children(at).find(|&c| self.name(c) == name)
+        })
+    }
+
     /// `dir`'s path: the root's name, then each directory's down to `dir`.
     pub fn path(&self, dir: DirId) -> Vec<u8> {
         let mut chain: Vec<DirId> = std::iter::successors(Some(dir), |&d| self.parent(d)).collect();
