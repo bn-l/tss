@@ -1987,7 +1987,7 @@ fn with_a_filter_on_deleting_a_folder_warns_that_it_holds_files_the_filter_hides
 }
 
 #[test]
-fn once_a_message_has_gone_nothing_is_due_and_nothing_is_to_draw() {
+fn once_a_message_has_gone_nothing_but_the_room_left_is_due_and_nothing_is_to_draw() {
     // Arrange: a finished scan, and a message.
     let mut app = app(Options::default());
     frame(&mut app);
@@ -2006,7 +2006,15 @@ fn once_a_message_has_gone_nothing_is_due_and_nothing_is_to_draw() {
     // Assert
     assert!(waiting, "the message's end is due");
     assert!(!app.dirty, "nothing changed since the last frame");
-    assert_eq!(app.wake_in(), None, "an idle interface has nothing to do");
+    // Only the next ask of how much room is left, seconds off, whether or
+    // not the last answer has come yet.
+    let wake = app.wake_in();
+    assert_eq!(
+        wake,
+        app.space.wake_in(app.now),
+        "an idle interface has nothing else to do"
+    );
+    assert!(wake.is_none_or(|w| w > 0.0), "{wake:?}");
     assert_eq!(app.changes_shown(), crate::app::Shown::Nothing);
 }
 
