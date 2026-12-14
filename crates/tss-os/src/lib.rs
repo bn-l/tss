@@ -15,7 +15,8 @@
 //! Windows directories a buffer at a time; its parser is built and tested
 //! everywhere, its calls on Windows alone. [`snapshot`]: what a file is at
 //! a moment, and comparing two files byte for byte. On Windows, [`changed`]:
-//! when an open file last changed, and [`moving`]: moving a file by name.
+//! when an open file last changed, and [`moving`]: moving a file by one
+//! mover only, never over another.
 
 pub mod alloc;
 #[cfg(target_os = "macos")]
