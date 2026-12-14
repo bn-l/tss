@@ -82,19 +82,20 @@ fn a_full_queue_holds_its_senders_until_the_receiver_takes() {
     send.send(close(1)).expect("room");
     send.send(close(2)).expect("room");
     let waiting = thread::spawn(move || {
-        let started = Instant::now();
         send.send(close(3)).expect("the receiver is there");
-        started.elapsed()
+        Instant::now()
     });
     thread::sleep(SOON * 2);
 
     // Act
     let mut taken = Vec::new();
+    let taking = Instant::now();
     receive.take(&mut taken, SOON).expect("messages");
 
-    // Assert: the third waited for the take, then went in.
+    // Assert: the third went in only once the take had begun, however late
+    // its thread started.
     assert_eq!(dirs(&taken), [1, 2]);
-    assert!(waiting.join().expect("the sender finished") >= SOON);
+    assert!(waiting.join().expect("the sender finished") >= taking);
     taken.clear();
     receive.take(&mut taken, SOON).expect("the third");
     assert_eq!(dirs(&taken), [3]);
