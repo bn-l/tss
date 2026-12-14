@@ -49,7 +49,7 @@ Each tool scanned the tree once more just before each timed run. Each tool ran f
   <tr><td>du</td><td>98.4 s</td><td>804 MiB</td><td>207 s</td><td>38 MiB</td><td>584 s</td></tr>
 </table>
 
-The lowest value in each column is in bold. The benchmark tool can’t measure peak memory on Windows. The Linux and macOS runners don’t have enough memory to cache the whole tree, so scanning again there takes about as long as the first scan. GitHub’s runners use virtual disks, so every tool is slower there than on a local SSD. See [the full benchmarks](BENCHMARKS.md) for CPU times, the machines and the commands used.
+The lowest value in each column is in bold. The benchmark tool can’t measure peak memory on Windows. The Linux and macOS runners don’t have enough memory to cache the whole tree, so scanning again there takes about as long as the first scan. GitHub’s runners use virtual disks, so every tool is slower there than on a local SSD. On a first scan, differences of a few percent between tools are within how much these machines vary from run to run. See [the full benchmarks](BENCHMARKS.md) for CPU times, the machines and the commands used.
 
 ## Browsing and cleanup
 
