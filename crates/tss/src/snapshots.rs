@@ -1,7 +1,9 @@
 //! The scan cache (plan, section 10.2), on macOS only: a snapshot of each
 //! folder opened in the interface, which the next look at it opens at once
 //! and catches up with what FSEvents says changed since, reading only the
-//! folders named. Linux and Windows keep no history of changes to catch up
+//! folders named. A folder with no snapshot of its own opens from its part
+//! of a folder above it, as the home folder does from a scan of `/`.
+//! Linux and Windows keep no history of changes to catch up
 //! from, so there every look is a scan, and nothing is kept.
 
 pub use imp::Snapshots;
@@ -19,6 +21,7 @@ pub struct Reopened {
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
     use tracing::{info, warn};
@@ -71,23 +74,54 @@ mod imp {
             })
         }
 
-        /// The last snapshot, if it can be caught up with: it records where
-        /// in this volume's change history it was up to date, and that
-        /// history still reaches back there. Otherwise the folder is scanned
-        /// afresh, and the reason logged.
+        /// The last snapshot of the folder, if it can be caught up with: it
+        /// records where in its volume's change history it was up to date,
+        /// and that history still reaches back there. Failing that, the
+        /// nearest of a folder above it that can be, holding this folder
+        /// read whole, as a scan of `/` holds the home folder: this folder's
+        /// part of it, caught up with the changes in it alone. Otherwise the
+        /// folder is scanned afresh, and the reason logged.
         pub fn reopen(&mut self, path: &Path) -> Option<Reopened> {
-            let header = self.cache.load_header(&self.canonical, self.options)?;
-            self.estimate = header.allocated;
-            let cursor = self.can_catch_up(&header)?;
+            let own = self.cache.load_header(&self.canonical, self.options);
+            self.estimate = own.as_ref().and_then(|h| h.allocated);
+            let canonical = self.canonical.clone();
+            if let Some(reopened) = own.and_then(|h| self.catch_up(path, &canonical, &h, self.volume.as_deref())) {
+                return Some(reopened);
+            }
+            if self.refresh {
+                return None;
+            }
+            let folder = Path::new(std::ffi::OsStr::from_bytes(&canonical));
+            folder.ancestors().skip(1).find_map(|above| {
+                let root = names::to_bytes(above.as_os_str()).into_owned();
+                if !self.cache.has(&root, self.options) {
+                    return None;
+                }
+                info!(above = %above.display(), "the scan of a folder above this one is kept");
+                let header = self.cache.load_header(&root, self.options)?;
+                self.catch_up(path, &root, &header, tss_watch::volume_id(above).as_deref())
+            })
+        }
+
+        /// The snapshot of the folder `root`, this folder or one above it,
+        /// which `header` describes, caught up with from where it was, if it
+        /// can be: `volume` is the history of the volume `root` is on now.
+        fn catch_up(&self, path: &Path, root: &[u8], header: &Header, volume: Option<&str>) -> Option<Reopened> {
+            let cursor = self.can_catch_up(header, volume)?;
             let watch = tss_watch::Watch::start_from(path, Some(cursor))
                 .inspect_err(|e| warn!("can't replay the changes since the snapshot, so scanning afresh: {e}"))
                 .ok()?;
-            let (header, tree) = self.cache.load(&self.canonical, self.options)?;
+            let (header, tree) = self.cache.load(root, self.options)?;
             // Saved again by another tss since its header was read.
             if header.cursor != Some(cursor) {
                 info!("the snapshot changed as it was read; scanning afresh");
                 return None;
             }
+            let tree = if root == self.canonical {
+                tree
+            } else {
+                self.part_of(tree, root)?
+            };
             info!(cursor, "catching up with the changes since the snapshot");
             Some(Reopened {
                 tree,
@@ -97,9 +131,34 @@ mod imp {
             })
         }
 
+        /// This folder's part of `tree`, the scan of the folder `above` it:
+        /// none, the reason logged, if the scan didn't read it whole.
+        fn part_of(&self, tree: Tree, above: &[u8]) -> Option<Tree> {
+            let below = self.canonical.strip_prefix(above)?;
+            let Some(top) = tree.dir_at(below.split(|&b| b == b'/').filter(|n| !n.is_empty())) else {
+                info!("scanning afresh: the scan of the folder above doesn't hold this one");
+                return None;
+            };
+            let Some(sections) = tree.sections_from(top) else {
+                info!("scanning afresh: the scan of the folder above didn't read this one whole");
+                return None;
+            };
+            drop(tree);
+            let part = Tree::from_sections(&sections)
+                .inspect_err(|e| {
+                    warn!("can't take this folder from the scan of the one above, so scanning afresh: {e}")
+                })
+                .ok()?;
+            info!(
+                entries = part.totals(DirId::ROOT).items,
+                "this folder taken from the scan of the one above"
+            );
+            Some(part)
+        }
+
         /// The cursor to catch up from, if the snapshot `header` describes
-        /// can be.
-        fn can_catch_up(&self, header: &Header) -> Option<u64> {
+        /// can be, `volume` being the history of the volume it is of now.
+        fn can_catch_up(&self, header: &Header, volume: Option<&str>) -> Option<u64> {
             let fresh = |why: &str| {
                 info!("scanning afresh: {why}");
                 None
@@ -107,10 +166,10 @@ mod imp {
             if self.refresh {
                 return fresh("--refresh");
             }
-            let (Some(cursor), Some(volume)) = (header.cursor, header.volume_id.as_deref()) else {
+            let (Some(cursor), Some(header_volume)) = (header.cursor, header.volume_id.as_deref()) else {
                 return fresh("the snapshot records no place in a change history");
             };
-            if self.volume.as_deref() != Some(volume) {
+            if volume != Some(header_volume) {
                 return fresh("the volume's change history isn't the one the snapshot was made in");
             }
             if tss_watch::current_cursor().is_none_or(|now| cursor > now) {
@@ -212,7 +271,7 @@ mod imp {
             let here = snapshots(Some("V"), false);
 
             // Act
-            let caught_up = |s: &Snapshots, h: Header| s.can_catch_up(&h);
+            let caught_up = |s: &Snapshots, h: Header| s.can_catch_up(&h, s.volume.as_deref());
 
             // Assert
             assert_eq!(caught_up(&here, header(Some(now), Some("V"))), Some(now));

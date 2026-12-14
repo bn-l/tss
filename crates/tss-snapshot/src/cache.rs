@@ -42,6 +42,12 @@ impl Cache {
         self.dir.join(format!("{h:016x}.tss"))
     }
 
+    /// True when a snapshot of `root`, scanned as `options` say, is kept,
+    /// unread: whether it is one is for reading it to say.
+    pub fn has(&self, root: &[u8], options: u64) -> bool {
+        self.file(root, options).is_file()
+    }
+
     /// Reads only the header of `root`'s cached snapshot (without decompressing
     /// the tree's frames), returning `None` if absent, mismatched, or damaged.
     pub fn load_header(&self, root: &[u8], options: u64) -> Option<Header> {

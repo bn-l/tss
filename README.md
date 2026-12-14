@@ -61,7 +61,7 @@ The three tabs share the same marks. You can mark files in one tab and review th
 
 ## Scans and reports
 
-tss keeps the results up to date as files change. On macOS it also saves the scan. When you reopen a folder, tss only scans what’s changed.
+tss keeps the results up to date as files change. On macOS it also saves the scan. When you reopen a folder, or open one inside a folder you’ve scanned, tss only scans what’s changed.
 
 The default memory limit is 1 GiB. When tss reaches it, it keeps just the totals for some folders it’s finished scanning. The totals stay exact.
 

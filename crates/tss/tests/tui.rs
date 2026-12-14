@@ -837,6 +837,71 @@ fn a_folder_opened_again_catches_up_reading_only_what_changed_and_ends_as_a_fres
     assert_eq!(reopened, fresh);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_inside_one_scanned_before_opens_from_that_scan_and_catches_up_with_what_changed_in_it() {
+    // Arrange: a tree with a folder in it holding a dozen folders, as a
+    // home folder is in `/`. A first run saves the tree's scan.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let tree = std::fs::canonicalize(dir.path()).expect("its real path").join("tree");
+    let inner = tree.join("home");
+    for d in 0..10 {
+        let folder = inner.join(format!("d{d}"));
+        fs::create_dir_all(&folder).expect("a folder");
+        fs::write(folder.join("f.bin"), vec![1u8; 10_000]).expect("a file");
+    }
+    fs::create_dir_all(inner.join("deep/x/y")).expect("folders");
+    fs::write(inner.join("deep/x/y/grows.bin"), vec![1u8; 10_000]).expect("a file");
+    fs::create_dir_all(tree.join("elsewhere")).expect("a folder outside");
+    fs::write(tree.join("elsewhere/f.bin"), vec![1u8; 50_000]).expect("a file outside");
+    let cache = dir.path().join("cache");
+    scanned_once(&tree, &cache, &[]);
+
+    // Act: inside the folder, a file added, a folder deleted and a file
+    // three levels down grown; outside it, a file added. Then tss on the
+    // folder, after macOS has recorded the changes (see above).
+    fs::write(inner.join("d0/new.bin"), vec![2u8; 200_000]).expect("a new file");
+    fs::remove_dir_all(inner.join("d1")).expect("a folder deleted");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(inner.join("deep/x/y/grows.bin"))
+        .and_then(|mut f| f.write_all(&vec![3u8; 500_000]))
+        .expect("grown in place");
+    fs::write(tree.join("elsewhere/new.bin"), vec![4u8; 70_000]).expect("a file added outside");
+    std::thread::sleep(Duration::from_secs(2));
+    let mut second = Session::run(
+        tempfile::tempdir().expect("state"),
+        &[&inner.to_string_lossy()],
+        &[("TSS_CACHE_DIR", &cache.to_string_lossy())],
+    );
+    wait_logged(&second, "caught up with the changes since the snapshot");
+    second.press(b"q");
+    assert_eq!(second.end(), 0);
+    let log = second.log();
+
+    // Assert: it opened from the tree's scan and caught up, reading only
+    // the few folders the changes named; what it saved of the folder is
+    // what a fresh scan of it finds.
+    assert!(log.contains("catching up with the changes since the snapshot"), "{log}");
+    assert!(!log.contains("scanning afresh"), "{log}");
+    let folders: usize = log
+        .lines()
+        .find(|l| l.contains("caught up with the changes"))
+        .and_then(|l| l.split("folders=").nth(1))
+        .and_then(|n| n.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("how many folders it read");
+    assert!((1..=6).contains(&folders), "read {folders} of 14 folders:\n{log}");
+    let inner_bytes = inner.as_os_str().as_encoded_bytes();
+    let saved = snapshots(&cache)
+        .into_iter()
+        .find(|f| tss_snapshot::read(f).is_ok_and(|(h, _)| h.root == inner_bytes))
+        .expect("the folder's own scan saved");
+    let reopened = every_folder(&[std::ffi::OsStr::new("-f"), saved.as_os_str()]);
+    let fresh = every_folder(&[inner.as_os_str()]);
+    assert_eq!(reopened, fresh);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn on_linux_no_scan_is_kept_and_there_is_no_cache_flag() {
