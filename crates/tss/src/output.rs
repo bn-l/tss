@@ -78,7 +78,11 @@ impl<W: Write> Printer<W> {
                 Kept::Totals(_) => Err(io::Error::other(STRINGS.cli.folded_whole)),
             },
             Format::NcduJson => match (&finished.kept, first) {
-                (Kept::Tree(tree), true) => tss_snapshot::ncdu::export(tree, &mut self.out, tss_os::time::unix_now()),
+                (Kept::Tree(tree), true) => {
+                    tss_snapshot::ncdu::export(tree, &mut self.out, tss_os::time::unix_now())?;
+                    crate::say_folded(tree);
+                    Ok(())
+                }
                 (Kept::Tree(_), false) => Err(io::Error::other(STRINGS.cli.ncdu_one)),
                 (Kept::Totals(_), _) => Err(io::Error::other(STRINGS.cli.ncdu_whole)),
             },

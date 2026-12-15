@@ -1349,6 +1349,62 @@ fn a_small_memory_limit_folds_folders_and_every_total_printed_stays_the_same() {
     );
 }
 
+#[test]
+fn an_ncdu_export_of_a_tree_folded_to_its_memory_limit_keeps_every_size_and_says_what_it_lacks() {
+    // Arrange: some thousands of files in folders, more than the limit
+    // keeps.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    for d in 0..30 {
+        let folder = tree.join(format!("d{d:02}/inner"));
+        fs::create_dir_all(&folder).expect("a folder");
+        for f in 0..100 {
+            fs::write(
+                folder.join(format!("a-rather-long-file-name-{f:03}.bin")),
+                vec![1u8; 1_000 + f],
+            )
+            .expect("a file");
+        }
+    }
+    let export = s.state("out.json");
+    let shown = |extra: &[&OsStr]| {
+        let mut args = vec![
+            OsStr::new("-n"),
+            OsStr::new("--format=json"),
+            OsStr::new("-d"),
+            OsStr::new("1"),
+        ];
+        args.extend(extra);
+        s.tss(args)
+    };
+
+    // Act
+    let written = s.tss([
+        OsStr::new("--memory-limit"),
+        OsStr::new("80K"),
+        OsStr::new("-o"),
+        export.as_os_str(),
+        tree.as_os_str(),
+    ]);
+    let read = shown(&[OsStr::new("-f"), export.as_os_str()]);
+    let scanned = shown(&[tree.as_os_str()]);
+
+    // Assert: written, every size kept, and what is left out said.
+    assert!(written.status.success(), "{}", stderr(&written));
+    assert!(stderr(&written).contains("--memory-limit"), "{}", stderr(&written));
+    let sizes = |out: &Output| {
+        let t = totals(out);
+        let folders: Vec<(Json, Json)> = t["folders"]
+            .as_array()
+            .expect("folders")
+            .iter()
+            .map(|f| (f[0].clone(), f[1].clone()))
+            .collect();
+        (t["allocated"].clone(), folders)
+    };
+    assert_eq!(sizes(&read), sizes(&scanned));
+}
+
 /// Each file's size on disk below the sandbox's tree, by name, as
 /// `tss -t` lists them, with `extra` given.
 fn sizes_on_disk(s: &Sandbox, extra: &[&str]) -> std::collections::HashMap<String, u64> {

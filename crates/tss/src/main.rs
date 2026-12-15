@@ -514,10 +514,27 @@ fn write_output(file: &Path, path: &Path, settings: &Settings, tree: &tss_tree::
             } else {
                 tss_os::fs::write_atomic(file, |out| export(tree, out, packed, now))?;
             }
+            say_folded(tree);
         }
     }
     info!(path = %file.display(), "the scan written");
     Ok(())
+}
+
+/// Says on stderr how many folders of `tree` an ncdu export left the
+/// contents of out, folded to keep within the memory limit: it can only
+/// give their sizes.
+pub(crate) fn say_folded(tree: &tss_tree::Tree) {
+    let count = tree
+        .top_down(DirId::ROOT)
+        .into_iter()
+        .filter(|&d| tree.flags(d).contains(tss_tree::DirFlags::FOLDED))
+        .count();
+    if count > 0 {
+        let said = fill(STRINGS.cli.export_folded, &[("count", &count)]);
+        warn!("{said}");
+        eprintln!("{}", fill(STRINGS.cli.error, &[("error", &said)]));
+    }
 }
 
 /// What `-o` writes, told by the file's name.

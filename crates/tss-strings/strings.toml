@@ -1018,6 +1018,8 @@ summary_whole = "-s prints totals, and folded stacks and ncdu exports need the w
 folded_whole = "folded stacks need the whole tree: leave out -s"
 ncdu_one = "an ncdu export holds one folder: give one PATH"
 ncdu_whole = "an ncdu export needs the whole tree: leave out -s"
+# Warned of after an ncdu export of a tree folded to its memory limit.
+export_folded = "{count} folders were folded to keep within the memory limit: the export keeps their sizes, not what they hold; a higher --memory-limit keeps it all"
 ncdu_unfiltered = "an ncdu export holds everything, so it can't be filtered"
 # What tss was doing when something failed, said before the reason.
 running = "running the interface"
