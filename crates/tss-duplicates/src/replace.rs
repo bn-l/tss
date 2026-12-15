@@ -23,6 +23,7 @@
 //! or doesn't; so all a crash can leave is the temporary file, and
 //! [`recover`] removes it.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -31,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::json;
 use tracing::{debug, info, warn};
 use tss_delete::{Journal, Protect, hex, unhex};
+use tss_os::identity::FileIdentity;
 use tss_os::snapshot::{Compared, Snapshot, same_bytes};
 use tss_scan::names;
 use tss_strings::{STRINGS, fill};
@@ -205,6 +207,8 @@ impl Replacer {
             }
         };
         let mut pending = ready.into_iter().zip(ids);
+        // Each original as linking to it here last left it.
+        let mut linked = HashMap::new();
         while let Some(((i, r), id)) = pending.next() {
             before_each();
             if stop.load(Ordering::Relaxed) {
@@ -215,7 +219,7 @@ impl Replacer {
                 }
                 return;
             }
-            each(i, self.act(r, id, how, before_rename));
+            each(i, self.act(r, id, how, &mut linked, before_rename));
         }
     }
 
@@ -265,7 +269,25 @@ impl Replacer {
     /// written down, and renames it over the copy once both are checked
     /// again. A name taken since it was chosen gets another, written down
     /// in its turn.
-    fn act(&self, mut r: Ready, mut id: u64, how: How, before_rename: &mut impl FnMut()) -> Result<(), Refused> {
+    fn act(
+        &self,
+        mut r: Ready,
+        mut id: u64,
+        how: How,
+        linked: &mut HashMap<FileIdentity, Snapshot>,
+        before_rename: &mut impl FnMut(),
+    ) -> Result<(), Refused> {
+        // Linking changes the original's change time, and with it the one
+        // sign of an edit made in place since the pair was compared, its
+        // length and time kept: so it is checked whole first, as it was
+        // compared or, linked to already here, as that left it.
+        if how == How::Link {
+            r.snap_o = linked.get(&r.snap_o.identity).copied().unwrap_or(r.snap_o);
+            if let Err(why) = matches_snapshot(&r.original, r.snap_o) {
+                let _ = self.journal.failed(id);
+                return Err(why);
+            }
+        }
         let mut tries = 0;
         loop {
             match make_raw(&r.temp, &r.original, how) {
@@ -323,6 +345,11 @@ impl Replacer {
 
         match result {
             Ok(()) => {
+                if how == How::Link
+                    && let Ok(Some(now)) = Snapshot::at(&abs_orig)
+                {
+                    linked.insert(now.identity, now);
+                }
                 if let Err(e) = self.journal.done(id) {
                     warn!("replaced, but can't write the journal: {e}");
                 }

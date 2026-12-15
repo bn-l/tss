@@ -2378,6 +2378,62 @@ fn finder_handles_empty_group_and_worker_panic_without_deadlock() {
     assert!(second.is_some());
 }
 
+#[cfg(unix)]
+#[test]
+fn an_original_edited_in_place_after_it_was_compared_its_length_and_time_kept_is_never_linked_to_or_cloned() {
+    use std::sync::atomic::AtomicBool;
+    use tss_delete::{Journal, Protect};
+
+    for how in [replace::How::Link, replace::How::Clone] {
+        // Arrange: a pair of copies, and an original whose byte 10 another
+        // program changes in place once all are compared, putting its time
+        // back.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bytes: Vec<u8> = (0..4096u32).map(|i| i as u8).collect();
+        let (orig_path, copy_path) = (dir.path().join("original"), dir.path().join("copy"));
+        std::fs::write(&orig_path, &bytes).expect("orig");
+        std::fs::write(&copy_path, &bytes).expect("copy");
+        let seen = |p: &Path| {
+            let m = std::fs::metadata(p).expect("meta");
+            Candidate {
+                dir: tss_tree::DirId::ROOT,
+                name: p.file_name().expect("name").as_encoded_bytes().to_vec(),
+                size: m.len(),
+                allocated: m.len(),
+                mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
+                path: p.to_owned(),
+                data: None,
+            }
+        };
+        let pairs = [(seen(&copy_path), seen(&orig_path))];
+        let replacer = replace::Replacer::new(
+            Protect::new(None, &dir.path().join("root"), &[]),
+            Journal::at(dir.path().join("journal.jsonl")),
+        );
+        let edit = || {
+            let then = std::fs::metadata(&orig_path).expect("meta").modified().expect("time");
+            let file = std::fs::OpenOptions::new().write(true).open(&orig_path).expect("open");
+            std::os::unix::fs::FileExt::write_at(&file, &[245], 10).expect("edit in place");
+            file.set_modified(then).expect("time put back");
+        };
+
+        // Act
+        let mut results = Vec::new();
+        replacer.replace_all(&pairs, how, &AtomicBool::new(false), edit, |_, r| results.push(r));
+
+        // Assert: the copy keeps its own bytes, whatever came of it; a link
+        // is refused. (On Linux a clone is made as it is compared, by the
+        // system, before the edit.)
+        assert_eq!(std::fs::read(&copy_path).expect("copy"), bytes, "{how:?}: {results:?}");
+        if how == replace::How::Link {
+            assert!(
+                matches!(&results[..], [Err(replace::Refused::Changed(_))]),
+                "{results:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn replace_refuses_when_original_mutates_between_compare_and_rename() {
     use tss_delete::{Journal, Protect};
