@@ -1348,6 +1348,19 @@ pub fn act(app: &mut App, action: Action) {
     if d.before.is_some() {
         return;
     }
+    let on_copies = matches!(
+        action,
+        Action::Mark
+            | Action::Reference
+            | Action::Original
+            | Action::Replace(_)
+            | Action::Delete
+            | Action::DeleteForGood
+    );
+    if on_copies && d.rows.is_empty() {
+        app.say(app.words.duplicates.none_here);
+        return;
+    }
     let last = d.rows.len().saturating_sub(1);
     match action {
         Action::Down => d.cursor = (d.cursor + 1).min(last),
@@ -1375,9 +1388,19 @@ pub fn act(app: &mut App, action: Action) {
             d.cursor = d.rows.iter().position(|r| *r == Row::Group(group)).unwrap_or(0);
         }
         Action::Pause => {
-            if let Some(f) = &d.finder {
-                f.set_paused(!f.paused());
-            }
+            let w = &app.words.duplicates;
+            let said = match &d.finder {
+                Some(f) if !d.done() => {
+                    f.set_paused(!f.paused());
+                    if f.paused() {
+                        w.reading_paused
+                    } else {
+                        w.reading_resumed
+                    }
+                }
+                _ => w.not_reading,
+            };
+            app.say(said);
         }
         Action::Reference => {
             let chosen = match d.rows.get(d.cursor) {
@@ -1426,14 +1449,16 @@ pub fn act(app: &mut App, action: Action) {
                 Some(Row::Group(g)) => markable(&d.list[*g]).collect(),
                 None => return,
             };
-            if items.iter().all(|i| app.marks.contains(i)) {
+            d.cursor = (d.cursor + 1).min(last);
+            if items.is_empty() {
+                app.say(app.words.duplicates.nothing_markable);
+            } else if items.iter().all(|i| app.marks.contains(i)) {
                 for i in &items {
                     app.marks.remove(i);
                 }
             } else {
                 app.marks.extend(items);
             }
-            d.cursor = (d.cursor + 1).min(last);
         }
         // K makes the chosen copy its group's original.
         Action::Original => {
@@ -1467,7 +1492,9 @@ pub fn act(app: &mut App, action: Action) {
             match plan_all(d, tree, &picked, how) {
                 Ok(plan) => {
                     replacing::ask(app, Some(plan));
-                    if left_out > 0 {
+                    // Only beside the dialog: unopened, what it said stays.
+                    let asking = matches!(app.overlay, Some(crate::app::Overlay::Replace(_)));
+                    if asking && left_out > 0 {
                         app.say(tss_strings::fill(
                             app.words.duplicates.not_copies,
                             &[("count", &left_out)],

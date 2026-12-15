@@ -59,6 +59,21 @@ pub fn until_asking(app: &mut App) {
     });
 }
 
+/// `app`, deleting into a stand-in Trash in `dir`, beside the folder
+/// `home` it scanned there, as `d` and `y` do.
+pub fn into_trash(app: App, dir: &std::path::Path) -> App {
+    let deleter = tss_delete::Deleter::new(
+        tss_delete::Mode::Folder(dir.join("trash")),
+        tss_delete::Protect::new(None, &dir.join("home"), &[]),
+        tss_delete::Journal::at(dir.join("journal.jsonl")),
+    );
+    app.with_changes(crate::delete::Changes {
+        deleter: Some(Arc::new(deleter)),
+        replacer: None,
+        between: None,
+    })
+}
+
 /// A key pressed, then a pass of the loop.
 pub fn press(app: &mut App, code: KeyCode) {
     app.handle(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));

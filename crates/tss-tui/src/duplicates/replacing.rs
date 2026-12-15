@@ -109,6 +109,7 @@ pub fn ask(app: &mut App, plan: Option<Plan>) {
         return;
     }
     if app.changes.is_none() {
+        app.say(app.words.message.view_only);
         return;
     }
     if app.replacing.is_some() {
@@ -116,7 +117,7 @@ pub fn ask(app: &mut App, plan: Option<Plan>) {
         return;
     }
     if plan.as_ref().is_some_and(|p| app.mutating_at(&p.items())) {
-        app.say(w.scanning);
+        app.say(if app.job_running() { w.deleting } else { w.scanning });
         return;
     }
     match plan {
@@ -482,6 +483,8 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, plan: &Plan) {
         border: th.accent,
         lines: &lines,
         keys: w.keys,
+        waiting: app.mutating_at(&plan.items()).then_some(app.words.dialog.settling),
+        too_short: app.words.dialog.too_short,
     }
     .draw(th, buf, area);
     // Drawn whole: what it asks is on screen, so a key may confirm it.

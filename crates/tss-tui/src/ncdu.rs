@@ -409,10 +409,35 @@ pub fn act(app: &mut App, action: Action) {
             _ => {}
         },
         Action::Parent => app.go_up(),
-        Action::Sort(by) => app.sort_by(by),
+        // The largest files are by size alone: sorting, or folders first,
+        // or hidden files, would change nothing.
+        Action::Sort(_) | Action::FoldersFirst | Action::ShowHidden if app.list.largest => {
+            app.say(app.words.message.largest_by_size);
+        }
+        Action::Sort(by) => {
+            app.sort_by(by);
+            let m = &app.words.message;
+            let how = match (by, app.list.reverse) {
+                (NcduSort::Size, false) => m.by_size,
+                (NcduSort::Size, true) => m.by_size_reverse,
+                (NcduSort::Name, false) => m.by_name,
+                (NcduSort::Name, true) => m.by_name_reverse,
+                (NcduSort::Items, false) => m.by_items,
+                (NcduSort::Items, true) => m.by_items_reverse,
+                (NcduSort::Modified, false) => m.by_modified,
+                (NcduSort::Modified, true) => m.by_modified_reverse,
+            };
+            app.say(tss_strings::fill(m.sorted, &[("how", &how)]));
+        }
         Action::FoldersFirst => {
             app.list.dirs_first = !app.list.dirs_first;
             app.save(&NCDU_FOLDERS_FIRST, &app.list.dirs_first.clone());
+            let m = &app.words.message;
+            app.say(if app.list.dirs_first {
+                m.folders_first
+            } else {
+                m.folders_mixed
+            });
         }
         Action::ShowItems => {
             app.list.show_count = !app.list.show_count;
@@ -430,6 +455,12 @@ pub fn act(app: &mut App, action: Action) {
                 Hidden::Show
             };
             app.save(&NCDU_HIDDEN, &hidden);
+            let m = &app.words.message;
+            app.say(if app.list.hide_hidden {
+                m.hidden_left_out
+            } else {
+                m.hidden_shown
+            });
         }
         Action::Largest => {
             app.list.largest = !app.list.largest;
@@ -509,25 +540,51 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let here = view.dir_entry(app.cwd);
     let total = here.allocated.max(1);
 
-    // The column headers.
+    // The column headers, the one the list is sorted by with which way:
+    // sizes, counts and dates go down from the first row, or up; names
+    // go A to Z, up, or back.
     let head = Ink::new(th.faint, th.bg);
+    let way = if app.list.reverse == (app.list.sort == NcduSort::Name) {
+        words.ncdu.descending
+    } else {
+        words.ncdu.ascending
+    };
+    let heading = |name: &str, by: NcduSort| match app.list.sort == by && !app.list.largest {
+        true => format!("{name} {way}"),
+        false => name.to_owned(),
+    };
     let mut hx = r.x + 2;
-    hx = ui::put(buf, hx, r.y, &format!("{:>10}", words.ncdu.size), 10, head) + 1;
+    hx = ui::put(
+        buf,
+        hx,
+        r.y,
+        &format!("{:>10}", heading(words.ncdu.size, NcduSort::Size)),
+        10,
+        head,
+    ) + 1;
     ui::put(buf, hx, r.y, words.ncdu.graph, BAR_W, head);
     hx += BAR_W + 1;
     hx = ui::put(buf, hx, r.y, &format!("{:>6}", "%"), 6, head) + 1;
     if app.list.show_count {
-        hx = ui::put(buf, hx, r.y, &format!("{:>9}", words.ncdu.items), 9, head) + 1;
+        hx = ui::put(
+            buf,
+            hx,
+            r.y,
+            &format!("{:>9}", heading(words.ncdu.items, NcduSort::Items)),
+            9,
+            head,
+        ) + 1;
     }
     if app.list.show_mtime {
-        hx = ui::put(buf, hx, r.y, &format!("{:>11}", words.ncdu.modified), 11, head) + 1;
+        let modified = heading(words.ncdu.modified, NcduSort::Modified);
+        hx = ui::put(buf, hx, r.y, &format!("{modified:>11}"), 11, head) + 1;
     }
     let title = if app.list.largest {
-        words.ncdu.largest
+        words.ncdu.largest.to_owned()
     } else {
-        words.ncdu.name
+        heading(words.ncdu.name, NcduSort::Name)
     };
-    ui::put(buf, hx + 2, r.y, title, r.right().saturating_sub(hx + 2), head);
+    ui::put(buf, hx + 2, r.y, &title, r.right().saturating_sub(hx + 2), head);
     app.regions.list = Some((Rect::new(r.x, r.y + 1, r.width, body as u16), scroll));
 
     let now_secs = tss_os::time::unix_now();
@@ -600,6 +657,18 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             let ink = if look.inverted { look.text } else { th.warn };
             ui::put(buf, r.right() - 2, y, spin, 1, Ink::new(ink, bg));
         }
+    }
+    // The largest files being worked out, none yet: said, not an empty list.
+    if app.list.largest && rows.is_empty() && app.list.working() {
+        let s = format!("{} {}", ui::spinner(app.now, th.ascii), words.ncdu.largest_working);
+        ui::put(
+            buf,
+            r.x + 2,
+            r.y + 1,
+            &s,
+            r.width.saturating_sub(4),
+            Ink::new(th.dim, th.bg),
+        );
     }
     // The footer, as in ncdu.
     let fy = r.bottom() - 1;

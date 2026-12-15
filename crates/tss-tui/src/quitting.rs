@@ -85,6 +85,8 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect) {
         border: th.accent,
         lines: &lines,
         keys: w.keys,
+        waiting: None,
+        too_short: app.words.dialog.too_short,
     }
     .draw(th, buf, area);
     // Drawn whole: what it asks is on screen, so a key may answer it.

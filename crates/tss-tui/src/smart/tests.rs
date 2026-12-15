@@ -1313,3 +1313,83 @@ fn passes_of_the_loop_while_the_first_match_runs_queue_no_second_one_behind_it()
     assert!(waited, "the match waited for the tag");
     assert!(app.smart.found.done(), "{}", app.smart.found.waiting_for());
 }
+
+/// The status bar of the frame drawn last.
+fn status_bar(app: &mut App) -> String {
+    screen_rows(&frame(app)).pop().unwrap_or_default()
+}
+
+#[test]
+fn smart_keys_say_what_they_did_or_why_they_couldnt() {
+    // Arrange
+    let home = home();
+    let mut app = app(&home, Options::default());
+    let s = &STRINGS.smart;
+    let mut wrong = Vec::new();
+    let mut check = |what: &str, bar: String, says: &str| {
+        if !bar.contains(says) {
+            wrong.push(format!("{what}: wanted {says:?}, the bar says {:?}", bar.trim_end()));
+        }
+    };
+
+    // Act, assert: Space on the protected items' line.
+    choose(&mut app, |_, r| r == Row::Group(Group::Level(Level::Protected)));
+    press(&mut app, KeyCode::Char(' '));
+    check("Space on Protected", status_bar(&mut app), s.nothing_markable);
+
+    // d with nothing marked, on a group's line.
+    choose(&mut app, |_, r| r == Row::Group(Group::Level(Level::Safe)));
+    press(&mut app, KeyCode::Char('d'));
+    check("d on a group's line", status_bar(&mut app), s.choose_one);
+
+    // r on the cache's line: its folder.
+    choose_item(&mut app, &home, "cache");
+    let cache = item(&app, &home, "cache").folder();
+    let path = tss_scan::names::escape(&app.tree().expect("a tree").path(cache)).into_owned();
+    press(&mut app, KeyCode::Char('r'));
+    let rescanning = tss_strings::fill(STRINGS.message.rescanning, &[("path", &path)]);
+    check("r on an item", status_bar(&mut app), &rescanning);
+
+    // d with an item marked: checked again, as long as that takes, before
+    // the dialog opens.
+    let mut app = self::app(&home, Options::default());
+    choose_item(&mut app, &home, "cache");
+    press(&mut app, KeyCode::Char(' '));
+    app.handle(&crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+        KeyCode::Char('d'),
+        crossterm::event::KeyModifiers::NONE,
+    )));
+    let mut buf = ratatui::buffer::Buffer::empty(AREA);
+    crate::frame::render(&mut app, &mut buf, AREA);
+    check("d, checking", screen_rows(&buf).pop().unwrap_or_default(), s.checking);
+    until_asking(&mut app);
+    let asking = status_bar(&mut app);
+
+    // s before anything is matched.
+    let (engine, _) = on_disk(&home.root);
+    let mut fresh = App::new(
+        engine,
+        Options {
+            tab: Tab::Smart,
+            smart: Some(rules(&home.root)),
+            ..Options::default()
+        },
+    );
+    fresh.handle(&crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+        KeyCode::Char('s'),
+        crossterm::event::KeyModifiers::NONE,
+    )));
+    let mut buf = ratatui::buffer::Buffer::empty(AREA);
+    crate::frame::render(&mut fresh, &mut buf, AREA);
+    check(
+        "s before matching",
+        screen_rows(&buf).pop().unwrap_or_default(),
+        s.still_finding,
+    );
+
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    assert!(
+        !asking.contains(s.checking),
+        "still checking with the dialog open: {asking:?}"
+    );
+}

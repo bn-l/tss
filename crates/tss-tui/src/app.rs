@@ -173,6 +173,8 @@ pub struct Regions {
     /// The status bar's unreadable count: its first and last column, and
     /// its row.
     pub unreadable: Option<(u16, u16, u16)>,
+    /// How wide the last frame was.
+    pub width: u16,
 }
 
 /// What the interface starts with.
@@ -379,6 +381,9 @@ pub struct App {
     /// all it replays happened before any was read, so each is read once.
     replay_read: std::collections::HashSet<DirId>,
     listings: (crossbeam_channel::Sender<Read>, crossbeam_channel::Receiver<Read>),
+    /// What a thread an action started says for the status bar once it
+    /// knows, as the one putting paths on the clipboard does if it fails.
+    notes: (crossbeam_channel::Sender<String>, crossbeam_channel::Receiver<String>),
     /// The info panel's breakdown by type and extension, for the folder it
     /// shows.
     pub info_breakdown: crate::below::Below<crate::info::Breakdown>,
@@ -408,7 +413,11 @@ pub struct App {
     pub telemetry: crate::telemetry::Telemetry,
     /// The room left on the volume of the folder on screen.
     pub space: crate::space::Space,
-    message: Option<(String, f64)>,
+    /// What a key did, or why it couldn't, and when it was first drawn: its
+    /// few seconds count from then, so one said as a shell or the file
+    /// manager hands back, the loop's clock still where it was before, is
+    /// seen for all of them.
+    message: Option<(String, Option<f64>)>,
     /// What a delete or replace ended with, on the status bar until the
     /// next key: after minutes of it, a few seconds is easily missed.
     outcome: Option<String>,
@@ -505,6 +514,7 @@ impl App {
             replaced: 0,
             replay_read: std::collections::HashSet::new(),
             listings: crossbeam_channel::unbounded(),
+            notes: crossbeam_channel::unbounded(),
             rescan_all: false,
             info_breakdown: crate::below::Below::default(),
             followed: None,
@@ -1302,20 +1312,52 @@ impl App {
     /// in again as the scan reads it. The top folder's is a fresh scan of
     /// everything behind the tree on screen.
     pub fn rescan(&mut self, dir: DirId) {
+        self.rescan_each(vec![dir]);
+    }
+
+    /// Scans folders `dirs` again, as [`App::rescan`] does each, and says
+    /// which: one inside another of them is scanned with it.
+    pub fn rescan_each(&mut self, mut dirs: Vec<DirId>) {
+        let words = &self.words.message;
         if self.view_only {
-            self.say(self.words.message.view_only);
+            self.say(words.view_only);
             return;
         }
-        // While everything is scanned again, that scan reads it.
-        if self.incoming.is_some() || self.mutating_at(&[Item::Dir(dir)]) {
-            self.say(self.words.message.rescan_busy);
+        let Some(tree) = self.tree() else {
+            return;
+        };
+        dirs.sort_unstable();
+        dirs.dedup();
+        let outer: Vec<DirId> = dirs
+            .iter()
+            .copied()
+            .filter(|&d| !dirs.iter().any(|&o| o != d && tree.is_within(d, o)))
+            .collect();
+        let said = match outer.as_slice() {
+            [] => {
+                self.say(words.nothing_to_rescan);
+                return;
+            }
+            [one] => {
+                let path = tss_scan::names::escape(&tree.path(*one)).into_owned();
+                tss_strings::fill(words.rescanning, &[("path", &path)])
+            }
+            many => tss_strings::fill(words.rescanning_many, &[("count", &many.len())]),
+        };
+        // While everything is scanned again, that scan reads them.
+        let items: Vec<Item> = outer.iter().copied().map(Item::Dir).collect();
+        if self.incoming.is_some() || self.mutating_at(&items) {
+            self.say(words.rescan_busy);
             return;
         }
-        if dir == DirId::ROOT {
-            self.scan_everything_again();
-        } else {
-            self.start_rescan(dir);
+        for dir in outer {
+            if dir == DirId::ROOT {
+                self.scan_everything_again();
+            } else {
+                self.start_rescan(dir);
+            }
         }
+        self.say(said);
     }
 
     /// True while anything changes the tree or the disk: a scan, catching
@@ -1608,14 +1650,18 @@ impl App {
                 .is_some_and(|at| self.now - at >= SCANNING_SHOWN_AFTER)
     }
 
-    /// Whether a tab's figure is still being worked out: the Smart tab's
-    /// matches, or the Duplicates tab's search. Its spinner turns by its
-    /// name until it is done, whatever tab shows.
+    /// Whether something shown is still being worked out, a spinner
+    /// turning by it: the Smart tab's matches or the Duplicates tab's
+    /// search, by its name whatever tab shows; a delete or replace; marked
+    /// items checked again; the largest files; or the filter.
     pub fn spinning(&self) -> bool {
         self.dupes.as_ref().is_some_and(|d| !d.done())
             || crate::smart::spinning(self)
+            || self.smart.rechecking()
             || self.deleting.is_some()
             || self.replacing.is_some()
+            || self.list.working()
+            || self.filter.running()
     }
 
     /// Each pass of the loop: what has run its time goes. A message past
@@ -1641,13 +1687,16 @@ impl App {
             let path = || PathBuf::from(tss_scan::names::to_os(&tree.path(cwd)));
             self.space.ask(self.now, tree.dir_device(cwd), path, waker);
         }
-        if self
-            .message
-            .as_ref()
-            .is_some_and(|(_, at)| self.now - at >= MESSAGE_SECS)
-        {
-            self.message = None;
-            self.dirty = true;
+        while let Ok(note) = self.notes.1.try_recv() {
+            self.say(note);
+        }
+        match &mut self.message {
+            Some((_, at @ None)) => *at = Some(self.now),
+            Some((_, Some(at))) if self.now - *at >= MESSAGE_SECS => {
+                self.message = None;
+                self.dirty = true;
+            }
+            _ => {}
         }
         if crate::jobs::timed("tick: duplicates", || crate::duplicates::poll(self)) {
             self.dirty = true;
@@ -1711,9 +1760,15 @@ impl App {
         self.dirty |= largest || types;
     }
 
-    /// A message for the status bar, for a few seconds.
+    /// Where a thread says something for the status bar.
+    pub fn notes(&self) -> crossbeam_channel::Sender<String> {
+        self.notes.0.clone()
+    }
+
+    /// A message for the status bar, for a few seconds once drawn, or
+    /// until the next key.
     pub fn say(&mut self, message: impl Into<String>) {
-        self.message = Some((message.into(), self.now));
+        self.message = Some((message.into(), None));
         self.dirty = true;
     }
 
@@ -1800,7 +1855,7 @@ impl App {
     pub fn message(&self) -> Option<&str> {
         self.message
             .as_ref()
-            .filter(|(_, at)| self.now - at < MESSAGE_SECS)
+            .filter(|(_, at)| at.is_none_or(|at| self.now - at < MESSAGE_SECS))
             .map(|(m, _)| m.as_str())
     }
 
@@ -1866,9 +1921,10 @@ impl App {
                 due(wake, why);
             }
         }
-        // A message's end: `tick` clears it.
+        // A message's end: `tick` clears it; or its start, once drawn.
         if let Some((_, at)) = &self.message {
-            due((MESSAGE_SECS - (self.now - at)).max(0.0), "a message");
+            let left = at.map_or(0.0, |at| MESSAGE_SECS - (self.now - at));
+            due(left.max(0.0), "a message");
         }
         soonest
     }
@@ -2027,6 +2083,7 @@ impl App {
     fn key(&mut self, k: KeyEvent) {
         self.dirty = true;
         self.outcome = None;
+        self.message = None;
         // Ctrl-c quits whatever is open, asking first while a delete or
         // replace runs; asked, it answers.
         if Key::Ctrl('c').matches(&k) && self.overlay != Some(Overlay::Quit) {
@@ -2063,11 +2120,16 @@ impl App {
     /// Switches to the tab numbered `n` from 0, when more than one shows.
     pub fn switch_tab(&mut self, n: u8) {
         let tabs = self.tabs();
-        if tabs.len() > 1
-            && let Some(&t) = tabs.get(usize::from(n))
-        {
+        if tabs.len() < 2 {
+            self.say(self.words.message.one_tab);
+        } else if let Some(&t) = tabs.get(usize::from(n)) {
             self.tab = t;
         }
+    }
+
+    /// Whether the info panel shows: asked for, in a window wide enough.
+    pub fn info_shown(&self) -> bool {
+        self.info && self.regions.width > crate::frame::INFO_NEEDS
     }
 
     /// What an action does with nothing open over the tabs.
@@ -2080,32 +2142,53 @@ impl App {
                     search: String::new(),
                 });
             }
+            Action::Info if !self.info && self.regions.width <= crate::frame::INFO_NEEDS => {
+                self.say(self.words.message.info_narrow);
+            }
             Action::Info => self.info = !self.info,
-            Action::Dismiss if self.info => self.info = false,
-            Action::Dismiss => self.marks.clear(),
+            Action::Dismiss if self.info_shown() => self.info = false,
+            Action::Dismiss if self.marks.is_empty() => self.say(self.words.message.no_marks),
+            Action::Dismiss => {
+                let said = tss_strings::fill(self.words.message.marks_cleared, &[("count", &self.marks.len())]);
+                self.marks.clear();
+                self.say(said);
+            }
             Action::Errors => self.overlay = Some(Overlay::Errors { row: 0 }),
             Action::Filter => self.overlay = Some(Overlay::Filter { row: 0 }),
             // Without colour there's nothing to set.
-            Action::Options if !options::Choice::shown(self).is_empty() => {
-                self.overlay = Some(Overlay::Options { row: 0 });
+            Action::Options if options::Choice::shown(self).is_empty() => {
+                self.say(self.words.message.no_options);
             }
+            Action::Options => self.overlay = Some(Overlay::Options { row: 0 }),
             Action::Tab(n) => self.switch_tab(n),
-            Action::Rescan if self.tab == Tab::Ncdu => {
-                let dir = match self.selected {
-                    Some(Item::Dir(d)) => d,
-                    Some(Item::File { dir, .. }) => dir,
-                    None => self.cwd,
+            // The folder of what the row stands for; on Smart and
+            // Duplicates, a group's line stands for every item in it.
+            Action::Rescan => {
+                let dirs = match self.tab {
+                    Tab::Ncdu => vec![self.selected.map_or(self.cwd, Item::folder)],
+                    Tab::Smart => crate::smart::under_cursor(self).into_iter().map(Item::folder).collect(),
+                    Tab::Duplicates => crate::duplicates::under_cursor(self)
+                        .into_iter()
+                        .map(Item::folder)
+                        .collect(),
                 };
-                self.rescan(dir);
+                self.rescan_each(dirs);
             }
             Action::Reveal => {
-                let item = self.selected.unwrap_or(Item::Dir(self.cwd));
+                let item = match self.tab {
+                    Tab::Ncdu => self.selected,
+                    Tab::Smart => crate::smart::under_cursor(self).first().copied(),
+                    Tab::Duplicates => crate::duplicates::under_cursor(self).first().copied(),
+                };
+                let item = item.unwrap_or(Item::Dir(self.cwd));
                 if self.view_only {
                     self.say(self.words.message.view_only);
                 } else if self.demo {
                     self.say(self.words.message.reveal);
                 } else if let Some(path) = self.os_path(item) {
+                    // Said now; the loop says otherwise if it can't.
                     self.requests.push(Request::Reveal(path));
+                    self.say(self.words.message.revealed);
                 }
             }
             Action::Shell => {
@@ -2129,6 +2212,7 @@ impl App {
                 }
                 crate::ncdu::act(self, Action::Down);
             }
+            Action::ClearFilter if !self.filter.conditions().is_active() => self.say(self.words.message.no_filter),
             Action::ClearFilter => self.set_filter(tss_filter::Filter::default()),
             Action::Copy => {
                 let paths = self.copied();
@@ -2262,6 +2346,7 @@ impl App {
     fn copy(&mut self, paths: &[PathBuf]) {
         use shell_quote::{Bash, QuoteRefExt};
         if paths.is_empty() {
+            self.say(self.words.message.nothing_to_copy);
             return;
         }
         let lines: Vec<String> = paths
@@ -2384,5 +2469,7 @@ fn find_carried(tree: &Tree, c: &Carried, scanning: bool) -> Found {
     }
 }
 
+#[cfg(test)]
+mod feedback_tests;
 #[cfg(test)]
 mod tests;

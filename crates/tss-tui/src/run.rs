@@ -286,6 +286,9 @@ pub fn run_on(
             break;
         }
         surface.carry_out(&mut app)?;
+        // A shell, or the file manager, held the loop up for as long as it
+        // ran: what follows goes by the clock as it is now.
+        app.now = start.elapsed().as_secs_f64();
         jobs::timed("deleting", || crate::delete::poll(&mut app));
         jobs::timed("replacing", || crate::duplicates::replacing::poll(&mut app));
         crate::quitting::poll(&mut app);
@@ -619,9 +622,11 @@ fn told_to_end(signalled: &Arc<AtomicBool>, waker: queue::Waker) -> io::Result<(
 
 /// Puts `text` on the pasteboard with `pbcopy`, on a thread of its own so
 /// the interface never waits for it: whatever the terminal does with OSC 52,
-/// the paths are there to paste.
+/// the paths are there to paste. If they aren't, the status bar says why,
+/// in place of what `y` said.
 #[cfg(target_os = "macos")]
-fn pasteboard(text: String) {
+fn pasteboard(text: String, app: &App) {
+    let (notes, waker, failed) = (app.notes(), app.waker(), app.words.message.copy_failed);
     let copy = move || -> io::Result<()> {
         let mut child = std::process::Command::new("pbcopy")
             // Its input's encoding comes from the locale: UTF-8, whatever
@@ -644,6 +649,12 @@ fn pasteboard(text: String) {
     let spawned = std::thread::Builder::new().name("tss-pbcopy".into()).spawn(move || {
         if let Err(e) = copy() {
             warn!("can't put the paths on the pasteboard with pbcopy: {e}");
+            let said = tss_strings::fill(failed, &[("error", &e)]);
+            if notes.send(said).is_ok()
+                && let Some(w) = waker
+            {
+                w.wake();
+            }
         }
     });
     if let Err(e) = spawned {
@@ -663,7 +674,7 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
                 out.flush()?;
                 // Not every terminal does, or allows it.
                 #[cfg(target_os = "macos")]
-                pasteboard(text);
+                pasteboard(text, app);
             }
             Request::Reveal(path) => {
                 if let Err(e) = opener::reveal(&path) {

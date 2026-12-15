@@ -2755,3 +2755,101 @@ fn a_second_search_answers_from_what_the_first_remembered_reading_nothing_and_sa
     assert!(!first_said.contains("remembered"), "{first_said}");
     assert!(second_said.contains("files remembered"), "{second_said}");
 }
+
+/// The interface on the Duplicates tab over `root`, its search run to its
+/// end.
+fn searched(root: &Path) -> App {
+    let mut app = App::new(
+        scan(root),
+        Options {
+            tab: Tab::Duplicates,
+            ..Options::default()
+        },
+    )
+    .with_finder(Box::new(|| Finder::start(Arc::new(Disk), 2, Reading::default())));
+    let start = Instant::now();
+    let mut buf = Buffer::empty(AREA);
+    while app.dupes.as_ref().is_none_or(|d| !d.done()) && start.elapsed() < Duration::from_secs(20) {
+        pass(&mut app, &mut buf);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    pass(&mut app, &mut buf);
+    app
+}
+
+/// `key` pressed, then the status bar of the frame after it.
+fn said(app: &mut App, key: KeyCode) -> String {
+    app.handle(&Event::Key(KeyEvent::new(key, KeyModifiers::NONE)));
+    let mut buf = Buffer::empty(AREA);
+    pass(app, &mut buf);
+    screen_rows(&buf).pop().unwrap_or_default()
+}
+
+#[test]
+fn duplicates_keys_say_what_they_did_or_why_they_couldnt() {
+    // Arrange: a.bin and b.bin alike, side by side at the top; folders x
+    // and y alike, each holding only big.dat.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    for d in ["x", "y"] {
+        std::fs::create_dir_all(root.join(d)).expect("a folder");
+        std::fs::write(root.join(d).join("big.dat"), bytes(3, 3 << 20)).expect("a file");
+    }
+    std::fs::write(root.join("a.bin"), bytes(1, 2 << 20)).expect("a file");
+    std::fs::write(root.join("b.bin"), bytes(1, 2 << 20)).expect("a file");
+    let mut app = searched(&root);
+    let w = &STRINGS.duplicates;
+    let group_of = |app: &App, name: &str| {
+        let d = app.dupes.as_ref().expect("the tab");
+        let g = d
+            .list
+            .iter()
+            .position(|l| l.copies.iter().any(|c| c.name == name.as_bytes()));
+        d.rows.iter().position(|r| *r == Row::Group(g.expect("its group")))
+    };
+    let mut wrong = Vec::new();
+    let mut check = |what: &str, bar: String, says: &str| {
+        if !bar.contains(says) {
+            wrong.push(format!("{what}: wanted {says:?}, the bar says {:?}", bar.trim_end()));
+        }
+    };
+
+    // Act, assert: p, the search done.
+    check("p once done", said(&mut app, KeyCode::Char('p')), w.not_reading);
+
+    // r on the group of x and y, folders alike: both of them.
+    let at = group_of(&app, "x").expect("its line");
+    app.dupes.as_mut().expect("the tab").cursor = at;
+    let many = tss_strings::fill(STRINGS.message.rescanning_many, &[("count", &2)]);
+    check("r on a group in two folders", said(&mut app, KeyCode::Char('r')), &many);
+
+    // R on a.bin's group: the top folder holds originals, so neither copy
+    // may go, and Space on the group says so.
+    let mut app = searched(&root);
+    let at = group_of(&app, "a.bin").expect("its line");
+    app.dupes.as_mut().expect("the tab").cursor = at;
+    said(&mut app, KeyCode::Char('R'));
+    let mut buf = Buffer::empty(AREA);
+    while app.dupes.as_ref().is_some_and(|d| !d.settled()) {
+        pass(&mut app, &mut buf);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let at = group_of(&app, "a.bin").expect("its line");
+    app.dupes.as_mut().expect("the tab").cursor = at;
+    check(
+        "Space on a group of originals",
+        said(&mut app, KeyCode::Char(' ')),
+        w.nothing_markable,
+    );
+
+    // c and d with no copies listed.
+    let alone = tempfile::tempdir().expect("a temporary folder");
+    let lonely = alone.path().join("home");
+    std::fs::create_dir_all(&lonely).expect("a folder");
+    std::fs::write(lonely.join("one.bin"), bytes(5, 2 << 20)).expect("a file");
+    let mut app = searched(&lonely);
+    check("c with none listed", said(&mut app, KeyCode::Char('c')), w.none_here);
+    check("d with none listed", said(&mut app, KeyCode::Char('d')), w.none_here);
+
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}

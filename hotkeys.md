@@ -13,9 +13,9 @@ Press `?` in tss to search these shortcuts. Unlisted keys have no effect.
 | `f` | Open the filter. |
 | `x` | Clear the filter. |
 | `!` | Show errors and warnings. |
-| `i` | Show or hide the info panel. |
-| `Esc` | Close the info panel. If it's already closed, clear all marks across all tabs. |
-| `r` | Rescan the selected folder. |
+| `i` | Show or hide the info panel, in a window more than 80 columns wide. |
+| `Esc` | Close the info panel. If it isn't open, clear all marks across all tabs. |
+| `r` | Rescan the selected folder, or the folder of the selected item. On a group's line in Smart or Duplicates, rescan the folders of all its items. |
 | `b` | Open a shell in the current folder. |
 | `Ctrl-r` `⌘r` | Show the selected item in Finder or your system's file manager. |
 | `y` | Copy the paths of all marked items. If nothing is marked, copy the selected path or all paths in the selected group. |

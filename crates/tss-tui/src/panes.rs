@@ -20,6 +20,11 @@ pub struct Dialog<'a> {
     pub lines: &'a [(String, Ink)],
     /// Lines `` `key` what ``.
     pub keys: &'a [&'static str],
+    /// Why the first key can't answer it yet, said in its place.
+    pub waiting: Option<&'a str>,
+    /// Said in the first key's place when the box is cut short: what it
+    /// asks isn't all on screen, so the key won't answer it.
+    pub too_short: &'a str,
 }
 
 impl Dialog<'_> {
@@ -46,16 +51,23 @@ impl Dialog<'_> {
         for (y, (line, ink)) in (r.y + 2..keys_row).zip(self.lines) {
             ui::put(buf, x, y, line, width, *ink);
         }
-        keys(th, buf, x, keys_row, self.keys);
+        let note = if whole { self.waiting } else { Some(self.too_short) };
+        keys(th, buf, x, keys_row, self.keys, note);
         whole
     }
 }
 
-/// `keys` from `x` along row `y`, the first in the accent.
-fn keys(th: &Theme, buf: &mut Buffer, x: u16, keys_row: u16, keys: &[&'static str]) {
+/// `keys` from `x` along row `y`, the first in the accent; or, if it
+/// can't answer yet, `note` saying why in its place.
+fn keys(th: &Theme, buf: &mut Buffer, x: u16, keys_row: u16, keys: &[&'static str], note: Option<&str>) {
     let mut kx = x;
-    for (i, (key, what)) in keys.iter().filter_map(|k| tss_strings::key_line(k)).enumerate() {
-        let ink = if i == 0 {
+    let mut lines = keys.iter().filter_map(|k| tss_strings::key_line(k));
+    if let Some(note) = note {
+        lines.next();
+        kx = ui::put(buf, kx, keys_row, &format!("{note}  "), 60, Ink::new(th.warn, th.panel));
+    }
+    for (i, (key, what)) in lines.enumerate() {
+        let ink = if i == 0 && note.is_none() {
             Ink::new(th.accent_text, th.accent).bold()
         } else {
             Ink::new(th.text, th.chrome_hi).bold()

@@ -5,7 +5,7 @@ use tss_scan::DirId;
 use super::*;
 use crate::frame;
 use crate::ncdu::Row;
-use crate::testing::{AREA, folders_of, frame, press, scanned, text, until, until_asking};
+use crate::testing::{AREA, folders_of, frame, into_trash, press, scanned, text, until, until_asking};
 use crate::theme::{ColourScheme, Palette};
 use tss_filter::FileClass;
 use tss_strings::STRINGS;
@@ -1447,21 +1447,6 @@ fn catching_up_reads_what_changed_holds_off_changes_and_saving_until_the_replay_
             cursor: Some(25)
         })
     );
-}
-
-/// The same interface, deleting into a stand-in Trash in `dir`, as `d`
-/// and `y` do.
-fn into_trash(app: App, dir: &std::path::Path) -> App {
-    let deleter = tss_delete::Deleter::new(
-        tss_delete::Mode::Folder(dir.join("trash")),
-        tss_delete::Protect::new(None, &dir.join("home"), &[]),
-        tss_delete::Journal::at(dir.join("journal.jsonl")),
-    );
-    app.with_changes(crate::delete::Changes {
-        deleter: Some(std::sync::Arc::new(deleter)),
-        replacer: None,
-        between: None,
-    })
 }
 
 /// `d` on the chosen item, and if the dialog opens, `y` once it has

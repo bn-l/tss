@@ -172,10 +172,15 @@ fn open(app: &mut App, items: Vec<Item>, mut backed: BTreeMap<Item, Backing>, no
         return;
     }
     if app.changes.is_none() {
+        app.say(app.words.message.view_only);
+        return;
+    }
+    if items.is_empty() {
+        app.say(app.words.message.nothing_chosen);
         return;
     }
     if app.mutating_at(&items) {
-        app.say(words.scanning);
+        app.say(if app.job_running() { words.busy } else { words.scanning });
         return;
     }
     let Some(mut summary) = summarise(app, items) else {
@@ -740,12 +745,21 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, asking: 
         Asking::Trash if good == count => w.keys_in_trash,
         Asking::Trash => w.keys,
     };
+    let waiting = if summary.captured.is_none() {
+        Some(app.words.dialog.checking)
+    } else if app.mutating_at(&summary.items) {
+        Some(app.words.dialog.settling)
+    } else {
+        None
+    };
     let whole = panes::Dialog {
         title,
         width: outer,
         border: th.warn,
         lines: &lines,
         keys,
+        waiting,
+        too_short: app.words.dialog.too_short,
     }
     .draw(th, buf, area);
     // Drawn whole: what it asks is on screen, so a key may confirm it.

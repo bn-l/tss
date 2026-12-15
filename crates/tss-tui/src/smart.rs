@@ -616,12 +616,6 @@ pub fn act(app: &mut App, action: Action) {
         Action::TickSuggested => tick_suggested(app),
         Action::Delete => delete(app, crate::delete::Asking::Trash),
         Action::DeleteForGood => delete(app, crate::delete::Asking::ForGood(1)),
-        Action::Rescan => {
-            if let Some(Row::Item(i)) = s.row() {
-                let dir = s.items()[i].found.at.dir();
-                app.rescan(dir);
-            }
-        }
         _ => {}
     }
 }
@@ -708,6 +702,10 @@ fn tick(app: &mut App) {
         }
         Row::Group(g) => markable(s.items(), g).collect(),
     };
+    if items.is_empty() {
+        app.say(w.smart.nothing_markable);
+        return;
+    }
     if items.iter().all(|i| app.marks.contains(i)) {
         for i in &items {
             app.marks.remove(i);
@@ -725,6 +723,7 @@ fn tick_suggested(app: &mut App) {
         return;
     }
     let Some(m) = app.smart.matches() else {
+        app.say(w.smart.still_finding);
         return;
     };
     let items: Vec<Item> = m.items.iter().filter(|x| x.suggested()).map(Match::item).collect();
@@ -747,6 +746,7 @@ fn delete(app: &mut App, asking: crate::delete::Asking) {
         return;
     }
     let Some(changes) = &app.changes else {
+        app.say(app.words.message.view_only);
         return;
     };
     let deleter = changes.deleter.clone();
@@ -759,7 +759,10 @@ fn delete(app: &mut App, asking: crate::delete::Asking) {
                 app.say(said);
                 return;
             }
-            _ => return,
+            _ => {
+                app.say(w.smart.choose_one);
+                return;
+            }
         }
     } else {
         app.marks.iter().copied().collect()
@@ -810,7 +813,6 @@ fn delete(app: &mut App, asking: crate::delete::Asking) {
         }
         Some((keep, notes, asking))
     });
-    app.say(w.smart.checking);
 }
 
 /// The level's word, and what it means.

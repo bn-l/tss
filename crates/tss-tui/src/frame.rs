@@ -29,9 +29,13 @@ pub fn render(app: &mut App, buf: &mut Buffer, area: Rect) {
     }
 }
 
+/// The info panel shows beside the list only in a window wider than this.
+pub(crate) const INFO_NEEDS: u16 = 80;
+
 fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
     app.dirty = false;
     app.drawn = true;
+    app.regions.width = area.width;
     let th = app.theme.clone();
     ui::fill(buf, area, th.bg);
     if area.height < 6 || area.width < 30 {
@@ -57,7 +61,7 @@ fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
     });
     let top = 1 + crumbs;
     let mut body = Rect::new(area.x, area.y + top, area.width, area.height.saturating_sub(top + 1));
-    if app.info && body.width > 80 {
+    if app.info_shown() {
         let w = 44.min(body.width / 3);
         let panel = Rect::new(body.right() - w, body.y, w, body.height);
         body.width -= w;
@@ -186,7 +190,11 @@ fn breadcrumb(app: &mut App, buf: &mut Buffer, r: Rect) -> u16 {
         .summary(words, |c| info::class_name(app, c))
         .filter(|_| !drawer)
     {
-        let what = tss_strings::fill(words.breadcrumb.filter, &[("filter", &what)]);
+        let mut what = tss_strings::fill(words.breadcrumb.filter, &[("filter", &what)]);
+        // Worked out on a worker, the list showing the last result meanwhile.
+        if app.filter.running() {
+            what = format!("{} {what}", ui::spinner(app.now, th.ascii));
+        }
         let room = usize::from(start.saturating_sub(3).saturating_sub(left + 2));
         let what = text::truncate_end(&what, room);
         ui::put_right(buf, start.saturating_sub(3), y, &what, Ink::new(th.accent, th.bg));
@@ -233,8 +241,8 @@ fn folder_size(app: &App, tree: &Tree, tight: bool) -> String {
 }
 
 /// A delete's or replace's progress or outcome, else the scan's progress
-/// or the item count; what couldn't be read, a passing message, and the
-/// tab's main keys.
+/// or the item count; then a passing message, what couldn't be read, and
+/// the tab's main keys.
 fn status_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
     let mut unreadable = None;
     status_bar_text(app, buf, r, &mut unreadable);
@@ -249,6 +257,11 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
     if let Some(job) = app.job() {
         // A delete or replace: how far it has got, or what it did.
         x = ui::put(buf, x, r.y, &job, r.width / 2, Ink::new(th.accent, th.chrome).bold());
+    } else if app.smart.rechecking() {
+        // The marked items checked again before the dialog opens: as long
+        // as git and the process list take.
+        let s = format!("{} {}", ui::spinner(app.now, th.ascii), words.smart.checking);
+        x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.accent, th.chrome).bold());
     } else if let Some(opening) = app.still_opening() {
         let s = match opening {
             crate::app::Opening::Scan => words.status.opening,
@@ -287,6 +300,18 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
         let items = app.engine.tree().map_or(0, |t| t.totals(DirId::ROOT).items);
         let s = tss_strings::fill(words.status.items, &[("count", &text::count(items))]);
         x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.dim, th.chrome));
+    }
+    // What a key did, or why it couldn't: where the eye starts, not after
+    // every figure.
+    if let Some(m) = app.message() {
+        x = ui::put(
+            buf,
+            x + 2,
+            r.y,
+            m,
+            r.right().saturating_sub(x + 2),
+            Ink::new(th.accent, th.chrome).bold(),
+        );
     }
     let free = app.tree().and_then(|t| app.space.free(t.dir_device(app.cwd)));
     if let Some(bytes) = free {
@@ -328,16 +353,6 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
             Ink::new(th.error.mix(th.chrome, 0.3), th.chrome),
         );
         *unreadable = Some((start, x));
-    }
-    if let Some(m) = app.message() {
-        x = ui::put(
-            buf,
-            x + 2,
-            r.y,
-            m,
-            r.right().saturating_sub(x + 2),
-            Ink::new(th.accent, th.chrome),
-        );
     }
     let hints: Vec<(&str, &str)> = match app.tab {
         Tab::Ncdu => words.hints.ncdu,

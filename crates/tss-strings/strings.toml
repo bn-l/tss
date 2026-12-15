@@ -131,6 +131,47 @@ shell = "back from the shell"
 shell_failed = "can't start a shell: {error}"
 # `Ctrl-r`: why the file manager couldn't show the item.
 reveal_failed = "can't show it in the file manager: {error}"
+# `Ctrl-r`: the item shown.
+revealed = "shown in the file manager"
+# `y` and `Y` with nothing to copy, and why the clipboard didn't take the
+# paths (on macOS; elsewhere the terminal can't say).
+nothing_to_copy = "nothing to copy"
+copy_failed = "can't put the paths on the clipboard: {error}"
+# `r`: what is scanned again, a folder or the folders of a group's items.
+rescanning = "scanning {path} again"
+rescanning_many = "scanning {count} folders again"
+nothing_to_rescan = "nothing chosen to scan again"
+# `i` in a window too narrow for the panel beside the list.
+info_narrow = "the info panel needs a window more than 80 columns wide"
+# `Esc` with nothing open: the marks it cleared, or that there were none.
+marks_cleared = "cleared {count} mark{s}"
+no_marks = "nothing is marked"
+# `d` and `D` with nothing chosen or marked: an empty folder, or a list
+# still being worked out.
+nothing_chosen = "nothing chosen to delete"
+# `x` with no filter set.
+no_filter = "no filter is set"
+# `1`, `2` or `3` with --show-only.
+one_tab = "only one tab shows: --show-only"
+# `o` in a terminal whose colours leave nothing to set.
+no_options = "nothing to set: this terminal shows too few colours"
+# The ncdu tab's s, n, C and M: how the list is sorted now.
+sorted = "sorted by {how}"
+by_size = "size, largest first"
+by_size_reverse = "size, smallest first"
+by_name = "name, A to Z"
+by_name_reverse = "name, Z to A"
+by_items = "item count, most first"
+by_items_reverse = "item count, fewest first"
+by_modified = "date modified, newest first"
+by_modified_reverse = "date modified, oldest first"
+# `t` and `e`.
+folders_first = "folders listed first"
+folders_mixed = "folders and files listed together"
+hidden_shown = "hidden files shown"
+hidden_left_out = "hidden files left out"
+# s, n, C, M, t and e while `F` lists the largest files, always by size.
+largest_by_size = "the largest files are listed by size: F lists the folder again"
 # What `showing` says it shows.
 largest = "largest files below here"
 folder_contents = "folder contents"
@@ -174,9 +215,9 @@ options_open = "Open Options. Available when you can change the theme or the ncd
 filter_open = "Open the filter."
 clear_filter = "Clear the filter."
 errors_open = "Show errors and warnings."
-info = "Show or hide the info panel."
-dismiss = "Close the info panel. If it's already closed, clear all marks across all tabs."
-rescan = "Rescan the selected folder."
+info = "Show or hide the info panel, in a window more than 80 columns wide."
+dismiss = "Close the info panel. If it isn't open, clear all marks across all tabs."
+rescan = "Rescan the selected folder, or the folder of the selected item. On a group's line in Smart or Duplicates, rescan the folders of all its items."
 shell = "Open a shell in the current folder."
 reveal = "Show the selected item in Finder or your system's file manager."
 help_open = "Show or hide help."
@@ -272,6 +313,12 @@ modified = "Modified"
 name = "Name"
 # The Name heading while `F` lists the largest files.
 largest = "Largest files below here"
+# In the list while `F`'s files are worked out.
+largest_working = "finding the largest files below here…"
+# After the heading the list is sorted by: first to last, the figures go
+# down, or up.
+descending = "▾"
+ascending = "▴"
 # Along the bottom, as in ncdu.
 totals = "Total disk usage: {disk}   Apparent size: {apparent}   Items: {items}"
 
@@ -346,6 +393,7 @@ catching_up = "tss is still catching up with what changed on disk: a folder may 
 # In the status bar, when `d` or `D` can't open the dialog.
 read_only = "read-only: nothing can be deleted"
 scanning = "wait until the scan finishes to delete"
+busy = "wait until the current operation finishes to delete"
 # In the status bar once it's done, until the next key.
 moved = "moved {count} item{s} ({size}) to the Trash"
 deleted = "deleted {count} item{s} ({size})"
@@ -357,6 +405,14 @@ partly_count = "partly deleted {count} folder{s} ({size} freed)"
 # In the status bar when it can't begin.
 cant_check = "can't check what to delete: {error}"
 cant_start = "can't start deleting: {error}"
+
+# The delete and replace dialogs, where their first key would be while
+# they can't take it yet: the items still being checked on disk, the
+# folders they're in changing, or the window too short to show all of it.
+[dialog]
+checking = "checking them on disk…"
+settling = "waiting for the folders to settle…"
+too_short = "make the window taller to answer"
 
 # The dialog `q` opens while a delete or replace runs.
 [quit]
@@ -499,6 +555,14 @@ each = "{size} each"
 modified = "modified {age}"
 # The line under the top one, after `p`.
 paused = "paused · p resumes"
+# In the status bar after `p`: what it did, or that nothing is being read.
+reading_paused = "reading paused"
+reading_resumed = "reading resumed"
+not_reading = "nothing is being read to pause"
+# A key acting on copies with none listed, and `Space` on a group whose
+# copies all have to stay.
+none_here = "no copies here"
+nothing_markable = "no copy in this group may go"
 # After `R`, and after `O`: {how} is one of the three that follow.
 referenced = "{folder} holds originals"
 ranked = "originals: {how} first"
@@ -586,6 +650,11 @@ report_only = "shown, never acted on"
 # `s`: what it marked.
 ticked = "marked {count} suggested item{s} ({size})"
 nothing_suggested = "nothing is suggested"
+# `s` before anything is found, `Space` on a group with nothing that can
+# be marked, and `d` with nothing marked on a group's line.
+still_finding = "the suggestions are still being found"
+nothing_markable = "nothing in this group can be marked"
+choose_one = "choose an item, or mark some, to delete"
 # `Enter` on an item no longer on disk.
 gone = "it is no longer there"
 # `d` or `D`: the items marked are checked again before the dialog
@@ -639,6 +708,7 @@ keys = [
 read_only = "read-only: nothing can be replaced"
 scanning = "wait until the scan finishes to replace"
 busy = "still replacing the last ones"
+deleting = "wait until the delete under way finishes to replace"
 nothing = "nothing to replace: these are clones already"
 # In the status bar once it's done, until the next key.
 cloned = "replaced {count} file{s} with clones · frees {size}"
