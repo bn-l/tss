@@ -730,6 +730,69 @@ fn replaced_behind(key: char, with: &str) {
 }
 
 #[test]
+fn a_clone_confirmed_while_a_delete_runs_waits_its_turn_then_replaces_the_copy() {
+    // Arrange: a.bin and its copy in sub/, the search settled; junk/x.bin
+    // being moved to the Trash, held until let go.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(root.join("sub")).expect("a folder");
+    std::fs::create_dir_all(root.join("junk")).expect("a folder");
+    std::fs::write(root.join("a.bin"), bytes(1, 2 << 20)).expect("a file");
+    std::fs::write(root.join("sub/b.bin"), bytes(1, 2 << 20)).expect("a file");
+    std::fs::write(root.join("junk/x.bin"), bytes(9, 30_000)).expect("a file");
+    older(&root, &["a.bin"]);
+    let mut app = settled(&root, &dir.path().join("trash"));
+    let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let held = Arc::clone(&hold);
+    app.changes = app.changes.take().map(|c| crate::delete::Changes {
+        between: Some(Arc::new(move || {
+            while held.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })),
+        ..c
+    });
+    let junk = crate::model::dir_at(app.tree().expect("a tree"), &root.join("junk")).expect("junk");
+    crate::delete::ask_for(
+        &mut app,
+        vec![Item::Dir(junk)],
+        Vec::new(),
+        crate::delete::Asking::Trash,
+    );
+    crate::testing::until_asking(&mut app);
+    press(&mut app, KeyCode::Char('y'));
+
+    // Act: c on the group, confirmed while the delete is held; then both
+    // let go.
+    choose(&mut app, |r, _| matches!(r, Row::Group(_)));
+    press(&mut app, KeyCode::Char('c'));
+    press(&mut app, KeyCode::Char('y'));
+    let (queued, said) = (app.queued.len(), app.message().unwrap_or_default().to_owned());
+    hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    let start = Instant::now();
+    while (crate::delete::poll(&mut app) || app.deleting.is_some()) && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let replacing = app.replacing.is_some();
+    let done = replaced(&mut app);
+
+    // Assert: it waited, then ran once the delete was done; where the disk
+    // clones (APFS does), the copy is a clone, and the tree as the disk is.
+    assert_eq!(queued, 1, "{said}");
+    assert!(said.contains("queued"), "{said}");
+    assert!(replacing, "the clone never started once the delete was done");
+    assert!(!root.join("junk").exists());
+    assert!(!cfg!(target_os = "macos") || done.contains("with clones"), "{done}");
+    if done.contains("with clones") {
+        let (fresh, _) = crate::testing::on_disk(&root);
+        assert_eq!(
+            app.tree().map(crate::testing::folders_of),
+            fresh.tree().map(crate::testing::folders_of)
+        );
+    }
+}
+
+#[test]
 fn folders_are_replaced_file_by_file_only_when_laid_out_alike_and_deleting_one_names_what_only_it_has() {
     // Arrange: x/ the original; y/ alike; z/ the same contents, one file
     // under another name.

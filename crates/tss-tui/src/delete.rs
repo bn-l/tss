@@ -93,6 +93,8 @@ pub type Captured = (Item, Result<Target, Refused>);
 /// A deletion under way: each item's result, as it comes.
 pub struct Deleting {
     results: Receiver<Deleted>,
+    /// What it deletes: nothing else confirmed may act on them meanwhile.
+    items: Vec<Item>,
     /// What the thread has deleted for good so far, file by file; and
     /// whether to stop, as tss quits.
     pub(crate) progress: Arc<Progress>,
@@ -122,6 +124,11 @@ pub struct Deleting {
 }
 
 impl Deleting {
+    /// What it deletes.
+    pub fn items(&self) -> Vec<Item> {
+        self.items.clone()
+    }
+
     /// Begins nothing more, and stops a folder being deleted for good part
     /// way: the rest are left as they are, written down as called off.
     pub fn stop(&self) {
@@ -182,8 +189,12 @@ fn open(app: &mut App, items: Vec<Item>, mut backed: BTreeMap<Item, Backing>, no
         app.say(app.words.message.nothing_chosen);
         return;
     }
+    if app.taken(&items) {
+        app.say(app.words.queue.taken);
+        return;
+    }
     if app.mutating_at(&items) {
-        app.say(if app.job_running() { words.busy } else { words.scanning });
+        app.say(words.scanning);
         return;
     }
     let Some(mut summary) = summarise(app, items) else {
@@ -298,7 +309,7 @@ pub fn key(app: &mut App, k: KeyEvent) {
     match asking {
         Asking::Trash if action == Some(Action::Confirm) && ready => {
             app.overlay = None;
-            start(app, summary, asking);
+            crate::queued::start_or_queue(app, crate::queued::Queued::Delete { summary, asking });
         }
         Asking::ForGood(1) if again && ready => {
             app.dialog_seen.set(false);
@@ -309,7 +320,7 @@ pub fn key(app: &mut App, k: KeyEvent) {
         }
         Asking::ForGood(_) if again && ready => {
             app.overlay = None;
-            start(app, summary, asking);
+            crate::queued::start_or_queue(app, crate::queued::Queued::Delete { summary, asking });
         }
         _ => {}
     }
@@ -318,7 +329,7 @@ pub fn key(app: &mut App, k: KeyEvent) {
 /// Deletes the items on a thread of their own, which measures the folders
 /// that hold them before and after: no disk is touched on the interface's
 /// thread (PLAN_responsive-interface.md, 3.9).
-fn start(app: &mut App, summary: Summary, asking: Asking) {
+pub(crate) fn start(app: &mut App, summary: Summary, asking: Asking) {
     let Some(changes) = app.changes.clone() else {
         return;
     };
@@ -414,6 +425,7 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
         "a delete started"
     );
     app.deleting = Some(Deleting {
+        items: summary.items.clone(),
         results,
         progress,
         left: summary.items.len(),
@@ -658,6 +670,7 @@ pub fn poll(app: &mut App) -> bool {
     if !said.is_empty() {
         app.say_done(said.join(" · "));
     }
+    crate::queued::next(app);
     false
 }
 
@@ -703,11 +716,13 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, asking: 
     let width = usize::from(outer.saturating_sub(6));
     let demo = app.changes.as_ref().is_some_and(|c| c.deleter.is_none());
     let catching_up = app.catch_up().is_some() || app.incoming.is_some();
+    let after = app.job_running() || !app.queued.is_empty();
     let warnings: Vec<String> = [
         (summary.hard_links, w.hard_links),
         (summary.hidden, w.filtered),
         (catching_up, w.catching_up),
         (demo, w.demo),
+        (after, app.words.queue.after),
     ]
     .into_iter()
     .filter(|&(on, _)| on)

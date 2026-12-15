@@ -157,6 +157,8 @@ struct Reached {
     /// Cases opened on a saved scan that caught up with what changed since,
     /// to the end of the replay and past it.
     caught_up: usize,
+    /// Cases that confirmed a delete or replace while another ran.
+    queued: usize,
 }
 
 impl Reached {
@@ -167,6 +169,7 @@ impl Reached {
         self.deleted_behind += r.deleted_behind;
         self.guarded += r.guarded;
         self.caught_up += r.caught_up;
+        self.queued += r.queued;
     }
 }
 
@@ -246,10 +249,10 @@ fn known(only_duplicates: bool) -> Vec<Input> {
 }
 
 /// The keys that act, pressed most: marking, deleting, replacing,
-/// confirming, moving about.
+/// confirming, moving about, and the list of what waits its turn.
 fn acting(only_duplicates: bool) -> Vec<Input> {
     let tabs: &[char] = if only_duplicates { &[] } else { &['1', '2', '3'] };
-    "dDyYcLK s"
+    "dDyYcLK sQx"
         .chars()
         .chain(tabs.iter().copied())
         .map(|c| Input::Key(KeyCode::Char(c), KeyModifiers::NONE))
@@ -697,6 +700,7 @@ fn quiet(app: &App) -> bool {
         && app.capturing.is_none()
         && !app.smart.rechecking()
         && !app.job_running()
+        && app.queued.is_empty()
         && (!app.scanning() || (app.incoming_done && asking(app)))
         && (replaying || !app.spinning())
         && (replaying || app.dupes.as_ref().is_none_or(crate::duplicates::Dupes::settled))
@@ -896,6 +900,18 @@ impl Surface for Script {
         }
         if app.deleting.is_some() && app.incoming.is_some() {
             self.reached.deleted_behind = 1;
+        }
+        if !app.queued.is_empty() {
+            self.reached.queued = 1;
+        }
+        // One job at a time, and none waits with none under way.
+        if app.deleting.is_some() && app.replacing.is_some() {
+            self.fail(app, "a delete and a replace ran at once".into());
+            return Ok(());
+        }
+        if !app.queued.is_empty() && !app.job_running() && !app.stopping {
+            self.fail(app, "a delete or replace waited with nothing under way".into());
+            return Ok(());
         }
         if self.broken.is_some() || self.done {
             app.quit = true;

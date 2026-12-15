@@ -45,7 +45,7 @@ pub struct Plan {
 
 impl Plan {
     /// What it acts on: every copy and original, and the folders replaced.
-    fn items(&self) -> Vec<Item> {
+    pub fn items(&self) -> Vec<Item> {
         let file = |c: &Candidate| Item::File {
             dir: c.dir,
             name: model::name_hash(&c.name),
@@ -88,6 +88,11 @@ pub struct Replacing {
 }
 
 impl Replacing {
+    /// What it acts on.
+    pub fn items(&self) -> Vec<Item> {
+        self.plan.items()
+    }
+
     /// Begins nothing more: the pairs in hand are finished, the rest left
     /// as they are.
     pub fn stop(&self) {
@@ -112,12 +117,12 @@ pub fn ask(app: &mut App, plan: Option<Plan>) {
         app.say(app.words.message.view_only);
         return;
     }
-    if app.replacing.is_some() {
-        app.say(w.busy);
+    if plan.as_ref().is_some_and(|p| app.taken(&p.items())) {
+        app.say(app.words.queue.taken);
         return;
     }
     if plan.as_ref().is_some_and(|p| app.mutating_at(&p.items())) {
-        app.say(if app.job_running() { w.deleting } else { w.scanning });
+        app.say(w.scanning);
         return;
     }
     match plan {
@@ -139,7 +144,7 @@ pub fn key(app: &mut App, k: KeyEvent) {
         Some(Action::Keep) => app.overlay = None,
         Some(Action::Confirm) if app.dialog_seen.get() && !app.mutating_at(&plan.items()) => {
             app.overlay = None;
-            start(app, plan);
+            crate::queued::start_or_queue(app, crate::queued::Queued::Replace(plan));
         }
         _ => {}
     }
@@ -155,7 +160,7 @@ const THREADS: usize = 8;
 
 /// Replaces the copies on threads of their own, a core each at most. Pairs
 /// that share an original stay on one thread, in order.
-fn start(app: &mut App, plan: Plan) {
+pub(crate) fn start(app: &mut App, plan: Plan) {
     let replacer = app.changes.as_ref().and_then(|c| c.replacer.clone());
     let between = app.changes.as_ref().and_then(|c| c.between.clone());
     let (send, results) = std::sync::mpsc::channel();
@@ -314,6 +319,7 @@ pub fn poll(app: &mut App) -> bool {
         return true;
     }
     finish(app, &r);
+    crate::queued::next(app);
     false
 }
 

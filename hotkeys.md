@@ -13,6 +13,7 @@ Press `?` in tss to search these shortcuts. Unlisted keys have no effect.
 | `f` | Open the filter. |
 | `x` | Clear the filter. |
 | `!` | Show errors and warnings. |
+| `Q` | Show the delete or replace under way and those waiting their turn. |
 | `i` | Show or hide the info panel, in a window more than 80 columns wide. |
 | `Esc` | Close the info panel. If it isn't open, clear all marks across all tabs. |
 | `r` | Rescan the selected folder, or the folder of the selected item. On a group's line in Smart or Duplicates, rescan the folders of all its items. |
@@ -134,6 +135,15 @@ In Include and Exclude, type letters, numbers and spaces to enter a pattern. `Ba
 | `r` | Retry the selected item. |
 | `1` `2` `3` | Switch tabs without closing this panel. |
 | `q` `!`, `Esc` | Close. |
+
+## Deletes and replaces under way and waiting
+
+| Key | What it does |
+|---|---|
+| `↑` `↓`, `j` `k` | Choose one waiting its turn. |
+| `x` | Call off the chosen one before it starts. |
+| `1` `2` `3` | Switch tabs without closing this panel. |
+| `q` `Q`, `Esc` | Close. |
 
 ## Help
 

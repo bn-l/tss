@@ -81,6 +81,7 @@ fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
         Some(Overlay::Help { scroll, search }) => help::draw(app, buf, area, scroll, &search),
         Some(Overlay::Options { row }) => options::draw(app, buf, area, row),
         Some(Overlay::Errors { row }) => errors::draw(app, buf, area, row),
+        Some(Overlay::Queue { row }) => crate::queued::draw(app, buf, area, row),
         Some(Overlay::Delete { summary, asking }) => delete::draw(app, buf, area, &summary, asking),
         Some(Overlay::Replace(plan)) => crate::duplicates::replacing::draw(app, buf, area, &plan),
         Some(Overlay::Filter { row }) => filter::draw(app, buf, area, row),

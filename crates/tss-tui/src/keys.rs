@@ -28,12 +28,14 @@ pub enum Scope {
     Options,
     Filter,
     Errors,
+    /// The delete or replace under way and those waiting their turn.
+    Queue,
     Help,
 }
 
 impl Scope {
     /// In the order the help lists them.
-    pub const ORDER: [Scope; 10] = [
+    pub const ORDER: [Scope; 11] = [
         Scope::All,
         Scope::Ncdu,
         Scope::Smart,
@@ -43,6 +45,7 @@ impl Scope {
         Scope::Options,
         Scope::Filter,
         Scope::Errors,
+        Scope::Queue,
         Scope::Help,
     ];
 
@@ -58,6 +61,7 @@ impl Scope {
             Scope::Options => k.options,
             Scope::Filter => k.filter,
             Scope::Errors => k.errors,
+            Scope::Queue => k.queue,
             Scope::Help => k.help,
         }
     }
@@ -85,6 +89,8 @@ pub enum Action {
     Options,
     Filter,
     Errors,
+    /// The list of the delete or replace under way and those waiting.
+    Queue,
     Info,
     /// Esc on any tab: closes the info panel when it's open, else clears
     /// every mark, which are the same on every tab.
@@ -133,6 +139,8 @@ pub enum Action {
     Replace(How),
     Close,
     Retry,
+    /// Calls off the chosen delete or replace waiting its turn.
+    CallOff,
     Confirm,
     Keep,
     /// Sets a filter row back to any, or deletes a letter typed.
@@ -288,6 +296,7 @@ pub static ROWS: &[Row] = &[
     row(Scope::All, &[(C('f'), A::Filter)], |w| w.keys.filter_open),
     row(Scope::All, &[(C('x'), A::ClearFilter)], |w| w.keys.clear_filter),
     row(Scope::All, &[(C('!'), A::Errors)], |w| w.keys.errors_open),
+    row(Scope::All, &[(C('Q'), A::Queue)], |w| w.keys.queue_open),
     row(Scope::All, &[(C('i'), A::Info)], |w| w.keys.info),
     row(Scope::All, &[(Code(K::Esc), A::Dismiss)], |w| w.keys.dismiss),
     row(Scope::All, &[(C('r'), A::Rescan)], |w| w.keys.rescan),
@@ -473,6 +482,15 @@ pub static ROWS: &[Row] = &[
     row(
         Scope::Errors,
         &[(C('q'), A::Close), (C('!'), A::Close), (Code(K::Esc), A::Close)],
+        |w| w.keys.close,
+    ),
+    // The delete or replace under way and those waiting.
+    row(Scope::Queue, ARROWS, |w| w.keys.choose_waiting),
+    row(Scope::Queue, &[(C('x'), A::CallOff)], |w| w.keys.call_off),
+    row(Scope::Queue, TABS, |w| w.keys.tabs_open),
+    row(
+        Scope::Queue,
+        &[(C('q'), A::Close), (C('Q'), A::Close), (Code(K::Esc), A::Close)],
         |w| w.keys.close,
     ),
     // The help. What is typed goes into its search, so no letter is a key

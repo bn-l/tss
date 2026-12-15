@@ -1,8 +1,9 @@
 //! `q` while a delete or replace runs: quitting then would cut it off part
 //! way, so tss asks first. Asked again, the job begins nothing more: the
 //! item in hand is finished, and the rest are left as they are, written
-//! down as called off so `--recover` never acts on them. tss quits once the
-//! job has ended, showing how far it got until then.
+//! down as called off so `--recover` never acts on them; any waiting their
+//! turn never start. tss quits once the job has ended, showing how far it
+//! got until then.
 
 use crossterm::event::KeyEvent;
 use ratatui::buffer::Buffer;
@@ -50,6 +51,7 @@ fn stop(app: &mut App) {
     if let Some(r) = &app.replacing {
         r.stop();
     }
+    crate::queued::call_off(app);
     app.stopping = true;
 }
 
@@ -72,6 +74,10 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect) {
         .collect();
     if let Some(job) = app.job() {
         lines.push((job, Ink::new(th.dim, th.panel)));
+    }
+    if !app.queued.is_empty() {
+        let waiting = tss_strings::fill(w.waiting, &[("count", &app.queued.len())]);
+        lines.push((waiting, Ink::new(th.warn, th.panel)));
     }
     lines.push((String::new(), Ink::new(th.dim, th.panel)));
     lines.extend(

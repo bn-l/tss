@@ -58,6 +58,8 @@ cloning = "cloning · {done} of {count} files"
 linking = "linking · {done} of {count} files"
 # After `q` during one: it is stopping; {job} is its line above.
 stopping = "stopping · {job}"
+# After it, how many more wait their turn; `Q` lists them.
+waiting = "· {count} waiting (Q)"
 # How many folders couldn't be read; clicking it opens the errors.
 unreadable = "! {count} unreadable"
 # The space available on the disk scanned, as the system counts it for its
@@ -204,6 +206,7 @@ quitting = "Quitting during a deletion or replacement"
 options = "Options"
 filter = "Filter"
 errors = "Errors and warnings"
+queue = "Deletes and replaces under way and waiting"
 help = "Help"
 # Notes under a group's heading.
 dialogs_note = "If you start a permanent deletion with `D`, press `D` at each of the next two prompts. `y` and `Enter` won't work."
@@ -215,6 +218,7 @@ options_open = "Open Options. Available when you can change the theme or the ncd
 filter_open = "Open the filter."
 clear_filter = "Clear the filter."
 errors_open = "Show errors and warnings."
+queue_open = "Show the delete or replace under way and those waiting their turn."
 info = "Show or hide the info panel, in a window more than 80 columns wide."
 dismiss = "Close the info panel. If it isn't open, clear all marks across all tabs."
 rescan = "Rescan the selected folder, or the folder of the selected item. On a group's line in Smart or Duplicates, rescan the folders of all its items."
@@ -271,6 +275,8 @@ tabs_typing = "Switch tabs and leave the filter open. In Include and Exclude, nu
 close_typing = "Close the filter. In Include and Exclude, `q` and `f` are part of the pattern. Use `Esc` to close."
 # The errors and warnings.
 choose_problem = "Choose a problem."
+choose_waiting = "Choose one waiting its turn."
+call_off = "Call off the chosen one before it starts."
 retry = "Retry the selected item."
 # The Smart tab: its heading, the note under it, then its keys.
 smart = "Smart"
@@ -393,7 +399,6 @@ catching_up = "tss is still catching up with what changed on disk: a folder may 
 # In the status bar, when `d` or `D` can't open the dialog.
 read_only = "read-only: nothing can be deleted"
 scanning = "wait until the scan finishes to delete"
-busy = "wait until the current operation finishes to delete"
 # In the status bar once it's done, until the next key.
 moved = "moved {count} item{s} ({size}) to the Trash"
 deleted = "deleted {count} item{s} ({size})"
@@ -419,11 +424,44 @@ too_short = "make the window taller to answer"
 # Its title, question, explanation and keys.
 title = "Quit"
 question = "Quit while this runs?"
+# Under the job's line, with more waiting their turn.
+waiting = "{count} more waiting won't start."
 explain = "tss stops as soon as it safely can, then quits: an item in hand is finished, except a folder being deleted for good, which stops part way. The rest are left as they are, and nothing is done to them later."
 keys = [
     "`q` stop and quit",
     "`esc` carry on",
 ]
+
+# Deletes and replaces confirmed while another runs wait their turn: the
+# list `Q` opens of the one under way and those waiting, and what the
+# status bar and the dialogs say of them.
+[queue]
+# The list: its title, the label of the one under way and of each waiting,
+# what it says with nothing left, and the keys along its bottom.
+title = "Deletes and replaces"
+under_way = "under way"
+waiting = "waiting"
+all_done = "All done: nothing under way or waiting."
+keys = "↑↓ choose  x call off  esc close"
+# Each waiting one: the first of its items by name, how many more, and
+# how big.
+trash_one = "move {name} ({size}) to the Trash"
+trash = "move {name} and {more} more ({size}) to the Trash"
+for_good_one = "delete {name} ({size}) for good"
+for_good = "delete {name} and {more} more ({size}) for good"
+clone = "replace {count} file{s} ({size}) with clones"
+link = "replace {count} file{s} ({size}) with hard links"
+# In the status bar: confirmed while another ran, with how many now wait;
+# one called off from the list; and `d`, `D`, `c` or `L` on what one under
+# way or waiting acts on already.
+queued = "queued: it starts once the one under way ends · {count} waiting (Q)"
+called_off = "called off: {job}"
+# Its turn come, one whose folder was scanned again while it waited, as
+# deleting a file of several names has its folder scanned.
+scanned_again = "called off: {job} · its folder was scanned again while it waited: choose it again"
+taken = "already being deleted or replaced, or waiting to be"
+# In the delete and replace dialogs while another runs.
+after = "Another delete or replace is under way: this waits its turn, then starts."
 
 # The options (`o`): each setting's name, its choices, and a line about it.
 [options]
@@ -713,8 +751,6 @@ keys = [
 # In the status bar, when `c` or `L` can't open the dialog.
 read_only = "read-only: nothing can be replaced"
 scanning = "wait until the scan finishes to replace"
-busy = "still replacing the last ones"
-deleting = "wait until the delete under way finishes to replace"
 nothing = "nothing to replace: these are clones already"
 # In the status bar once it's done, until the next key.
 cloned = "replaced {count} file{s} with clones · frees {size}"

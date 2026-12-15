@@ -174,6 +174,9 @@ pub enum Overlay {
     Replace(crate::duplicates::replacing::Plan),
     /// Asking whether to quit while a delete or replace runs.
     Quit,
+    /// The delete or replace under way and those waiting, the cursor on
+    /// this waiting one.
+    Queue { row: usize },
 }
 
 /// Where things were on screen in the last frame, for the mouse.
@@ -456,6 +459,9 @@ pub struct App {
     /// Asked to quit while a delete or replace ran: it is stopping after
     /// the item in hand, and tss quits once it has.
     pub stopping: bool,
+    /// Deletes and replaces confirmed while another ran, each waiting its
+    /// turn ([`crate::queued`]).
+    pub(crate) queued: std::collections::VecDeque<crate::queued::Queued>,
     pub regions: Regions,
     last_click: Option<(f64, u16, u16)>,
     /// Something changed that the next frame must show.
@@ -568,6 +574,7 @@ impl App {
             quit: false,
             signalled: std::sync::Arc::default(),
             stopping: false,
+            queued: std::collections::VecDeque::new(),
             regions: Regions::default(),
             last_click: None,
             dirty: true,
@@ -876,7 +883,9 @@ impl App {
     pub fn quitting(&mut self) {
         // Still under way only when quitting wasn't asked, as when the
         // keyboard is gone: it too stops after the item in hand, and tss
-        // waits for it, so nothing is cut off part way.
+        // waits for it, so nothing is cut off part way. What waits its turn
+        // never starts.
+        crate::queued::call_off(self);
         if let Some(d) = self.deleting.take() {
             d.stop();
             d.wait();
@@ -1541,19 +1550,21 @@ impl App {
     /// True while anything changes the tree or the disk: a scan, catching
     /// up, deleting or replacing. Whatever else would change either waits.
     pub fn mutating(&self) -> bool {
-        self.scanning() || self.catch_up.is_some() || self.job_running()
+        self.scanning() || self.catch_up.is_some() || self.job_running() || !self.queued.is_empty()
     }
 
-    /// True while what `items` are may still change: deleting or
-    /// replacing, or a fresh scan of everything taking the tree's place,
-    /// its ids with it; or one of them, or something inside it, being
-    /// scanned or read again. A scan elsewhere, as of a folder new anywhere
+    /// True while what `items` are may still change: one of them, or one
+    /// they hold or are inside, being deleted or replaced, or waiting to
+    /// be; a fresh scan of everything taking the tree's place, its ids with
+    /// it; or one of them, or something inside it, being scanned or read
+    /// again. A delete or replace of something else only has them wait
+    /// their turn ([`crate::queued`]). A scan elsewhere, as of a folder new anywhere
     /// on a disk that never stops changing, holds them up no longer
     /// (PLAN_responsive-interface.md, 5.7); nor does catching up with a
     /// saved scan, or a fresh scan of everything behind the tree: a file
     /// changed since the tree saw it isn't deleted.
     pub fn mutating_at(&self, items: &[Item]) -> bool {
-        if self.adopting.is_some() || self.job_running() {
+        if self.adopting.is_some() || self.taken(items) {
             return true;
         }
         let Some(tree) = self.tree() else {
@@ -1968,10 +1979,34 @@ impl App {
         self.deleting.is_some() || self.replacing.is_some()
     }
 
+    /// Whether one of `items` is, or holds or is inside, what the delete or
+    /// replace under way, or one waiting its turn, acts on.
+    pub fn taken(&self, items: &[Item]) -> bool {
+        let Some(tree) = self.tree() else {
+            return false;
+        };
+        let under_way = self.deleting.as_ref().map(crate::delete::Deleting::items);
+        let replacing = self
+            .replacing
+            .as_ref()
+            .map(crate::duplicates::replacing::Replacing::items);
+        let acted_on: Vec<Item> = under_way
+            .into_iter()
+            .chain(replacing)
+            .flatten()
+            .chain(self.queued.iter().flat_map(crate::queued::Queued::items))
+            .collect();
+        items
+            .iter()
+            .any(|&a| acted_on.iter().any(|&b| crate::queued::overlap(tree, a, b)))
+    }
+
     /// A dialog asks about items by the tree's ids, or a delete or replace
     /// acts on them: nothing changes the tree's folders under them.
     fn acting(&self) -> bool {
-        matches!(self.overlay, Some(Overlay::Delete { .. } | Overlay::Replace(_))) || self.job_running()
+        matches!(self.overlay, Some(Overlay::Delete { .. } | Overlay::Replace(_)))
+            || self.job_running()
+            || !self.queued.is_empty()
     }
 
     /// In how many seconds the changes gathered from the watch are to be
@@ -2024,6 +2059,10 @@ impl App {
             .map(|p| match self.stopping {
                 true => tss_strings::fill(self.words.status.stopping, &[("job", &p)]),
                 false => p,
+            })
+            .map(|p| match self.queued.len() {
+                0 => p,
+                n => format!("{p} {}", tss_strings::fill(self.words.status.waiting, &[("count", &n)])),
             })
             .map(|p| format!("{} {p}", crate::ui::spinner(self.now, self.theme.ascii)))
             .or_else(|| self.outcome.clone())
@@ -2283,6 +2322,10 @@ impl App {
                 Some(Action::Tab(n)) => self.switch_tab(n),
                 action => errors::key(self, row, action),
             },
+            Some(Overlay::Queue { row }) => match keys::action(Scope::Queue, &k) {
+                Some(Action::Tab(n)) => self.switch_tab(n),
+                action => crate::queued::key(self, row, action),
+            },
             Some(Overlay::Filter { row }) => filter::key(self, row, k),
             Some(Overlay::Delete { .. }) => delete::key(self, k),
             Some(Overlay::Replace(_)) => crate::duplicates::replacing::key(self, k),
@@ -2337,6 +2380,7 @@ impl App {
                 self.say(said);
             }
             Action::Errors => self.overlay = Some(Overlay::Errors { row: 0 }),
+            Action::Queue => self.overlay = Some(Overlay::Queue { row: 0 }),
             Action::Filter => self.overlay = Some(Overlay::Filter { row: 0 }),
             // Without colour there's nothing to set.
             Action::Options if options::Choice::shown(self).is_empty() => {
