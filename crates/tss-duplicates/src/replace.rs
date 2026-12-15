@@ -357,7 +357,7 @@ impl Replacer {
                 Ok(())
             }
             Err(err) => {
-                let cleaned = match fs::remove_file(&temp) {
+                let cleaned = match remove_temp(&temp) {
                     Ok(()) => true,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => true,
                     Err(e) => {
@@ -553,7 +553,7 @@ pub fn recover(path: &Path) -> io::Result<Vec<Recovered>> {
                 STRINGS.refused.relative_path,
             ));
         }
-        let removed = match fs::remove_file(&temp) {
+        let removed = match remove_temp(&temp) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(e),
@@ -605,6 +605,10 @@ pub(crate) fn beside(path: &Path) -> PathBuf {
 #[cfg(unix)]
 fn take_on(path: &Path, (copy_path, copy): (&Path, &fs::Metadata)) -> Result<(), Refused> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // A clone of a locked original is locked too: nothing more could be
+    // done to it, nor could it be removed.
+    #[cfg(target_os = "macos")]
+    tss_os::mac_attributes::unlock(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     match xattr::list(path) {
         Ok(list) => {
@@ -658,7 +662,22 @@ fn take_on(path: &Path, (copy_path, copy): (&Path, &fs::Metadata)) -> Result<(),
     }
     file.set_times(times)?;
     fs::set_permissions(path, copy.permissions())?;
+    #[cfg(target_os = "macos")]
+    tss_os::mac_attributes::take_on(copy_path, path)?;
     Ok(())
+}
+
+/// Removes the temporary file at `temp`, unlocking it first where it was
+/// made of a locked original and left so.
+fn remove_temp(temp: &Path) -> io::Result<()> {
+    match fs::remove_file(temp) {
+        #[cfg(target_os = "macos")]
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            tss_os::mac_attributes::unlock(temp)?;
+            fs::remove_file(temp)
+        }
+        done => done,
+    }
 }
 
 #[cfg(unix)]

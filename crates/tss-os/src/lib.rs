@@ -31,6 +31,8 @@ pub mod fs;
 #[cfg(target_os = "macos")]
 pub mod fsevents;
 pub mod identity;
+#[cfg(target_os = "macos")]
+pub mod mac_attributes;
 #[cfg(windows)]
 pub mod moving;
 pub mod priority;

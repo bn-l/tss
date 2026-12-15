@@ -2263,6 +2263,124 @@ fn replace_never_deletes_pre_existing_file_at_beside_path() {
     );
 }
 
+/// Runs `program` with `args`, which must succeed.
+#[cfg(target_os = "macos")]
+fn run(program: &str, args: &[&std::ffi::OsStr]) -> String {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .expect("it runs");
+    assert!(
+        out.status.success(),
+        "{program} {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_clone_of_a_locked_original_takes_the_copys_own_lock_list_flags_and_creation_date() {
+    use std::ffi::OsStr;
+    use tss_delete::{Journal, Protect};
+
+    // Arrange: an original locked against change (uchg); a copy of it,
+    // hidden, that a list denies everyone the writing of, made a moment
+    // before.
+    /// Unlocks all in its folder as the test ends, however it ends, so the
+    /// folder can go.
+    struct Unlock<'a>(&'a Path);
+    impl Drop for Unlock<'_> {
+        fn drop(&mut self) {
+            for args in [["-R", "nouchg"], ["-R", "nohidden"]] {
+                let _ = std::process::Command::new("chflags").args(args).arg(self.0).status();
+            }
+            let _ = std::process::Command::new("chmod")
+                .args(["-R", "-N"])
+                .arg(self.0)
+                .status();
+        }
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let _unlock = Unlock(dir.path());
+    let bytes = vec![42u8; 64 << 10];
+    let (orig_path, copy_path) = (dir.path().join("original"), dir.path().join("copy"));
+    std::fs::write(&copy_path, &bytes).expect("copy");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&orig_path, &bytes).expect("orig");
+    run(
+        "chmod",
+        &[
+            OsStr::new("+a"),
+            OsStr::new("everyone allow read"),
+            orig_path.as_os_str(),
+        ],
+    );
+    run(
+        "chmod",
+        &[
+            OsStr::new("+a"),
+            OsStr::new("everyone deny write"),
+            copy_path.as_os_str(),
+        ],
+    );
+    run("chflags", &[OsStr::new("hidden"), copy_path.as_os_str()]);
+    run("chflags", &[OsStr::new("uchg"), orig_path.as_os_str()]);
+    let seen = |p: &Path| {
+        let m = std::fs::metadata(p).expect("meta");
+        Candidate {
+            dir: tss_tree::DirId::ROOT,
+            name: p.file_name().expect("name").as_encoded_bytes().to_vec(),
+            size: m.len(),
+            allocated: m.len(),
+            mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
+            path: p.to_owned(),
+            data: None,
+        }
+    };
+    let made = std::fs::metadata(&copy_path)
+        .expect("meta")
+        .created()
+        .expect("its creation date");
+    let (lock_list, flags) = (
+        run("ls", &[OsStr::new("-le"), copy_path.as_os_str()]),
+        run("ls", &[OsStr::new("-lO"), copy_path.as_os_str()]),
+    );
+    let journal = dir.path().join("journal.jsonl");
+    let replacer = replace::Replacer::new(
+        Protect::new(None, &dir.path().join("root"), &[]),
+        Journal::at(journal.clone()),
+    );
+
+    // Act
+    let result = replacer.replace(&seen(&copy_path), &seen(&orig_path), replace::How::Clone);
+    let left: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("the folder")
+        .map(|e| e.expect("an entry").file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with('.'))
+        .collect();
+    let recovered = replace::recover(&journal);
+
+    // Assert: the copy, now a clone, is as it was in all but where its
+    // bytes are kept; nothing left beside it, nor for --recover.
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(left, Vec::<String>::new());
+    assert!(matches!(&recovered, Ok(r) if r.is_empty()), "{recovered:?}");
+    let after = |args: &str| run("ls", &[OsStr::new(args), copy_path.as_os_str()]);
+    let lines = |text: String| text.lines().skip(1).map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(lines(after("-le")), lines(lock_list), "its lock list");
+    assert!(
+        after("-lO").contains("hidden") && !after("-lO").contains("uchg"),
+        "{}",
+        after("-lO")
+    );
+    assert!(flags.contains("hidden"), "{flags}");
+    assert_eq!(
+        std::fs::metadata(&copy_path).expect("meta").created().expect("date"),
+        made
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn replace_hard_link_refuses_wider_permissions_on_original() {

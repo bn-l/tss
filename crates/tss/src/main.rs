@@ -660,15 +660,18 @@ fn recover(cli: &Cli, settings: &Settings, locations: &Locations) -> eyre::Resul
     let root = cli.paths().into_iter().next().unwrap_or_else(|| ".".into());
     let found = tss_delete::recover(&locations.cache.join("journal.jsonl"), &protect(settings, &root))
         .wrap_err(STRINGS.cli.reading_journal)?;
-    let replaced = tss_duplicates::replace::recover(&locations.cache.join(REPLACE_JOURNAL))
-        .wrap_err(STRINGS.cli.reading_replace_journal)?;
+    // What was finished of the deletions is said even if the replacements
+    // can't be recovered.
+    let replacing = tss_duplicates::replace::recover(&locations.cache.join(REPLACE_JOURNAL))
+        .wrap_err(STRINGS.cli.reading_replace_journal);
+    let replaced = replacing.as_deref().unwrap_or_default();
     // Paths made safe to print: a name can hold what a terminal obeys.
     let shown = |p: &Path| names::escape(&names::to_bytes(p.as_os_str())).into_owned();
     let mut lines = Vec::new();
     if found.is_empty() && replaced.is_empty() {
         lines.push(STRINGS.cli.nothing_interrupted.to_owned());
     }
-    for r in &replaced {
+    for r in replaced {
         let path = shown(&r.copy);
         let said = if r.removed {
             STRINGS.cli.replace_undone
@@ -691,6 +694,7 @@ fn recover(cli: &Cli, settings: &Settings, locations: &Locations) -> eyre::Resul
     }
     let mut out = io::stdout().lock();
     quietly(lines.iter().try_for_each(|l| writeln!(out, "{l}")))?;
+    replacing?;
     Ok(ExitCode::from(code))
 }
 
