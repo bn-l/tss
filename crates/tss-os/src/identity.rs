@@ -87,6 +87,41 @@ pub fn from_path_nofollow(path: &Path) -> io::Result<FileIdentity> {
     }
 }
 
+/// Which mount a file or folder is on (Unix): its device, and on Linux the
+/// kernel's id of the mount as well, which tells a folder bound elsewhere
+/// (`mount --bind`) from the one it shows, both on one device.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mount {
+    device: rustix::fs::Dev,
+    id: Option<u64>,
+}
+
+/// The mount the file or folder open on `fd` is on.
+///
+/// # Errors
+///
+/// If the OS can't say.
+#[cfg(unix)]
+pub fn mount_of(fd: impl std::os::fd::AsFd) -> io::Result<Mount> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, StatxFlags};
+        if let Ok(st) = rustix::fs::statx(&fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID) {
+            return Ok(Mount {
+                device: rustix::fs::makedev(st.stx_dev_major, st.stx_dev_minor),
+                id: StatxFlags::from_bits_retain(st.stx_mask)
+                    .contains(StatxFlags::MNT_ID)
+                    .then_some(st.stx_mnt_id),
+            });
+        }
+    }
+    Ok(Mount {
+        device: rustix::fs::fstat(&fd)?.st_dev,
+        id: None,
+    })
+}
+
 #[cfg(windows)]
 mod windows_imp {
     use std::io;

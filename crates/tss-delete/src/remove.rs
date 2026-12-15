@@ -101,6 +101,19 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
     }
     #[cfg(not(any(unix, windows)))]
     let _ = inode;
+    // A disk mounted inside, or a folder bound there, isn't this folder's
+    // to delete: it is left, as `rm --one-file-system` leaves it. Windows
+    // lists a folder mounted there as a link, removed without going in.
+    #[cfg(unix)]
+    let mount = tss_os::identity::mount_of(&top).map_err(failed)?;
+    let enter = |dir: Dir, name: OsString| {
+        #[cfg(unix)]
+        if tss_os::identity::mount_of(&dir)? != mount {
+            let name = name.to_string_lossy();
+            return Err(io::Error::other(fill(STRINGS.refused.mounted, &[("name", &name)])));
+        }
+        Level::open(dir, name)
+    };
     let mut freed = 0;
     let mut left = Left::default();
     let mut stack = vec![Level::open(top, name.to_owned()).map_err(failed)?];
@@ -118,7 +131,7 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
                 // Its own type, not what a link leads to.
                 let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
                 if is_dir {
-                    match level.dir.open_dir_nofollow(&name).and_then(|d| Level::open(d, name)) {
+                    match level.dir.open_dir_nofollow(&name).and_then(|d| enter(d, name)) {
                         Ok(inner) => stack.push(inner),
                         // Gone since it was listed: as good as deleted.
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}

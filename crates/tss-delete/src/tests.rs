@@ -1007,6 +1007,152 @@ fn a_folder_deleted_for_good_goes_file_by_file_counting_each_and_follows_no_link
     );
 }
 
+/// A disk mounted at a folder until dropped: a small disk image on a Mac;
+/// on Linux, as root only, a tmpfs or, `bind`, another folder shown there.
+#[cfg(unix)]
+struct Mounted {
+    at: PathBuf,
+}
+
+#[cfg(unix)]
+impl Mounted {
+    /// Mounts a disk at `at`, made empty, `bind` the folder to show there
+    /// on Linux; None where this system can't, said on stderr.
+    fn at(at: &Path, image: &Path, bind: Option<&Path>) -> Option<Mounted> {
+        fs::create_dir_all(at).expect("the folder to mount at");
+        let run = |cmd: &str, args: &[&std::ffi::OsStr]| {
+            std::process::Command::new(cmd)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let ok = if cfg!(target_os = "macos") {
+            let _ = bind;
+            run(
+                "hdiutil",
+                &[
+                    "create", "-size", "4m", "-fs", "HFS+", "-volname", "tsstest", "-layout", "NONE",
+                ]
+                .map(std::ffi::OsStr::new)
+                .into_iter()
+                .chain([image.as_os_str()])
+                .collect::<Vec<_>>(),
+            ) && run(
+                "hdiutil",
+                &[
+                    "attach".as_ref(),
+                    "-nobrowse".as_ref(),
+                    "-mountpoint".as_ref(),
+                    at.as_os_str(),
+                    image.as_os_str(),
+                ],
+            )
+        } else if tss_os::user::uid() == 0 {
+            match bind {
+                Some(from) => run("mount", &["--bind".as_ref(), from.as_os_str(), at.as_os_str()]),
+                None => run(
+                    "mount",
+                    &["-t".as_ref(), "tmpfs".as_ref(), "tmpfs".as_ref(), at.as_os_str()],
+                ),
+            }
+        } else {
+            false
+        };
+        if !ok {
+            eprintln!("can't mount a disk here, so nothing is tested");
+        }
+        ok.then(|| Mounted { at: at.to_owned() })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        let (cmd, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+            ("hdiutil", &["detach", "-force"])
+        } else {
+            ("umount", &["-l"])
+        };
+        let _ = std::process::Command::new(cmd)
+            .args(args)
+            .arg(&self.at)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_deleted_for_good_leaves_a_disk_mounted_inside_it_and_everything_on_that_disk() {
+    // Arrange: a disk mounted in `stuff`, a file on it.
+    let s = Setup::new();
+    let Some(_disk) = Mounted::at(&s.path("scan/stuff/inner/mnt"), &s.path("disk.dmg"), None) else {
+        return;
+    };
+    fs::write(s.path("scan/stuff/inner/mnt/precious.txt"), b"on another disk").expect("a file on the disk");
+    let target = s.seen("scan/stuff");
+
+    // Act
+    let mut results = Vec::new();
+    s.deleter().delete_all(
+        &[(target, Way::ForGood)],
+        &Progress::default(),
+        || {},
+        |i, r| results.push((i, r)),
+    );
+
+    // Assert: what is on the disk stays and tss says why; what is beside
+    // it goes.
+    assert_eq!(
+        fs::read(s.path("scan/stuff/inner/mnt/precious.txt")).expect("still there"),
+        b"on another disk"
+    );
+    assert!(
+        matches!(&results[..], [(0, Err(Refused::Partly { why, .. }))] if why.contains("mnt") && why.contains("mounted")),
+        "{results:?}"
+    );
+    assert!(!s.path("scan/stuff/inner/x").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_deleted_for_good_leaves_another_folder_bound_inside_it_on_the_same_disk() {
+    // Arrange: `outside` shown inside `stuff` as well, on the same disk.
+    let s = Setup::new();
+    fs::create_dir_all(s.path("outside")).expect("a folder");
+    fs::write(s.path("outside/keep.txt"), b"not to be deleted").expect("a file");
+    let Some(_bound) = Mounted::at(
+        &s.path("scan/stuff/inner/mnt"),
+        &s.path("unused"),
+        Some(&s.path("outside")),
+    ) else {
+        return;
+    };
+    let target = s.seen("scan/stuff");
+
+    // Act
+    let mut results = Vec::new();
+    s.deleter().delete_all(
+        &[(target, Way::ForGood)],
+        &Progress::default(),
+        || {},
+        |i, r| results.push((i, r)),
+    );
+
+    // Assert
+    assert_eq!(
+        fs::read(s.path("outside/keep.txt")).expect("still there"),
+        b"not to be deleted"
+    );
+    assert!(
+        matches!(&results[..], [(0, Err(Refused::Partly { .. }))]),
+        "{results:?}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_folder_only_partly_deletable_says_what_it_freed_and_why_the_rest_stayed() {

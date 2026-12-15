@@ -816,6 +816,9 @@ no_folder_above = "it has no folder above it"
 cant_move = "can't move it to {folder}: {error}"
 # Deleting a folder for good: what it holds couldn't all be deleted.
 entries_left = "{count} entries couldn't be deleted, the first: {first}"
+# Deleting a folder for good: a disk, or a folder bound there, is mounted
+# inside it; {name} is the folder it is mounted at.
+mounted = "another disk is mounted at {name}, and was left as it is"
 # Replacing a copy with a clone or hard link; {path} is the copy or its
 # original.
 read_since = "{path} has changed since it was read"
