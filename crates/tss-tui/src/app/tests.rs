@@ -1468,6 +1468,39 @@ fn delete_chosen(app: &mut App) -> Option<String> {
 }
 
 #[test]
+fn deleting_in_a_folder_the_tree_is_behind_on_leaves_it_as_a_scan_finds_it_once_read_again() {
+    // Arrange: forty files written into a/b/c behind tss's back, so the
+    // folder holds more, and on most file systems takes more itself, than
+    // the tree knows; f.bin, which the tree knows, chosen.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (app, feed, file, sent) = watched_on_disk(dir.path());
+    let mut app = into_trash(app, dir.path());
+    frame(&mut app);
+    let deep = file.parent().expect("its folder").to_path_buf();
+    for i in 0..40 {
+        std::fs::write(deep.join(format!("late-with-a-long-name-{i:02}.bin")), [1u8; 10]).expect("a file");
+    }
+    let c = crate::model::dir_at(app.tree().expect("a tree"), &deep).expect("c in the tree");
+    app.selected = Some(Item::file(c, b"f.bin"));
+
+    // Act: f.bin deleted; then the watch says c changed, and it is read.
+    let asked = delete_chosen(&mut app);
+    feed.send(tss_watch::Changes {
+        dirs: [deep].into(),
+        ..tss_watch::Changes::default()
+    });
+    settle_changes(&mut app, &sent);
+
+    // Assert
+    assert!(asked.is_some(), "no dialog");
+    let (fresh, _) = crate::testing::on_disk(&dir.path().join("home"));
+    assert_eq!(
+        folders_of(app.tree().expect("a tree")),
+        folders_of(fresh.tree().expect("a tree"))
+    );
+}
+
+#[test]
 fn while_a_saved_scan_catches_up_a_file_it_isnt_reading_again_is_deleted_and_the_dialog_says_sizes_may_be_out_of_date()
 {
     // Arrange: a saved scan's tree, the OS still replaying what changed

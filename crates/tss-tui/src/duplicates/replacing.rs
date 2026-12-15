@@ -63,8 +63,8 @@ enum Replaced {
     /// A pair replaced, or refused.
     Pair(usize, Result<(), Refused>),
     /// Once all are: the folders holding the copies, each with its own
-    /// sizes before and after, and when it was modified after: renaming a
-    /// clone or a link into a folder changes when it was.
+    /// sizes after, and when it was modified: renaming a clone or a link
+    /// into a folder changes when it was.
     Holders(Vec<crate::delete::Resized>),
 }
 
@@ -178,10 +178,6 @@ fn start(app: &mut App, plan: Plan) {
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
     let spawned = std::thread::Builder::new().name("tss-replace".into()).spawn(move || {
-        let before: Vec<Option<(u64, u64)>> = holders
-            .iter()
-            .map(|(_, p)| Some(crate::delete::own_sizes(p)?.0))
-            .collect();
         std::thread::scope(|scope| {
             for share in shares.into_iter().filter(|s| !s.is_empty()) {
                 // Kept to say why, should the thread not start.
@@ -232,10 +228,9 @@ fn start(app: &mut App, plan: Plan) {
         });
         let resized = holders
             .iter()
-            .zip(before)
-            .filter_map(|((d, path), then)| {
+            .filter_map(|(d, path)| {
                 let (now, modified) = crate::delete::own_sizes(path)?;
-                Some((*d, then?, now, modified))
+                Some((*d, now, modified))
             })
             .collect();
         let _ = send.send(Replaced::Holders(resized));
@@ -326,9 +321,9 @@ pub fn poll(app: &mut App) -> bool {
 /// holding the copies as they are now, and scans again those whose totals
 /// a hard link changed.
 fn finish(app: &mut App, r: &Replacing) {
-    for &(dir, then, now, modified) in &r.resized {
+    for &(dir, now, modified) in &r.resized {
         if app.tree().is_some_and(|t| t.is_within(dir, DirId::ROOT)) {
-            app.engine.resize(dir, then, now, modified);
+            app.engine.resize(dir, now, modified);
         }
     }
     let done: Vec<&(Candidate, Candidate)> = r

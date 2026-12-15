@@ -1055,10 +1055,13 @@ impl Engine {
         removed
     }
 
-    /// Folder `dir`'s own sizes went from `then` to `now`, allocated and
-    /// apparent, as a folder's may when entries leave it.
-    pub fn resize(&mut self, dir: DirId, then: (u64, u64), now: (u64, u64), modified: i64) {
+    /// Folder `dir`'s own sizes are now `now`, allocated and apparent, as a
+    /// folder's may be once entries left it: the difference is from what
+    /// the tree holds for them, which a scan behind the disk may have had
+    /// wrong all along.
+    pub fn resize(&mut self, dir: DirId, now: (u64, u64), modified: i64) {
         if let Built::Tree(tree) = &mut self.built {
+            let then = tree.own_of(dir);
             tree.resize(dir, then, now, modified);
             self.feed.record(Change::Files(dir));
         }

@@ -133,16 +133,16 @@ impl Deleting {
 }
 
 /// A folder that held items deleted: its own sizes, allocated and apparent,
-/// before and after, and when it was modified after.
-pub(crate) type Resized = (DirId, (u64, u64), (u64, u64), i64);
+/// after, and when it was modified.
+pub(crate) type Resized = (DirId, (u64, u64), i64);
 
 /// What the deleting thread says.
 enum Deleted {
     /// An item deleted, or refused.
     Item(Item, Result<(), Refused>),
     /// Once all are: the folders that held them, each with its own sizes
-    /// before and after, and when it was modified after: a folder's own
-    /// size can change as entries leave it.
+    /// after, and when it was modified: a folder's own size can change as
+    /// entries leave it.
     Holders(Vec<Resized>),
 }
 
@@ -345,7 +345,6 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
     let shared = Arc::clone(&progress);
     let spawned = std::thread::Builder::new().name("tss-delete".into()).spawn(move || {
         let stopped = &shared.stop;
-        let before: Vec<Option<(u64, u64)>> = holders.iter().map(|(_, p)| Some(own_sizes(p)?.0)).collect();
         let pause = || {
             if let Some(between) = &between {
                 between();
@@ -393,10 +392,9 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
         }
         let resized = holders
             .iter()
-            .zip(before)
-            .filter_map(|((d, path), then)| {
+            .filter_map(|(d, path)| {
                 let (now, modified) = own_sizes(path)?;
-                Some((*d, then?, now, modified))
+                Some((*d, now, modified))
             })
             .collect();
         let _ = send.send(Deleted::Holders(resized));
@@ -603,9 +601,9 @@ pub fn poll(app: &mut App) -> bool {
             app.rescan_subtree(dir);
         }
     }
-    for (dir, then, now, modified) in resized {
+    for (dir, now, modified) in resized {
         if app.tree().is_some_and(|t| t.is_within(dir, DirId::ROOT)) {
-            app.engine.resize(dir, then, now, modified);
+            app.engine.resize(dir, now, modified);
         }
     }
     app.after_tree_change();
