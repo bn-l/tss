@@ -1748,6 +1748,62 @@ fn type_text(app: &mut App, s: &str) {
 }
 
 #[test]
+fn the_folders_size_shares_the_paths_line_while_both_fit_then_shortens_then_goes_under_the_path() {
+    // Arrange: a real folder three levels down, opened.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, _, file, _) = watched_on_disk(dir.path());
+    let tree = app.tree().expect("a tree");
+    let deep = model::dir_at(tree, file.parent().expect("its folder")).expect("in the tree");
+    let path: Vec<String> = std::iter::successors(Some(deep), |&d| tree.parent(d))
+        .map(|d| tss_scan::names::escape(tree.name(d)).into_owned())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let path = path.join(" › ");
+    let (size, items) = (crate::text::size(tree.totals(deep).allocated), tree.totals(deep).items);
+    let full_items = format!("{items} items");
+    app.open(deep, None);
+    app.tick();
+    let mut rows_at = |width: u16| {
+        let area = ratatui::layout::Rect::new(0, 0, width, 20);
+        let mut buf = Buffer::empty(area);
+        frame::render(&mut app, &mut buf, area);
+        crate::testing::screen_rows(&buf)
+    };
+
+    // Act: a wide screen; one four columns too narrow for the path and the
+    // size as the wide one shows them; one barely wider than the path.
+    let wide = rows_at(200);
+    let shown = wide[1].trim();
+    let path_width = crate::text::width(&path);
+    let info = shown.strip_prefix(path.as_str()).unwrap_or_default().trim();
+    let snug = rows_at((1 + path_width + 3 + crate::text::width(info) + 1 - 4) as u16);
+    let narrow = rows_at((path_width as u16 + 4).max(60));
+
+    // Assert: wide, one line holds both, the list right under it; snug,
+    // still one line, the size shorter, with no spaces in its figures and
+    // no word for the items; narrow, the path whole on its line and the
+    // size whole on the one under it.
+    assert!(
+        shown.starts_with(&path) && info.contains(&size) && info.ends_with(&full_items),
+        "{wide:#?}"
+    );
+    assert!(!wide[2].contains(&size), "{wide:#?}");
+    assert!(snug[1].trim().starts_with(&path), "{snug:#?}");
+    assert!(
+        snug[1].contains(&size.replace(' ', "")) && !snug[1].contains("items"),
+        "{snug:#?}"
+    );
+    assert!(!snug[2].contains(&size.replace(' ', "")), "{snug:#?}");
+    assert_eq!(narrow[1].trim(), path, "{narrow:#?}");
+    assert!(
+        narrow[2].contains(&size) && narrow[2].contains(&full_items),
+        "{narrow:#?}"
+    );
+}
+
+#[test]
 fn a_pattern_typed_in_the_filter_shows_only_what_it_keeps_in_the_list_and_the_breadcrumb() {
     // Arrange
     let mut app = app(Options {
@@ -1788,9 +1844,9 @@ fn a_pattern_typed_in_the_filter_shows_only_what_it_keeps_in_the_list_and_the_br
             ),
         }
     }
-    let crumb: String = (0..AREA.width).map(|x| list[(x, 1)].symbol()).collect();
-    assert!(crumb.contains(&format!("filter: {pattern}")), "{crumb}");
-    assert!(crumb.contains(&crate::text::size(want)), "{crumb}");
+    let header = crate::testing::screen_rows(&list)[1..3].concat();
+    assert!(header.contains(&format!("filter: {pattern}")), "{header}");
+    assert!(header.contains(&crate::text::size(want)), "{header}");
 }
 
 #[test]

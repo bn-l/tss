@@ -103,9 +103,19 @@ pub fn truncate_middle(s: &str, max: usize) -> String {
 
 /// `412 GiB`, `41.2 GiB`, `4.12 GiB`, `512 B`.
 pub fn size(bytes: u64) -> String {
+    sized(bytes, STRINGS.size.shown)
+}
+
+/// The same with no room to spare: `41.2GiB`.
+pub fn size_tight(bytes: u64) -> String {
+    sized(bytes, STRINGS.size.tight)
+}
+
+/// `bytes` in three figures and a unit, as `template` puts them.
+fn sized(bytes: u64, template: &str) -> String {
     let units = STRINGS.size.units;
     let shown = |number: &dyn std::fmt::Display, unit: usize| {
-        tss_strings::fill(STRINGS.size.shown, &[("number", number), ("unit", &units[unit])])
+        tss_strings::fill(template, &[("number", number), ("unit", &units[unit])])
     };
     if bytes < 1024 {
         return shown(&bytes, 0);

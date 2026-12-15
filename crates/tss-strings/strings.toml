@@ -25,6 +25,10 @@ duplicates = "Duplicates"
 here = "{size} · {items} items"
 # Inside it: also the share of the folder scanned.
 below_root = "{size} of {total} · {percent}% · {items} items"
+# The same, shorter, where the path leaves too little room for them on
+# its line: sizes without their spaces, items as a bare count.
+here_tight = "{size} · {items}"
+below_root_tight = "{size}/{total} · {percent}% · {items}"
 # While a filter is on; {filter} sums it up (see [filter] summary_*).
 filter = "filter: {filter}"
 
@@ -958,6 +962,8 @@ units = [
     "EiB",
 ]
 shown = "{number} {unit}"
+# The same with no room to spare, as in the path's line.
+tight = "{number}{unit}"
 
 # Dates, as how long ago: on the ncdu, Smart and Duplicates tabs and in
 # the filter. A date ahead of now, as a clock set wrong leaves, is "in"
