@@ -829,6 +829,9 @@ fn scan_options(settings: &Settings) -> ScanOptions {
         background: settings.get(&BACKGROUND),
         exclude_kernfs: settings.get(&SCAN_EXCLUDE_KERNFS),
         exclude_firmlinks: settings.get(&SCAN_EXCLUDE_FIRMLINKS),
+        // A scan of the folder stays on its own; rescans are told the
+        // folder's ([`ScanRescanner`]).
+        stay_on: None,
     }
 }
 

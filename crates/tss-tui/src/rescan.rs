@@ -24,8 +24,9 @@ pub type Backends<B> = Arc<dyn Fn(&Path) -> io::Result<B> + Send + Sync>;
 /// holds one up, and the others go on.
 const LISTERS: usize = 4;
 
-/// A folder to read, and who to give its listing to.
-type ListRequest = (PathBuf, Listed);
+/// A folder to read, the device it must be on with `-x`, and who to give
+/// its listing to.
+type ListRequest = (PathBuf, Option<u64>, Listed);
 
 /// What every scan of the tree reads with.
 pub struct ScanSetup<B> {
@@ -38,6 +39,25 @@ pub struct ScanSetup<B> {
     pub root: Vec<u8>,
     /// The memory limit a fresh scan of everything keeps to.
     pub limit: Option<u64>,
+}
+
+/// Folder `path`'s own attributes and listing, read with `backends`. With
+/// `-x`, refused as crossing devices where the folder is on another file
+/// system than `stay_on`, as one a disk was mounted on since is: what is
+/// there now isn't read into the tree, which a scan of it all leaves out.
+fn listing<B: Backend>(
+    backends: &Backends<B>,
+    path: &Path,
+    stay_on: Option<u64>,
+) -> io::Result<(tss_scan::RawEntry, tss_scan::EntryBatch)> {
+    let (own, batch) = backends(path).and_then(|b| tss_scan::listing(&b, path))?;
+    if stay_on.is_some_and(|d| own.other_file_system(d)) {
+        return Err(io::Error::new(
+            io::ErrorKind::CrossesDevices,
+            "on another file system than the scanned folder's",
+        ));
+    }
+    Ok((own, batch))
 }
 
 /// Starts scans of folders again, into the first scan's queue.
@@ -55,6 +75,8 @@ pub struct ScanRescanner<B: Backend> {
     joining: Mutex<Option<Arc<Scan<B>>>>,
     /// The threads reading changed folders, once one has been asked for.
     listers: OnceLock<Option<Sender<ListRequest>>>,
+    /// With `-x`, the device of the folder the tree is of, once asked for.
+    top_device: OnceLock<Option<u64>>,
 }
 
 impl<B: Backend> ScanRescanner<B> {
@@ -67,6 +89,7 @@ impl<B: Backend> ScanRescanner<B> {
             scans: Mutex::new(vec![Arc::clone(first)]),
             joining: Mutex::default(),
             listers: OnceLock::new(),
+            top_device: OnceLock::new(),
         }
     }
 
@@ -80,11 +103,31 @@ impl<B: Backend> ScanRescanner<B> {
             scans: Mutex::default(),
             joining: Mutex::default(),
             listers: OnceLock::new(),
+            top_device: OnceLock::new(),
         }
     }
 
     fn ids(&self) -> Arc<DirIds> {
         Arc::clone(&self.ids.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// With `-x`, the device every folder scanned or read again must be on:
+    /// the one the folder the tree is of is on, which a scan of it all stays
+    /// on. Read from the disk as it is now, once.
+    fn stay_on(&self) -> Option<u64> {
+        let s = &self.setup;
+        if !s.options.one_file_system {
+            return None;
+        }
+        *self
+            .top_device
+            .get_or_init(|| match (s.backends)(&s.path).and_then(|b| b.open_root(&s.path)) {
+                Ok((_, top)) => Some(top.device),
+                Err(e) => {
+                    warn!("can't tell which disk the scanned folder is on, so -x keeps each folder scanned again to its own: {e}");
+                    None
+                }
+            })
     }
 
     /// Keeps `scan` for the user's focus, with whichever others still run.
@@ -114,7 +157,11 @@ where
             return Ok(());
         }
         let backend = (s.backends)(&path)?;
-        let scan = Arc::new(Scan::under(backend, path, s.options.clone(), self.ids(), root));
+        let options = ScanOptions {
+            stay_on: self.stay_on(),
+            ..s.options.clone()
+        };
+        let scan = Arc::new(Scan::under(backend, path, options, self.ids(), root));
         tss_scan::start(Arc::clone(&scan), s.threads, s.stall, self.send.clone())?;
         *joining = Some(Arc::clone(&scan));
         self.keep(scan);
@@ -137,8 +184,8 @@ where
                 let started = std::thread::Builder::new()
                     .name(format!("tss-list-{i}"))
                     .spawn(move || {
-                        for (path, done) in take {
-                            done(backends(&path).and_then(|b| tss_scan::listing(&b, &path)));
+                        for (path, stay_on, done) in take {
+                            done(listing(&backends, &path, stay_on));
                         }
                     });
                 if let Err(e) = started {
@@ -148,13 +195,14 @@ where
             }
             Some(send)
         });
+        let stay_on = self.stay_on();
         let refused = match send {
-            Some(s) => s.send((path, done)).err().map(|e| e.0),
-            None => Some((path, done)),
+            Some(s) => s.send((path, stay_on, done)).err().map(|e| e.0),
+            None => Some((path, stay_on, done)),
         };
         // No thread to read it on: read here, rather than never.
-        if let Some((path, done)) = refused {
-            done((self.setup.backends)(&path).and_then(|b| tss_scan::listing(&b, &path)));
+        if let Some((path, stay_on, done)) = refused {
+            done(listing(&self.setup.backends, &path, stay_on));
         }
     }
 

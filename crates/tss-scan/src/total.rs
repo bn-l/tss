@@ -178,10 +178,7 @@ fn list<B: Backend>(
                 if options.exclude_firmlinks && e.flags.contains(EntryFlags::FIRMLINKED) {
                     continue;
                 }
-                if options.one_file_system
-                    && (e.flags.contains(EntryFlags::MOUNT_POINT)
-                        || (e.flags.contains(EntryFlags::STATTED) && e.device != root_device))
-                {
+                if options.one_file_system && e.other_file_system(root_device) {
                     continue;
                 }
                 subdirs.push(Subdir {

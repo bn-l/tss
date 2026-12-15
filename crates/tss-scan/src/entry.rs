@@ -112,6 +112,13 @@ impl RawEntry {
     pub fn has_other_names(&self) -> bool {
         self.kind == EntryKind::File && self.links > 1 && self.flags.contains(EntryFlags::STATTED)
     }
+
+    /// On another file system than one on `device`: one is mounted here, or
+    /// it is on another device. What `-x` doesn't enter.
+    pub fn other_file_system(&self, device: u64) -> bool {
+        self.flags.contains(EntryFlags::MOUNT_POINT)
+            || (self.flags.contains(EntryFlags::STATTED) && self.device != device)
+    }
 }
 
 /// Entries read from one directory, their names back to back in one buffer.

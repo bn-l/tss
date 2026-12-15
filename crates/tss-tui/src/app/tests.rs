@@ -1579,22 +1579,43 @@ fn until_shown_as_on_disk(
     root: &std::path::Path,
 ) -> Result<(), String> {
     let there = folders_and_shared(crate::testing::on_disk(root).0.tree().expect("a tree"));
+    until_shown(app, || std::mem::take(&mut *sent.lock().expect("the messages")), &there)
+}
+
+/// Passes of the loop, what scans send, as `take` gives it, put in as the
+/// loop puts it in, until tss shows `there`, folder by folder; the folders
+/// it shows otherwise, if it doesn't within seconds.
+fn until_shown(
+    app: &mut App,
+    mut take: impl FnMut() -> Vec<tss_scan::Message>,
+    there: &std::collections::BTreeMap<Vec<u8>, (tss_tree::Totals, u64)>,
+) -> Result<(), String> {
     let start = std::time::Instant::now();
     loop {
         frame(app);
         app.watch_tick();
-        for m in sent.lock().expect("the messages").drain(..) {
+        for m in take() {
             app.scanning_engine().apply(m);
         }
         if app.scanning_engine().take_finish().is_some() {
             app.scan_finished();
         }
         let shown = folders_and_shared(app.tree().expect("a tree"));
-        if shown == there {
+        if shown == *there {
             return Ok(());
         }
         if start.elapsed() > std::time::Duration::from_secs(3) {
-            return Err(format!("tss shows {shown:#?}, the disk has {there:#?}"));
+            let paths: std::collections::BTreeSet<&Vec<u8>> = shown.keys().chain(there.keys()).collect();
+            let wrong: Vec<String> = paths
+                .into_iter()
+                .filter(|p| shown.get(*p) != there.get(*p))
+                .take(8)
+                .map(|p| {
+                    let path = p.escape_ascii();
+                    format!("{path}: tss shows {:?}, a scan {:?}", shown.get(p), there.get(p))
+                })
+                .collect();
+            return Err(format!("{wrong:#?}"));
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
         app.now += 0.05;
@@ -1671,6 +1692,145 @@ fn a_hard_link_made_after_the_scan_to_a_file_tss_has_with_one_name_counts_it_onc
     let wrong: Vec<String> = cases
         .iter()
         .filter_map(|(name, steps)| linked_after_the_scan(steps).err().map(|e| format!("{name}: {e}")))
+        .collect();
+
+    // Assert
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where tss is told a generated tree is.
+const GENERATED: &str = "home";
+
+/// What every scan of a generated tree, `sim`, reads with, `-x` on: each
+/// folder by its path, as on `disk`.
+fn x_setup(
+    sim: &std::sync::Arc<tss_fakefs::Tree>,
+    disk: &tss_fakefs::memfs::MemFs,
+) -> crate::rescan::ScanSetup<tss_fakefs::memfs::MemFs> {
+    let (sim, disk) = (std::sync::Arc::clone(sim), disk.clone());
+    crate::rescan::ScanSetup {
+        options: tss_scan::ScanOptions {
+            one_file_system: true,
+            ..tss_scan::ScanOptions::default()
+        },
+        threads: 2,
+        stall: std::time::Duration::from_secs(10),
+        backends: std::sync::Arc::new(move |path: &std::path::Path| {
+            let bytes = tss_scan::names::to_bytes(path.as_os_str());
+            let inside = bytes.strip_prefix(GENERATED.as_bytes()).unwrap_or(&bytes);
+            let at = sim
+                .find(inside)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+            Ok(disk.clone().rooted_at(at))
+        }),
+        path: std::path::PathBuf::from(GENERATED),
+        root: GENERATED.as_bytes().to_vec(),
+        limit: None,
+    }
+}
+
+/// tss on a generated tree, `sim`, scanned with `-x` as on `first`, its
+/// folders scanned and read again by tss's own rescanner as on `disk`: the
+/// interface, what the OS is to say changed, and what scans send.
+fn x_scanned(
+    sim: &std::sync::Arc<tss_fakefs::Tree>,
+    first: &tss_fakefs::memfs::MemFs,
+    disk: &tss_fakefs::memfs::MemFs,
+) -> (App, tss_watch::WatchFeed, tss_scan::queue::Receiver) {
+    let setup = x_setup(sim, disk);
+    let scan = std::sync::Arc::new(tss_scan::Scan::new(
+        first.clone(),
+        setup.path.clone(),
+        setup.options.clone(),
+    ));
+    let (send, receive) = tss_scan::queue::bounded(1_024);
+    let rescanner = crate::rescan::ScanRescanner::after(&scan, send.clone(), setup);
+    tss_scan::start(
+        std::sync::Arc::clone(&scan),
+        2,
+        std::time::Duration::from_secs(10),
+        send,
+    )
+    .expect("a scan");
+    let mut engine = tss_ingest::Engine::new(GENERATED.as_bytes(), tss_ingest::Keep::Tree);
+    engine.give_batches_back(scan.batches());
+    engine.run(&receive, std::time::Duration::from_secs(1), |_| {});
+    engine.wait_sorted();
+    let (watch, feed) = tss_watch::Watch::manual(std::path::Path::new(GENERATED), tss_watch::Reach::Whole);
+    let app = App::new(engine, Options::default())
+        .with_rescanner(Box::new(rescanner))
+        .with_watch(watch);
+    (app, feed, receive)
+}
+
+#[test]
+fn with_x_a_disk_mounted_on_a_folder_stays_out_however_tss_comes_to_read_that_folder_again() {
+    // Arrange: a disk mounted on a folder holding folders, and what a scan
+    // of it all with -x shows: that folder, and nothing on the disk.
+    let sim = std::sync::Arc::new(tss_fakefs::generate(&tss_fakefs::Shape::new(7, 2_000)));
+    let mounted = sim
+        .ids()
+        .find(|&id| {
+            matches!(&sim.entry(id).kind, tss_fakefs::Kind::Dir(d) if !d.unreadable
+                && d.children.iter().any(|&c| matches!(sim.entry(c).kind, tss_fakefs::Kind::Dir(_))))
+                && id != tss_fakefs::EntryId::ROOT
+                && !sim.is_hidden_by_unreadable(id)
+        })
+        .expect("a folder holding folders");
+    let plain = tss_fakefs::memfs::MemFs::new(std::sync::Arc::clone(&sim));
+    let disk = plain.clone().mount(mounted);
+    let there = {
+        let (app, _, _) = x_scanned(&sim, &disk, &disk);
+        folders_and_shared(app.tree().expect("a tree"))
+    };
+    let at = std::path::Path::new(GENERATED).join(tss_scan::names::to_os(&sim.path(mounted)));
+    let above = at.parent().expect("a folder above").to_path_buf();
+    let dir_at = |app: &App, path: &std::path::Path| {
+        crate::model::Resolver::new(app.tree().expect("a tree"))
+            .nearest(path)
+            .expect("a folder")
+    };
+    type Doing<'a> = &'a dyn Fn(&mut App, &tss_watch::WatchFeed);
+    let rescan: Doing<'_> = &|app, _| {
+        let dir = dir_at(app, &at);
+        app.rescan(dir);
+    };
+    let new_to_tss: Doing<'_> = &|app, feed| {
+        // Gone from the tree, as a folder made to mount the disk on is new.
+        let dir = dir_at(app, &at);
+        app.scanning_engine().forget(dir).expect("taken out");
+        feed.send(tss_watch::Changes {
+            dirs: [above.clone()].into(),
+            ..tss_watch::Changes::default()
+        });
+    };
+    let read_before: Doing<'_> = &|_, feed| {
+        feed.send(tss_watch::Changes {
+            dirs: [at.clone()].into(),
+            ..tss_watch::Changes::default()
+        });
+    };
+    let cases: [(&str, &tss_fakefs::memfs::MemFs, Doing<'_>); 3] = [
+        ("r on the folder -x left out", &disk, rescan),
+        ("mounted on a folder new to tss", &disk, new_to_tss),
+        ("mounted on a folder tss had read", &plain, read_before),
+    ];
+
+    // Act
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|&(name, first, doing)| {
+            let (mut app, feed, receive) = x_scanned(&sim, first, &disk);
+            doing(&mut app, &feed);
+            let take = || {
+                let mut sent = Vec::new();
+                let _ = receive.try_take(&mut sent);
+                sent
+            };
+            until_shown(&mut app, take, &there)
+                .err()
+                .map(|e| format!("{name}: {e}"))
+        })
         .collect();
 
     // Assert

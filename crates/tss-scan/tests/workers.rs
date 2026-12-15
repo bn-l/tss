@@ -717,6 +717,43 @@ fn with_one_file_system_each_folder_added_to_a_scan_keeps_to_its_own() {
     }
 }
 
+#[test]
+fn with_one_file_system_a_folder_scanned_again_off_the_trees_file_system_is_named_and_left_out() {
+    for seed in 0..16 {
+        // Arrange: a file system mounted on a folder; it, and a top folder
+        // beside it, scanned again as one with -x, the tree on DEVICE.
+        let sim = Arc::new(tss_fakefs::generate(&Shape::new(seed, 3_000)));
+        let mounted = folder_with(&sim, 3);
+        let other = *tops(&sim)
+            .iter()
+            .find(|&&t| !within(&sim, mounted, t) && subtree(&sim, t).len() > 1)
+            .expect("a top folder beside the mount");
+        let fs = MemFs::new(Arc::clone(&sim)).mount(mounted);
+        let x = ScanOptions {
+            one_file_system: true,
+            stay_on: Some(tss_fakefs::memfs::DEVICE),
+            ..ScanOptions::default()
+        };
+
+        // Act: each order, the mount first and last.
+        for roots in [[mounted, other], [other, mounted]] {
+            let (log, ided, _) = joined(&fs, &roots, x.clone(), 3, seed);
+
+            // Assert: the mount's folder named and closed as on another file
+            // system, nothing read inside it; the other read whole.
+            let read = check_from(&sim, &log, &ided);
+            assert_eq!(read.status_of(mounted), DirStatus::OtherFs, "seed {seed}, {roots:?}");
+            let (dir, _) = read.entry.iter().find(|&(_, &e)| e == mounted).expect("named");
+            assert!(
+                !read.names.contains_key(dir),
+                "seed {seed}: nothing read inside the mount"
+            );
+            let folders = 1 + subtree(&sim, other).len();
+            assert_eq!(read.entry.len(), folders, "seed {seed}, {roots:?}");
+        }
+    }
+}
+
 /// [`MemFs`], except that opening one folder takes `delay`.
 struct Slow {
     fs: MemFs,

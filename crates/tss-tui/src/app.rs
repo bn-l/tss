@@ -1322,6 +1322,12 @@ impl App {
                 }
                 return;
             }
+            // With -x, a disk mounted on it since: scanned again, it is left
+            // out, as a scan of everything leaves it out.
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                self.rescan_subtree(dir);
+                return;
+            }
             Err(e) => {
                 tracing::debug!(path = %own_path.display(), "a changed folder can't be read: {e}");
                 return;

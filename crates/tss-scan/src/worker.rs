@@ -22,7 +22,7 @@ use std::time::Instant;
 use crossbeam_deque::{Injector, Steal, Stealer, Worker as Deque};
 
 use crate::message::{DirStatus, Message, Operation};
-use crate::{Backend, Batches, Child, DirId, DirIds, EntryBatch, EntryFlags, EntryKind, RawEntry, handles};
+use crate::{Backend, Batches, Child, DirId, DirIds, EntryBatch, EntryFlags, EntryKind, handles};
 
 /// Empty batches the pool keeps: more than the engine's queue and the
 /// workers ever hold at once.
@@ -51,6 +51,11 @@ const BREADTH_FIRST: u16 = 2;
 pub struct ScanOptions {
     /// Stay on the root's file system (`-x`).
     pub one_file_system: bool,
+    /// With `-x`, the device to stay on where it isn't the root's own: a
+    /// folder scanned again stays on the device of the folder the whole
+    /// tree is of, as a scan of that does; itself on another, it is left
+    /// out, as that scan leaves it out.
+    pub stay_on: Option<u64>,
     /// Follow symbolic links to folders, but not into a folder above the
     /// link, which would loop (`-L`).
     pub follow_symlinks: bool,
@@ -836,6 +841,11 @@ impl<B: Backend> Worker<B> {
             {
                 return;
             }
+            // A folder scanned again, on another file system than the tree's:
+            // named, and left out, as a scan of the whole tree leaves it out.
+            if scan.options.one_file_system && scan.options.stay_on.is_some_and(|d| entry.other_file_system(d)) {
+                return finish(scan, id, DirStatus::OtherFs, send);
+            }
         }
         if abandoned || scan.is_skipped(id) {
             return;
@@ -853,7 +863,7 @@ impl<B: Backend> Worker<B> {
                 scan.peak_handles.fetch_max(open, Ordering::Relaxed);
                 let root_device = match &from {
                     From::Parent { parent, .. } => parent.root_device,
-                    From::Root(_) => identity.0,
+                    From::Root(_) => scan.options.stay_on.unwrap_or(identity.0),
                 };
                 let dir = Arc::new(Opened {
                     id,
@@ -995,7 +1005,7 @@ impl<B: Backend> Worker<B> {
                 closed.push((id, DirStatus::Excluded));
             } else if scan.options.exclude_firmlinks && e.flags.contains(EntryFlags::FIRMLINKED) {
                 closed.push((id, DirStatus::Firmlink));
-            } else if scan.options.one_file_system && other_fs(e, root_device) {
+            } else if scan.options.one_file_system && e.other_file_system(root_device) {
                 closed.push((id, DirStatus::OtherFs));
             } else {
                 let from = From::Parent {
@@ -1086,11 +1096,6 @@ fn needs_stat(batch: &EntryBatch) -> bool {
         .entries()
         .iter()
         .any(|e| e.error == 0 && !e.flags.contains(EntryFlags::STATTED))
-}
-
-/// True when `e`, a directory, is on another file system than the root.
-fn other_fs(e: &RawEntry, root_device: u64) -> bool {
-    e.flags.contains(EntryFlags::MOUNT_POINT) || (e.flags.contains(EntryFlags::STATTED) && e.device != root_device)
 }
 
 fn unreadable(error: i32, operation: Operation) -> DirStatus {
