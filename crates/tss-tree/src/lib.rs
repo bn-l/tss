@@ -688,6 +688,10 @@ impl Tree {
             self.weigh_link(key, true);
             return false;
         };
+        if (link.allocated, link.apparent, link.nlink) != (e.allocated, e.apparent, e.links) {
+            self.resize_link(key, e);
+        }
+        let link = &self.links[&key];
         let (allocated, apparent, nlink) = (link.allocated, link.apparent, link.nlink);
         if let Some(held) = self.held.get_mut(&key) {
             // Every folder at or above `dir` holds a name more: one that held
@@ -739,6 +743,39 @@ impl Tree {
             self.weigh_link(key, true);
         }
         true
+    }
+
+    /// File `key` is now as `e`, one of its names read again, says: grown,
+    /// shrunk, or with more or fewer names. Every folder at or above a name
+    /// it has counts it once, so each takes the difference, whichever name
+    /// it was written through.
+    fn resize_link(&mut self, key: LinkKey, e: &RawEntry) {
+        self.weigh_link(key, false);
+        let link = &self.links[&key];
+        let (allocated, apparent) = (
+            i128::from(e.allocated) - i128::from(link.allocated),
+            i128::from(e.apparent) - i128::from(link.apparent),
+        );
+        let mut counting: Vec<DirId> = match self.held.get(&key) {
+            Some(held) => held.iter().filter(|&(_, &n)| n > 0).map(|(&d, _)| d).collect(),
+            None => self
+                .names_of(&key, link)
+                .flat_map(|d| std::iter::successors(Some(d), |&a| self.parent(a)))
+                .collect(),
+        };
+        counting.sort_unstable();
+        counting.dedup();
+        let moved = |size: u64, by: i128| u64::try_from((i128::from(size) + by).max(0)).unwrap_or(u64::MAX);
+        for a in counting {
+            count::visit(1);
+            let rec = &mut self.dirs[a.index()];
+            rec.allocated = moved(rec.allocated, allocated);
+            rec.apparent = moved(rec.apparent, apparent);
+            rec.version = rec.version.wrapping_add(1);
+        }
+        let link = self.links.get_mut(&key).expect("a file with several names");
+        (link.allocated, link.apparent, link.nlink) = (e.allocated, e.apparent, e.links);
+        self.weigh_link(key, true);
     }
 
     /// How many names of file `key` have been seen.

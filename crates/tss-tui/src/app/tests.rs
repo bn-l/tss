@@ -1497,6 +1497,60 @@ fn delete_chosen(app: &mut App) -> Option<String> {
     Some(dialog)
 }
 
+/// A file of two names, linked.bin at the top and docs/twin.bin, grown
+/// through linked.bin to `grown` bytes once tss has both; only the folders
+/// `said` are said changed. Whether every folder then shows as a scan of
+/// the disk does, and what each side holds, if not.
+fn hard_link_grown(grown: usize, said: &[&str]) -> Result<(), String> {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, feed, _, sent) = watched_on_disk(dir.path());
+    let root = dir.path().join("home");
+    std::fs::write(root.join("linked.bin"), vec![3u8; 7_000]).expect("a file");
+    std::fs::create_dir_all(root.join("docs")).expect("a folder");
+    std::fs::hard_link(root.join("linked.bin"), root.join("docs/twin.bin")).expect("a hard link");
+    let told = |names: &[&str]| tss_watch::Changes {
+        dirs: names.iter().map(|n| root.join(n)).collect(),
+        ..tss_watch::Changes::default()
+    };
+    feed.send(told(&["", "docs"]));
+    settle_changes(&mut app, &sent);
+    let disk = || folders_of(crate::testing::on_disk(&root).0.tree().expect("a tree"));
+    if folders_of(app.tree().expect("a tree")) != disk() {
+        return Err("the link itself wasn't taken in".into());
+    }
+    std::fs::write(root.join("linked.bin"), vec![4u8; grown]).expect("written");
+    feed.send(told(said));
+    settle_changes(&mut app, &sent);
+    let (shown, there) = (folders_of(app.tree().expect("a tree")), disk());
+    (shown == there)
+        .then_some(())
+        .ok_or_else(|| format!("tss shows {shown:?}, the disk has {there:?}"))
+}
+
+#[test]
+fn a_hard_linked_file_grown_is_counted_anew_in_every_folder_holding_a_name_whichever_is_read_again() {
+    // Act: grown, then shrunk, said changed where it was written, where
+    // its other name is, and both.
+    let cases = [
+        (17_875, &[""][..]),
+        (17_875, &["docs"][..]),
+        (17_875, &["", "docs"][..]),
+        (900, &[""][..]),
+        (900, &["docs"][..]),
+    ];
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|&(grown, said)| {
+            hard_link_grown(grown, said)
+                .err()
+                .map(|e| format!("{grown} B, {said:?}: {e}"))
+        })
+        .collect();
+
+    // Assert
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn deleting_in_a_folder_the_tree_is_behind_on_leaves_it_as_a_scan_finds_it_once_read_again() {
     // Arrange: forty files written into a/b/c behind tss's back, so the
