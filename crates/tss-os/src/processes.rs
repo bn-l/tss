@@ -33,10 +33,21 @@ pub fn running() -> HashSet<String> {
         let Ok(dir) = std::fs::read_dir("/proc") else {
             return HashSet::new();
         };
+        // Each by the name its process keeps, cut to 15 bytes, and by the
+        // last name of the program it was started as, whole:
+        // qemu-system-x86_64 keeps only qemu-system-x86.
         dir.flatten()
             .filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
-            .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
-            .map(|c| c.trim_end().to_owned())
+            .flat_map(|e| {
+                let kept = std::fs::read_to_string(e.path().join("comm")).ok();
+                let started = std::fs::read(e.path().join("cmdline")).ok().and_then(|line| {
+                    let first = line.split(|&b| b == 0).next()?;
+                    let name = first.rsplit(|&b| b == b'/').next()?;
+                    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+                });
+                [kept.map(|c| c.trim_end().to_owned()), started]
+            })
+            .flatten()
             .collect()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -47,6 +58,30 @@ pub fn running() -> HashSet<String> {
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_of_a_name_longer_than_linux_keeps_is_found_by_its_whole_name() {
+        // Arrange: `sleep` started under a name of 26 bytes, as
+        // qemu-system-x86_64 has 18.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let long = dir.path().join("a-program-with-a-long-name");
+        std::os::unix::fs::symlink("/bin/sleep", &long).expect("a link");
+        let mut child = std::process::Command::new(&long).arg("30").spawn().expect("it starts");
+
+        // Act: once it has started as itself.
+        let start = std::time::Instant::now();
+        let mut running = super::running();
+        while !running.contains("a-program-with-a-long-name") && start.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            running = super::running();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Assert
+        assert!(running.contains("a-program-with-a-long-name"), "{running:?}");
+    }
+
     #[test]
     fn the_test_itself_is_among_the_programs_running() {
         // Arrange
