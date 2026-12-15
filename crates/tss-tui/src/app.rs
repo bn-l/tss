@@ -877,6 +877,23 @@ impl App {
         }
     }
 
+    /// What catching up still waits on, to say why the fuzzer found it
+    /// not caught up.
+    #[cfg(all(test, unix))]
+    pub(crate) fn catch_up_waits_on(&self) -> String {
+        format!(
+            "{:?}: changed {:?}, subtrees {:?}, everything {}, reading {:?}, scanning {}, acting {}, due {:?}",
+            self.catch_up,
+            self.changed.keys().collect::<Vec<_>>(),
+            self.subtrees.keys().collect::<Vec<_>>(),
+            self.rescan_all,
+            self.reading.keys().collect::<Vec<_>>(),
+            self.scanning(),
+            self.acting(),
+            self.wakes()
+        )
+    }
+
     /// tss is quitting: whoever asked is told of the tree a last time, if
     /// it is settled: a snapshot of a tree half caught up would miss what
     /// the rest of the replay held.

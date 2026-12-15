@@ -55,14 +55,19 @@ fn whatever_is_pressed_pasted_clicked_or_changed_on_disk_tss_loses_nothing_it_wa
     // to bite: a quarter of them deleting something, some replacing, some
     // deleting while everything was scanned again, a burst a case on
     // average that could have deleted something, some opened on a saved
-    // scan catching up to the end.
+    // scan catching up to the end, some confirming one while another ran.
     if let Err(e) = outcome {
         panic!("{e}");
     }
     let r = reached.into_inner().expect("the tally");
     eprintln!("reached: {r:?}");
     assert!(
-        r.deleted * 4 >= r.cases && r.replaced > 0 && r.deleted_behind > 0 && r.guarded >= r.cases && r.caught_up > 0,
+        r.deleted * 4 >= r.cases
+            && r.replaced > 0
+            && r.deleted_behind > 0
+            && r.guarded >= r.cases
+            && r.caught_up > 0
+            && r.queued > 0,
         "too few cases got far enough: {r:?}"
     );
 }
@@ -382,6 +387,29 @@ fn acts() -> impl Strategy<Value = Vec<Step>> {
     ])
 }
 
+/// One delete confirmed, then, without waiting for it, another chosen and
+/// confirmed: `y` again and again, a pass apart, until its dialog has been
+/// drawn and checked, so it waits its turn behind the first.
+fn queued_acts() -> impl Strategy<Value = Vec<Step>> {
+    let key = |code: KeyCode, eager: bool| Step::Burst {
+        inputs: vec![Input::Key(code, KeyModifiers::NONE)],
+        eager,
+    };
+    let second = prop_oneof![Just(KeyCode::Char('d')), Just(KeyCode::Char('D'))];
+    (1usize..4, second).prop_map(move |(down, second)| {
+        let mut steps = vec![key(KeyCode::Char('d'), false), key(KeyCode::Char('y'), false)];
+        steps.extend(std::iter::repeat_n(key(KeyCode::Down, true), down));
+        steps.push(key(second, true));
+        let confirm = if second == KeyCode::Char('D') {
+            KeyCode::Char('D')
+        } else {
+            KeyCode::Char('y')
+        };
+        steps.extend(std::iter::repeat_n(key(confirm, true), 12));
+        steps
+    })
+}
+
 /// A case: whether only the Duplicates tab is used, whether the disk
 /// changes underneath, whether tss opens on a saved scan, the disk changed
 /// since by these steps, and the steps. Most often the first two, where a
@@ -398,6 +426,7 @@ fn cases() -> impl Strategy<Value = (bool, bool, Option<Vec<Step>>, Vec<Step>)> 
         let some = prop_oneof![
             10 => step(only_duplicates, changes).prop_map(|s| vec![s]),
             4 => acts(),
+            2 => queued_acts(),
             u32::from(changes) * 3 => changed_then_acted(),
             1 => lost_then_acted(),
             // The same keys arriving together, as a paste of them does in
@@ -960,12 +989,22 @@ impl Surface for Script {
             // The OS's replay always ends: once the steps have, if not
             // before; and tss then catches up.
             None if quiet && self.replay.is_some() => self.give(app, Step::Replay),
+            // A dialog left open holds catching up back, as it would for a
+            // user, until answered: it is answered no.
+            None if quiet && app.catch_up().is_some() && asking(app) => self.give(
+                app,
+                Step::Burst {
+                    inputs: vec![Input::Key(KeyCode::Esc, KeyModifiers::NONE)],
+                    eager: false,
+                },
+            ),
             None if quiet && app.catch_up().is_none() => {
                 self.done = true;
                 app.quit = true;
             }
             None if quiet && self.since.elapsed() > SETTLE => {
-                self.fail(app, "tss never caught up once the OS's replay ended".into());
+                let why = app.catch_up_waits_on();
+                self.fail(app, format!("tss never caught up once the OS's replay ended: {why}"));
             }
             None => {}
         }
@@ -1116,7 +1155,8 @@ fn play(only_duplicates: bool, changes: bool, saved: Option<Vec<Step>>, steps: V
                 protect(),
                 tss_delete::Journal::at(dir.path().join("replacing.jsonl")),
             ))),
-            between: None,
+            // Each item a moment, so one confirmed meanwhile waits its turn.
+            between: Some(Arc::new(|| std::thread::sleep(Duration::from_millis(40)))),
         });
     let (events_send, events) = crossbeam_channel::unbounded();
     let alive = Arc::new(AtomicUsize::new(0));
