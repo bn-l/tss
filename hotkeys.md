@@ -19,7 +19,7 @@ Press `?` in tss to search these shortcuts. Unlisted keys have no effect.
 | `r` | Rescan the selected folder, or the folder of the selected item. On a group's line in Smart or Duplicates, rescan the folders of all its items. |
 | `b` | Open a shell in the current folder. |
 | `Ctrl-r` `⌘r` | Show the selected item in Finder or your system's file manager. |
-| `y` | Copy the paths of all marked items. If nothing is marked, copy the selected path or all paths in the selected group. |
+| `y` | Copy the path of the item under the cursor, or all paths in the group under it. Marks don't change what's copied. |
 | `Y` | In ncdu, copy the current folder's path. In Smart and Duplicates, copy the parent folders of the items `y` would copy. |
 | `?` | Show or hide help. |
 | `q`, `Ctrl-c` | Quit. If tss is deleting or replacing files, it asks you to confirm. |

@@ -240,7 +240,7 @@ double_click = "double-click"
 # The ncdu tab; `copy` and `copy_folder` are for every tab, and
 # `navigate`, `page` and `first_last` for the other tabs too.
 mark = "Mark or unmark the selected item, then move down one row."
-copy = "Copy the paths of all marked items. If nothing is marked, copy the selected path or all paths in the selected group."
+copy = "Copy the path of the item under the cursor, or all paths in the group under it. Marks don't change what's copied."
 copy_folder = "In ncdu, copy the current folder's path. In Smart and Duplicates, copy the parent folders of the items `y` would copy."
 delete_open = "Move marked items to the Trash, or the selected item if nothing is marked. Items already in the Trash are deleted permanently."
 delete_open_for_good = "Permanently delete marked items, or the selected item if nothing is marked. Press `D` twice more to confirm."

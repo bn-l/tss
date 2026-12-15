@@ -2658,12 +2658,11 @@ impl App {
         }
     }
 
-    /// The paths `y` copies: the marked items', else what the tab has
-    /// chosen; on Smart and Duplicates, a group's line stands for every
-    /// item in it.
+    /// The paths `y` copies: what the cursor is on, marks or not; on Smart
+    /// and Duplicates, a group's line stands for every item in it.
     fn copied(&mut self) -> Vec<PathBuf> {
+        // What the cursor is on, whatever is marked.
         let items = match self.tab {
-            _ if !self.marks.is_empty() => self.marks.iter().copied().collect(),
             Tab::Ncdu => self.selected.into_iter().collect(),
             Tab::Smart => crate::smart::under_cursor(self),
             Tab::Duplicates => crate::duplicates::under_cursor(self),

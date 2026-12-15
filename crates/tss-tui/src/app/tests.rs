@@ -500,7 +500,7 @@ fn the_errors_list_every_unreadable_folder_under_its_errors_name() {
 }
 
 #[test]
-fn space_marks_items_y_copies_their_paths_esc_clears_them_and_b_asks_for_a_shell() {
+fn space_marks_items_y_copies_the_path_under_the_cursor_not_the_marks_esc_clears_them_and_b_asks_for_a_shell() {
     // Arrange
     let mut app = app(Options {
         tab: Tab::Ncdu,
@@ -508,24 +508,26 @@ fn space_marks_items_y_copies_their_paths_esc_clears_them_and_b_asks_for_a_shell
     });
     frame(&mut app);
 
-    // Act: mark the first two rows, copy, clear; then a shell.
+    // Act: mark two rows, the cursor going on past them; copy, clear; then
+    // a shell.
     press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Char(' '));
-    let marked = app.marks.len();
+    let marked = app.marks.clone();
+    let under_cursor = app.selected.and_then(|s| app.os_path(s));
     press(&mut app, KeyCode::Char('y'));
     let copied = std::mem::take(&mut app.requests);
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Char('b'));
 
     // Assert
-    assert_eq!(marked, 2);
-    let [Request::Copy(text)] = copied.as_slice() else {
-        panic!("{copied:?}");
-    };
-    assert_eq!(text.lines().count(), 2);
-    let home = format!("home{}", std::path::MAIN_SEPARATOR);
-    assert!(text.lines().all(|l| l.starts_with(&home)), "{text}");
+    assert_eq!(marked.len(), 2);
+    assert!(
+        app.selected.is_some_and(|s| !marked.contains(&s)),
+        "the cursor is past the marks"
+    );
+    let under_cursor = under_cursor.expect("an item under the cursor");
+    assert_eq!(copied, [Request::Copy(under_cursor.to_string_lossy().into_owned())]);
     assert!(app.marks.is_empty());
     assert_eq!(app.requests, [Request::Shell(PathBuf::from("home"))]);
 }
