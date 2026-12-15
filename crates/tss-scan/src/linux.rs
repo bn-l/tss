@@ -119,8 +119,8 @@ impl Backend for Getdents {
 
     fn open_root(&self, path: &Path) -> io::Result<(Dir, RawEntry)> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let fd = match rustix::fs::open(path, flags | OFlags::NOATIME, Mode::empty()) {
-            Err(Errno::PERM) => rustix::fs::open(path, flags, Mode::empty())?,
+        let fd = match crate::backend::open_dir(path, flags | OFlags::NOATIME) {
+            Err(Errno::PERM) => crate::backend::open_dir(path, flags)?,
             opened => opened?,
         };
         let (entry, mnt_id, major, minor) = match rustix::fs::statx(&fd, "", AtFlags::EMPTY_PATH, WANTED) {

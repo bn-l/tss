@@ -102,11 +102,7 @@ impl Backend for Bulk {
     type Listing = ();
 
     fn open_root(&self, path: &Path) -> io::Result<(OwnedFd, RawEntry)> {
-        let dir = rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
+        let dir = crate::backend::open_dir(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC)?;
         let entry = from_stat(&rustix::fs::fstat(&dir)?);
         if std::fs::canonicalize(path).is_ok_and(|p| p == Path::new("/")) {
             let list = std::fs::read_to_string(FIRMLINKS).unwrap_or_default();

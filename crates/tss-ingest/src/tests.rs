@@ -325,6 +325,56 @@ fn real_with(root: &std::path::Path, options: ScanOptions) -> Engine {
 
 #[cfg(unix)]
 #[test]
+fn a_folder_deeper_than_a_whole_path_may_be_long_is_listed_and_scanned_again_as_a_fresh_scan_has_it() {
+    // Arrange: folders of 200-byte names, 24 deep, a file in the deepest:
+    // its path is longer than either system lets one path be.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().canonicalize().expect("its path").join("tree");
+    // Made a folder at a time, each inside the one above, as a whole path
+    // that long can't be given.
+    std::fs::create_dir(&root).expect("the top");
+    let mut at = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).expect("the top");
+    let name = "n".repeat(200);
+    for _ in 0..24 {
+        at.create_dir(&name).expect("a folder");
+        at = at.open_dir(&name).expect("into it");
+    }
+    at.write("a.bin", vec![1u8; 30_000]).expect("a file");
+    let mut engine = native_with(&root, ScanOptions::default());
+    let deep = {
+        let tree = engine.tree().expect("a tree");
+        tree.top_down(DirId::ROOT)
+            .into_iter()
+            .max_by_key(|&d| tree.path(d).len())
+            .expect("the deepest")
+    };
+    let ids = Arc::new(tss_scan::DirIds::starting_at(DirId(
+        engine.tree().expect("a tree").dir_capacity() as u32,
+    )));
+
+    // Act: listed again, then scanned again.
+    let path = PathBuf::from(tss_scan::names::to_os(&engine.tree().expect("a tree").path(deep)));
+    let listed = tss_scan::listing(&tss_scan::Native::default(), &path);
+    let fresh = ids.next();
+    let path = engine.rescan(deep, fresh).expect("taken out");
+    let rescan = Scan::under(
+        tss_scan::Native::default(),
+        PathBuf::from(tss_scan::names::to_os(&path)),
+        ScanOptions::default(),
+        Arc::clone(&ids),
+        fresh,
+    );
+    run_scan(&rescan, 1, 1, |m| engine.apply(m));
+    engine.wait_sorted();
+
+    // Assert
+    assert!(path.len() > 4_800, "{}", path.len());
+    assert!(listed.is_ok_and(|(_, batch)| batch.len() == 1));
+    assert_eq!(by_path(&engine), by_path(&native_with(&root, ScanOptions::default())));
+}
+
+#[cfg(unix)]
+#[test]
 fn following_links_a_folder_scanned_again_follows_none_back_up_to_a_folder_above_it() {
     // Arrange: links followed (-L); in `real/sub`, `up`, a link back to
     // the top, which a scan of the whole tree knows for a loop.

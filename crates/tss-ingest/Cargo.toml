@@ -21,6 +21,8 @@ tss-tree = { workspace = true, features = ["counting"] }
 tempfile = "3"
 tss-fakefs.workspace = true
 tss-os.workspace = true
+# Folders made a folder at a time, deeper than a whole path may be long.
+cap-std.workspace = true
 
 [[bench]]
 name = "apply"

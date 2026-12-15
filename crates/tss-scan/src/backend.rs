@@ -48,6 +48,44 @@ pub trait Backend: Send + Sync {
     fn stat_batch(&self, dir: &Self::Dir, batch: &mut EntryBatch) -> io::Result<()>;
 }
 
+/// Opens folder `path` with `flags`, even one whose whole path is longer
+/// than the system takes in one call, as a folder deep enough is: then a
+/// folder at a time from the top, each inside the one above, following
+/// links as the system would. Rescans and listings again open a folder by
+/// its path, where a scan opens each inside the one above.
+///
+/// # Errors
+///
+/// If any folder on the way can't be opened.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn open_dir(path: &Path, flags: rustix::fs::OFlags) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{CWD, Mode, OFlags};
+    use std::path::Component;
+    match rustix::fs::open(path, flags, Mode::empty()) {
+        Err(rustix::io::Errno::NAMETOOLONG) => {}
+        opened => return opened,
+    }
+    let on_the_way = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let names: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::RootDir => Some("/".as_ref()),
+            Component::ParentDir => Some("..".as_ref()),
+            Component::Normal(name) => Some(name),
+            Component::CurDir | Component::Prefix(_) => None,
+        })
+        .collect();
+    let mut at: Option<std::os::fd::OwnedFd> = None;
+    for (i, name) in names.iter().enumerate() {
+        let how = if i + 1 == names.len() { flags } else { on_the_way };
+        at = Some(match &at {
+            Some(above) => rustix::fs::openat(above, *name, how, Mode::empty())?,
+            None => rustix::fs::openat(CWD, *name, how, Mode::empty())?,
+        });
+    }
+    at.ok_or(rustix::io::Errno::NOENT)
+}
+
 /// Folder `path`'s own attributes and its whole listing, read with
 /// `backend` as a scan reads one, every entry's attributes filled in: for
 /// reading one folder again when it changes (plan, section 10.4).

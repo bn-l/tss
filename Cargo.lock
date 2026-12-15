@@ -3287,6 +3287,7 @@ dependencies = [
 name = "tss-ingest"
 version = "0.1.0"
 dependencies = [
+ "cap-std",
  "crossbeam-channel",
  "divan",
  "tempfile",
