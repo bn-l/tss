@@ -275,11 +275,14 @@ impl Value for Paths {
         Ok(Paths(vec![text.into()]))
     }
 
+    /// Each whole or from `~`: a relative path in the config file would
+    /// mean the folder tss happened to be started in.
     fn from_json(json: &Json) -> Result<Paths, String> {
+        let whole = |p: &std::path::Path| p.is_absolute() || p.starts_with("~");
         json.as_array()
             .and_then(|a| {
                 a.iter()
-                    .map(|p| p.as_str().filter(|s| !s.is_empty()).map(Into::into))
+                    .map(|p| p.as_str().map(std::path::PathBuf::from).filter(|p| whole(p)))
                     .collect::<Option<Vec<_>>>()
             })
             .map(Paths)

@@ -880,7 +880,7 @@ seconds_range = "{value} seconds isn't from 1 to {most}"
 not_one_of = "{value} isn't one of {choices}"
 # --duplicates-reference, and the config file's "protect".
 empty_path = "an empty path"
-not_paths = "{value} isn't a list of paths, none of them empty"
+not_paths = "{value} isn't a list of paths, each whole or starting at ~"
 # A size: --duplicates-min-size, --memory-limit, --larger-than.
 not_size = "{value} isn't a size such as 250M or 1G"
 not_size_unit = "{value} isn't a unit of size: K, M, G, T or P"
@@ -912,6 +912,9 @@ not_object = "{at}: \"{group}\" must be an object of settings"
 no_setting = "{at}: \"{group}\" has no setting \"{key}\"{nearest}"
 nearest = "; did you mean \"{name}\"?"
 bad_value = "{at}: \"{key}\" in \"{group}\": {error}; using the default"
+# The same for a setting that guards what may be deleted (read-only,
+# protect, reference), at which tss stops.
+bad_guard = "{at}: \"{key}\" in \"{group}\": {error}; it guards what may be deleted, so tss won't start until it is put right"
 # When there is no home folder to put a file in; {what} is one of the
 # three after it.
 no_home = "can't find your home folder, so set {variable} to say where tss should keep its {what}"

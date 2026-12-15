@@ -15,7 +15,7 @@ pub mod value;
 
 pub use file::{ConfigError, ConfigFile, save};
 pub use locations::{LocationError, Locations, Platform};
-pub use settings::{Setting, Settings};
+pub use settings::{Problems, Setting, Settings};
 pub use value::{
     Colour, ColourMode, ColourScheme, Glyphs, Hidden, MemoryLimit, NcduBars, NcduSort, Original, Paths, ShowOnly, Size,
     StartTab, Threads, Value,

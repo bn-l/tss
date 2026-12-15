@@ -88,16 +88,17 @@ fn run(
         ),
         (false, None) => ConfigFile::read(&locations.config)?,
     };
-    let (mut settings, warnings) = Settings::resolve(matches, file.as_ref());
+    let (mut settings, problems) = Settings::resolve(matches, file.as_ref());
     // `--tab` names the tab to start on; a `show-only` from the config file,
     // which would hide it, gives way. Both on the command line conflict.
     if Settings::given(matches, &TAB) && !Settings::given(matches, &SHOW_ONLY) {
         settings.set(&SHOW_ONLY, ShowOnly::All);
     }
-    for w in &warnings {
+    for w in &problems.warnings {
         warn!("{w}");
         eprintln!("{}", fill(STRINGS.cli.error, &[("error", w)]));
     }
+    eyre::ensure!(problems.errors.is_empty(), problems.errors.join("\n"));
     logging::started(matches, &settings);
     // Settings tss once had: logged, never reported as a mistake.
     for note in file.as_ref().map(ConfigFile::retired_keys).unwrap_or_default() {

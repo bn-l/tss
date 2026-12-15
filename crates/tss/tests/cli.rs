@@ -659,6 +659,36 @@ fn an_unknown_key_in_the_config_file_is_reported_with_the_nearest_one_and_ignore
 }
 
 #[test]
+fn a_setting_that_guards_what_may_go_written_wrong_in_the_config_file_stops_tss_saying_which() {
+    // Arrange: each setting that guards what may be deleted, written in a
+    // way that once turned it quietly off, the whole list with one bad
+    // entry; and one relative, which meant the folder tss was started in.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    let wrong = [
+        (r#"{ "changes": { "protect": ["~/work", ""] } }"#, "protect"),
+        (r#"{ "changes": { "protect": ["Documents/taxes"] } }"#, "protect"),
+        (r#"{ "changes": { "read-only": "true" } }"#, "read-only"),
+        (r#"{ "duplicates": { "reference": ["~/originals", 3] } }"#, "reference"),
+    ];
+
+    for (config, key) in wrong {
+        fs::write(s.state("config.json"), config).expect("config");
+
+        // Act
+        let out = s.tss([tree.as_os_str()]);
+
+        // Assert
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{config}: {err}");
+        assert!(
+            err.contains(&format!("\"{key}\"")) && !err.contains("using the default"),
+            "{config}: {err}"
+        );
+    }
+}
+
+#[test]
 fn a_tree_changing_while_it_is_scanned_never_crashes_the_scan() {
     // Arrange: a thread makes and deletes files the whole time.
     let s = Sandbox::new();

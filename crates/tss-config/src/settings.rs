@@ -353,6 +353,28 @@ pub static PROTECT: Setting<Paths> = Setting {
     default: Paths(Vec::new()),
 };
 
+/// What resolving the settings found wrong.
+#[derive(Debug, Default)]
+pub struct Problems {
+    /// Unknown keys, and values that can't be read, the default used.
+    pub warnings: Vec<String>,
+    /// Values that can't be read of settings that guard what may be
+    /// deleted, which tss doesn't start without.
+    pub errors: Vec<String>,
+}
+
+/// Whether the setting `key` of `group` guards what may be deleted: one
+/// written wrong in the config file stops tss rather than leave it at its
+/// default, which guards less.
+fn guards(group: Group, key: &str) -> bool {
+    [
+        (READ_ONLY.group, READ_ONLY.key),
+        (PROTECT.group, PROTECT.key),
+        (DUPLICATES_REFERENCE.group, DUPLICATES_REFERENCE.key),
+    ]
+    .contains(&(group, key))
+}
+
 /// Every setting this OS has. A setting for another OS's file systems
 /// keeps its default here, and offers no flag that would do nothing.
 pub static ALL: &[&dyn Defined] = &[
@@ -419,7 +441,7 @@ pub trait Defined: Sync {
         &self,
         matches: &ArgMatches,
         file: Option<&ConfigFile>,
-        warnings: &mut Vec<String>,
+        problems: &mut Problems,
     ) -> Box<dyn Any + Send + Sync>;
     /// `value`, one of this setting's, as the config file holds it.
     fn json(&self, value: &(dyn Any + Send + Sync)) -> Option<serde_json::Value>;
@@ -481,7 +503,7 @@ impl<T: Value> Defined for Setting<T> {
         &self,
         matches: &ArgMatches,
         file: Option<&ConfigFile>,
-        warnings: &mut Vec<String>,
+        problems: &mut Problems,
     ) -> Box<dyn Any + Send + Sync> {
         let given = |id: &str| !self.long.is_empty() && matches.value_source(id) == Some(ValueSource::CommandLine);
         if given(self.long) {
@@ -504,15 +526,23 @@ impl<T: Value> Defined for Setting<T> {
         if let Some(json) = file.and_then(|f| f.value(self.group.key(), self.key)) {
             match T::from_json(json) {
                 Ok(value) => return Box::new(value),
-                Err(e) => warnings.push(fill(
-                    STRINGS.config.bad_value,
-                    &[
-                        ("at", &file.expect("read from it").path().display()),
-                        ("key", &self.key),
-                        ("group", &self.group.key()),
-                        ("error", &e),
-                    ],
-                )),
+                Err(e) => {
+                    // Its default would guard less than was asked for.
+                    let (words, into) = if guards(self.group, self.key) {
+                        (STRINGS.config.bad_guard, &mut problems.errors)
+                    } else {
+                        (STRINGS.config.bad_value, &mut problems.warnings)
+                    };
+                    into.push(fill(
+                        words,
+                        &[
+                            ("at", &file.expect("read from it").path().display()),
+                            ("key", &self.key),
+                            ("group", &self.group.key()),
+                            ("error", &e),
+                        ],
+                    ));
+                }
             }
         }
         Box::new(self.default.clone())
@@ -528,12 +558,16 @@ pub struct Settings {
 impl Settings {
     /// Resolves every setting from the command line's `matches` and the
     /// config file, if there is one. Returns them with what couldn't be
-    /// used: unknown keys and values that can't be read.
-    pub fn resolve(matches: &ArgMatches, file: Option<&ConfigFile>) -> (Settings, Vec<String>) {
-        let mut warnings = file.map(ConfigFile::unknown_keys).unwrap_or_default();
+    /// used: unknown keys and values that can't be read, warned of, and
+    /// values of settings that guard what may be deleted, which stop tss.
+    pub fn resolve(matches: &ArgMatches, file: Option<&ConfigFile>) -> (Settings, Problems) {
+        let mut problems = Problems {
+            warnings: file.map(ConfigFile::unknown_keys).unwrap_or_default(),
+            errors: Vec::new(),
+        };
         let values = ALL
             .iter()
-            .map(|s| ((s.group(), s.key()), s.resolve(matches, file, &mut warnings)))
+            .map(|s| ((s.group(), s.key()), s.resolve(matches, file, &mut problems)))
             .collect();
         let mut settings = Settings { values };
         // The retired `mode: simple` meant no colour, which `color: never`
@@ -545,7 +579,7 @@ impl Settings {
         if simple && !Settings::given(matches, &COLOR) {
             settings.set(&COLOR, Colour::Never);
         }
-        (settings, warnings)
+        (settings, problems)
     }
 
     /// True if `setting` was given on the command line.
