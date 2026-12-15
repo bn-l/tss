@@ -631,3 +631,126 @@ fn git_is_asked_about_many_paths_in_several_repositories_at_once_and_each_answer
     assert_eq!(tracked, want);
     assert_eq!(stopped, None);
 }
+
+/// Runs git in `dir` with `args`, which must succeed.
+fn git_in(dir: &Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok, "git {args:?} in {}", dir.display());
+}
+
+/// A repository at `rel` below `root` with `files` added, each made first.
+fn repo_with(root: &Path, rel: &str, files: &[&str]) -> PathBuf {
+    let repo = root.join(rel);
+    for f in files {
+        put(&repo, f, b"x");
+    }
+    git_in(&repo, &["init", "-q"]);
+    git_in(&repo, &["add", "--", "."]);
+    repo
+}
+
+fn ask(paths: &[PathBuf]) -> HashSet<PathBuf> {
+    let asking: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    tracked_by_git(&asking, &|| false).expect("not stopped")
+}
+
+#[cfg(unix)]
+#[test]
+fn asking_git_runs_no_program_that_a_repository_found_on_the_disk_names() {
+    // Arrange: a repository, as an archive, a stick or a shared folder may
+    // carry one, whose own settings have git run a program as it reads.
+    let (_keep, root) = folder();
+    let repo = repo_with(&root, "repo", &["kept/a.txt"]);
+    put(&root, "repo/built/b.o", b"b");
+    let ran = root.join("ran");
+    git_in(
+        &repo,
+        &["config", "core.fsmonitor", &format!("touch '{}'; false", ran.display())],
+    );
+
+    // Act
+    let tracked = ask(&[root.join("repo/kept"), root.join("repo/built")]);
+
+    // Assert
+    assert!(!ran.exists(), "asking git ran the program the repository names");
+    assert_eq!(tracked, HashSet::from([root.join("repo/kept")]));
+}
+
+#[test]
+fn every_path_in_a_repository_git_cannot_read_is_kept_as_if_tracked() {
+    // Arrange: a repository needing a git newer than any, as a repository
+    // made by a newer git, or owned by someone else, fails under this one;
+    // and one beside it git reads, a path in each.
+    let (_keep, root) = folder();
+    let unread = repo_with(&root, "unread", &["kept/a.txt"]);
+    put(&root, "unread/built/b.o", b"b");
+    git_in(&unread, &["config", "core.repositoryformatversion", "1"]);
+    git_in(&unread, &["config", "extensions.nosuchextension", "true"]);
+    repo_with(&root, "read", &["kept/a.txt"]);
+    put(&root, "read/built/b.o", b"b");
+
+    // Act
+    let tracked = ask(&[
+        root.join("unread/kept"),
+        root.join("unread/built"),
+        root.join("read/kept"),
+        root.join("read/built"),
+    ]);
+
+    // Assert: what git couldn't say is kept; what it could stands.
+    assert_eq!(
+        tracked,
+        HashSet::from([
+            root.join("unread/kept"),
+            root.join("unread/built"),
+            root.join("read/kept")
+        ])
+    );
+}
+
+#[test]
+fn a_folder_named_in_decomposed_letters_is_tracked_whichever_form_git_prints_its_name_in() {
+    // Arrange: `Café` written as `e` and a combining accent, as older Macs
+    // wrote names; git on a Mac prints it composed.
+    let (_keep, root) = folder();
+    let cafe = "Cafe\u{301}";
+    repo_with(&root, "repo", &[&format!("{cafe}/node_modules/x.js")]);
+    put(&root, &format!("repo/{cafe}/other/y.js"), b"y");
+
+    // Act
+    let tracked = ask(&[
+        root.join("repo").join(cafe).join("node_modules"),
+        root.join("repo").join(cafe).join("other"),
+    ]);
+
+    // Assert
+    assert_eq!(
+        tracked,
+        HashSet::from([root.join("repo").join(cafe).join("node_modules")])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_reached_through_a_link_is_asked_about_in_the_repository_it_is_really_in() {
+    // Arrange: `link` leads into a repository's `app`, the repository
+    // itself above where the link leads.
+    let (_keep, root) = folder();
+    repo_with(&root, "real", &["app/node_modules/x.js"]);
+    put(&root, "real/app/built/b.o", b"b");
+    std::os::unix::fs::symlink(root.join("real/app"), root.join("link")).expect("a link");
+
+    // Act
+    let tracked = ask(&[root.join("link/node_modules"), root.join("link/built")]);
+
+    // Assert
+    assert_eq!(tracked, HashSet::from([root.join("link/node_modules")]));
+}

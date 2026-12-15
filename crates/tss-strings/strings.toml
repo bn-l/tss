@@ -678,7 +678,7 @@ modified = "modified {age}"
 # Why an item is suggested or isn't, on its line.
 suggested = "suggested"
 scanning = "still being scanned"
-tracked = "git tracks it"
+tracked = "git tracks it, or can't tell if it does"
 running = "{program} is running"
 small = "smaller than {size}"
 recent = "changed in the last {days} days"

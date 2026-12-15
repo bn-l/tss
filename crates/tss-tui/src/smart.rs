@@ -54,7 +54,7 @@ pub enum Level {
 pub enum Protected {
     /// Deleting it is refused, for this reason.
     Refused(&'static str),
-    /// Git tracks it.
+    /// Git tracks it, or can't tell if it does.
     Tracked,
 }
 

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use tss_scan::names;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{Found, Safety};
 
@@ -19,7 +20,7 @@ const SAFE_DAYS: u32 = 7;
 /// What the slow checks found of a match.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checks {
-    /// Git tracks it, where its rule cares.
+    /// Git tracks it, or can't tell if it does, where its rule cares.
     pub tracked: bool,
     /// A program its rule names runs.
     pub running: Option<&'static str>,
@@ -93,17 +94,19 @@ const GIT_AT_ONCE: usize = 8;
 /// far within the longest any system takes.
 const GIT_PATHS: usize = 256;
 
-/// Which of `paths` git tracks anything at or below, asked only inside a
-/// repository, found by looking for `.git` above each. A `git` takes some
-/// milliseconds to start, so each repository is asked once about all its
-/// paths, and several at a time: one call a path made the Smart tab wait
-/// 22 s on a disk of many projects. None if `stop` says to stop part way.
+/// Which of `paths` git tracks anything at or below, or can't say of,
+/// asked only inside a repository, found by looking for `.git` above where
+/// each really is, through any link. A `git` takes some milliseconds to
+/// start, so each repository is asked once about all its paths, and several
+/// at a time: one call a path made the Smart tab wait 22 s on a disk of many
+/// projects. None if `stop` says to stop part way.
 pub fn tracked_by_git(paths: &[&Path], stop: &(dyn Fn() -> bool + Sync)) -> Option<HashSet<PathBuf>> {
     let mut known = HashMap::new();
-    let mut by_repo: HashMap<PathBuf, Vec<&Path>> = HashMap::new();
+    let mut by_repo: HashMap<PathBuf, Vec<(PathBuf, &Path)>> = HashMap::new();
     for &path in paths {
-        if let Some(repo) = path.parent().and_then(|p| repository(p, &mut known)) {
-            by_repo.entry(repo).or_default().push(path);
+        let real = real(path);
+        if let Some(repo) = real.parent().and_then(|p| repository(p, &mut known)) {
+            by_repo.entry(repo).or_default().push((real, path));
         }
     }
     let at_once = GIT_AT_ONCE.min(by_repo.len());
@@ -126,6 +129,17 @@ pub fn tracked_by_git(paths: &[&Path], stop: &(dyn Fn() -> bool + Sync)) -> Opti
         }
     });
     (!stop()).then(|| tracked.into_inner().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Where `path` really is, through every link: a folder reached through a
+/// link (`-L`) is in the repository it leads into. As it is where it can't
+/// be resolved, and on Windows, whose resolved form (`\\?\C:\…`) git
+/// doesn't take.
+fn real(path: &Path) -> PathBuf {
+    match std::fs::canonicalize(path) {
+        Ok(real) if cfg!(unix) => real,
+        _ => path.to_owned(),
+    }
 }
 
 /// The repository folder `dir` is in: the nearest at or above it holding
@@ -151,33 +165,70 @@ fn repository(dir: &Path, known: &mut HashMap<PathBuf, Option<PathBuf>>) -> Opti
     found
 }
 
-/// Which of `paths`, in the repository at `repo`, git tracks anything at
-/// or below: what it lists of them, each listed file marking the paths at
-/// and above it. A `git` that fails tracks none.
-fn ask_git<'a>(repo: &Path, paths: &[&'a Path]) -> Vec<&'a Path> {
+/// `path` with its names composed (NFC) where they are Unicode: git on a
+/// Mac prints a name composed whichever way it was written on the disk.
+fn composed(path: &Path) -> PathBuf {
+    let bytes = names::to_bytes(path.as_os_str());
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => PathBuf::from(text.nfc().collect::<String>()),
+        Err(_) => path.to_owned(),
+    }
+}
+
+/// A `git` that reads only what it is asked to. A repository found on the
+/// disk, from an archive, a stick or a shared folder, can name in its own
+/// settings a program for git to run as it reads its index, so that is
+/// turned off; and a `GIT_` variable tss was started with could point git
+/// at another repository altogether.
+fn git() -> std::process::Command {
+    let mut git = std::process::Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            git.env_remove(key);
+        }
+    }
+    git.args(["-c", "core.fsmonitor=false"]);
+    git
+}
+
+/// Which of `paths`, each where it really is and as asked, in the
+/// repository at `repo`, git tracks anything at or below: what it lists of
+/// them, each listed file marking the paths at and above it. Where `git`
+/// fails, as it does in a repository a newer git made or someone else
+/// owns, it can't say, so all it was asked about are kept.
+fn ask_git<'a>(repo: &Path, paths: &[(PathBuf, &'a Path)]) -> Vec<&'a Path> {
     let mut tracked = Vec::new();
     for some in paths.chunks(GIT_PATHS) {
-        let inside: HashMap<&Path, &'a Path> = some
+        let inside: Vec<(&Path, &'a Path)> = some
             .iter()
-            .filter_map(|&p| p.strip_prefix(repo).ok().map(|r| (r, p)))
+            .filter_map(|(real, asked)| real.strip_prefix(repo).ok().map(|r| (r, *asked)))
             .collect();
         // Literal, so a name with `*` or `[` in it is only itself.
-        let listed = std::process::Command::new("git")
+        let listed = git()
             .arg("--literal-pathspecs")
             .arg("-C")
             .arg(repo)
             .args(["ls-files", "-z", "--"])
-            .args(inside.keys())
+            .args(inside.iter().map(|(r, _)| r))
             .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
             .output();
-        let Some(listed) = listed.ok().filter(|o| o.status.success()) else {
-            continue;
+        let listed = match listed {
+            Ok(o) if o.status.success() => o.stdout,
+            failed => {
+                let why = failed.map_or_else(
+                    |e| e.to_string(),
+                    |o| String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+                );
+                tracing::warn!(repo = %repo.display(), "git can't say what it tracks, so all asked about are kept: {why}");
+                tracked.extend(inside.iter().map(|(_, asked)| *asked));
+                continue;
+            }
         };
+        let by_name: HashMap<PathBuf, &'a Path> = inside.iter().map(|(r, asked)| (composed(r), *asked)).collect();
         let mut hit = HashSet::new();
-        for file in listed.stdout.split(|&b| b == 0).filter(|f| !f.is_empty()) {
-            let file = PathBuf::from(names::to_os(file));
-            hit.extend(file.ancestors().filter_map(|a| inside.get(a).copied()));
+        for file in listed.split(|&b| b == 0).filter(|f| !f.is_empty()) {
+            let file = composed(Path::new(&names::to_os(file)));
+            hit.extend(file.ancestors().filter_map(|a| by_name.get(a).copied()));
         }
         tracked.extend(hit);
     }
