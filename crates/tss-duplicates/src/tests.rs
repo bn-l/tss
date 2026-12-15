@@ -2930,7 +2930,9 @@ fn the_finder_counts_every_open_read_and_job_its_readers_did_for_the_log() {
 }
 
 /// A tree of folders below the root, each with small files of the sizes
-/// given, numbered from `f0`; and the folders' ids.
+/// given, numbered from `f0`; and the folders' ids. A path of several names
+/// (`a/b`) is a folder that deep, the folders above it holding nothing else
+/// unless named too.
 fn folders_of(spec: &[(&str, &[u64])]) -> (Tree, Vec<DirId>) {
     let dir = RawEntry {
         kind: EntryKind::Dir,
@@ -2940,12 +2942,35 @@ fn folders_of(spec: &[(&str, &[u64])]) -> (Tree, Vec<DirId>) {
     };
     let ids = tss_scan::DirIds::default();
     let mut tree = Tree::new(b"root", &dir);
-    let dirs: Vec<DirId> = spec.iter().map(|_| ids.next()).collect();
-    let mut top = EntryBatch::default();
-    for (name, _) in spec {
-        top.push(name.as_bytes(), dir);
+    // Every folder, each after the one above it, and those in each.
+    let mut paths: Vec<&str> = Vec::new();
+    let mut inside: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (path, _) in spec {
+        let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
+        for end in ends {
+            let p = &path[..end];
+            if !inside.contains_key(p) {
+                let up = p.rsplit_once('/').map_or("", |(up, _)| up);
+                inside.entry(up).or_default().push(p);
+                inside.insert(p, Vec::new());
+                paths.push(p);
+            }
+        }
     }
-    tree.apply_chunk(DirId::ROOT, &top, &dirs);
+    let mut at: HashMap<&str, DirId> = HashMap::from([("", DirId::ROOT)]);
+    for up in std::iter::once("").chain(paths.iter().copied()) {
+        let mut batch = EntryBatch::default();
+        let mut made = Vec::new();
+        for &p in &inside[up] {
+            batch.push(p.rsplit('/').next().unwrap_or(p).as_bytes(), dir);
+            made.push(ids.next());
+            at.insert(p, made[made.len() - 1]);
+        }
+        if !made.is_empty() {
+            tree.apply_chunk(at[up], &batch, &made);
+        }
+    }
+    let dirs: Vec<DirId> = spec.iter().map(|(path, _)| at[path]).collect();
     let mut inode = 100;
     for ((_, sizes), &d) in spec.iter().zip(&dirs) {
         let mut batch = EntryBatch::default();
@@ -2964,7 +2989,10 @@ fn folders_of(spec: &[(&str, &[u64])]) -> (Tree, Vec<DirId>) {
             batch.push(format!("f{i}").as_bytes(), file);
         }
         tree.apply_chunk(d, &batch, &[]);
-        tree.close_dir(d, DirStatus::Listed);
+    }
+    // Each folder closed before the one above it.
+    for p in paths.iter().rev() {
+        tree.close_dir(at[p], DirStatus::Listed);
     }
     tree.close_dir(DirId::ROOT, DirStatus::Listed);
     tree.finish();
@@ -3128,6 +3156,62 @@ fn folders_alike_only_in_count_and_bytes_are_not_in_the_running_but_copies_in_an
     folders.sort();
     assert_eq!(folders, [dirs[0], dirs[2]]);
     assert_eq!(running.small, 4);
+}
+
+#[test]
+fn a_folder_holding_nothing_but_another_isnt_taken_for_its_copy_nor_are_their_small_files_read() {
+    // Arrange: as in a home, Mail holds only V10, and Metadata only
+    // CoreSpotlight, which holds only its store: each innermost folder with
+    // over 1 MiB of small files, no two alike. A folder and the one it holds
+    // look alike from the tree, but neither can be the other's copy.
+    const K: u64 = 1_000;
+    let (tree, _) = folders_of(&[
+        ("Mail/V10", &[300 * K, 310 * K, 320 * K, 330 * K, 140 * K]),
+        ("Metadata/CoreSpotlight/store", &[500 * K, 510 * K, 520 * K]),
+    ]);
+
+    // Act
+    let running = folders::running(&tree, DirId::ROOT, &Vec::<Group>::new(), MIN_SIZE);
+
+    // Assert: nothing may be a copy, so not one small file is read.
+    assert_eq!(running.folders, []);
+    assert_eq!(running.small, 0);
+}
+
+#[test]
+fn copies_below_folders_holding_nothing_else_are_still_found_the_topmost_of_each_together() {
+    // Arrange: A holds only X; X and B hold alike small files, 1.2 MB of
+    // them.
+    const K: u64 = 1_000;
+    let files: &[u64] = &[400 * K, 401 * K, 402 * K];
+    let (tree, dirs) = folders_of(&[("A/X", files), ("B", files)]);
+    let (x, b) = (dirs[0], dirs[1]);
+    let a = tree.parent(x).expect("X is in A");
+    let mut hashes = folders::Hashes::default();
+    for &d in &[x, b] {
+        for i in 0..files.len() {
+            hashes.insert(d, format!("f{i}").into_bytes(), blake3::hash(&[i as u8]));
+        }
+    }
+
+    // Act
+    let running = folders::running(&tree, DirId::ROOT, &Vec::<Group>::new(), MIN_SIZE);
+    let groups = folders::folder_groups(&tree, &running.folders, &hashes, false, &StoredAs::default());
+
+    // Assert: A, X and B may be copies, their three files each read once,
+    // and A and B are the group.
+    let mut folders = running.folders;
+    folders.sort();
+    let mut want = vec![a, x, b];
+    want.sort();
+    assert_eq!(folders, want);
+    assert_eq!(running.small, 6);
+    assert_eq!(groups.len(), 1);
+    let mut found = groups[0].dirs.clone();
+    found.sort();
+    let mut tops = vec![a, b];
+    tops.sort();
+    assert_eq!(found, tops);
 }
 
 #[test]

@@ -342,8 +342,9 @@ impl Hashes {
 /// Folders at or below `top` whose every file of at least `min_size` bytes
 /// has a copy in `groups`, read completely, holding `min_size` bytes or
 /// more, and sharing their count and length of files, and the fingerprint
-/// of their files ([`Sig`]), with another such folder: those that could be
-/// copies. A folder holding a file without a
+/// of their files ([`Sig`]), with another such folder, not one it holds
+/// alone or that holds it alone: those that could be copies. A folder
+/// holding a file without a
 /// copy, or an incomplete, folded, excluded, other-fs, firmlink, or
 /// dataless entry, can't be. A smaller one isn't looked at, as a smaller
 /// file isn't: deleting a copy frees little, and knowing means reading
@@ -400,14 +401,19 @@ pub fn running<G: std::borrow::Borrow<Group>>(tree: &Tree, top: DirId, groups: &
         sig.insert(d, s);
     }
     let reportable = |s: &Sig| s.possible && s.files > 0 && s.bytes >= min_size;
+    // A folder holding nothing but another (Mail but V10) has its
+    // fingerprint, yet can't be its copy: each such chain counts once, by
+    // its topmost folder, or every small file below would be read for
+    // nothing.
+    let topmost = |d: DirId| tree.parent(d).and_then(|p| sig.get(&p)) != Some(&sig[&d]);
     let mut shared: HashMap<Sig, usize> = HashMap::new();
-    for s in sig.values().filter(|s| reportable(s)) {
+    for (_, s) in sig.iter().filter(|&(&d, s)| reportable(s) && topmost(d)) {
         *shared.entry(*s).or_default() += 1;
     }
     let folders: Vec<DirId> = order
         .iter()
         .copied()
-        .filter(|d| reportable(&sig[d]) && shared[&sig[d]] >= 2)
+        .filter(|d| reportable(&sig[d]) && shared.get(&sig[d]).is_some_and(|&n| n >= 2))
         .collect();
     // Every folder at or below one in the running, and how many small
     // files they hold, from the records alone.
