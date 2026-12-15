@@ -5,16 +5,17 @@
 //! `Q` lists the one under way, as far as it has got, then each waiting,
 //! gone from the list as it starts; `x` calls the chosen waiting one off,
 //! and with nothing left the list says all is done. Quitting calls off
-//! whatever still waits. So does a folder scanned again while one waited,
-//! as deleting a file of several names has its folder scanned: the folders
-//! in it are numbered anew, so what waited names them by numbers no longer
-//! theirs, and must be chosen again.
+//! whatever still waits. A folder one needs scanned again, as deleting a
+//! file of several names has its folder scanned, is scanned only once
+//! nothing waits: scanned, the folders in it are numbered anew, and what
+//! waited would name them by numbers no longer theirs. One whose items left
+//! the tree meanwhile anyway is called off when its turn comes.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tracing::{info, warn};
 use tss_duplicates::replace::How;
-use tss_scan::names;
+use tss_scan::{DirId, names};
 
 use crate::app::{App, Overlay};
 use crate::delete::{Asking, Summary};
@@ -116,20 +117,42 @@ pub fn start_or_queue(app: &mut App, job: Queued) {
 }
 
 /// Once nothing is under way: starts the next waiting, unless tss is
-/// stopping to quit; one whose items were scanned again while it waited is
-/// called off, saying so.
+/// stopping to quit; one whose items left the tree while it waited, as a
+/// folder folded away under the memory limit does, is called off, saying
+/// so. With none left, the folders waiting to be scanned again are.
 pub fn next(app: &mut App) {
     while !app.job_running() && !app.stopping {
         let Some(job) = app.queued.pop_front() else {
+            rescan_once_done(app, Vec::new());
             return;
         };
         if !job.still_there(app) {
             let what = job.describe(app);
-            warn!(what, "called off: what it acts on was scanned again while it waited");
-            app.say(tss_strings::fill(app.words.queue.scanned_again, &[("job", &what)]));
+            warn!(what, "called off: what it acts on left the tree while it waited");
+            app.say(tss_strings::fill(app.words.queue.gone_meanwhile, &[("job", &what)]));
             continue;
         }
         job.start(app);
+    }
+}
+
+/// Scans `dirs` again, each once, a folder inside another with it; with
+/// deletes or replaces still waiting, once they are all done, so none of
+/// them names a folder by a number scanning gave another.
+pub fn rescan_once_done(app: &mut App, dirs: Vec<DirId>) {
+    app.rescan_waiting.extend(dirs);
+    if !app.queued.is_empty() {
+        return;
+    }
+    let mut rescan = std::mem::take(&mut app.rescan_waiting);
+    rescan.sort_unstable();
+    rescan.dedup();
+    if let Some(tree) = app.tree() {
+        let all = rescan.clone();
+        rescan.retain(|&r| tree.is_live(r) && !all.iter().any(|&o| o != r && tree.is_within(r, o)));
+    }
+    for dir in rescan {
+        app.rescan_subtree(dir);
     }
 }
 

@@ -456,9 +456,9 @@ link = "replace {count} file{s} ({size}) with hard links"
 # way or waiting acts on already.
 queued = "queued: it starts once the one under way ends · {count} waiting (Q)"
 called_off = "called off: {job}"
-# Its turn come, one whose folder was scanned again while it waited, as
-# deleting a file of several names has its folder scanned.
-scanned_again = "called off: {job} · its folder was scanned again while it waited: choose it again"
+# Its turn come, one whose items left the tree while it waited, as a
+# folder folded away under the memory limit does.
+gone_meanwhile = "called off: {job} · what it acts on left the tree while it waited: choose it again"
 taken = "already being deleted or replaced, or waiting to be"
 # In the delete and replace dialogs while another runs.
 after = "Another delete or replace is under way: this waits its turn, then starts."

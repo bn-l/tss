@@ -644,17 +644,7 @@ pub fn poll(app: &mut App) -> bool {
     for dir in std::mem::take(&mut d.behind) {
         app.read_again(dir);
     }
-    // Each once, a folder inside another scanned with it.
-    let mut rescan = std::mem::take(&mut d.rescan);
-    rescan.sort_unstable();
-    rescan.dedup();
-    if let Some(tree) = app.tree() {
-        let all = rescan.clone();
-        rescan.retain(|&r| tree.is_live(r) && !all.iter().any(|&o| o != r && tree.is_within(r, o)));
-    }
-    for dir in rescan {
-        app.rescan_subtree(dir);
-    }
+    crate::queued::rescan_once_done(app, std::mem::take(&mut d.rescan));
     let (moved, size) = d.moved;
     let gone = (d.done - moved, d.size - size);
     info!(

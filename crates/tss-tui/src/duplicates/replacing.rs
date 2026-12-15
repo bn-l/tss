@@ -415,17 +415,7 @@ fn finish(app: &mut App, r: &Replacing) {
             .collect();
         holders.sort_unstable();
         holders.dedup();
-        let Some(tree) = app.tree() else {
-            return;
-        };
-        let tops: Vec<DirId> = holders
-            .iter()
-            .copied()
-            .filter(|&h| !holders.iter().any(|&o| o != h && tree.is_within(h, o)))
-            .collect();
-        for h in tops {
-            app.rescan_subtree(h);
-        }
+        crate::queued::rescan_once_done(app, holders);
     }
     app.after_tree_change();
 }

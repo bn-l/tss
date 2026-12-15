@@ -462,6 +462,9 @@ pub struct App {
     /// Deletes and replaces confirmed while another ran, each waiting its
     /// turn ([`crate::queued`]).
     pub(crate) queued: std::collections::VecDeque<crate::queued::Queued>,
+    /// Folders a delete or replace needs scanned again, waiting for those
+    /// still queued to be done ([`crate::queued::rescan_once_done`]).
+    pub(crate) rescan_waiting: Vec<DirId>,
     pub regions: Regions,
     last_click: Option<(f64, u16, u16)>,
     /// Something changed that the next frame must show.
@@ -575,6 +578,7 @@ impl App {
             signalled: std::sync::Arc::default(),
             stopping: false,
             queued: std::collections::VecDeque::new(),
+            rescan_waiting: Vec::new(),
             regions: Regions::default(),
             last_click: None,
             dirty: true,

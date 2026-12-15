@@ -332,10 +332,10 @@ fn one_waiting_whose_folder_went_meanwhile_is_refused_as_gone_and_the_tree_follo
 }
 
 #[test]
-fn one_waiting_inside_a_folder_the_one_before_scans_again_is_called_off_saying_so_and_the_tree_stays_the_disks() {
+fn one_waiting_inside_a_folder_the_one_before_needs_scanned_again_still_goes_and_the_tree_ends_as_the_disk_is() {
     // Arrange: linked/a.bin, a file of two names, being deleted, held:
-    // taking it out has linked/ scanned again, its folders numbered anew.
-    // linked/sib waiting its turn.
+    // taking it out has linked/ scanned again, which numbers its folders
+    // anew. linked/sib waiting its turn.
     let mut h = held();
     let file = {
         let Item::Dir(d) = h.item("linked") else { unreachable!() };
@@ -354,12 +354,11 @@ fn one_waiting_inside_a_folder_the_one_before_scans_again_is_called_off_saying_s
         h.pass();
     }
 
-    // Assert: sib, whose folder was numbered anew while it waited, wasn't
-    // deleted by its old number: called off, saying so; and the tree as
-    // the disk is.
+    // Assert: linked/ was scanned again only once sib had gone, so sib
+    // went by its own number; and the tree is as the disk is.
     assert!(!h.there("linked/a.bin") && h.there("twin.bin"));
-    assert!(said.contains("called off") && said.contains("sib"), "{said}");
-    assert!(h.there("linked/sib"));
+    assert!(!said.contains("called off"), "{said}");
+    assert!(!h.there("linked/sib") && h.in_trash("sib"));
     assert!(h.right(), "the tree isn't as the disk is");
 }
 
