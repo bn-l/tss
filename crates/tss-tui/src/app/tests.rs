@@ -1450,6 +1450,32 @@ fn catching_up_reads_what_changed_holds_off_changes_and_saving_until_the_replay_
 }
 
 #[test]
+fn while_changes_keep_coming_after_the_os_lost_track_the_loop_sleeps_until_they_stop_then_scans_everything_again() {
+    // Arrange: the OS lost track of changes, and a folder changed just now.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, feed, _, _) = watched_on_disk(dir.path());
+    frame(&mut app);
+    feed.send(tss_watch::Changes {
+        rescan_all: true,
+        dirs: [dir.path().join("home")].into(),
+        ..tss_watch::Changes::default()
+    });
+
+    // Act: the loop's pass, and when it would wake next; then once the
+    // changes have stopped coming.
+    app.watch_tick();
+    let due = app.wake_in();
+    let started = app.incoming.is_some();
+    app.now += GATHER_SECS;
+    app.watch_tick();
+
+    // Assert: not woken at once over and over while it waits, as a loop
+    // spinning on the processor; then scanning everything again.
+    assert!(due.is_some_and(|d| d > 0.0), "woken in {due:?}");
+    assert!(!started && app.incoming.is_some());
+}
+
+#[test]
 fn while_a_delete_dialog_asks_a_click_behind_it_does_nothing_and_a_change_on_disk_waits_for_it() {
     // Arrange: the dialog open on the top file.
     let dir = tempfile::tempdir().expect("a temporary folder");

@@ -893,20 +893,8 @@ impl App {
             c.history_done |= changes.history_done;
         }
         self.applying = self.applying.max(changes.cursor);
-        // Nothing changes the tree under a dialog asking about it.
-        let asking = matches!(self.overlay, Some(Overlay::Delete { .. } | Overlay::Replace(_)));
-        let busy = asking || self.scanning() || self.job_running();
-        // A replay arrives all at once and says when it has ended, so there
-        // is no waiting for its changes to stop coming.
-        let replayed = self.catch_up.is_some_and(|c| c.history_done);
-        let gathered = replayed
-            || self
-                .changed
-                .values()
-                .chain(self.subtrees.values())
-                .all(|&at| self.now - at >= GATHER_SECS);
-        let pending = !self.changed.is_empty() || !self.subtrees.is_empty() || self.rescan_all;
-        if !pending || busy || !gathered {
+        let busy = self.acting() || self.scanning();
+        if busy || self.gathered_in() != Some(0.0) {
             // Caught up, perhaps, with nothing more to read.
             let was = self.catch_up.is_some();
             if !busy {
@@ -1724,6 +1712,32 @@ impl App {
         self.deleting.is_some() || self.replacing.is_some()
     }
 
+    /// A dialog asks about items by the tree's ids, or a delete or replace
+    /// acts on them: nothing changes the tree's folders under them.
+    fn acting(&self) -> bool {
+        matches!(self.overlay, Some(Overlay::Delete { .. } | Overlay::Replace(_))) || self.job_running()
+    }
+
+    /// In how many seconds the changes gathered from the watch are to be
+    /// read in: once they have stopped coming, the newest
+    /// [`GATHER_SECS`] old; at once if a replay has ended, as it arrives
+    /// all at once and says when it is over. None with none gathered.
+    fn gathered_in(&self) -> Option<f64> {
+        if self.changed.is_empty() && self.subtrees.is_empty() && !self.rescan_all {
+            return None;
+        }
+        if self.catch_up.is_some_and(|c| c.history_done) {
+            return Some(0.0);
+        }
+        let newest = self
+            .changed
+            .values()
+            .chain(self.subtrees.values())
+            .copied()
+            .reduce(f64::max);
+        Some(newest.map_or(0.0, |at| (GATHER_SECS - (self.now - at)).max(0.0)))
+    }
+
     /// What the status bar says of a delete or replace: under way, how far
     /// it has got, and that it is stopping, if asked to; ended, what it did,
     /// until a key is pressed.
@@ -1758,21 +1772,13 @@ impl App {
         if self.job_running() {
             due(0.05);
         }
-        // Changes gathered are read in once they have stopped coming: when
-        // the newest is old enough, and only once nothing holds them up.
-        let asking = matches!(self.overlay, Some(Overlay::Delete { .. } | Overlay::Replace(_)));
-        let busy = asking || self.scanning() || self.job_running();
-        let newest = self
-            .changed
-            .values()
-            .chain(self.subtrees.values())
-            .copied()
-            .reduce(f64::max);
-        if !busy && let Some(newest) = newest {
-            due((GATHER_SECS - (self.now - newest)).max(0.0));
-        }
-        if !busy && self.rescan_all {
-            due(0.0);
+        // Changes gathered are read in once they have stopped coming, and
+        // only once nothing holds them up.
+        if !self.acting()
+            && !self.scanning()
+            && let Some(gathered) = self.gathered_in()
+        {
+            due(gathered);
         }
         // Listings left for the next pass, read in a slice at a time, and
         // the same for the Duplicates tab's readers.
