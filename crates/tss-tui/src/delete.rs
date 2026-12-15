@@ -107,6 +107,9 @@ pub struct Deleting {
     size: u64,
     /// Those of them moved to the Trash, and how big.
     moved: (usize, u64),
+    /// The folders of those refused as gone already: the tree is behind
+    /// the disk there, so they are read again once it ends.
+    behind: Vec<DirId>,
     /// Folders deleted for good only in part, and what of them went.
     partly: (usize, u64),
     /// How many items, and how big, all told.
@@ -419,6 +422,7 @@ fn start(app: &mut App, summary: Summary, asking: Asking) {
         refused: 0,
         size: 0,
         moved: (0, 0),
+        behind: Vec::new(),
         partly: (0, 0),
         total: summary.items.len(),
         total_size: summary.size,
@@ -581,6 +585,12 @@ pub fn poll(app: &mut App) -> bool {
                     }
                     Err(why) => {
                         d.refused += 1;
+                        if matches!(why, Refused::Gone) {
+                            d.behind.extend(app.tree().and_then(|t| match item {
+                                Item::Dir(dir) => t.parent(dir),
+                                Item::File { dir, .. } => Some(dir),
+                            }));
+                        }
                         let name = name_of(app, item);
                         warn!(name, "not deleted: {why}");
                         let said = tss_strings::fill(app.words.delete.refused, &[("name", &name), ("why", &why)]);
@@ -612,6 +622,9 @@ pub fn poll(app: &mut App) -> bool {
     if !d.ended {
         app.deleting = Some(d);
         return true;
+    }
+    for dir in std::mem::take(&mut d.behind) {
+        app.read_again(dir);
     }
     let (moved, size) = d.moved;
     let gone = (d.done - moved, d.size - size);

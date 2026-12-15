@@ -98,15 +98,31 @@ struct Reading {
     since: f64,
     /// It has taken longer than [`STALL_SECS`], and has been reported.
     stalled: bool,
+    /// Read as one that changed, counted as such while catching up; else
+    /// read to put the folder on screen right, counted only if it had.
+    changed: bool,
 }
 
 /// A folder read again that hasn't answered in this long is reported as
 /// stuck, as a scan's is, on a hung mount: the stall timeout's default.
 const STALL_SECS: f64 = 10.0;
 
-/// A replay naming more folders than this is read as one fresh scan of
-/// everything instead (PLAN_responsive-interface.md, section 5.5).
+/// A replay naming more folders than this, or than a tenth of the tree's
+/// if that is more, is read as one fresh scan of everything instead
+/// (PLAN_responsive-interface.md, section 5.5): reading 7,000 of a home's
+/// 575,000 folders one by one is far less than scanning them all.
 const REPLAY_MOST: usize = 5_000;
+
+/// While catching up, the most folders at and below the one on screen
+/// read again to put it right, nearest first, before the replay names
+/// what changed there; below them, what the replay names there is read
+/// as it comes.
+const VERIFY_MOST: usize = 2_000;
+
+/// Folders read again at once to put the folder on screen right: enough
+/// to keep the readers busy, few enough that another folder opened goes
+/// first soon after.
+const VERIFY_AT_ONCE: usize = 32;
 
 /// Changed folders are gathered this long before they are read again
 /// together (plan, section 10.4).
@@ -380,6 +396,17 @@ pub struct App {
     /// Folders read while the OS replays what changed since a snapshot:
     /// all it replays happened before any was read, so each is read once.
     replay_read: std::collections::HashSet<DirId>,
+    /// While the replay runs, the folders at and below the one on screen
+    /// left to read again, nearest first, and the folder they were listed
+    /// for: another opened lists its own instead.
+    verify: (Option<DirId>, std::collections::VecDeque<DirId>),
+    /// The folder on screen whose changes gathered were last looked
+    /// through, to read at once those at or below it the replay named.
+    priority_for: Option<DirId>,
+    /// The replay named more folders than reading each is worth:
+    /// everything is scanned again now, so what else it replays, all of
+    /// it older, is dropped until it ends.
+    replay_dropped: bool,
     listings: (crossbeam_channel::Sender<Read>, crossbeam_channel::Receiver<Read>),
     /// What a thread an action started says for the status bar once it
     /// knows, as the one putting paths on the clipboard does if it fails.
@@ -513,6 +540,9 @@ impl App {
             reading: HashMap::new(),
             replaced: 0,
             replay_read: std::collections::HashSet::new(),
+            verify: (None, std::collections::VecDeque::new()),
+            priority_for: None,
+            replay_dropped: false,
             listings: crossbeam_channel::unbounded(),
             notes: crossbeam_channel::unbounded(),
             rescan_all: false,
@@ -826,6 +856,8 @@ impl App {
         {
             self.catch_up = None;
             self.replay_read.clear();
+            self.verify = Default::default();
+            self.priority_for = None;
             info!(
                 folders = c.folders,
                 cursor = self.cursor,
@@ -899,10 +931,20 @@ impl App {
         live.said += changes.dirs.len() as u64;
         live.said_all_through += changes.subtrees.len() as u64;
         live.everything += u64::from(changes.rescan_all);
-        for folder in changes.dirs {
-            self.changed.entry(folder).or_insert(self.now);
+        // What the replay says once everything is being scanned again
+        // happened before that scan: dropped, until the replay ends. A
+        // batch ending it may hold changes since, so it is kept.
+        let dropped = self.replay_dropped && !changes.history_done;
+        self.replay_dropped &= !changes.history_done;
+        let named: Vec<PathBuf> = if dropped {
+            Vec::new()
+        } else {
+            changes.dirs.into_iter().collect()
+        };
+        for folder in &named {
+            self.changed.entry(folder.clone()).or_insert(self.now);
         }
-        for folder in changes.subtrees {
+        for folder in changes.subtrees.into_iter().filter(|_| !dropped) {
             self.subtrees.entry(folder).or_insert(self.now);
         }
         if changes.rescan_all {
@@ -913,6 +955,23 @@ impl App {
             c.history_done |= changes.history_done;
         }
         self.applying = self.applying.max(changes.cursor);
+        if self.catch_up.is_some_and(|c| !c.history_done) {
+            let gathered = self.changed.len() + self.subtrees.len();
+            if !self.replay_dropped && gathered > self.replay_most() {
+                info!(
+                    folders = gathered,
+                    "the replay names more folders than reading each is worth: everything is scanned again now"
+                );
+                self.changed.clear();
+                self.subtrees.clear();
+                self.rescan_all = true;
+                self.replay_dropped = true;
+            }
+            crate::jobs::timed("watch: on screen first", || {
+                self.read_on_screen(&named);
+                self.verify_on_screen();
+            });
+        }
         let busy = self.acting() || self.scanning();
         if busy || self.gathered_in() != Some(0.0) {
             // Caught up, perhaps, with nothing more to read.
@@ -960,8 +1019,9 @@ impl App {
         });
         // A replay naming a great many folders is read as one scan: its
         // folders' reads would add up to more.
-        if whole.contains(&DirId::ROOT) || whole.len() + listed.len() > REPLAY_MOST {
-            if whole.len() + listed.len() > REPLAY_MOST {
+        let most = self.replay_most();
+        if whole.contains(&DirId::ROOT) || whole.len() + listed.len() > most {
+            if whole.len() + listed.len() > most {
                 info!(
                     folders = whole.len() + listed.len(),
                     "too many folders changed to read one by one"
@@ -1004,9 +1064,11 @@ impl App {
                 debug!(?dir, "a listing read for a tree since replaced, dropped");
                 continue;
             }
-            if self.reading.remove(&dir).is_some_and(|r| r.stalled) {
+            let asked = self.reading.remove(&dir);
+            if asked.as_ref().is_some_and(|r| r.stalled) {
                 self.engine.apply(tss_scan::Message::Resumed { dir });
             }
+            let changed = asked.is_none_or(|r| r.changed);
             // A scan of everything reads the folder again itself, later; and
             // a folder new in this listing would be scanned with the fresh
             // scan's ids, into the fresh scan's tree.
@@ -1014,7 +1076,7 @@ impl App {
                 debug!(?dir, "a listing come while everything is scanned again, dropped");
                 continue;
             }
-            crate::jobs::timed("watch: read in", || self.read_in(dir, listing));
+            crate::jobs::timed("watch: read in", || self.read_in(dir, listing, changed));
             any = true;
         }
         let now = self.now;
@@ -1040,7 +1102,13 @@ impl App {
     /// limit, or unreadable when last read, is scanned again instead; one
     /// still being scanned is read once its scan ends; one tss never reads
     /// inside (another file system, excluded) is left.
-    fn read_again(&mut self, dir: DirId) {
+    pub(crate) fn read_again(&mut self, dir: DirId) {
+        self.read_again_as(dir, true);
+    }
+
+    /// As [`App::read_again`]; `changed` false, to check it, counted only
+    /// if it had changed.
+    fn read_again_as(&mut self, dir: DirId, changed: bool) {
         let (Some(rescanner), Some(tree)) = (&self.rescanner, self.engine.tree()) else {
             return;
         };
@@ -1072,12 +1140,13 @@ impl App {
             Reading {
                 since: self.now,
                 stalled: false,
+                changed,
             },
         );
         if replaying {
             self.replay_read.insert(dir);
         }
-        if let Some(c) = &mut self.catch_up {
+        if let Some(c) = self.catch_up.as_mut().filter(|_| changed) {
             c.folders += 1;
         }
         let (send, waker, tree) = (self.listings.0.clone(), self.waker.clone(), self.replaced);
@@ -1096,9 +1165,110 @@ impl App {
         );
     }
 
+    /// A replay naming more folders than this is read as one scan of
+    /// everything: [`REPLAY_MOST`], or a tenth of the tree's folders.
+    fn replay_most(&self) -> usize {
+        REPLAY_MOST.max(self.engine.tree().map_or(0, |t| t.dir_capacity() / 10))
+    }
+
+    /// Whether the folder on screen is put right first: while the replay
+    /// runs and what it names is read folder by folder, and nothing acts on
+    /// the tree. Whatever waits for that to be done says so here, and only
+    /// here, or the loop would be woken for it with nothing to see to it.
+    fn on_screen_first(&self) -> bool {
+        self.catch_up.is_some_and(|c| !c.history_done)
+            && !self.replay_dropped
+            && self.incoming.is_none()
+            && !self.acting()
+    }
+
+    /// While the replay runs, reads at once what it names at or below the
+    /// folder on screen, not with the rest once it ends: everything it
+    /// replays is older than a read now, so each is read once. Those
+    /// gathered before are looked through again when another folder opens.
+    fn read_on_screen(&mut self, named: &[PathBuf]) {
+        if !self.on_screen_first() {
+            self.priority_for = None;
+            return;
+        }
+        let Some(here) = self.os_path(Item::Dir(self.cwd)) else {
+            return;
+        };
+        let mine: Vec<PathBuf> = if self.priority_for == Some(self.cwd) {
+            named
+                .iter()
+                .filter(|p| p.starts_with(&here) && self.changed.contains_key(*p))
+                .cloned()
+                .collect()
+        } else {
+            self.changed.keys().filter(|p| p.starts_with(&here)).cloned().collect()
+        };
+        self.priority_for = Some(self.cwd);
+        if mine.is_empty() {
+            return;
+        }
+        let mut dirs: Vec<DirId> = match self.engine.tree() {
+            Some(tree) => {
+                let mut resolver = model::Resolver::new(tree);
+                mine.iter().filter_map(|p| resolver.nearest(p)).collect()
+            }
+            None => return,
+        };
+        for p in &mine {
+            self.changed.remove(p);
+        }
+        dirs.sort_unstable();
+        dirs.dedup();
+        for dir in dirs {
+            self.read_again(dir);
+        }
+    }
+
+    /// While the replay runs, reads again the folders at and below the one
+    /// on screen, nearest first, [`VERIFY_AT_ONCE`] at a time: it is right
+    /// as soon as they are in, whatever the replay has yet to name. Each is
+    /// read once while the replay runs; another folder opened lists its
+    /// own, what was asked for already going on.
+    fn verify_on_screen(&mut self) {
+        if !self.on_screen_first() {
+            return;
+        }
+        let Some(tree) = self.engine.tree() else {
+            return;
+        };
+        if self.verify.0 != Some(self.cwd) {
+            // Nothing tss reads inside, or that a read would scan whole.
+            let not =
+                DirFlags::FOLDED | DirFlags::UNREADABLE | DirFlags::OTHER_FS | DirFlags::EXCLUDED | DirFlags::FIRMLINK;
+            let mut listed = std::collections::VecDeque::new();
+            let mut next = std::collections::VecDeque::from([self.cwd]);
+            while listed.len() < VERIFY_MOST
+                && let Some(d) = next.pop_front()
+            {
+                if !tree.flags(d).intersects(not) {
+                    listed.push_back(d);
+                    next.extend(tree.children(d));
+                }
+            }
+            self.verify = (Some(self.cwd), listed);
+        }
+        while self.reading.len() < VERIFY_AT_ONCE
+            && let Some(d) = self.verify.1.pop_front()
+        {
+            let Some(tree) = self.engine.tree() else {
+                return;
+            };
+            let flags = tree.flags(d);
+            let fresh = flags.contains(DirFlags::SCANNING) || !flags.contains(DirFlags::LISTED);
+            if tree.is_live(d) && !fresh && !self.replay_read.contains(&d) && !self.reading.contains_key(&d) {
+                self.read_again_as(d, false);
+            }
+        }
+    }
+
     /// Puts in folder `dir`'s `listing`, read again: folders new in it are
     /// scanned in, those gone taken out. Gone itself, its parent is read.
-    fn read_in(&mut self, dir: DirId, listing: std::io::Result<(tss_scan::RawEntry, tss_tree::Staged)>) {
+    fn read_in(&mut self, dir: DirId, listing: std::io::Result<(tss_scan::RawEntry, tss_tree::Staged)>, changed: bool) {
         let (Some(rescanner), Some(tree)) = (&self.rescanner, self.engine.tree()) else {
             return;
         };
@@ -1106,6 +1276,7 @@ impl App {
         if !tree.is_live(dir) {
             return;
         }
+        let before = tree.totals(dir);
         let own_path = PathBuf::from(tss_scan::names::to_os(&tree.path(dir)));
         let (own, staged) = match listing {
             Ok(listed) => listed,
@@ -1124,6 +1295,13 @@ impl App {
         };
         match self.engine.relist_staged(dir, &own, staged) {
             Ok(Some(relisted)) => {
+                // Read to check it, it had changed after all.
+                let differs = !relisted.gone.is_empty()
+                    || !relisted.new.is_empty()
+                    || self.engine.tree().is_some_and(|t| t.totals(dir) != before);
+                if let Some(c) = self.catch_up.as_mut().filter(|_| !changed && differs) {
+                    c.folders += 1;
+                }
                 if let Some(tree) = self.engine.tree() {
                     let gone = &relisted.gone;
                     self.marks
@@ -1894,6 +2072,10 @@ impl App {
         if !self.listings.1.is_empty() {
             due(0.0, "listings left");
         }
+        // Folders below the one on screen to read again, and room to ask.
+        if self.on_screen_first() && !self.verify.1.is_empty() && self.reading.len() < VERIFY_AT_ONCE {
+            due(0.0, "the folder on screen read again");
+        }
         if self.dupes.as_ref().is_some_and(crate::duplicates::Dupes::behind) {
             due(0.0, "the duplicates search");
         }
@@ -2469,6 +2651,8 @@ fn find_carried(tree: &Tree, c: &Carried, scanning: bool) -> Found {
     }
 }
 
+#[cfg(test)]
+mod catch_up_tests;
 #[cfg(test)]
 mod feedback_tests;
 #[cfg(test)]

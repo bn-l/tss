@@ -60,12 +60,10 @@ struct Ran {
     passes: Vec<Duration>,
 }
 
-/// Runs the interface on a generated tree, `prepare`d, while `script` runs
-/// beside it, then quits. Whatever the script does, the loop must never
-/// have gone round and round with nothing to do.
-fn run_beside(prepare: impl FnOnce(&mut App), script: impl FnOnce(&Hands) + Send + 'static) -> Ran {
+/// The interface on a generated tree, its folders read again on the spot,
+/// and the hand feeding its watch.
+fn generated() -> (App, WatchFeed) {
     let (engine, sim, ids) = scan(11, 4_000);
-    let (send, receive) = queue::bounded(64);
     let (watch, feed) = Watch::manual(Path::new("home"), Reach::Whole);
     let rescanner = SimRescanner {
         sim,
@@ -73,10 +71,24 @@ fn run_beside(prepare: impl FnOnce(&mut App), script: impl FnOnce(&Hands) + Send
         sent: Arc::default(),
         focused: Arc::default(),
     };
-    let mut app = App::new(engine, Options::default())
+    let app = App::new(engine, Options::default())
         .with_rescanner(Box::new(rescanner))
         .with_watch(watch);
+    (app, feed)
+}
+
+/// Runs the interface on a generated tree, `prepare`d, while `script` runs
+/// beside it, then quits. Whatever the script does, the loop must never
+/// have gone round and round with nothing to do.
+fn run_beside(prepare: impl FnOnce(&mut App), script: impl FnOnce(&Hands) + Send + 'static) -> Ran {
+    let (mut app, feed) = generated();
     prepare(&mut app);
+    run_with(app, feed, script)
+}
+
+/// As [`run_beside`], on `app`, its watch fed through `feed`.
+fn run_with(app: App, feed: WatchFeed, script: impl FnOnce(&Hands) + Send + 'static) -> Ran {
+    let (send, receive) = queue::bounded(64);
     let (keys, events) = crossbeam_channel::unbounded();
     let hands = Hands {
         feed,
@@ -225,6 +237,26 @@ fn while_changes_keep_coming_after_the_os_lost_track_the_loop_sleeps_until_each_
     let passes = between(&ran.passes, 0.4, 1.8);
     assert!(passes < 300, "{passes} passes of the loop in 1.4 seconds");
     assert!(ran.app.incoming.is_none() && !ran.app.scanning());
+}
+
+#[test]
+fn the_replay_ending_while_folders_below_the_one_on_screen_wait_to_be_read_again_doesnt_spin() {
+    // Arrange: opened on a saved scan, catching up; a first pass has asked
+    // for the first of the folders on screen to be read again, the rest
+    // waiting; then the replay ends.
+    let (app, feed) = generated();
+    let mut app = app.catching_up(0, 10, false);
+    app.watch_tick();
+    feed.send(Changes {
+        history_done: true,
+        ..Changes::default()
+    });
+
+    // Act: the loop runs on, for a second.
+    let ran = run_with(app, feed, |_| std::thread::sleep(Duration::from_millis(1_000)));
+
+    // Assert: caught up, and the loop never spun (checked by `run_with`).
+    assert!(ran.app.catch_up().is_none(), "never caught up");
 }
 
 #[test]
