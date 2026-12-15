@@ -2693,3 +2693,65 @@ fn shift_k_makes_the_chosen_copy_the_original_so_marks_and_d_leave_it_and_take_t
     assert!(root.join("b.bin").exists());
     assert!(!root.join("a.bin").exists() && trash.join("a.bin").exists());
 }
+
+#[test]
+fn a_second_search_answers_from_what_the_first_remembered_reading_nothing_and_says_so() {
+    // Arrange: copies of a big file, two folders alike with a small file
+    // each, and a file like the big ones but for its last byte; searched
+    // once with the hash cache in a store, as the app keeps it.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    for d in ["x", "y"] {
+        std::fs::create_dir_all(root.join(d)).expect("a folder");
+        std::fs::write(root.join(d).join("note.txt"), b"the same small note").expect("a file");
+    }
+    std::fs::write(root.join("a.bin"), bytes(1, 2 << 20)).expect("a file");
+    std::fs::write(root.join("b.bin"), bytes(1, 2 << 20)).expect("a file");
+    let mut other = bytes(1, 2 << 20);
+    *other.last_mut().expect("bytes") ^= 1;
+    std::fs::write(root.join("c.bin"), other).expect("a file");
+    let store = Arc::new(tss_duplicates::HashStore::at(dir.path().join("hashes.bin")));
+    let search = || {
+        let held = Arc::clone(&store);
+        let mut app = App::new(
+            scan(&root),
+            Options {
+                tab: Tab::Duplicates,
+                ..Options::default()
+            },
+        )
+        .with_finder(Box::new(move || {
+            Finder::start(
+                Arc::new(Disk),
+                2,
+                Reading {
+                    cache: Some(held.hold()),
+                    ..Reading::default()
+                },
+            )
+        }));
+        let start = Instant::now();
+        let mut buf = Buffer::empty(AREA);
+        while (app.dupes.as_ref().is_none_or(|d| !d.done()) || store.held())
+            && start.elapsed() < Duration::from_secs(20)
+        {
+            pass(&mut app, &mut buf);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pass(&mut app, &mut buf);
+        (app, text(&buf))
+    };
+    let (first, first_said) = search();
+
+    // Act
+    let (second, second_said) = search();
+
+    // Assert: the same found; the first read the files, the second read
+    // nothing and said how many it knew.
+    let read = |app: &App| app.dupes.as_ref().expect("the tab").read;
+    assert_eq!(copies_shown(&second), copies_shown(&first));
+    assert!(read(&first) > 0);
+    assert_eq!(read(&second), 0);
+    assert!(!first_said.contains("remembered"), "{first_said}");
+    assert!(second_said.contains("files remembered"), "{second_said}");
+}

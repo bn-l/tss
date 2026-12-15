@@ -3725,3 +3725,52 @@ fn with_nothing_pressed_while_a_saved_scans_folders_showed_it_opens_on_its_top_r
     assert_ne!(on_folders, direct.selected);
     assert_eq!(app.selected, direct.selected);
 }
+
+#[test]
+fn the_duplicates_search_waits_until_a_saved_scan_has_caught_up_then_finds_the_copy_made_since() {
+    // Arrange: a saved scan's tree, catching up; since it was saved,
+    // top.bin copied, which the replay names; the Duplicates tab open.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (app, feed, _, sent) = watched_on_disk(dir.path());
+    let root = dir.path().join("home");
+    let mut app = app.catching_up(0, 10, false).with_finder(Box::new(|| {
+        tss_duplicates::Finder::start(
+            std::sync::Arc::new(tss_duplicates::Disk),
+            2,
+            tss_duplicates::Reading::default(),
+        )
+    }));
+    app.dupes_settings.min_size = 1;
+    std::fs::copy(root.join("top.bin"), root.join("copy.bin")).expect("a copy");
+    press(&mut app, KeyCode::Char('3'));
+
+    // Act: passes of the loop while catching up; then the replay names the
+    // folder and ends, and the search runs.
+    for _ in 0..30 {
+        frame(&mut app);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let while_catching_up = text(&frame(&mut app));
+    feed.send(tss_watch::Changes {
+        dirs: [root.clone()].into(),
+        cursor: Some(20),
+        ..tss_watch::Changes::default()
+    });
+    feed.send(tss_watch::Changes {
+        history_done: true,
+        cursor: Some(25),
+        ..tss_watch::Changes::default()
+    });
+    settle_changes(&mut app, &sent);
+    until(&mut app, |a| {
+        a.catch_up().is_none() && a.dupes.as_ref().is_some_and(crate::duplicates::Dupes::done)
+    });
+    let found = text(&frame(&mut app));
+
+    // Assert: nothing searched on the tree as saved; then the copy found.
+    assert!(
+        while_catching_up.contains(STRINGS.duplicates.caught_up_first),
+        "{while_catching_up}"
+    );
+    assert!(found.contains("file ×2"), "{found}");
+}

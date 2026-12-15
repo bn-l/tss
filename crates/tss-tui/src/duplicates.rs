@@ -209,6 +209,8 @@ pub struct Dupes {
     done: bool,
     /// Bytes read, kept once the readers have gone.
     read: u64,
+    /// Files the hash cache answered for, kept so too.
+    remembered: u64,
     pub cursor: usize,
     pub scroll: usize,
     open: HashSet<Key>,
@@ -284,6 +286,7 @@ impl Dupes {
             small_total: 0,
             done: false,
             read: 0,
+            remembered: 0,
             cursor: 0,
             scroll: 0,
             open: HashSet::new(),
@@ -712,14 +715,18 @@ fn follow(app: &mut App) -> bool {
 /// Moves the search on: starts what can start, and takes in what is done.
 fn advance(app: &mut App) -> bool {
     let waker = app.waker();
+    // A saved scan opened names files as they were when it was saved: it is
+    // searched once caught up with what changed since, as a scan once done.
+    let catching_up = app.catch_up().is_some();
     let (Some(d), engine) = (app.dupes.as_mut(), &mut app.engine) else {
         return false;
     };
     match d.stage {
         Stage::Waiting => {
-            if engine
-                .tree()
-                .is_none_or(|t| t.flags(d.top).contains(DirFlags::SCANNING))
+            if catching_up
+                || engine
+                    .tree()
+                    .is_none_or(|t| t.flags(d.top).contains(DirFlags::SCANNING))
             {
                 return false;
             }
@@ -928,7 +935,9 @@ fn take_in(d: &mut Dupes, engine: &mut Engine, waker: Option<Waker>) -> bool {
         return true;
     }
     if d.out == 0 && d.stage == Stage::Folders && d.small.is_empty() {
-        d.read = d.finder.take().map_or(d.read, |f| f.read());
+        if let Some(f) = d.finder.take() {
+            (d.read, d.remembered) = (f.read(), f.stats().cache_hits);
+        }
         info!(
             seconds = d.progress.ended("Folders"),
             read_mb = d.read / 1_000_000,
@@ -1562,6 +1571,7 @@ pub fn first_of(original: Original) -> First {
 /// Draws the tab in `r`.
 pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let th = app.theme.clone();
+    let catching_up = app.catch_up().is_some();
     let w = &app.words.duplicates;
     ui::fill(buf, r, th.bg);
     let (Some(tree), Some(d)) = (app.engine.tree(), app.dupes.as_mut()) else {
@@ -1584,6 +1594,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     }
     let (low, high) = (d.low, d.low.saturating_add(d.unsettled));
     let read = d.finder.as_ref().map_or(d.read, Finder::read);
+    let remembered = d.finder.as_ref().map_or(d.remembered, |f| f.stats().cache_hits);
     ui::fill(buf, Rect::new(r.x, r.y, r.width, 2), th.panel);
     let (head, ink) = match d.stage {
         Stage::Waiting | Stage::Sizing => (
@@ -1598,7 +1609,6 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                     ("high", &text::size(high)),
                     ("candidates", &text::count(d.candidates as u64)),
                     ("read", &text::size(read)),
-                    ("total", &text::size(d.to_read)),
                 ],
             ),
             Ink::new(th.text, th.panel).bold(),
@@ -1630,6 +1640,15 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         0 => head,
         n => format!("{head} · {}", tss_strings::fill(w.folded, &[("count", &n)])),
     };
+    // Files told apart, or found copies, by what earlier searches learned
+    // of them, without reading them again.
+    let head = match remembered {
+        0 => head,
+        n => format!(
+            "{head} · {}",
+            tss_strings::fill(w.remembered, &[("count", &text::count(n))])
+        ),
+    };
     let head = match d.failed {
         0 => head,
         n => format!("{head} · {}", tss_strings::fill(w.failed, &[("count", &n)])),
@@ -1640,10 +1659,13 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let paused = d.finder.as_ref().is_some_and(Finder::paused);
     let reading = |note: String| if paused { w.paused.to_owned() } else { note };
     let (done, note) = match d.stage {
+        Stage::Waiting if catching_up => (None, w.caught_up_first.to_owned()),
         Stage::Waiting => (None, w.scan_first.to_owned()),
         Stage::Sizing => (None, w.sizing.to_owned()),
+        // As groups are settled, by reading or by what was remembered: bytes
+        // read alone never reach the most there is to read.
         Stage::Hashing => (
-            Some(read as f64 / d.to_read.max(1) as f64),
+            Some(1.0 - d.unsettled as f64 / d.bound.max(1) as f64),
             reading(w.lockstep.to_owned()),
         ),
         Stage::Finding => (None, w.finding.to_owned()),

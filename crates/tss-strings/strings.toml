@@ -466,11 +466,13 @@ scanner_crashed = "the scanner crashed reading it"
 # The line along the top: before the search, while it reads files, and
 # once done.
 estimate = "≤ {size} could be duplicates, from sizes alone · waiting for the scan to finish"
-hashing = "{low}–{high} in duplicates · {candidates} candidates · {read} of {total} read · each file read once"
+hashing = "{low}–{high} in duplicates · {candidates} candidates · {read} read · each file read once"
 done = "✔ done · {size} in duplicates · {groups} groups · read {read} once"
 # The line under it, on what the search is doing.
 lockstep = "lockstep hashing: groups split the moment copies differ"
 scan_first = "the search starts when the scan ends"
+# A saved scan opened: the files it names may have changed since.
+caught_up_first = "the search starts once tss has caught up with what changed on disk"
 sizing = "grouping files by size"
 finding = "finding folders that may be copies"
 checking = "checking {folders} folders that may be copies · {read} of {total} small files read"
@@ -518,6 +520,8 @@ more = " and {count} more"
 folded = "{count} folded folder{s} left out: open one to read it again"
 # On the line along the top, when files couldn't be read.
 failed = "! {count} file{s} unreadable"
+# Files known from earlier searches, so not read again.
+remembered = "{count} files remembered"
 # Why a possible copy couldn't be read.
 length_changed = "file length changed ({actual} bytes where {expected} were)"
 grew = "file grew past {expected} bytes while reading"
