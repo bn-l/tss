@@ -32,12 +32,21 @@ pub struct Recovered {
     pub result: Result<(), Refused>,
 }
 
+/// The next intent's id, for every journal of this process: from the
+/// clock, so this run's never meet an earlier run's, and one count, so two
+/// journals opened at once never give the same id.
+static NEXT: std::sync::LazyLock<AtomicU64> =
+    std::sync::LazyLock::new(|| AtomicU64::new(tss_os::time::unix_nanos(std::time::SystemTime::now()) as u64));
+
+/// Journals opened by this process, for each one's run id.
+static OPENED: AtomicU64 = AtomicU64::new(0);
+
 /// The journal file.
 #[derive(Debug)]
 pub struct Journal {
     path: PathBuf,
-    next: AtomicU64,
-    /// This run's id, written with each of its intents.
+    /// This run's id, written with each of its intents: the process's id
+    /// and the journal's count in it, never another running's.
     run: u64,
     /// The file beside the journal this run holds locked once it has
     /// written an intent, while it runs.
@@ -46,12 +55,10 @@ pub struct Journal {
 
 impl Journal {
     pub fn at(path: PathBuf) -> Journal {
-        // Ids from the clock, so this run's never meet an earlier run's.
-        let start = tss_os::time::unix_nanos(std::time::SystemTime::now()) as u64;
+        let count = OPENED.fetch_add(1, Ordering::Relaxed) & u64::from(u32::MAX);
         Journal {
             path,
-            next: AtomicU64::new(start),
-            run: start,
+            run: (u64::from(std::process::id()) << 32) | count,
             running: Mutex::new(None),
         }
     }
@@ -70,7 +77,12 @@ impl Journal {
         let mut held = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if held.is_none() {
             let file = tss_os::fs::open_append_nofollow(&self.run_path(self.run))?;
-            file.lock()?;
+            // Never waited for: the journal's lock is held, and a run's id
+            // is its own.
+            file.try_lock().map_err(|e| match e {
+                TryLockError::WouldBlock => io::Error::other("another run holds this run's file"),
+                TryLockError::Error(e) => e,
+            })?;
             *held = Some(file);
         }
         Ok(())
@@ -158,7 +170,7 @@ impl Journal {
         let ids: Vec<u64> = records
             .iter_mut()
             .map(|record| {
-                let id = self.next.fetch_add(1, Ordering::Relaxed);
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
                 record["intent"] = json!(id);
                 record["run"] = json!(self.run);
                 id

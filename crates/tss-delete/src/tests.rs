@@ -867,6 +867,35 @@ fn a_batch_stopped_part_way_finishes_the_item_in_hand_and_leaves_recover_nothing
 }
 
 #[test]
+fn journals_opened_at_the_same_moment_each_write_down_intents_without_waiting_on_the_other() {
+    // Arrange: pairs of journals on one file, each pair opened at once, as
+    // two runs' deletes are on one machine, or two threads' in a test.
+    let s = Setup::new();
+    let path = s.path("journal.jsonl");
+
+    for _ in 0..50 {
+        let (one, two) = (Journal::at(path.clone()), Journal::at(path.clone()));
+        let (done, finished) = std::sync::mpsc::channel();
+
+        // Act
+        std::thread::spawn(move || {
+            let ids = (
+                one.intend(serde_json::json!({ "path": "00" })).expect("one's intent"),
+                two.intend(serde_json::json!({ "path": "01" })).expect("two's intent"),
+            );
+            let _ = done.send(ids);
+        });
+
+        // Assert: neither waits for the other, and their intents are told
+        // apart.
+        let ids = finished.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(ids.is_ok(), "a journal waited for another opened with it");
+        let (a, b) = ids.expect("both written");
+        assert_ne!(a, b);
+    }
+}
+
+#[test]
 fn another_runs_delete_under_way_is_neither_said_unfinished_nor_recovered_until_that_run_has_ended() {
     // Arrange: another tss, sharing the journal, mid-delete: its intent
     // written, its item not yet gone.
