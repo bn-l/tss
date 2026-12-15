@@ -383,12 +383,19 @@ fn csv(
 }
 
 /// `field` quoted if it must be (RFC 4180): when it holds a comma, a quote
-/// or a line break; quotes in it doubled.
+/// or a line break; quotes in it doubled. One a spreadsheet would take for
+/// a formula, as a name from an imported export may start, `=`, `+`, `-`
+/// or `@`, is begun with `'`, which makes it text.
 fn csv_field(field: &str) -> std::borrow::Cow<'_, str> {
+    let field: std::borrow::Cow<'_, str> = if field.starts_with(['=', '+', '-', '@']) {
+        format!("'{field}").into()
+    } else {
+        field.into()
+    };
     if field.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", field.replace('"', "\"\"")).into()
     } else {
-        field.into()
+        field
     }
 }
 
@@ -400,6 +407,15 @@ fn csv_field(field: &str) -> std::borrow::Cow<'_, str> {
 fn folded(out: &mut impl Write, m: Measure<'_>) -> io::Result<()> {
     let own = m.filtered.is_none().then(|| m.tree.own_sizes());
     let frame = |name: &[u8]| names::escape(name).replace(';', ":");
+    // A file of several names counts once, by the first written, as the
+    // totals count it: each name by its folder and name's hash.
+    let mut names_of_one: std::collections::HashMap<(DirId, u64), (u64, u64)> = std::collections::HashMap::new();
+    for l in m.tree.hard_links() {
+        for (&d, &hash) in l.dirs.iter().zip(&l.name_hashes) {
+            names_of_one.insert((d, hash), (l.device, l.inode));
+        }
+    }
+    let mut counted = std::collections::HashSet::new();
     let mut stack = vec![(DirId::ROOT, frame(&m.tree.path(DirId::ROOT)))];
     while let Some((dir, frames)) = stack.pop() {
         if let Some(&(own, _)) = own.as_ref().and_then(|o| o.get(dir.index()))
@@ -408,7 +424,11 @@ fn folded(out: &mut impl Write, m: Measure<'_>) -> io::Result<()> {
             writeln!(out, "{frames} {own}")?;
         }
         for f in m.files(dir) {
-            if f.allocated > 0 {
+            let again = f.flags.contains(tss_tree::FileFlags::HARD_LINKED)
+                && names_of_one
+                    .get(&(dir, tss_os::fs::fnv1a64(&f.name)))
+                    .is_some_and(|&one| !counted.insert(one));
+            if f.allocated > 0 && !again {
                 writeln!(out, "{frames};{} {}", frame(&f.name), f.allocated)?;
             }
         }

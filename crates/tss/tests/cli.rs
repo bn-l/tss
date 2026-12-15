@@ -1240,6 +1240,61 @@ fn csv_quotes_what_it_must_and_folded_stacks_add_up_to_the_tree() {
 }
 
 #[test]
+fn folded_stacks_count_a_file_of_several_names_once_as_the_total_does() {
+    // Arrange: a file with three names in two folders, and one of its own.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    for d in ["a", "b"] {
+        fs::create_dir_all(tree.join(d)).expect("a folder");
+    }
+    fs::write(tree.join("a/x.bin"), vec![1u8; 40_000]).expect("a file");
+    fs::hard_link(tree.join("a/x.bin"), tree.join("b/y.bin")).expect("a name");
+    fs::hard_link(tree.join("a/x.bin"), tree.join("b/z.bin")).expect("a name");
+    fs::write(tree.join("own.bin"), vec![2u8; 9_000]).expect("a file");
+    let total = json(&s.tss([OsStr::new("-n"), OsStr::new("--format=json"), tree.as_os_str()]))[0]["allocated"]
+        .as_u64()
+        .expect("a total");
+
+    // Act
+    let folded = stdout(&s.tss([OsStr::new("-n"), OsStr::new("--format=folded"), tree.as_os_str()]));
+
+    // Assert
+    let counted: u64 = folded
+        .lines()
+        .map(|l| l.rsplit_once(' ').expect("a count").1.parse::<u64>().expect("a number"))
+        .sum();
+    assert_eq!(counted, total, "{folded}");
+}
+
+#[test]
+fn a_csv_cell_a_spreadsheet_would_take_for_a_formula_is_written_as_text() {
+    // Arrange: an ncdu export whose top folder is named as a formula.
+    let s = Sandbox::new();
+    let export = s.state("crafted.json");
+    fs::write(
+        &export,
+        r#"[1,2,{"progname":"x"},[{"name":"=HYPERLINK(\"http://example.com\")","asize":0,"dsize":0},{"name":"f","asize":10,"dsize":4096}]]"#,
+    )
+    .expect("an export");
+
+    // Act
+    let csv = stdout(&s.tss([
+        OsStr::new("-n"),
+        OsStr::new("--format=csv"),
+        OsStr::new("-f"),
+        export.as_os_str(),
+    ]));
+
+    // Assert: no cell starts as a formula does.
+    let cells: Vec<&str> = csv.lines().skip(1).filter_map(|l| l.split(',').nth(4)).collect();
+    assert!(!cells.is_empty(), "{csv}");
+    for cell in cells {
+        let start = cell.trim_start_matches('"');
+        assert!(!start.starts_with(['=', '+', '-', '@']), "{csv}");
+    }
+}
+
+#[test]
 fn a_snapshot_write_killed_at_any_moment_leaves_the_snapshot_before_it_readable() {
     // Arrange: a tree of some thousands of entries, and its snapshot.
     let s = Sandbox::new();
