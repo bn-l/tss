@@ -112,6 +112,11 @@ pub struct Deleting {
     /// The folders of those refused as gone already: the tree is behind
     /// the disk there, so they are read again once it ends.
     behind: Vec<DirId>,
+    /// Folders to scan again once it ends: one deleted for good in part,
+    /// and one that held a file with other names, which only a scan counts
+    /// right. Scanned at once, a folder is numbered anew, and an item still
+    /// to go in it would name it by a number no longer its own.
+    rescan: Vec<DirId>,
     /// Folders deleted for good only in part, and what of them went.
     partly: (usize, u64),
     /// How many items, and how big, all told.
@@ -435,6 +440,7 @@ pub(crate) fn start(app: &mut App, summary: Summary, asking: Asking) {
         size: 0,
         moved: (0, 0),
         behind: Vec::new(),
+        rescan: Vec::new(),
         partly: (0, 0),
         total: summary.items.len(),
         total_size: summary.size,
@@ -592,7 +598,7 @@ pub fn poll(app: &mut App) -> bool {
                         );
                         app.say(said);
                         if let Item::Dir(dir) = item {
-                            app.rescan_subtree(dir);
+                            d.rescan.push(dir);
                         }
                     }
                     Err(why) => {
@@ -620,7 +626,7 @@ pub fn poll(app: &mut App) -> bool {
     for (dir, places) in gone_files {
         // A file with other names: what still counts it takes a scan.
         if !app.engine.forget_files(dir, &places) {
-            app.rescan_subtree(dir);
+            d.rescan.push(dir);
         }
     }
     for (dir, now, modified) in resized {
@@ -637,6 +643,17 @@ pub fn poll(app: &mut App) -> bool {
     }
     for dir in std::mem::take(&mut d.behind) {
         app.read_again(dir);
+    }
+    // Each once, a folder inside another scanned with it.
+    let mut rescan = std::mem::take(&mut d.rescan);
+    rescan.sort_unstable();
+    rescan.dedup();
+    if let Some(tree) = app.tree() {
+        let all = rescan.clone();
+        rescan.retain(|&r| tree.is_live(r) && !all.iter().any(|&o| o != r && tree.is_within(r, o)));
+    }
+    for dir in rescan {
+        app.rescan_subtree(dir);
     }
     let (moved, size) = d.moved;
     let gone = (d.done - moved, d.size - size);

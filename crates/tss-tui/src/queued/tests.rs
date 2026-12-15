@@ -1,6 +1,7 @@
 //! Deletes confirmed while another runs, as they are used: each waits its
 //! turn, the list shows them live, and quitting, `x`, the disk changing and
-//! what they act on overlapping are answered.
+//! what they act on overlapping are answered; and one delete whose items
+//! have the tree scan a folder again part way.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
@@ -15,8 +16,8 @@ use crate::app::Options;
 use crate::testing::{folders_of, frame, on_disk, press, text, until_asking};
 
 /// A folder on disk holding junk0 to junk4, each a folder of one file, a
-/// folder with an odd name, and linked/, holding a.bin, a file of two
-/// names, and sib/; the interface over its scan, deleting into a stand-in
+/// folder with an odd name, and linked/, holding a.bin and b.bin, each a
+/// file of two names, and sib/; the interface over its scan, deleting into a stand-in
 /// Trash beside it, each item let through only as `permit` sends, and
 /// reading and scanning folders again on the spot, into `sent`.
 struct Held {
@@ -42,6 +43,8 @@ fn held() -> Held {
     std::fs::write(root.join("linked/sib/f.bin"), vec![8u8; 5_000]).expect("a file");
     std::fs::write(root.join("linked/a.bin"), vec![9u8; 12_000]).expect("a file");
     std::fs::hard_link(root.join("linked/a.bin"), root.join("twin.bin")).expect("a hard link");
+    std::fs::write(root.join("linked/b.bin"), vec![6u8; 14_000]).expect("a file");
+    std::fs::hard_link(root.join("linked/b.bin"), root.join("twin2.bin")).expect("a hard link");
     let (permit, permits) = channel::<()>();
     let permits = Mutex::new(permits);
     let (engine, ids) = on_disk(&root);
@@ -357,6 +360,39 @@ fn one_waiting_inside_a_folder_the_one_before_scans_again_is_called_off_saying_s
     assert!(!h.there("linked/a.bin") && h.there("twin.bin"));
     assert!(said.contains("called off") && said.contains("sib"), "{said}");
     assert!(h.there("linked/sib"));
+    assert!(h.right(), "the tree isn't as the disk is");
+}
+
+#[test]
+fn two_files_of_several_names_deleted_together_from_one_folder_both_leave_the_tree_however_slow_the_delete() {
+    // Arrange: linked/a.bin and linked/b.bin, each a file of two names, in
+    // one delete: taking such a file out of the tree has its folder scanned
+    // again, so what holds the other must not by then name it by a number
+    // no longer its folder's.
+    let mut h = held();
+    let Item::Dir(linked) = h.item("linked") else {
+        unreachable!()
+    };
+    let both = vec![Item::file(linked, b"a.bin"), Item::file(linked, b"b.bin")];
+    crate::delete::ask_for(&mut h.app, both, Vec::new(), crate::delete::Asking::Trash);
+    until_asking(&mut h.app);
+    press(&mut h.app, KeyCode::Char('y'));
+
+    // Act: the first let through; the loop goes round a while, as it does
+    // while a delete is slow; then the rest, and on until all is in.
+    h.permit.send(()).expect("the delete listens");
+    for _ in 0..40 {
+        h.pass();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.until(|a| !a.job_running() && !a.scanning());
+    for _ in 0..5 {
+        h.pass();
+    }
+
+    // Assert: both gone, their other names kept; the tree as the disk is.
+    assert!(!h.there("linked/a.bin") && !h.there("linked/b.bin"));
+    assert!(h.there("twin.bin") && h.there("twin2.bin"));
     assert!(h.right(), "the tree isn't as the disk is");
 }
 
