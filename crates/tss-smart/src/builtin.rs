@@ -7,6 +7,46 @@ use tss_strings::STRINGS;
 
 use crate::{ANYWHERE, Action, ByOs, Degrade, Guard, Kind, Marker, Match, Native, Os, Rule, Safety};
 
+/// Where a big file is no thing of its own but a working part of what
+/// holds it, so the big-file rules leave it: inside a hidden folder, as a
+/// repository's packs are, and inside a library, an app, a project or a
+/// virtual machine that the system shows as one file. With `home`'s own
+/// places such files keep.
+macro_rules! not_alone {
+    ($($home:literal),*) => {
+        &[
+            $($home,)*
+            "{home}/**/.*/**",
+            "{home}/**/*.app/**",
+            "{home}/**/*.bundle/**",
+            "{home}/**/*.framework/**",
+            "{home}/**/*.photoslibrary/**",
+            "{home}/**/*.photolibrary/**",
+            "{home}/**/*.aplibrary/**",
+            "{home}/**/*.migratedphotolibrary/**",
+            "{home}/**/*.musiclibrary/**",
+            "{home}/**/*.tvlibrary/**",
+            "{home}/**/*.imovielibrary/**",
+            "{home}/**/*.fcpbundle/**",
+            "{home}/**/*.lrdata/**",
+            "{home}/**/*.logicx/**",
+            "{home}/**/*.band/**",
+            "{home}/**/*.xcarchive/**",
+            "{home}/**/*.pvm/**",
+            "{home}/**/*.vmwarevm/**",
+            "{home}/**/*.utm/**",
+            "{home}/**/*.sparsebundle/**",
+        ]
+    };
+}
+
+/// What the big-file rules leave out.
+const NOT_ALONE: ByOs = ByOs {
+    macos: not_alone!("{home}/Library/**"),
+    linux: not_alone!(),
+    windows: not_alone!("{home}/AppData/**"),
+};
+
 /// The rules, 41 of them.
 pub static RULES: &[Rule] = &[
     Rule {
@@ -1546,11 +1586,7 @@ pub static RULES: &[Rule] = &[
                 "*.mp4", "*.mov", "*.m4v", "*.mkv", "*.avi", "*.webm", "*.wmv", "*.mts", "*.m2ts", "*.mpg", "*.mpeg",
             ],
             paths: ByOs::all(&["{home}/**"]),
-            exclude: ByOs {
-                macos: &["{home}/Library/**", "{home}/.*/**"],
-                linux: &["{home}/.*/**"],
-                windows: &["{home}/AppData/**", "{home}/.*/**"],
-            },
+            exclude: NOT_ALONE,
             stop_descent: false,
             top_most: false,
             siblings: &[],
@@ -1587,11 +1623,7 @@ pub static RULES: &[Rule] = &[
             kind: Kind::File,
             names: &[],
             paths: ByOs::all(&["{home}/**"]),
-            exclude: ByOs {
-                macos: &["{home}/Library/**", "{home}/.*/**"],
-                linux: &["{home}/.*/**"],
-                windows: &["{home}/AppData/**", "{home}/.*/**"],
-            },
+            exclude: NOT_ALONE,
             stop_descent: false,
             top_most: false,
             siblings: &[],

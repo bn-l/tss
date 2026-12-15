@@ -754,3 +754,61 @@ fn a_folder_reached_through_a_link_is_asked_about_in_the_repository_it_is_really
     // Assert
     assert_eq!(tracked, HashSet::from([root.join("link/node_modules")]));
 }
+
+/// A file at `rel` below `root` of `len` bytes, holding none on the disk,
+/// last changed `days` ago.
+fn sparse(root: &Path, rel: &str, len: u64, days: u64) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().expect("a folder above")).expect("make the folders");
+    let file = fs::File::create(&path).expect("make the file");
+    file.set_len(len).expect("its length");
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(days * DAY as u64);
+    file.set_modified(then).expect("its time");
+}
+
+#[test]
+fn a_big_file_inside_a_repository_a_library_or_an_app_s_bundle_is_never_offered_alone() {
+    // Arrange: big old files and a big video, each a working part of what
+    // holds it; and, beside them, a video and an old disk image of the
+    // user's own.
+    let (_keep, root) = folder();
+    let big = 3 << 29;
+    sparse(&root, "proj/.git/objects/pack/pack-1.pack", big, 400);
+    sparse(
+        &root,
+        "Pictures/Photos Library.photoslibrary/originals/A/clip.mov",
+        big,
+        1,
+    );
+    sparse(&root, "VMs/Windows.pvm/harddisk.hds", big, 400);
+    sparse(&root, "Movies/Cut.fcpbundle/Media/clip.mov", big, 1);
+    sparse(&root, "Applications/Game.app/Contents/Resources/data.pak", big, 400);
+    sparse(&root, "Movies/holiday.mov", big, 1);
+    sparse(&root, "old.dmg", big, 400);
+    // Windows' rules match only Windows' paths.
+    let systems = if cfg!(windows) {
+        vec![Os::Windows]
+    } else {
+        vec![Os::MacOs, Os::Linux]
+    };
+
+    for os in systems {
+        // Act
+        let found = matches(&root, os);
+
+        // Assert
+        let large: Vec<(&str, String)> = named(&found, &root)
+            .into_iter()
+            .filter(|(id, ..)| id.starts_with("content.large"))
+            .map(|(id, path, ..)| (id, path))
+            .collect();
+        assert_eq!(
+            large,
+            [
+                ("content.large-old", "old.dmg".to_owned()),
+                ("content.large-videos", "Movies/holiday.mov".to_owned())
+            ],
+            "{os:?}"
+        );
+    }
+}
