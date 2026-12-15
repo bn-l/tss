@@ -3545,28 +3545,46 @@ fn copies_below_folders_holding_nothing_else_are_still_found_the_topmost_of_each
 
 #[test]
 fn ten_thousand_copied_sibling_folders_are_one_group_found_without_comparing_every_pair() {
-    // Arrange: 10,000 folders side by side, each holding a copy of one file.
+    // Arrange: 10,000 folders side by side, each holding a copy of one file;
+    // and a quarter as many.
     const COPIES: usize = 10_000;
     let big = [2u64 << 20];
-    let names: Vec<String> = (0..COPIES).map(|i| format!("s{i}")).collect();
-    let spec: Vec<(&str, &[u64])> = names.iter().map(|n| (n.as_str(), &big[..])).collect();
-    let (tree, dirs) = folders_of(&spec);
-    let mut hashes = folders::Hashes::default();
-    let hash = blake3::hash(b"the one file's contents");
-    for &d in &dirs {
-        hashes.insert(d, b"f0".to_vec(), hash);
+    let copies = |n: usize| {
+        let names: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
+        let spec: Vec<(&str, &[u64])> = names.iter().map(|n| (n.as_str(), &big[..])).collect();
+        let (tree, dirs) = folders_of(&spec);
+        let mut hashes = folders::Hashes::default();
+        let hash = blake3::hash(b"the one file's contents");
+        for &d in &dirs {
+            hashes.insert(d, b"f0".to_vec(), hash);
+        }
+        (tree, dirs, hashes)
+    };
+    let (many, quarter) = (copies(COPIES), copies(COPIES / 4));
+
+    // Act: each grouped three times, in turn, its quickest kept: the time
+    // the work takes, as near as the machine's load allows.
+    let group = |(tree, dirs, hashes): &(Tree, Vec<DirId>, folders::Hashes)| {
+        let began = std::time::Instant::now();
+        let groups = folders::folder_groups(tree, dirs, hashes, false, &StoredAs::default());
+        (groups, began.elapsed())
+    };
+    let mut best = [std::time::Duration::MAX; 2];
+    let mut found = Vec::new();
+    for _ in 0..3 {
+        let (groups, took) = group(&many);
+        best[0] = best[0].min(took);
+        best[1] = best[1].min(group(&quarter).1);
+        found = groups;
     }
 
-    // Act
-    let began = std::time::Instant::now();
-    let groups = folders::folder_groups(&tree, &dirs, &hashes, false, &StoredAs::default());
-    let took = began.elapsed();
-
-    // Assert: one group of them all, found in about the time it takes to
-    // look at each once, not 50 million pairs of them.
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].dirs.len(), COPIES);
-    assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+    // Assert: one group of them all, found in time that grows as the
+    // folders do: four times as many take about four times as long, where
+    // comparing every pair, 50 million of them, would take sixteen.
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].dirs.len(), COPIES);
+    let grew = best[0].as_secs_f64() / best[1].as_secs_f64().max(1e-6);
+    assert!(grew < 8.0, "4x the folders took {grew:.1}x as long ({best:?})");
 }
 
 #[test]
