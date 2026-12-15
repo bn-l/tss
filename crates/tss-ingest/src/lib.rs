@@ -1186,6 +1186,15 @@ impl Engine {
         self.open == 0 && self.sorting == 0
     }
 
+    /// The files of several names the tree met for the first time since
+    /// last asked ([`Tree::take_met`]).
+    pub fn take_met(&mut self) -> tss_tree::Met {
+        match &mut self.built {
+            Built::Tree(tree) => tree.take_met(),
+            _ => tss_tree::Met::default(),
+        }
+    }
+
     /// A clone of the tree for a worker to read whole while this one goes
     /// on changing ([`Tree::share`]).
     pub fn share_tree(&mut self) -> Option<Tree> {

@@ -729,6 +729,7 @@ fn quiet(app: &App) -> bool {
         && app.capturing.is_none()
         && !app.smart.rechecking()
         && !app.job_running()
+        && !app.finding_other_names()
         && app.queued.is_empty()
         && (!app.scanning() || (app.incoming_done && asking(app)))
         && (replaying || !app.spinning())

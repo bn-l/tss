@@ -392,6 +392,9 @@ pub struct App {
     /// Folders being read again, off the interface thread, and their
     /// listings as they come back (PLAN_responsive-interface.md, 3.3).
     reading: HashMap<DirId, Reading>,
+    /// The search for files of one name that are another name of a file
+    /// met with several ([`other_names`]).
+    other_names: other_names::OtherNames,
     /// How many fresh scans of everything have taken the tree's place: a
     /// listing read for a tree since replaced names its folders by ids that
     /// mean others now, and is dropped.
@@ -547,6 +550,7 @@ impl App {
             changed: HashMap::new(),
             subtrees: HashMap::new(),
             reading: HashMap::new(),
+            other_names: other_names::OtherNames::default(),
             replaced: 0,
             replay_read: std::collections::HashSet::new(),
             verify: (None, std::collections::VecDeque::new()),
@@ -1914,6 +1918,7 @@ impl App {
         if crate::jobs::timed("tick: smart", || crate::smart::poll(self)) {
             self.dirty = true;
         }
+        crate::jobs::timed("tick: other names", || self.find_other_names());
         if self.spinning() {
             let step = crate::ui::spin_step(self.now);
             self.dirty |= std::mem::replace(&mut self.spun, step) != step;
@@ -2139,6 +2144,10 @@ impl App {
         }
         if self.dupes.as_ref().is_some_and(crate::duplicates::Dupes::behind) {
             due(0.0, "the duplicates search");
+        }
+        // Files of several names met, whose other names to look for.
+        if let Some(at) = self.other_names_due() {
+            due(at, "other names");
         }
         // A scan running long enough for the status bar to say so.
         if let Some(at) = self.scanning_since.filter(|_| self.scanning())
@@ -2716,6 +2725,8 @@ fn find_carried(tree: &Tree, c: &Carried, scanning: bool) -> Found {
         }
     }
 }
+
+mod other_names;
 
 #[cfg(test)]
 mod catch_up_tests;

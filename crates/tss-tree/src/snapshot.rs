@@ -425,6 +425,7 @@ impl Tree {
             vanished: 0,
             own: Chunked::default(),
             live_files: 0,
+            met: Default::default(),
         }
     }
 

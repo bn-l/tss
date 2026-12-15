@@ -1387,7 +1387,11 @@ fn with_no_watch_a_scan_of_everything_asked_for_runs_and_then_nothing_is_due() {
     let due = app.wake_in();
     app.watch_tick();
     app.scan_finished();
-    until(&mut app, |a| a.incoming.is_none());
+    // Its files of several names are looked over once for names it may
+    // have read before a link made them some.
+    until(&mut app, |a| {
+        a.incoming.is_none() && a.other_names_due().is_none() && !a.finding_other_names()
+    });
 
     // Assert: it ran, and with it done nothing is left to wake for but the
     // room left on the volume, asked every few seconds: the loop sleeps.
@@ -1545,6 +1549,128 @@ fn a_hard_linked_file_grown_is_counted_anew_in_every_folder_holding_a_name_which
                 .err()
                 .map(|e| format!("{grown} B, {said:?}: {e}"))
         })
+        .collect();
+
+    // Assert
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Every folder of `tree` by its path below the top: its totals, and how
+/// much of it is shared with names outside it, which is what deleting it
+/// wouldn't free.
+fn folders_and_shared(tree: &tss_tree::Tree) -> std::collections::BTreeMap<Vec<u8>, (tss_tree::Totals, u64)> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![(DirId::ROOT, Vec::new())];
+    while let Some((d, path)) = stack.pop() {
+        for c in tree.children(d) {
+            stack.push((c, tss_scan::names::join([path.as_slice(), tree.name(c)])));
+        }
+        out.insert(path, (tree.totals(d), tree.shared(d)));
+    }
+    out
+}
+
+/// Passes of the loop, the folders tss reads again of its own accord read
+/// and put in as the loop would, until tss shows what a scan of `root`
+/// does, folder by folder; what each shows, if it doesn't within seconds.
+fn until_shown_as_on_disk(
+    app: &mut App,
+    sent: &std::sync::Mutex<Vec<tss_scan::Message>>,
+    root: &std::path::Path,
+) -> Result<(), String> {
+    let there = folders_and_shared(crate::testing::on_disk(root).0.tree().expect("a tree"));
+    let start = std::time::Instant::now();
+    loop {
+        frame(app);
+        app.watch_tick();
+        for m in sent.lock().expect("the messages").drain(..) {
+            app.scanning_engine().apply(m);
+        }
+        if app.scanning_engine().take_finish().is_some() {
+            app.scan_finished();
+        }
+        let shown = folders_and_shared(app.tree().expect("a tree"));
+        if shown == there {
+            return Ok(());
+        }
+        if start.elapsed() > std::time::Duration::from_secs(3) {
+            return Err(format!("tss shows {shown:#?}, the disk has {there:#?}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.now += 0.05;
+    }
+}
+
+/// One step of linking: what it makes in the temporary folder, which holds
+/// the scanned `home`, and the folders below `home` the OS says changed.
+type Linking<'a> = (&'a dyn Fn(&std::path::Path), &'a [&'a str]);
+
+/// Hard links made by each of `steps` in turn once tss has scanned, the OS
+/// saying only what it says of them: after each, whether tss comes to show
+/// what a scan of the disk does.
+fn linked_after_the_scan(steps: &[Linking<'_>]) -> Result<(), String> {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, feed, _, sent) = watched_on_disk(dir.path());
+    let root = dir.path().join("home");
+    for (i, (make, said)) in steps.iter().enumerate() {
+        make(dir.path());
+        feed.send(tss_watch::Changes {
+            dirs: said.iter().map(|n| root.join(n)).collect(),
+            ..tss_watch::Changes::default()
+        });
+        settle_changes(&mut app, &sent);
+        until_shown_as_on_disk(&mut app, &sent, &root).map_err(|e| format!("after step {i}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Links `to` to `from`, both below `home` in `dir`, making `to`'s folder.
+fn ln(dir: &std::path::Path, from: &str, to: &str) {
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(to).parent().expect("a folder")).expect("its folder");
+    std::fs::hard_link(home.join(from), home.join(to)).expect("a hard link");
+}
+
+#[test]
+fn a_hard_link_made_after_the_scan_to_a_file_tss_has_with_one_name_counts_it_once() {
+    // Arrange: `top.bin` and `a/b/c/f.bin` scanned with one name each. The
+    // OS says of a link only that the folder it is made in changed, or the
+    // one above a folder made for it, never the original's folder.
+    let into_a_folder_tss_has = |d: &std::path::Path| ln(d, "top.bin", "a/b/twin.bin");
+    let a_folder_of_links = |d: &std::path::Path| {
+        // As `cp -al` makes one.
+        ln(d, "top.bin", "copy/top.bin");
+        ln(d, "a/b/c/f.bin", "copy/c/f.bin");
+    };
+    let second = |d: &std::path::Path| ln(d, "top.bin", "a/twin.bin");
+    let third = |d: &std::path::Path| ln(d, "top.bin", "a/b/c/third.bin");
+    let from_outside = |d: &std::path::Path| {
+        // A file outside the scan, of the same length and time as top.bin,
+        // linked in: its other name is nowhere tss can see.
+        let outside = d.join("outside.bin");
+        std::fs::write(&outside, vec![9u8; 1_000]).expect("a file");
+        let top = std::fs::metadata(d.join("home/top.bin")).expect("top.bin");
+        std::fs::File::options()
+            .write(true)
+            .open(&outside)
+            .and_then(|f| f.set_modified(top.modified().expect("a time")))
+            .expect("its time");
+        std::fs::hard_link(&outside, d.join("home/a/out.bin")).expect("a hard link");
+    };
+    let cases: [(&str, Vec<Linking<'_>>); 4] = [
+        ("into a folder tss has", vec![(&into_a_folder_tss_has, &["a/b"])]),
+        ("a new folder of links", vec![(&a_folder_of_links, &[""])]),
+        (
+            "a second name, then a third",
+            vec![(&second, &["a"]), (&third, &["a/b/c"])],
+        ),
+        ("from outside the scan", vec![(&from_outside, &["a"])]),
+    ];
+
+    // Act
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|(name, steps)| linked_after_the_scan(steps).err().map(|e| format!("{name}: {e}")))
         .collect();
 
     // Assert

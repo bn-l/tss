@@ -466,6 +466,35 @@ pub struct Tree {
     /// what compacting would free. Kept as ranges come and go, so no change
     /// counts it again for the whole tree.
     live_files: u64,
+    /// Files of several names met for the first time since last taken
+    /// ([`Tree::take_met`]).
+    met: Met,
+}
+
+/// Files of several names the tree met for the first time, each with the
+/// modification time its name gave: [`Tree::maybe_other_names`] looks for
+/// their other names among the files it holds with one.
+#[derive(Clone, Debug, Default)]
+pub struct Met(imbl::Vector<(LinkKey, i64)>);
+
+impl Met {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// A file the tree holds with one name that may be another name of a file
+/// met with several ([`Tree::maybe_other_names`]): where it is, and the
+/// inode it has if it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaybeName {
+    pub dir: DirId,
+    pub name: Vec<u8>,
+    pub inode: u64,
 }
 
 impl Tree {
@@ -494,6 +523,7 @@ impl Tree {
             vanished: 0,
             own: Chunked::default(),
             live_files: 0,
+            met: Met::default(),
         };
         tree.make_dir(DirId::ROOT, NONE, name, root);
         tree
@@ -526,6 +556,7 @@ impl Tree {
             vanished: self.vanished,
             own: self.own.share(),
             live_files: self.live_files,
+            met: self.met.clone(),
         }
     }
 
@@ -686,6 +717,7 @@ impl Tree {
             self.links.insert(key, link);
             self.most_names = self.most_names.max(1);
             self.weigh_link(key, true);
+            self.met.0.push_back((key, e.mtime));
             return false;
         };
         if (link.allocated, link.apparent, link.nlink) != (e.allocated, e.apparent, e.links) {
@@ -1764,6 +1796,77 @@ impl Tree {
     /// had: for the log.
     pub fn hard_linked(&self) -> (usize, usize) {
         (self.links.len(), self.most_names)
+    }
+
+    /// The files of several names met for the first time since last
+    /// taken.
+    pub fn met(&self) -> &Met {
+        &self.met
+    }
+
+    /// The files of several names met for the first time since last
+    /// asked, as folders were scanned or read.
+    pub fn take_met(&mut self) -> Met {
+        std::mem::take(&mut self.met)
+    }
+
+    /// Of the files in `met` whose names the tree hasn't all seen, the
+    /// files it holds with one name that may be another of their names.
+    /// A hard link made after the scan (`ln`, `cp -al`, `rsync
+    /// --link-dest`) gives a file read with one name a second, in a folder
+    /// of its own; the OS says only that folder changed, so the first name
+    /// stays a file of one name, counted in full besides. Such a file is
+    /// in a folder on the same device, with the same sizes and
+    /// modification time, its inode being the same: whether it is, only
+    /// the disk says. One walk for all of `met`; none if `stop` says to.
+    pub fn maybe_other_names(&self, met: &Met, stop: &dyn Fn() -> bool) -> Option<Vec<MaybeName>> {
+        let mut wanted: HashMap<(u16, u64, u64, i64), Vec<u64>> = HashMap::new();
+        for &(key, mtime) in &met.0 {
+            // Every name of it gone since, or every one seen by now.
+            let Some(link) = self.links.get(&key) else {
+                continue;
+            };
+            if self.name_count(&key) >= link.nlink as usize {
+                continue;
+            }
+            wanted
+                .entry((key.0, link.allocated, link.apparent, mtime))
+                .or_default()
+                .push(key.1);
+        }
+        let mut out = Vec::new();
+        if wanted.is_empty() {
+            return Some(out);
+        }
+        let devices: HashSet<u16> = wanted.keys().map(|w| w.0).collect();
+        for i in 0..self.dirs.len() {
+            if i % 1024 == 0 && stop() {
+                return None;
+            }
+            let dir = DirId(u32::try_from(i).expect("a folder id"));
+            let r = self.dirs[i];
+            if !self.is_live(dir)
+                || !r.flags.contains(DirFlags::LISTED)
+                || !devices.contains(&r.device)
+                || self.staging.contains_key(&dir)
+            {
+                continue;
+            }
+            for (place, s) in (0..r.files_len).zip(self.stats_at(dir, 0..r.files_len)) {
+                if s.flags.contains(FileFlags::HARD_LINKED) {
+                    continue;
+                }
+                if let Some(inodes) = wanted.get(&(r.device, s.allocated, s.apparent, s.mtime)) {
+                    let name = self.file(dir, place).name.to_vec();
+                    out.extend(inodes.iter().map(|&inode| MaybeName {
+                        dir,
+                        name: name.clone(),
+                        inode,
+                    }));
+                }
+            }
+        }
+        Some(out)
     }
 
     /// The device folder `dir` is on.
