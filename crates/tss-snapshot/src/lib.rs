@@ -288,8 +288,12 @@ pub fn open(path: &Path) -> Result<(Tree, Opened), Error> {
     let mut input = io::BufReader::new(fs::File::open(path)?);
     let head = io::BufRead::fill_buf(&mut input)?;
     if head.starts_with(MAGIC) {
-        let (header, tree) = load(path)?;
-        return Ok((tree, Opened::Snapshot(header)));
+        // Read on from what is open, never opened again: a pipe, as
+        // /dev/stdin is, can be read only once.
+        let mut bytes = Vec::new();
+        io::Read::read_to_end(&mut input, &mut bytes)?;
+        let (header, sections) = decode(&bytes)?;
+        return Ok((Tree::from_sections(&sections)?, Opened::Snapshot(header)));
     }
     if head.starts_with(&ZSTD) {
         let unpacked = io::BufReader::new(zstd::stream::read::Decoder::with_buffer(input)?);

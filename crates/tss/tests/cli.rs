@@ -1295,6 +1295,37 @@ fn a_csv_cell_a_spreadsheet_would_take_for_a_formula_is_written_as_text() {
 }
 
 #[test]
+fn a_snapshot_read_from_a_pipe_opens_as_from_its_file() {
+    // Arrange: a tree's snapshot.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    fs::write(tree.join("a.bin"), vec![1u8; 30_000]).expect("a file");
+    let snap = s.state("snap.tss");
+    let made = s.tss([OsStr::new("-o"), snap.as_os_str(), tree.as_os_str()]);
+    assert!(made.status.success(), "{}", stderr(&made));
+
+    // Act: it given on stdin, which can be read once.
+    let piped = Command::new(env!("CARGO_BIN_EXE_tss"))
+        .args(["--progress", "none", "-n", "--format=json", "-f", "/dev/stdin"])
+        .env("TSS_CONFIG_PATH", s.state("config.json"))
+        .env("TSS_CACHE_DIR", s.state("cache"))
+        .env("TSS_LOG", s.state("tss.log"))
+        .stdin(File::open(&snap).expect("the snapshot"))
+        .output()
+        .expect("tss runs");
+    let from_file = s.tss([
+        OsStr::new("-n"),
+        OsStr::new("--format=json"),
+        OsStr::new("-f"),
+        snap.as_os_str(),
+    ]);
+
+    // Assert
+    assert!(piped.status.success(), "{}", stderr(&piped));
+    assert_eq!(totals(&piped), totals(&from_file));
+}
+
+#[test]
 fn a_snapshot_write_killed_at_any_moment_leaves_the_snapshot_before_it_readable() {
     // Arrange: a tree of some thousands of entries, and its snapshot.
     let s = Sandbox::new();

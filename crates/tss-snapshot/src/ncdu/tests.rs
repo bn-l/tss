@@ -111,6 +111,41 @@ fn ncdus_own_example_imports() {
 }
 
 #[test]
+fn what_ncdu_left_out_comes_in_as_a_folder_not_read_and_says_why() {
+    // Arrange: ncdu writes what it didn't go into, a disk mounted there or
+    // what a pattern excluded, as an entry of its own, a file's.
+    let export = br#"[1,2,{"progname":"ncdu"},
+      [{"name":"/home","asize":0,"dsize":4096},
+        {"name":"mnt","excluded":"otherfs"},
+        {"name":"skipped","excluded":"pattern"},
+        {"name":"kept","asize":10,"dsize":4096}]]"#;
+
+    // Act
+    let tree = import(export.as_slice(), None).expect("imported");
+
+    // Assert: two folders not read, each as tss marks one it didn't go
+    // into, and the file.
+    let mut folders: Vec<(Vec<u8>, bool, bool)> = tree
+        .children(DirId::ROOT)
+        .map(|d| {
+            let f = tree.flags(d);
+            (
+                tree.name(d).to_vec(),
+                f.contains(DirFlags::OTHER_FS),
+                f.contains(DirFlags::EXCLUDED),
+            )
+        })
+        .collect();
+    folders.sort();
+    assert_eq!(
+        folders,
+        [(b"mnt".to_vec(), true, false), (b"skipped".to_vec(), false, true)]
+    );
+    let files: Vec<Vec<u8>> = tree.files(DirId::ROOT).iter().map(|f| f.name.to_vec()).collect();
+    assert_eq!(files, [b"kept".to_vec()]);
+}
+
+#[test]
 fn names_that_arent_utf8_or_hold_quotes_backslashes_or_control_characters_come_back_as_they_were() {
     // Arrange: a root holding files of awkward names. On Windows `\\` is a
     // separator, so a name holding one isn't one name there, and is refused.

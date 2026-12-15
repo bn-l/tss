@@ -222,6 +222,20 @@ pub fn import(input: impl BufRead, root: Option<&[u8]>) -> Result<Tree, Error> {
                         return Err(p.bad("a name that isn't one name"));
                     }
                     let top = open.last_mut().expect("a folder is open");
+                    if info.excluded.is_some() {
+                        // What ncdu didn't go into, a disk mounted there or
+                        // what a pattern excluded, it writes as an entry of
+                        // its own: a folder not read, as tss keeps one.
+                        let id = DirId(next);
+                        next = next.checked_add(1).ok_or_else(|| p.bad("too many folders"))?;
+                        let entry = info.entry(EntryKind::Dir, top.dev);
+                        tree.try_device(entry.device).ok_or_else(|| p.bad("too many devices"))?;
+                        top.batch.push(&info.name, entry);
+                        top.subdirs.push(id);
+                        top.flush(&mut tree);
+                        tree.close_dir(id, Open::new(id, &info).status);
+                        continue;
+                    }
                     let kind = if info.notreg { EntryKind::Other } else { EntryKind::File };
                     let entry = info.entry(kind, top.dev);
                     tree.try_device(entry.device).ok_or_else(|| p.bad("too many devices"))?;
