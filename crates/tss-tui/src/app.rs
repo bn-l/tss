@@ -337,7 +337,7 @@ pub struct CatchUp {
     /// Folders read again so far.
     pub folders: usize,
     /// The OS has replayed all it kept.
-    history_done: bool,
+    pub(crate) history_done: bool,
 }
 
 /// Two clicks this close together are a double click.
@@ -2046,12 +2046,13 @@ impl App {
     /// As [`App::wake_in`], with what the wake is for: what the log names
     /// should the loop spin, woken at once again and again for it.
     pub fn next_wake(&self) -> Option<(f64, &'static str)> {
-        let mut soonest: Option<(f64, &'static str)> = None;
-        let mut due = |s: f64, why: &'static str| {
-            if soonest.is_none_or(|(t, _)| s < t) {
-                soonest = Some((s, why));
-            }
-        };
+        self.wakes().into_iter().min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// Each wake due, in seconds, with what it is for.
+    pub(crate) fn wakes(&self) -> Vec<(f64, &'static str)> {
+        let mut wakes = Vec::new();
+        let mut due = |s: f64, why: &'static str| wakes.push((s, why));
         // Quitting once a job stopped for it has ended: at once.
         if self.quit {
             due(0.0, "quitting");
@@ -2108,7 +2109,7 @@ impl App {
             let left = at.map_or(0.0, |at| MESSAGE_SECS - (self.now - at));
             due(left.max(0.0), "a message");
         }
-        soonest
+        wakes
     }
 
     /// What the tree's changes since last asked would show: the folder on

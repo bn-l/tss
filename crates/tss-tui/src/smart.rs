@@ -426,6 +426,12 @@ impl Smart {
         self.found.wake_in(now)
     }
 
+    /// What the matches wait for, to say why a test found them not done.
+    #[cfg(test)]
+    pub fn waiting_for(&self) -> String {
+        self.found.waiting_for()
+    }
+
     fn open(&self, g: Group) -> bool {
         g.open_at_first() != self.toggled.contains(&g)
     }

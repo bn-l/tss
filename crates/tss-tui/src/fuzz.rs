@@ -45,8 +45,8 @@ fn whatever_is_pressed_pasted_clicked_or_changed_on_disk_tss_loses_nothing_it_wa
     let mut runner = TestRunner::new(config());
 
     // Act
-    let outcome = runner.run(&cases(), |(only_duplicates, changes, steps)| {
-        let r = play(only_duplicates, changes, steps).map_err(TestCaseError::fail)?;
+    let outcome = runner.run(&cases(), |(only_duplicates, changes, saved, steps)| {
+        let r = play(only_duplicates, changes, saved, steps).map_err(TestCaseError::fail)?;
         reached.lock().expect("the tally").add(&r);
         Ok(())
     });
@@ -54,14 +54,15 @@ fn whatever_is_pressed_pasted_clicked_or_changed_on_disk_tss_loses_nothing_it_wa
     // Assert: no rule broken, and the cases got far enough for the rules
     // to bite: a quarter of them deleting something, some replacing, some
     // deleting while everything was scanned again, a burst a case on
-    // average that could have deleted something.
+    // average that could have deleted something, some opened on a saved
+    // scan catching up to the end.
     if let Err(e) = outcome {
         panic!("{e}");
     }
     let r = reached.into_inner().expect("the tally");
     eprintln!("reached: {r:?}");
     assert!(
-        r.deleted * 4 >= r.cases && r.replaced > 0 && r.deleted_behind > 0 && r.guarded >= r.cases,
+        r.deleted * 4 >= r.cases && r.replaced > 0 && r.deleted_behind > 0 && r.guarded >= r.cases && r.caught_up > 0,
         "too few cases got far enough: {r:?}"
     );
 }
@@ -101,7 +102,7 @@ fn y_on_the_smart_tab_once_its_last_matches_are_deleted_copies_nothing_and_does_
     });
 
     // Act
-    let played = play(false, false, steps);
+    let played = play(false, false, None, steps);
 
     // Assert
     assert!(played.is_ok(), "{played:?}");
@@ -140,6 +141,9 @@ struct Reached {
     /// Bursts that began with no dialog open, each checked to change
     /// nothing on disk.
     guarded: usize,
+    /// Cases opened on a saved scan that caught up with what changed since,
+    /// to the end of the replay and past it.
+    caught_up: usize,
 }
 
 impl Reached {
@@ -149,6 +153,7 @@ impl Reached {
         self.replaced += r.replaced;
         self.deleted_behind += r.deleted_behind;
         self.guarded += r.guarded;
+        self.caught_up += r.caught_up;
     }
 }
 
@@ -200,6 +205,10 @@ enum Step {
     Storm {
         lost: bool,
     },
+    /// Opened on a saved scan, the OS's replay of what changed since names
+    /// the next folder that did; with none left, it ends. Opened on a
+    /// fresh scan, nothing.
+    Replay,
 }
 
 /// A key as pressed.
@@ -281,10 +290,12 @@ fn step(only_duplicates: bool, changes: bool) -> BoxedStrategy<Step> {
         1 => (1u16..=30, 1u16..=10),
     ]
     .prop_map(|(w, h)| Step::Resize(w, h));
+    let replay = || Just(Step::Replay);
     if changes {
-        prop_oneof![16 => burst, 1 => resize, 2 => change(), 1 => Just(Step::LostTrack), 1 => storm()].boxed()
+        prop_oneof![16 => burst, 1 => resize, 2 => change(), 1 => Just(Step::LostTrack), 1 => storm(), 2 => replay()]
+            .boxed()
     } else {
-        prop_oneof![16 => burst, 1 => resize, 1 => Just(Step::LostTrack), 1 => storm()].boxed()
+        prop_oneof![16 => burst, 1 => resize, 1 => Just(Step::LostTrack), 1 => storm(), 2 => replay()].boxed()
     }
 }
 
@@ -356,10 +367,11 @@ fn acts() -> impl Strategy<Value = Vec<Step>> {
 }
 
 /// A case: whether only the Duplicates tab is used, whether the disk
-/// changes underneath, and the steps. Most often both, where a check
-/// missed loses data; then every tab with the disk left alone, where what
-/// tss shows must end up what is on disk.
-fn cases() -> impl Strategy<Value = (bool, bool, Vec<Step>)> {
+/// changes underneath, whether tss opens on a saved scan, the disk changed
+/// since by these steps, and the steps. Most often the first two, where a
+/// check missed loses data; then every tab with the disk left alone, where
+/// what tss shows must end up what is on disk.
+fn cases() -> impl Strategy<Value = (bool, bool, Option<Vec<Step>>, Vec<Step>)> {
     let kinds = prop_oneof![
         3 => Just((true, true)),
         2 => Just((false, false)),
@@ -388,6 +400,7 @@ fn cases() -> impl Strategy<Value = (bool, bool, Vec<Step>)> {
         (
             Just(only_duplicates),
             Just(changes),
+            proptest::option::weighted(0.3, vec(change(), 0..6)),
             vec(some, 1..32).prop_map(|steps| steps.into_iter().flatten().collect()),
         )
     })
@@ -533,8 +546,9 @@ impl World {
     }
 
     /// Changes the `at`th file still there, as `how` says, tss not told;
-    /// `twinned`, of those whose bytes another file holds too, if any.
-    fn change(&mut self, at: Index, twinned: bool, how: &Change) {
+    /// `twinned`, of those whose bytes another file holds too, if any. The
+    /// folder it changed, if any file was there to change.
+    fn change(&mut self, at: Index, twinned: bool, how: &Change) -> Option<PathBuf> {
         let files: Vec<(PathBuf, Vec<u8>)> = nodes(&self.root)
             .into_iter()
             .filter_map(|(rel, n)| match n {
@@ -553,7 +567,7 @@ impl World {
             files.iter().map(|(rel, _)| rel).collect()
         };
         if present.is_empty() {
-            return;
+            return None;
         }
         let rel = (*at.get(&present)).clone();
         let path = self.root.join(&rel);
@@ -601,6 +615,7 @@ impl World {
             }
             _ => {}
         }
+        path.parent().map(Path::to_path_buf)
     }
 
     /// The rules that hold whatever tss was asked to do: nothing outside
@@ -660,16 +675,22 @@ fn set_modified(path: &Path, at: SystemTime) {
 /// Whether tss has settled: the last input drawn, nothing being checked,
 /// deleted, replaced, scanned or searched, nothing due at once. A scan of
 /// everything done, waiting for a dialog to close to take the tree's
-/// place, waits on the user.
+/// place, waits on the user; a search waiting for the OS's replay to end,
+/// its spinner turning, waits on the OS, which a step has end. Every
+/// spinner must stop once it has.
 fn quiet(app: &App) -> bool {
+    let replaying = app.catch_up().is_some_and(|c| !c.history_done);
     !app.dirty
         && app.capturing.is_none()
         && !app.smart.rechecking()
         && !app.job_running()
         && (!app.scanning() || (app.incoming_done && asking(app)))
-        && !app.spinning()
-        && app.dupes.as_ref().is_none_or(crate::duplicates::Dupes::settled)
-        && app.wake_in().is_none_or(|d| d > 0.5)
+        && (replaying || !app.spinning())
+        && (replaying || app.dupes.as_ref().is_none_or(crate::duplicates::Dupes::settled))
+        && app
+            .wakes()
+            .into_iter()
+            .all(|(at, why)| at > 0.5 || (replaying && why == "a spinner"))
 }
 
 /// A dialog that a key could confirm is open.
@@ -706,6 +727,9 @@ struct Script {
     waker: queue::Waker,
     /// What the OS's watch says, as the steps have it.
     feed: tss_watch::WatchFeed,
+    /// Opened on a saved scan, while the OS's replay runs: the folders
+    /// changed since that it has yet to name.
+    replay: Option<VecDeque<PathBuf>>,
     world: World,
     only_duplicates: bool,
     /// The disk as a burst that could confirm nothing began.
@@ -798,6 +822,22 @@ impl Script {
                 self.world.change(at, twinned, &how);
                 self.held_then = self.world.contents(false);
             }
+            Step::Replay => {
+                if let Some(left) = &mut self.replay {
+                    // The next folder changed since the save; with none
+                    // left, the end of the replay.
+                    let next = left.pop_front();
+                    let ended = next.is_none();
+                    self.feed.send(tss_watch::Changes {
+                        dirs: next.into_iter().collect(),
+                        history_done: ended,
+                        ..tss_watch::Changes::default()
+                    });
+                    if ended {
+                        self.replay = None;
+                    }
+                }
+            }
             Step::LostTrack => self.feed.send(tss_watch::Changes {
                 rescan_all: true,
                 ..tss_watch::Changes::default()
@@ -859,13 +899,18 @@ impl Surface for Script {
         let quiet = quiet(app);
         if !quiet && self.since.elapsed() > SETTLE {
             let why = format!(
-                "tss never settled: dirty {}, checking {}, a job {}, scanning {}, spinning {}, due in {:?}",
+                "tss never settled: dirty {}, checking {}, a job {}, scanning {}, spinning {} (Smart: {}; \
+                 duplicates done {:?}; largest files working {}; filter running {}), due {:?}",
                 app.dirty,
                 app.capturing.is_some(),
                 app.job_running(),
                 app.scanning(),
                 app.spinning(),
-                app.wake_in()
+                app.smart.waiting_for(),
+                app.dupes.as_ref().map(crate::duplicates::Dupes::done),
+                app.list.working(),
+                app.filter.running(),
+                app.wakes()
             );
             self.fail(app, why);
             return Ok(());
@@ -883,9 +928,15 @@ impl Surface for Script {
         }
         match self.steps.pop_front() {
             Some(step) => self.give(app, step),
-            None if quiet => {
+            // The OS's replay always ends: once the steps have, if not
+            // before; and tss then catches up.
+            None if quiet && self.replay.is_some() => self.give(app, Step::Replay),
+            None if quiet && app.catch_up().is_none() => {
                 self.done = true;
                 app.quit = true;
+            }
+            None if quiet && self.since.elapsed() > SETTLE => {
+                self.fail(app, "tss never caught up once the OS's replay ended".into());
             }
             None => {}
         }
@@ -935,15 +986,38 @@ impl Drop for Ticker {
     }
 }
 
-/// Runs one case: tss over a fresh folder, given `steps`.
-fn play(only_duplicates: bool, changes: bool, steps: Vec<Step>) -> Result<Reached, String> {
+/// Runs one case: tss over a fresh folder, given `steps`; with `saved`,
+/// opened on a scan of it saved before these changes were made to it.
+fn play(only_duplicates: bool, changes: bool, saved: Option<Vec<Step>>, steps: Vec<Step>) -> Result<Reached, String> {
     count_worker_panics();
     WORKER_PANICS.store(0, Ordering::Relaxed);
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let world = World::make(dir.path());
+    let mut world = World::make(dir.path());
     let root = world.root.clone();
     let name = names::to_bytes(root.as_os_str()).into_owned();
     let scan = Arc::new(Scan::new(Portable, root.clone(), ScanOptions::default()));
+    // Saved: the folder scanned, the scan saved and read back as tss does,
+    // then the folder changed; the OS replays each folder that changed, a
+    // step at a time, so tss is told of each.
+    let was_saved = saved.is_some();
+    let (snapshot, replay) = saved.map_or((None, None), |since| {
+        let mut engine = Engine::new(&name, Keep::Tree);
+        tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
+        let tree = engine
+            .tree()
+            .and_then(tss_tree::Tree::to_sections)
+            .map(|s| tss_tree::Tree::from_sections(&s).expect("the saved scan reads back"))
+            .expect("the scan saves");
+        let changed: VecDeque<PathBuf> = since
+            .into_iter()
+            .filter_map(|s| match s {
+                Step::Change { at, twinned, how } => world.change(at, twinned, &how),
+                _ => None,
+            })
+            .collect();
+        world.changed = false;
+        (Some(tree), Some(changed))
+    });
     let (send, receive) = queue::bounded(64);
     let setup = ScanSetup {
         options: ScanOptions::default(),
@@ -956,18 +1030,35 @@ fn play(only_duplicates: bool, changes: bool, steps: Vec<Step>) -> Result<Reache
     };
     // The OS's watch says only what the steps have it say.
     let (watch, feed) = tss_watch::Watch::manual(&root, tss_watch::Reach::Whole);
-    // As tss opens for real: on nothing, the scan worked out once the
-    // interface is on screen, while what is pressed already comes.
+    // As tss opens for real: on nothing, what it opens on worked out once
+    // the interface is on screen, while what is pressed already comes.
     let open: crate::app::Open = {
         let name = name.clone();
         Box::new(move |_| {
-            let mut engine = Engine::new(&name, Keep::Tree);
-            tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
+            let (engine, rescanner, origin): (Engine, Box<dyn crate::app::Rescanner + Send>, _) = match snapshot {
+                // Rescans number folders past every one the tree has.
+                Some(tree) => {
+                    let next = tss_scan::DirId(u32::try_from(tree.dir_capacity()).unwrap_or(u32::MAX));
+                    let origin = crate::app::Origin::Saved {
+                        since: tss_os::time::unix_now(),
+                        cursor: 0,
+                        then_stop: false,
+                    };
+                    let rescanner = Box::new(ScanRescanner::loaded(next, send, setup));
+                    (Engine::loaded(&name, tree), rescanner, origin)
+                }
+                None => {
+                    let mut engine = Engine::new(&name, Keep::Tree);
+                    tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
+                    let rescanner = Box::new(ScanRescanner::after(&scan, send, setup));
+                    (engine, rescanner, crate::app::Origin::Scan { cursor: None })
+                }
+            };
             Ok(crate::app::Opened {
                 engine,
-                rescanner: Box::new(ScanRescanner::after(&scan, send, setup)),
+                rescanner,
                 watch: Some(watch),
-                origin: crate::app::Origin::Scan { cursor: None },
+                origin,
                 begin: None,
             })
         })
@@ -1007,6 +1098,7 @@ fn play(only_duplicates: bool, changes: bool, steps: Vec<Step>) -> Result<Reache
         events: events_send,
         waker: receive.waker(),
         feed,
+        replay,
         world,
         only_duplicates,
         guarded: None,
@@ -1032,6 +1124,7 @@ fn play(only_duplicates: bool, changes: bool, steps: Vec<Step>) -> Result<Reache
     }
     // Quit by a key part way, with everything it started ended.
     script.world.check().map_err(|why| format!("as tss quit: {why}"))?;
+    script.reached.caught_up = usize::from(was_saved && script.done);
     // Everything settled and nothing changed behind its back: what tss
     // shows is what is on disk.
     if script.done && !changes && !script.world.changed {
