@@ -2179,14 +2179,14 @@ mod progress_shown {
             return;
         }
 
-        // Arrange: a folder holding one it can't change, a file in that.
+        // Arrange: a folder holding one no one may read, a file in that.
         let dir = tempfile::tempdir().expect("a temporary folder");
         let root = dir.path().join("home");
         let locked = root.join("junk/locked");
         std::fs::create_dir_all(&locked).expect("folders");
         std::fs::write(root.join("junk/a.bin"), bytes(1, 1 << 20)).expect("a file");
         std::fs::write(locked.join("c.bin"), bytes(2, 1 << 20)).expect("a file");
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("locked");
         let goes = {
             use std::os::unix::fs::MetadataExt;
             std::fs::metadata(root.join("junk/a.bin")).expect("there").blocks() * 512

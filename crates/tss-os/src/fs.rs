@@ -90,6 +90,45 @@ pub fn may_write(path: &Path) -> bool {
     rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_ok()
 }
 
+/// A folder's mode before [`open_up`] changed it, to put back with
+/// [`close_up`].
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+pub struct WasMode(rustix::fs::Mode);
+
+/// Lets this process's user, owning the open folder `dir`, write and search
+/// in it, where its mode doesn't: what is in it can then be deleted, as a
+/// downloaded site's or a module cache's read-only folders keep it. Changed
+/// through the handle, never a path, so no link put in its place can turn
+/// it onto another. The mode it had, if it was changed; none if it needn't
+/// be, or the folder is another user's.
+///
+/// # Errors
+///
+/// If its mode can't be read or set.
+#[cfg(unix)]
+pub fn open_up(dir: impl std::os::fd::AsFd) -> io::Result<Option<WasMode>> {
+    use rustix::fs::Mode;
+    let st = rustix::fs::fstat(&dir)?;
+    let was = Mode::from_raw_mode(st.st_mode);
+    let wanted = was | Mode::WUSR | Mode::XUSR;
+    if wanted == was || st.st_uid != rustix::process::geteuid().as_raw() {
+        return Ok(None);
+    }
+    rustix::fs::fchmod(&dir, wanted)?;
+    Ok(Some(WasMode(was)))
+}
+
+/// Puts back the mode the open folder `dir` had before [`open_up`].
+///
+/// # Errors
+///
+/// If it can't be set.
+#[cfg(unix)]
+pub fn close_up(dir: impl std::os::fd::AsFd, was: WasMode) -> io::Result<()> {
+    Ok(rustix::fs::fchmod(dir, was.0)?)
+}
+
 /// Opens `path` for appending, and reading what it holds, creating it with
 /// mode 0600 on Unix and refusing symlinks (`O_NOFOLLOW`) so a pre-planted
 /// link cannot redirect writes.

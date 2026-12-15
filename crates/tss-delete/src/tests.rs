@@ -1168,6 +1168,59 @@ impl Drop for Mounted {
 
 #[cfg(unix)]
 #[test]
+fn a_folder_deleted_for_good_goes_whole_with_read_only_folders_of_yours_in_it_and_one_that_stays_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root may write anywhere: nothing to see.
+    if tss_os::user::uid() == 0 {
+        return;
+    }
+
+    // Arrange: in `stuff`, folders no one may write to (555), holding a
+    // file and each other, as a downloaded site or a module cache has them.
+    // In `kept`, one such holding a file, and a folder no one may read.
+    let s = Setup::new();
+    let mode = |p: &str, m: u32| fs::set_permissions(s.path(p), fs::Permissions::from_mode(m)).expect("its mode");
+    fs::create_dir_all(s.path("scan/stuff/inner/deep")).expect("a folder");
+    fs::write(s.path("scan/stuff/inner/deep/f"), b"f").expect("a file");
+    fs::create_dir_all(s.path("scan/kept/ro/unreadable")).expect("folders");
+    fs::write(s.path("scan/kept/ro/f"), b"f").expect("a file");
+    for p in ["scan/stuff/inner/deep", "scan/stuff/inner", "scan/kept/ro"] {
+        mode(p, 0o555);
+    }
+    mode("scan/kept/ro/unreadable", 0o000);
+    let asked = [
+        (s.seen("scan/stuff"), Way::ForGood),
+        (s.seen("scan/kept"), Way::ForGood),
+    ];
+
+    // Act
+    let mut results = Vec::new();
+    s.deleter()
+        .delete_all(&asked, &Progress::default(), || {}, |i, r| results.push((i, r)));
+    let ro_mode = fs::metadata(s.path("scan/kept/ro")).map(|m| m.permissions().mode() & 0o7777);
+    for p in [
+        "scan/kept/ro",
+        "scan/kept/ro/unreadable",
+        "scan/stuff/inner",
+        "scan/stuff/inner/deep",
+    ] {
+        let _ = fs::set_permissions(s.path(p), fs::Permissions::from_mode(0o700));
+    }
+
+    // Assert: `stuff` gone; of `kept`, what could go went, and the folder
+    // holding what stays is as read-only as it was.
+    assert!(
+        matches!(&results[..], [(0, Ok(_)), (1, Err(Refused::Partly { .. }))]),
+        "{results:?}"
+    );
+    assert!(!s.path("scan/stuff").exists());
+    assert!(!s.path("scan/kept/ro/f").exists());
+    assert!(s.path("scan/kept/ro/unreadable").exists());
+    assert_eq!(ro_mode.ok(), Some(0o555));
+}
+
+#[cfg(unix)]
+#[test]
 fn a_folder_deleted_for_good_leaves_a_disk_mounted_inside_it_and_everything_on_that_disk() {
     // Arrange: a disk mounted in `stuff`, a file on it.
     let s = Setup::new();
@@ -1279,12 +1332,14 @@ fn a_folder_only_partly_deletable_says_what_it_freed_and_why_the_rest_stayed() {
         return;
     }
 
-    // Arrange: one folder inside that can't be changed, a file in it.
+    // Arrange: one folder inside that no one may read, so what is in it
+    // can't be reached; a file in it. (One only read-only, the user's own,
+    // is made writable and goes.)
     let s = Setup::new();
     let files = doomed_tree(&s);
     let locked = s.path("scan/stuff/inner/deeper");
     let kept = allocated(&fs::symlink_metadata(locked.join("c.bin")).expect("there"));
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).expect("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("locked");
     let target = s.seen("scan/stuff");
     let progress = Progress::default();
 

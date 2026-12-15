@@ -36,10 +36,20 @@ struct Level {
     /// Something in it couldn't be deleted, so it can't be either.
     troubled: bool,
     passes: u8,
+    /// Its mode, where the user couldn't write in it until it was changed.
+    #[cfg(unix)]
+    was: Option<tss_os::fs::WasMode>,
 }
 
 impl Level {
+    /// Opens `dir` to be emptied: the user's own folder that they may not
+    /// write in is made so they may, as it goes whole anyway.
     fn open(dir: Dir, name: OsString) -> io::Result<Level> {
+        #[cfg(unix)]
+        let was = tss_os::fs::open_up(&dir).unwrap_or_else(|e| {
+            tracing::debug!("a folder's mode can't be changed to empty it: {e}");
+            None
+        });
         let entries = dir.entries()?;
         Ok(Level {
             dir,
@@ -48,7 +58,19 @@ impl Level {
             ended: false,
             troubled: false,
             passes: 1,
+            #[cfg(unix)]
+            was,
         })
+    }
+
+    /// It stays: as read-only as it was, if it was.
+    fn stays(&self) {
+        #[cfg(unix)]
+        if let Some(was) = self.was
+            && let Err(e) = tss_os::fs::close_up(&self.dir, was)
+        {
+            tracing::warn!("a folder left as it was made writable, to empty it: {e}");
+        }
     }
 }
 
@@ -124,6 +146,7 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
     let mut stack = vec![Level::open(top, name.to_owned()).map_err(failed)?];
     while let Some(level) = stack.last_mut() {
         if progress.stop.load(Ordering::Relaxed) {
+            stack.iter().for_each(Level::stays);
             return Err(Refused::Partly {
                 freed,
                 why: STRINGS.refused.stopped_part_way.into(),
@@ -169,6 +192,7 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
                 let done = stack.pop().expect("a level");
                 // What it holds stays, so it stays too: not counted again.
                 if done.troubled {
+                    done.stays();
                     if let Some(holder) = stack.last_mut() {
                         holder.troubled = true;
                     }
@@ -201,7 +225,13 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
                         #[cfg(windows)]
                         let again = holder.open_dir_nofollow(&name).and_then(|d| Level::open(d, name));
                         #[cfg(not(windows))]
-                        let again = done.dir.entries().map(|entries| Level { entries, ..done });
+                        let again = match done.dir.entries() {
+                            Ok(entries) => Ok(Level { entries, ..done }),
+                            Err(e) => {
+                                done.stays();
+                                Err(e)
+                            }
+                        };
                         match again {
                             Ok(mut level) => {
                                 level.passes = passes + 1;
@@ -216,6 +246,8 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
                         }
                     }
                     Err(e) => {
+                        #[cfg(not(windows))]
+                        done.stays();
                         left.note(e);
                         if let Some(holder) = stack.last_mut() {
                             holder.troubled = true;
