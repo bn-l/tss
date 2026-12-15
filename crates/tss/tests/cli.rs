@@ -1274,29 +1274,35 @@ fn folded_stacks_count_a_file_of_several_names_once_as_the_total_does() {
 
 #[test]
 fn a_csv_cell_a_spreadsheet_would_take_for_a_formula_is_written_as_text() {
-    // Arrange: an ncdu export whose top folder is named as a formula.
+    // Arrange: ncdu exports whose top folders are named as formulas, one
+    // after a tab, which a spreadsheet takes for one too.
     let s = Sandbox::new();
-    let export = s.state("crafted.json");
-    fs::write(
-        &export,
-        r#"[1,2,{"progname":"x"},[{"name":"=HYPERLINK(\"http://example.com\")","asize":0,"dsize":0},{"name":"f","asize":10,"dsize":4096}]]"#,
-    )
-    .expect("an export");
+    for (i, name) in [r#"=HYPERLINK(\"http://example.com\")"#, r#"\t=1+1"#]
+        .iter()
+        .enumerate()
+    {
+        let export = s.state(&format!("crafted{i}.json"));
+        fs::write(
+            &export,
+            format!(r#"[1,2,{{"progname":"x"}},[{{"name":"{name}","asize":0,"dsize":0}},{{"name":"f","asize":10,"dsize":4096}}]]"#),
+        )
+        .expect("an export");
 
-    // Act
-    let csv = stdout(&s.tss([
-        OsStr::new("-n"),
-        OsStr::new("--format=csv"),
-        OsStr::new("-f"),
-        export.as_os_str(),
-    ]));
+        // Act
+        let csv = stdout(&s.tss([
+            OsStr::new("-n"),
+            OsStr::new("--format=csv"),
+            OsStr::new("-f"),
+            export.as_os_str(),
+        ]));
 
-    // Assert: no cell starts as a formula does.
-    let cells: Vec<&str> = csv.lines().skip(1).filter_map(|l| l.split(',').nth(4)).collect();
-    assert!(!cells.is_empty(), "{csv}");
-    for cell in cells {
-        let start = cell.trim_start_matches('"');
-        assert!(!start.starts_with(['=', '+', '-', '@']), "{csv}");
+        // Assert: no cell starts as a formula does.
+        let cells: Vec<&str> = csv.lines().skip(1).filter_map(|l| l.split(',').nth(4)).collect();
+        assert!(!cells.is_empty(), "{csv}");
+        for cell in cells {
+            let start = cell.trim_start_matches('"');
+            assert!(!start.starts_with(['=', '+', '-', '@', '\t', '\r']), "{csv:?}");
+        }
     }
 }
 

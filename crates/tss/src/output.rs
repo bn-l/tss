@@ -384,10 +384,10 @@ fn csv(
 
 /// `field` quoted if it must be (RFC 4180): when it holds a comma, a quote
 /// or a line break; quotes in it doubled. One a spreadsheet would take for
-/// a formula, as a name from an imported export may start, `=`, `+`, `-`
-/// or `@`, is begun with `'`, which makes it text.
+/// a formula, as a name from an imported export may start, `=`, `+`, `-`,
+/// `@`, a tab or a carriage return, is begun with `'`, which makes it text.
 fn csv_field(field: &str) -> std::borrow::Cow<'_, str> {
-    let field: std::borrow::Cow<'_, str> = if field.starts_with(['=', '+', '-', '@']) {
+    let field: std::borrow::Cow<'_, str> = if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
         format!("'{field}").into()
     } else {
         field.into()
