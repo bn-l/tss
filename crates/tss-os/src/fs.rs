@@ -83,6 +83,13 @@ pub fn set_modified(path: &Path, at: std::time::SystemTime) -> io::Result<()> {
     options.open(path)?.set_modified(at)
 }
 
+/// Whether this process may write in `path`, as the system decides it for
+/// its real user: `access(W_OK)`.
+#[cfg(unix)]
+pub fn may_write(path: &Path) -> bool {
+    rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_ok()
+}
+
 /// Opens `path` for appending, and reading what it holds, creating it with
 /// mode 0600 on Unix and refusing symlinks (`O_NOFOLLOW`) so a pre-planted
 /// link cannot redirect writes.

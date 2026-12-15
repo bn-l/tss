@@ -20,6 +20,8 @@
 //! - Items go to the Trash by default; to a folder standing in for it during
 //!   development; or, asked for, are gone for good.
 
+#[cfg(all(unix, not(target_os = "macos")))]
+mod freedesktop;
 mod journal;
 mod protect;
 mod remove;
@@ -378,11 +380,7 @@ pub fn in_system_trash(path: &Path) -> bool {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let data = std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .filter(|d| d.is_absolute())
-                .or_else(|| std::env::home_dir().map(|h| h.join(".local/share")));
-            let home = data.map(|d| d.join("Trash"));
+            let home = freedesktop::home_trash();
             let own = format!(".Trash-{uid}");
             home.is_some_and(|t| path != t && path.starts_with(&t))
                 || per_volume(".Trash")
@@ -686,7 +684,13 @@ static TRASH_SEQ: AtomicU64 = AtomicU64::new(1);
 fn act(path: &Path, expect: &Expect, mode: &Mode, progress: &Progress) -> Result<(), Refused> {
     let failed = |e: String| Refused::Failed(e);
     match mode {
-        Mode::Trash => TRASH.delete(path).map_err(|e| failed(e.to_string())),
+        Mode::Trash => {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            if freedesktop::copies_home(path) {
+                return Err(failed(STRINGS.refused.no_trash.to_owned()));
+            }
+            TRASH.delete(path).map_err(|e| failed(e.to_string()))
+        }
         Mode::Folder(folder) => {
             fs::create_dir_all(folder).map_err(|e| failed(e.to_string()))?;
             let name = path.file_name().map_or_else(|| OsString::from("item"), OsString::from);

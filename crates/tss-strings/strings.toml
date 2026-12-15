@@ -818,6 +818,9 @@ not_deleted = "not deleted"
 no_free_name = "can't find a free name in {folder}"
 no_folder_above = "it has no folder above it"
 cant_move = "can't move it to {folder}: {error}"
+# Linux: the item's disk has no Trash the user may use or make, and the
+# home Trash is on another disk, so trashing would copy all of it there.
+no_trash = "its disk has no Trash you may use, and moving it to yours would copy all of it there: D deletes it for good"
 # Deleting a folder for good: what it holds couldn't all be deleted.
 entries_left = "{count} entries couldn't be deleted, the first: {first}"
 # Deleting a folder for good: a file system of its own begins inside it, a

@@ -31,21 +31,25 @@ impl Setup {
 
     /// What the scan would have recorded of `p`, as it is now.
     fn seen(&self, p: &str) -> Target {
-        let path = self.path(p);
-        let meta = fs::symlink_metadata(&path).expect("there");
-        let expect = if meta.is_dir() {
-            Expect::Dir {
-                inode: tss_os::identity::from_path_nofollow(&path).map_or(0, |id| fold_inode(id.inode)),
-            }
-        } else {
-            Expect::File {
-                kind: Kind::File,
-                size: meta.len(),
-                mtime: meta.modified().map(tss_os::time::unix_seconds).expect("a time"),
-            }
-        };
-        Target::new(path, expect)
+        seen_at(self.path(p))
     }
+}
+
+/// What the scan would have recorded of `path`, as it is now.
+fn seen_at(path: PathBuf) -> Target {
+    let meta = fs::symlink_metadata(&path).expect("there");
+    let expect = if meta.is_dir() {
+        Expect::Dir {
+            inode: tss_os::identity::from_path_nofollow(&path).map_or(0, |id| fold_inode(id.inode)),
+        }
+    } else {
+        Expect::File {
+            kind: Kind::File,
+            size: meta.len(),
+            mtime: meta.modified().map(tss_os::time::unix_seconds).expect("a time"),
+        }
+    };
+    Target::new(path, expect)
 }
 
 #[test]
@@ -1714,4 +1718,107 @@ fn folder_delete_speed() {
     }
     let (file_by_file, at_once) = (file_by_file / 2, at_once / 2);
     println!("20,000 files: file by file {file_by_file:.2?}; remove_dir_all {at_once:.2?}");
+}
+
+/// The user the Linux Trash test trashes as: not root, who may write
+/// anywhere, so meets a disk with no Trash it may use.
+#[cfg(target_os = "linux")]
+const A_USER: u32 = 1000;
+
+/// Set in the test's own run as [`A_USER`]: the folder root set up.
+#[cfg(target_os = "linux")]
+const TRASHING_IN: &str = "TSS_TEST_TRASHING_IN";
+
+/// Changes the owner of `path` and everything below it to [`A_USER`].
+#[cfg(target_os = "linux")]
+fn give_to_a_user(path: &Path) {
+    std::os::unix::fs::lchown(path, Some(A_USER), Some(A_USER)).expect("its owner changed");
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        for e in fs::read_dir(path).expect("a folder").flatten() {
+            give_to_a_user(&e.path());
+        }
+    }
+}
+
+/// Runs this test again as [`A_USER`], to trash `item` with the home
+/// Trash in `data`; what came of it, as that run says.
+#[cfg(target_os = "linux")]
+fn trash_as_a_user(dir: &Path, item: &str, data: &Path) -> String {
+    use std::os::unix::process::CommandExt;
+    let out = std::process::Command::new(std::env::current_exe().expect("the test's own program"))
+        .args([
+            "tests::trashing_from_a_disk_with_no_trash_the_user_may_use_refuses_rather_than_copy_it_home",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(TRASHING_IN, dir.join(item))
+        .env("XDG_DATA_HOME", data)
+        .env("HOME", data)
+        .uid(A_USER)
+        .gid(A_USER)
+        .output()
+        .expect("the test runs as a user");
+    let said = String::from_utf8_lossy(&out.stdout);
+    said.lines()
+        .find_map(|l| l.strip_prefix("trashed: "))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("no result: {said}{}", String::from_utf8_lossy(&out.stderr)))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn trashing_from_a_disk_with_no_trash_the_user_may_use_refuses_rather_than_copy_it_home() {
+    // The run as a user: trashes the item root set up, and says how it went.
+    if let Some(item) = std::env::var_os(TRASHING_IN) {
+        let item = PathBuf::from(item);
+        let d = Deleter::new(
+            Mode::Trash,
+            Protect::new(None, item.parent().expect("a folder"), &[]),
+            Journal::at(PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("set")).join("journal.jsonl")),
+        );
+        println!("trashed: {:?}", d.delete(&seen_at(item)));
+        return;
+    }
+    // Arrange, as root: a disk whose top only root may write, as a data
+    // disk's is, with a folder of the user's on it; the user's home, and
+    // so their Trash, on another.
+    if tss_os::user::uid() != 0 {
+        eprintln!("only root can mount a disk here, so nothing is tested");
+        return;
+    }
+    let s = Setup::new();
+    let Some(_disk) = Mounted::at(&s.path("vol"), &s.path("disk.img"), None) else {
+        return;
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).expect("its mode");
+    mode(s.dir.path(), 0o755);
+    mode(&s.path("vol"), 0o755);
+    for item in ["mine/doomed", "mine/kept"] {
+        fs::create_dir_all(s.path(&format!("vol/{item}/inner"))).expect("folders");
+        fs::write(s.path(&format!("vol/{item}/inner/x")), b"the user's").expect("a file");
+    }
+    fs::create_dir_all(s.path("data")).expect("the user's data folder");
+    give_to_a_user(&s.path("vol/mine"));
+    give_to_a_user(&s.path("data"));
+    let home_trash = |item: &str| s.path("data/Trash/files").join(item).exists();
+
+    // Act: trashed with no Trash on its disk; then with the disk's top open
+    // to the user, who may then make one there.
+    let refused = trash_as_a_user(&s.path("vol"), "mine/doomed", &s.path("data"));
+    mode(&s.path("vol"), 0o1777);
+    let trashed = trash_as_a_user(&s.path("vol"), "mine/kept", &s.path("data"));
+
+    // Assert: refused, not copied into the home Trash, and still there; once
+    // the disk can have a Trash, moved into it.
+    assert!(
+        refused.starts_with("Err(Failed("),
+        "{refused}, in the home Trash: {}",
+        home_trash("doomed")
+    );
+    assert!(s.path("vol/mine/doomed/inner/x").exists(), "{refused}");
+    assert!(!home_trash("doomed"), "copied into the home Trash");
+    assert_eq!(trashed, "Ok(())");
+    assert!(s.path(&format!("vol/.Trash-{A_USER}/files/kept/inner/x")).exists());
+    assert!(!home_trash("kept"));
 }
