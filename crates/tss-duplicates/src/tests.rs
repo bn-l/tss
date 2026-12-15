@@ -1368,6 +1368,55 @@ mod caching {
         );
     }
 
+    /// File `i`'s key once changed `n` times since [`remembered`]: its
+    /// change time later each time, as a write moves it.
+    fn changed(i: u64, n: i128) -> crate::cache::Key {
+        let mut key = remembered(i).0;
+        key.stamp.changed += n * 1_000_000;
+        key.stamp.modified += n * 1_000_000;
+        key
+    }
+
+    #[test]
+    fn a_file_changed_since_it_was_remembered_leaves_only_what_it_holds_now_once_saved() {
+        // Arrange: files 0 to 9 remembered and saved.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let file = dir.path().join("hashes.bin");
+        let first = HashCache::at(file.clone());
+        for i in 0..10 {
+            first.learn(remembered(i).0, learned_of(i));
+        }
+        first.save().expect("saved");
+        drop(first);
+
+        // Act: 0 to 4 changed and read again, 0 twice over; 5 gone, its
+        // inode another file's now; 6 to 9 as they were. Saved, read back.
+        let cache = HashCache::at(file.clone());
+        for i in 0..5 {
+            cache.learn(changed(i, 1), learned_of(i + 100));
+        }
+        cache.learn(changed(0, 2), learned_of(200));
+        cache.learn(changed(5, 1), learned_of(300));
+        cache.save().expect("saved");
+        drop(cache);
+        let again = HashCache::at(file);
+
+        // Assert: what each file holds now, and nothing of what it held.
+        for i in 0..6 {
+            assert_eq!(again.learned(&remembered(i).0), None, "file {i} as it was");
+        }
+        assert_eq!(again.learned(&changed(0, 1)), None, "file 0 as it was between");
+        assert_eq!(again.learned(&changed(0, 2)), Some(learned_of(200)));
+        for i in 1..5 {
+            assert_eq!(again.learned(&changed(i, 1)), Some(learned_of(i + 100)), "file {i}");
+        }
+        assert_eq!(again.learned(&changed(5, 1)), Some(learned_of(300)));
+        for i in 6..10 {
+            assert_eq!(again.learned(&remembered(i).0), Some(learned_of(i)), "file {i}");
+        }
+        assert_eq!(again.in_memory().map(|(entries, _)| entries), Some(10));
+    }
+
     #[test]
     fn a_cache_file_tss_did_not_write_is_set_aside_not_trusted() {
         // Arrange

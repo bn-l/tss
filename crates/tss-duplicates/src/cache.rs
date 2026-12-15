@@ -20,7 +20,10 @@
 //! its key, the day it was last used, whether a whole hash follows and how
 //! many hashes of its first bytes, then those. It is written whole to a
 //! temporary name and renamed, mode 0600, via `tss_os::fs::write_atomic`.
-//! An entry unused for [`KEEP_DAYS`] is dropped. It loads on first use, on a
+//! Of a file's entries, only the one under its latest times is written: a
+//! file changed since, or an inode another file's now, leaves the older
+//! filed under times its file has moved past, never to be looked up again.
+//! An entry unused for [`KEEP_DAYS`] is dropped, as one of a file gone is. It loads on first use, on a
 //! reader thread, and saves when last dropped or asked.
 //!
 //! Held in memory, a cache of a few million files takes a GB or more, so
@@ -221,6 +224,47 @@ impl Store {
             prefixes: self.prefixes_of(p).to_vec(),
             whole: p.has_whole.then(|| blake3::Hash::from_bytes(p.whole)),
             end: self.end_of(p),
+        }
+    }
+}
+
+/// An entry to save: one the file held, or one learned since, under its
+/// key, with the day it was last used.
+enum Entry<'a> {
+    Packed(&'a Packed),
+    Learned(&'a Key, &'a Learned, u32),
+}
+
+impl Entry<'_> {
+    /// The file it is of: its device and inode.
+    fn file(&self) -> (u64, u128) {
+        match self {
+            Entry::Packed(p) => (p.key.device, u128::from(p.key.inode)),
+            Entry::Learned(key, ..) => (key.identity.device, key.identity.inode),
+        }
+    }
+
+    /// When its file last changed, as it was filed: change time first,
+    /// which every write moves on.
+    fn times(&self) -> (i128, i128) {
+        match self {
+            Entry::Packed(p) => (i128::from(p.key.changed), i128::from(p.key.modified)),
+            Entry::Learned(key, ..) => (key.stamp.changed, key.stamp.modified),
+        }
+    }
+
+    fn encode(&self, store: &Store, w: &mut impl Write) -> io::Result<()> {
+        match self {
+            Entry::Packed(p) => {
+                let end = store.end_of(p);
+                let whole = p.has_whole.then_some(&p.whole);
+                let used = p.used.load(Ordering::Relaxed);
+                encode(w, &p.key.key(), whole, store.prefixes_of(p), end.as_ref(), used)
+            }
+            Entry::Learned(key, learned, used) => {
+                let whole = learned.whole.as_ref().map(blake3::Hash::as_bytes);
+                encode(w, key, whole, &learned.prefixes, learned.end.as_ref(), *used)
+            }
         }
     }
 }
@@ -446,23 +490,46 @@ impl HashCache {
         let oldest = today().saturating_sub(KEEP_DAYS);
         // What is learned meanwhile waits: a search saves as it ends.
         let map = store.learning();
-        let mut held = 0;
+        let (mut held, mut stale) = (0, 0);
+        // The entries, file by file: those the file held are in order of
+        // their keys, device and inode first; those learned, put in it.
+        let mut packed = store
+            .packed
+            .iter()
+            .filter(|p| !p.newer.load(Ordering::Acquire) && p.used.load(Ordering::Relaxed) >= oldest)
+            .map(Entry::Packed)
+            .peekable();
+        let mut learned: Vec<Entry> = map
+            .iter()
+            .filter(|(_, (_, used))| *used >= oldest)
+            .map(|(key, (learned, used))| Entry::Learned(key, learned, *used))
+            .collect();
+        learned.sort_unstable_by_key(Entry::file);
+        let mut learned = learned.into_iter().peekable();
         let written = tss_os::fs::write_atomic(&self.path, |w| {
             w.write_all(MAGIC)?;
-            for p in &store.packed {
-                let used = p.used.load(Ordering::Relaxed);
-                if p.newer.load(Ordering::Acquire) || used < oldest {
-                    continue;
+            loop {
+                let file = match (packed.peek(), learned.peek()) {
+                    (None, None) => break,
+                    (Some(e), None) | (None, Some(e)) => e.file(),
+                    (Some(a), Some(b)) => a.file().min(b.file()),
+                };
+                // Of the file's entries, the one under its latest times.
+                let mut newest: Option<Entry> = None;
+                while let Some(e) = packed
+                    .next_if(|e| e.file() == file)
+                    .or_else(|| learned.next_if(|e| e.file() == file))
+                {
+                    stale += usize::from(newest.is_some());
+                    newest = Some(match newest {
+                        Some(was) if was.times() >= e.times() => was,
+                        _ => e,
+                    });
                 }
-                let whole = p.has_whole.then_some(&p.whole);
-                let end = store.end_of(p);
-                encode(w, &p.key.key(), whole, store.prefixes_of(p), end.as_ref(), used)?;
-                held += 1;
-            }
-            for (key, (learned, used)) in map.iter().filter(|(_, (_, used))| *used >= oldest) {
-                let whole = learned.whole.as_ref().map(blake3::Hash::as_bytes);
-                encode(w, key, whole, &learned.prefixes, learned.end.as_ref(), *used)?;
-                held += 1;
+                if let Some(e) = newest {
+                    e.encode(store, w)?;
+                    held += 1;
+                }
             }
             Ok(())
         });
@@ -476,6 +543,7 @@ impl HashCache {
         };
         info!(
             entries = held,
+            stale,
             file_mb = written / 1_000_000,
             seconds = began.elapsed().as_secs_f64(),
             "hash cache saved"
