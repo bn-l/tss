@@ -524,6 +524,7 @@ fn backed(t: &Target) -> Result<Vec<(PathBuf, Snapshot)>, Refused> {
     if backing.files.is_empty() {
         return Err(Refused::Unbacked(STRINGS.refused.nothing_backs));
     }
+    let copy = fs::canonicalize(&t.path).ok();
     backing
         .files
         .iter()
@@ -533,9 +534,35 @@ fn backed(t: &Target) -> Result<Vec<(PathBuf, Snapshot)>, Refused> {
                 Refused::Changed(_) => Refused::Unbacked(STRINGS.refused.original_changed),
                 other => other,
             })?;
+            // Reached through a link, as following links (-L) shows one
+            // folder twice, the original may be the copy itself or inside
+            // it, and go with it.
+            if let (Some(copy), Ok(real)) = (&copy, fs::canonicalize(&original.path))
+                && real.starts_with(copy)
+            {
+                return Err(Refused::Unbacked(if real == *copy {
+                    STRINGS.refused.own_original
+                } else {
+                    STRINGS.refused.original_inside
+                }));
+            }
             Ok((original.path.clone(), snapshot(&original.path)?))
         })
         .collect()
+}
+
+/// Whether `a` and `b` are one name of one file, reached two ways, as
+/// through a folder mounted in two places: the same file in the same
+/// folder under the same name. Two names of a file (hard links) aren't.
+fn one_name(a: &Path, b: &Path) -> io::Result<bool> {
+    let folder = |p: &Path| {
+        let above = p
+            .parent()
+            .filter(|f| !f.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        tss_os::identity::from_path_nofollow(&fs::canonicalize(above)?)
+    };
+    Ok(a.file_name() == b.file_name() && folder(a)? == folder(b)?)
 }
 
 /// Going for good, compares each file of copy `t` with any bytes, as found
@@ -583,6 +610,9 @@ fn compare(t: &Target, mode: &Mode, held: &[(PathBuf, Snapshot)], stop: &AtomicB
         let Some((original, then)) = by_place.get(place) else {
             return Err(Refused::Unbacked(STRINGS.refused.original_lacks));
         };
+        if now.identity == then.identity && one_name(&at, original).map_err(failed)? {
+            return Err(Refused::Unbacked(STRINGS.refused.own_original));
+        }
         match same_bytes((&at, now), (original, *then)).map_err(failed)? {
             Compared::Same => {}
             Compared::Differ => return Err(Refused::Unbacked(STRINGS.refused.differs)),

@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tss_scan::names;
 use tss_tree::{DirFlags, DirId, FileFlags, FileKind, Tree};
@@ -527,6 +527,7 @@ pub fn folder_groups(
             members.retain(|&(d, _)| {
                 !std::iter::successors(tree.parent(d), |&a| tree.parent(a)).any(|a| all.contains(&a))
             });
+            one_place_each(tree, &mut members);
             (members.len() >= 2).then(|| {
                 members.sort_unstable();
                 let first = members[0].0;
@@ -555,6 +556,39 @@ pub fn folder_groups(
     }
     kept.sort_by_key(|(waste, g)| (std::cmp::Reverse((*waste, g.files)), g.dirs[0]));
     kept.into_iter().map(|(_, g)| g).collect()
+}
+
+/// `members` less any that is, on the disk, another of them or inside one:
+/// a folder reached through a link followed (`-L`), or one mounted in two
+/// places, is no copy of what it is part of, and deleting that "copy" would
+/// delete it too. Of two that are one, the first stays.
+fn one_place_each(tree: &Tree, members: &mut Vec<(DirId, u64)>) {
+    let mut placed: Vec<(PathBuf, usize)> = members
+        .iter()
+        .enumerate()
+        .map(|(i, &(d, _))| {
+            let path = PathBuf::from(names::to_os(&tree.path(d)));
+            (std::fs::canonicalize(&path).unwrap_or(path), i)
+        })
+        .collect();
+    // In order of their paths, a folder comes right after any it is in.
+    placed.sort_unstable();
+    let mut gone = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut last: Option<&Path> = None;
+    for (real, i) in &placed {
+        let identity = tss_os::identity::from_path_nofollow(real).ok();
+        if last.is_some_and(|l| real.starts_with(l)) || identity.is_some_and(|id| !seen.insert(id)) {
+            gone.insert(*i);
+        } else {
+            last = Some(real);
+        }
+    }
+    let mut i = 0;
+    members.retain(|_| {
+        i += 1;
+        !gone.contains(&(i - 1))
+    });
 }
 
 /// The files at or below `dir`, by their path below it.

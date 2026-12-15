@@ -25,11 +25,11 @@ fn bytes(seed: u8, len: usize) -> Vec<u8> {
 }
 
 fn scan(root: &Path) -> tss_ingest::Engine {
-    let scan = tss_scan::Scan::new(
-        tss_scan::portable::Portable,
-        root.to_owned(),
-        tss_scan::ScanOptions::default(),
-    );
+    scan_with(root, tss_scan::ScanOptions::default())
+}
+
+fn scan_with(root: &Path, options: tss_scan::ScanOptions) -> tss_ingest::Engine {
+    let scan = tss_scan::Scan::new(tss_scan::portable::Portable, root.to_owned(), options);
     let mut engine = tss_ingest::Engine::new(&names::to_bytes(root.as_os_str()), tss_ingest::Keep::Tree);
     tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
@@ -343,6 +343,45 @@ fn settled_with(app: App, root: &Path, trash: &Path, finder: crate::duplicates::
         std::thread::sleep(Duration::from_millis(10));
     }
     app
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_reached_through_a_link_is_never_a_copy_of_the_folder_it_leads_into() {
+    // Arrange: deep/er/A, three small files coming to more than a folder
+    // must hold to be looked at; `a`, a link to it, followed as -L does;
+    // and `other`, a true copy of A.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().canonicalize().expect("its path").join("home");
+    for folder in ["deep/er/A", "other"] {
+        std::fs::create_dir_all(root.join(folder)).expect("a folder");
+        for (seed, name) in [(1, "f1"), (2, "f2"), (3, "f3")] {
+            std::fs::write(root.join(folder).join(name), bytes(seed, 400 << 10)).expect("a file");
+        }
+    }
+    std::os::unix::fs::symlink("deep/er/A", root.join("a")).expect("a link");
+    let followed = scan_with(
+        &root,
+        tss_scan::ScanOptions {
+            follow_symlinks: true,
+            ..tss_scan::ScanOptions::default()
+        },
+    );
+    let opened = App::new(
+        followed,
+        Options {
+            tab: Tab::Duplicates,
+            ..Options::default()
+        },
+    );
+
+    // Act
+    let mut app = settled_over(opened, &root, &dir.path().join("trash"));
+    let shown = rest(&mut app);
+
+    // Assert: `deep` and `other` are copies; `a` is `deep`'s own A, and
+    // deleting `deep` for being its copy would delete it.
+    assert_eq!(names_of(&app), [["deep", "other"]], "{shown}");
 }
 
 #[test]

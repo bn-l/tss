@@ -805,6 +805,10 @@ original_changed = "its original has changed"
 nothing_backs = "nothing was found holding its bytes"
 original_lacks = "it holds a file its original lacks"
 differs = "it differs from its original"
+# The copy's original, reached another way, as through a link followed
+# (-L) or a folder mounted twice, is the copy itself or inside it.
+own_original = "its original is itself, reached another way"
+original_inside = "its original is inside it, reached another way"
 # Stopped by `q`: checking a copy, and part way through a folder.
 stopped = "stopped"
 stopped_part_way = "stopped part way"

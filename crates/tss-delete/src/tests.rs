@@ -1364,6 +1364,88 @@ fn a_copy_said_to_be_backed_by_nothing_is_never_deleted_either_way() {
     assert!(s.path("scan/copy.bin").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_copy_whose_original_is_inside_it_reached_through_a_link_is_never_deleted_either_way() {
+    // Arrange: deep/er/A holding three files, and `a` a link to it, as
+    // following links (-L) shows one folder twice; `deep` said to be a
+    // copy of `a`, file by file; and A's f1 a copy of the f1 seen in `a`.
+    let s = Setup::new();
+    let real = s.path("scan/deep/er/A");
+    fs::create_dir_all(&real).expect("folders");
+    for f in ["f1", "f2", "f3"] {
+        fs::write(real.join(f), f.repeat(1000)).expect("a file");
+    }
+    std::os::unix::fs::symlink("deep/er/A", s.path("scan/a")).expect("a link");
+    let folder = Target {
+        backing: Some(Backing {
+            files: ["f1", "f2", "f3"]
+                .map(|f| (Path::new("er/A").join(f), s.seen(&format!("scan/a/{f}"))))
+                .into(),
+        }),
+        ..s.seen("scan/deep")
+    };
+    let file = Target {
+        backing: Some(Backing {
+            files: vec![(PathBuf::new(), s.seen("scan/a/f1"))],
+        }),
+        ..s.seen("scan/deep/er/A/f1")
+    };
+
+    // Act
+    let mut results = Vec::new();
+    for way in [Way::Trash, Way::ForGood] {
+        s.deleter().delete_all(
+            &[(folder.clone(), way), (file.clone(), way)],
+            &Progress::default(),
+            || {},
+            |_, r| results.push(r),
+        );
+    }
+
+    // Assert
+    assert!(
+        results.len() == 4 && results.iter().all(|r| matches!(r, Err(Refused::Unbacked(_)))),
+        "{results:?}"
+    );
+    for f in ["f1", "f2", "f3"] {
+        assert_eq!(fs::read(real.join(f)).expect("still there"), f.repeat(1000).as_bytes());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_whose_original_is_inside_it_mounted_elsewhere_too_is_never_deleted_for_good() {
+    // Arrange: deep/er/A holding a file, shown at `a` too by a bind mount;
+    // `deep` said to be a copy of `a`.
+    let s = Setup::new();
+    let real = s.path("scan/deep/er/A");
+    fs::create_dir_all(&real).expect("folders");
+    fs::write(real.join("f1"), b"the only bytes").expect("a file");
+    let Some(_bound) = Mounted::at(&s.path("scan/a"), &s.path("unused"), Some(&real)) else {
+        return;
+    };
+    let folder = Target {
+        backing: Some(Backing {
+            files: vec![(PathBuf::from("er/A/f1"), s.seen("scan/a/f1"))],
+        }),
+        ..s.seen("scan/deep")
+    };
+
+    // Act
+    let mut results = Vec::new();
+    s.deleter().delete_all(
+        &[(folder, Way::ForGood)],
+        &Progress::default(),
+        || {},
+        |_, r| results.push(r),
+    );
+
+    // Assert
+    assert!(matches!(&results[..], [Err(Refused::Unbacked(_))]), "{results:?}");
+    assert_eq!(fs::read(real.join("f1")).expect("still there"), b"the only bytes");
+}
+
 #[test]
 fn of_two_copies_each_holding_the_others_bytes_one_goes_and_the_last_stays_either_way() {
     for way in [Way::Trash, Way::ForGood] {
