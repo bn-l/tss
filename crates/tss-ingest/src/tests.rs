@@ -991,3 +991,89 @@ fn a_very_wide_folder_read_again_has_its_files_sorted_aside_and_put_in_largest_f
         "largest first"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_folder_gone_before_its_scan_again_opens_still_ends_that_scan_and_says_so() {
+    // Arrange: a scanned tree, a/ and b/ in it; a folder new in it, noted
+    // to scan in, as a folder read again finds one; then both it and b/,
+    // to scan again, gone before their scans open, as a folder made and
+    // removed at once is, or one deleted just after a change in it is seen.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("tree");
+    for f in ["a/x.bin", "b/y.bin"] {
+        std::fs::create_dir_all(root.join(f).parent().expect("a folder")).expect("a folder");
+        std::fs::write(root.join(f), vec![1u8; 9_000]).expect("a file");
+    }
+    let ids = |engine: &Engine| {
+        Arc::new(tss_scan::DirIds::starting_at(DirId(
+            engine.tree().expect("a tree").dir_capacity() as u32,
+        )))
+    };
+    let scan_again = |engine: &mut Engine, ids: &Arc<tss_scan::DirIds>, path: Vec<u8>, fresh: DirId| {
+        let rescan = Scan::under(
+            tss_scan::Native::default(),
+            PathBuf::from(tss_scan::names::to_os(&path)),
+            ScanOptions::default(),
+            Arc::clone(ids),
+            fresh,
+        );
+        run_scan(&rescan, 1, 1, |m| engine.apply(m));
+        engine.wait_sorted();
+    };
+    let mut wrong = Vec::new();
+
+    for case in ["a new folder", "a folder the tree has"] {
+        let mut engine = native_with(&root, ScanOptions::default());
+        let _ = engine.take_finish();
+        let ids = ids(&engine);
+        let fresh = ids.next();
+        let path = if case == "a new folder" {
+            std::fs::create_dir(root.join("new")).expect("a folder");
+            let path = engine.graft(DirId::ROOT, b"new", fresh).expect("noted");
+            std::fs::remove_dir(root.join("new")).expect("gone");
+            path
+        } else {
+            let b = {
+                let tree = engine.tree().expect("a tree");
+                tree.children(DirId::ROOT).find(|&c| tree.name(c) == b"b").expect("b")
+            };
+            let path = engine.rescan(b, fresh).expect("taken out");
+            std::fs::remove_dir_all(root.join("b")).expect("gone");
+            path
+        };
+
+        // Act
+        scan_again(&mut engine, &ids, path, fresh);
+
+        // Assert: the scan ended, and is said to have, once; the tree, once
+        // the folder above is read again, as the watch has it read, what a
+        // scan of the disk has.
+        let finished = (engine.is_finished(), engine.take_finish(), engine.take_finish());
+        if finished != (true, Some(Finish::Below), None) {
+            wrong.push(format!("{case}: finished, its end, again: {finished:?}"));
+        }
+        let (own, batch) = tss_scan::listing(&tss_scan::Native::default(), &root).expect("listed");
+        engine.relist(DirId::ROOT, &own, &batch).expect("a tree");
+        if by_path(&engine) != by_path(&native_with(&root, ScanOptions::default())) {
+            let shown = |f: &[Folder]| -> Vec<String> {
+                f.iter()
+                    .map(|(p, t, files)| format!("{} {t:?} {}", String::from_utf8_lossy(p), files.len()))
+                    .collect()
+            };
+            let (tree, disk) = (
+                shown(&by_path(&engine)),
+                shown(&by_path(&native_with(&root, ScanOptions::default()))),
+            );
+            let differ: Vec<_> = tree.iter().filter(|t| !disk.contains(t)).collect();
+            wrong.push(format!("{case}: the tree has {differ:#?}, the disk {disk:#?}"));
+        }
+        if case == "a folder the tree has" {
+            std::fs::create_dir_all(root.join("b")).expect("b again");
+            std::fs::write(root.join("b/y.bin"), vec![1u8; 9_000]).expect("a file");
+        }
+    }
+
+    // Assert
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

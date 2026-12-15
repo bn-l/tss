@@ -1112,7 +1112,10 @@ impl Engine {
                 if let Built::Tree(tree) = &mut self.built {
                     tree.release_pending(parent);
                 }
+                // Its end is an end as any other's: whatever waits for the
+                // scans to end would otherwise wait for another folder's.
                 self.settle();
+                self.note_scanned();
                 return;
             }
             if let Built::Tree(tree) = &mut self.built {
