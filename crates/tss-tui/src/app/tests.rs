@@ -757,6 +757,36 @@ fn rows_hold(app: &App) -> bool {
 }
 
 #[test]
+fn the_largest_files_listed_then_another_tab_shown_nothing_spins_and_back_on_the_list_they_are_worked_out() {
+    // Arrange: the largest files below the top shown, worked out.
+    let mut app = App::new(crate::testing::scanned(3, 2_000), Options::default());
+    press(&mut app, KeyCode::Char('F'));
+    until(&mut app, |a| !a.list.working());
+
+    // Act: another tab, for a few frames; then the list's again.
+    press(&mut app, KeyCode::Char('2'));
+    for _ in 0..5 {
+        app.tick();
+        frame(&mut app);
+        app.now += 0.5;
+    }
+    let elsewhere = (app.list.working(), app.next_wake());
+    press(&mut app, KeyCode::Char('1'));
+    until(&mut app, |a| !a.list.working());
+    let rows = app.list.rows(app.view().expect("a tree"), app.cwd, app.now).len();
+
+    // Assert: off its tab, the list isn't being worked out, nor is the
+    // loop woken for a spinner; back on it, the files are listed again.
+    assert!(!elsewhere.0, "still working out a list no tab shows");
+    assert!(
+        elsewhere.1.is_none_or(|(_, why)| why != "a spinner"),
+        "{:?}",
+        elsewhere.1
+    );
+    assert!(rows > 0, "the largest files, back on the list's tab");
+}
+
+#[test]
 fn the_largest_files_list_drops_at_once_the_rows_a_fold_below_took_then_works_them_out_again() {
     // Arrange: the largest files below the top shown, and a memory limit
     // the tree is over.

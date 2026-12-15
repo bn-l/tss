@@ -77,9 +77,11 @@ impl<T: Send + 'static> Below<T> {
     {
         let mut changed = false;
         if of != self.of {
+            // None wanted, there is nothing to work out: it isn't working,
+            // so nothing waits on it, nor spins for it.
             *self = Below {
                 of,
-                stale: true,
+                stale: of.is_some(),
                 ..Below::default()
             };
             changed = true;

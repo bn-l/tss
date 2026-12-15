@@ -108,6 +108,19 @@ fn y_on_the_smart_tab_once_its_last_matches_are_deleted_copies_nothing_and_does_
     assert!(played.is_ok(), "{played:?}");
 }
 
+#[test]
+fn the_largest_files_listed_then_another_tab_shown_tss_settles() {
+    // Arrange: found by the fuzzer, shrunk: the largest files listed, then
+    // the Smart tab; the list's spinner turned, unseen, for good.
+    let steps = typed(&[KeyCode::Char('F'), KeyCode::Char('2')]);
+
+    // Act
+    let played = play(false, false, None, steps);
+
+    // Assert
+    assert!(played.is_ok(), "{played:?}");
+}
+
 fn config() -> Config {
     let from_env = Config::default();
     Config {
