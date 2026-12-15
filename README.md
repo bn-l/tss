@@ -5,7 +5,7 @@ tss shows you what’s taking up space on your disk. Browse folders by size, fin
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.svg">
-    <img alt="A home folder scan in tss. The user moves caches and build output to the Trash, then checks for duplicates." src="assets/demo-light.svg" width="100%">
+    <img alt="tss scans a home folder of a million items. Photos copied into Pictures show up as they arrive. Quit and opened again, tss shows the folder at once from its saved scan. The user moves caches and build output to the Trash, then replaces a duplicate video with a clone." src="assets/demo-light.svg" width="100%">
   </picture>
 </p>
 
