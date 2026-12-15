@@ -6,8 +6,9 @@
 //! most 2 while changes show only in the path and status bars, and none
 //! when nothing changes.
 //! Between passes it sleeps on the scan's queue, which the thread reading
-//! the keyboard wakes, so an idle tss uses no CPU. Every job on this thread
-//! is timed ([`crate::jobs`]).
+//! the keyboard wakes, so an idle tss uses no CPU; a loop going round and
+//! round with nothing to do is logged and counted ([`Spin`]). Every job on
+//! this thread is timed ([`crate::jobs`]).
 
 use std::collections::VecDeque;
 use std::io::{self, Stdout, Write, stdout};
@@ -46,6 +47,48 @@ const SCAN_FRAME: f64 = 0.1;
 /// While it changes only what the path and status bars show, at most this
 /// often.
 const ELSEWHERE_FRAME: f64 = 0.5;
+
+/// More passes than this in a second that read no input, applied none of
+/// the scan's messages, changed nothing and drew nothing, yet went straight
+/// round again without waiting, are the loop spinning: a pass that works
+/// takes milliseconds, and keys, frames and messages are fewer.
+pub(crate) const SPIN_MOST: u32 = 1_000;
+
+/// A wait shorter than this is going straight round again.
+const NO_WAIT: Duration = Duration::from_millis(1);
+
+/// Counts the loop's passes that did nothing and went straight round
+/// again, a second at a time. More than [`SPIN_MOST`] in one is the loop
+/// spinning, as when something says it is due at once and nothing then
+/// sees to it: the log says so, with what woke it, and
+/// [`crate::telemetry::Telemetry::spun`] counts it.
+#[derive(Default)]
+struct Spin {
+    began: f64,
+    idle: u32,
+}
+
+impl Spin {
+    /// A pass ends; `idle` if it did nothing and is going straight round.
+    fn pass(&mut self, app: &mut App, idle: bool) {
+        if app.now - self.began >= 1.0 {
+            self.began = app.now;
+            self.idle = 0;
+        }
+        if !idle {
+            return;
+        }
+        self.idle += 1;
+        if self.idle == SPIN_MOST {
+            app.telemetry.spun += 1;
+            warn!(
+                passes = SPIN_MOST,
+                woken_for = app.next_wake().map(|(_, why)| why),
+                "the interface loop is going round and round with nothing to do"
+            );
+        }
+    }
+}
 
 /// The times of the jobs on the interface thread, and of the background
 /// jobs, are logged this often, in seconds, and when the interface closes:
@@ -201,6 +244,7 @@ pub fn run_on(
         began: 0.0,
         applied: app.scanning_engine().progress().entries,
     };
+    let mut spin = Spin::default();
     app.set_waker(messages.waker());
     if let Some(watch) = &app.watch {
         let waker = messages.waker();
@@ -213,11 +257,15 @@ pub fn run_on(
             summarise();
         }
         window.tick(&mut app, &pending, messages.load());
+        // Whether this pass did anything: read input, applied the scan's
+        // messages, or changed the tree.
+        let mut did = false;
         loop {
             match events.try_recv() {
                 Ok((read, e)) => {
                     jobs::timed("input", || app.handle(&e));
                     timings.input(read, app.dirty);
+                    did = true;
                 }
                 Err(TryRecvError::Empty) => break,
                 // Nothing more can be read from the keyboard, so nothing
@@ -266,12 +314,13 @@ pub fn run_on(
                 );
             }
         }
-        jobs::timed("watch tick", || app.watch_tick());
+        did |= jobs::timed("watch tick", || app.watch_tick());
         let slice = Instant::now();
         while slice.elapsed() < SLICE {
             if let Some(m) = pending.pop_front() {
                 shown = shown.max(shown_by(&app, &m));
                 jobs::timed(kind(&m), || app.scanning_engine().apply(m));
+                did = true;
                 continue;
             }
             if !scan_open {
@@ -307,6 +356,7 @@ pub fn run_on(
         }
         let due_in = [frame_in, app.wake_in()].into_iter().flatten().reduce(f64::min);
         let wait = due_in.map_or(Duration::from_secs(3600), |d| Duration::from_secs_f64(d.max(0.0)));
+        spin.pass(&mut app, !did && wait < NO_WAIT);
         let waiting = Instant::now();
         if scan_open {
             let took = messages.take(&mut taken, wait);
@@ -344,6 +394,8 @@ pub struct Headless {
     buf: Buffer,
     /// When each frame was drawn.
     pub drawn: Vec<Instant>,
+    /// When each pass of the loop was made.
+    pub passes: Vec<Instant>,
     /// What the terminal says its colours are, when asked.
     colours: Option<Colours>,
 }
@@ -353,6 +405,7 @@ impl Headless {
         Headless {
             buf: Buffer::empty(area),
             drawn: Vec::new(),
+            passes: Vec::new(),
             colours: None,
         }
     }
@@ -380,6 +433,7 @@ impl Surface for Headless {
     }
 
     fn carry_out(&mut self, app: &mut App) -> io::Result<()> {
+        self.passes.push(Instant::now());
         for request in std::mem::take(&mut app.requests) {
             if let Request::Colours = request {
                 app.colours_answered(self.colours);

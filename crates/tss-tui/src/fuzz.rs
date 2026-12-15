@@ -195,6 +195,11 @@ enum Step {
     /// The OS says it lost track of changes, as macOS does when its events
     /// overflow: everything is scanned again behind the tree on screen.
     LostTrack,
+    /// The folder said changed again and again for a second, as in a long
+    /// replay or a build; after the OS lost track, if `lost`.
+    Storm {
+        lost: bool,
+    },
 }
 
 /// A key as pressed.
@@ -277,10 +282,14 @@ fn step(only_duplicates: bool, changes: bool) -> BoxedStrategy<Step> {
     ]
     .prop_map(|(w, h)| Step::Resize(w, h));
     if changes {
-        prop_oneof![16 => burst, 1 => resize, 2 => change(), 1 => Just(Step::LostTrack)].boxed()
+        prop_oneof![16 => burst, 1 => resize, 2 => change(), 1 => Just(Step::LostTrack), 1 => storm()].boxed()
     } else {
-        prop_oneof![16 => burst, 1 => resize, 1 => Just(Step::LostTrack)].boxed()
+        prop_oneof![16 => burst, 1 => resize, 1 => Just(Step::LostTrack), 1 => storm()].boxed()
     }
+}
+
+fn storm() -> impl Strategy<Value = Step> {
+    any::<bool>().prop_map(|lost| Step::Storm { lost })
 }
 
 /// The OS loses track, and the user acts at once, each key read without
@@ -793,6 +802,22 @@ impl Script {
                 rescan_all: true,
                 ..tss_watch::Changes::default()
             }),
+            Step::Storm { lost } => {
+                let (feed, root) = (self.feed.clone(), self.world.root.clone());
+                feed.send(tss_watch::Changes {
+                    rescan_all: lost,
+                    ..tss_watch::Changes::default()
+                });
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        feed.send(tss_watch::Changes {
+                            dirs: [root.clone()].into(),
+                            ..tss_watch::Changes::default()
+                        });
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+            }
         }
         self.unchecked = true;
         self.waker.wake();
@@ -821,6 +846,14 @@ impl Surface for Script {
         }
         if self.broken.is_some() || self.done {
             app.quit = true;
+            return Ok(());
+        }
+        if app.telemetry.spun > 0 {
+            let why = app.next_wake().map(|(_, why)| why);
+            self.fail(
+                app,
+                format!("the loop went round and round with nothing to do, woken for {why:?}"),
+            );
             return Ok(());
         }
         let quiet = quiet(app);

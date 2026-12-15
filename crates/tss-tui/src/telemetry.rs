@@ -53,6 +53,11 @@ pub struct Live {
 pub struct Telemetry {
     /// What the watch has brought since the last minute's line.
     pub live: Live,
+    /// Seconds in which the loop went round more than
+    /// [`crate::run::SPIN_MOST`] times without waiting, with nothing to
+    /// do: spinning, as when something says it is due at once and
+    /// nothing then sees to it.
+    pub spun: u64,
     /// The last reading, and when it was taken, in the interface's seconds.
     last: Option<(f64, Usage)>,
     /// The footprint last logged as a high, and when a line was last
@@ -66,6 +71,7 @@ impl Default for Telemetry {
     fn default() -> Telemetry {
         Telemetry {
             live: Live::default(),
+            spun: 0,
             last: None,
             high: 0,
             logged: f64::NEG_INFINITY,

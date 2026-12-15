@@ -52,10 +52,18 @@ impl Hands {
     }
 }
 
+/// The interface as a run ended, and when each frame was drawn and each
+/// pass of the loop made, counted from when the loop started.
+struct Ran {
+    app: App,
+    drawn: Vec<Duration>,
+    passes: Vec<Duration>,
+}
+
 /// Runs the interface on a generated tree, `prepare`d, while `script` runs
-/// beside it, then quits. Returns the interface as it ended, and when each
-/// frame was drawn, counted from when the loop started.
-fn run_beside(prepare: impl FnOnce(&mut App), script: impl FnOnce(&Hands) + Send + 'static) -> (App, Vec<Duration>) {
+/// beside it, then quits. Whatever the script does, the loop must never
+/// have gone round and round with nothing to do.
+fn run_beside(prepare: impl FnOnce(&mut App), script: impl FnOnce(&Hands) + Send + 'static) -> Ran {
     let (engine, sim, ids) = scan(11, 4_000);
     let (send, receive) = queue::bounded(64);
     let (watch, feed) = Watch::manual(Path::new("home"), Reach::Whole);
@@ -85,8 +93,16 @@ fn run_beside(prepare: impl FnOnce(&mut App), script: impl FnOnce(&Hands) + Send
     beside.join().expect("the script ran");
     // The scan's queue stays open, as the rescanner keeps it in tss.
     drop(send);
-    let drawn = surface.drawn.iter().map(|t| t.duration_since(started)).collect();
-    (app, drawn)
+    assert_eq!(
+        app.telemetry.spun, 0,
+        "the loop went round and round with nothing to do"
+    );
+    let since = |at: &[Instant]| at.iter().map(|t| t.duration_since(started)).collect();
+    Ran {
+        drawn: since(&surface.drawn),
+        passes: since(&surface.passes),
+        app,
+    }
 }
 
 /// The frames drawn from `from` to `to` seconds after the loop started.
@@ -97,7 +113,7 @@ fn between(drawn: &[Duration], from: f64, to: f64) -> usize {
 #[test]
 fn with_nothing_changing_no_frame_is_drawn() {
     // Act: the first frames, then two seconds of nothing.
-    let (_, drawn) = run_beside(|_| {}, |_| std::thread::sleep(Duration::from_millis(2_600)));
+    let drawn = run_beside(|_| {}, |_| std::thread::sleep(Duration::from_millis(2_600))).drawn;
 
     // Assert
     assert!(!drawn.is_empty(), "the first frame");
@@ -117,7 +133,7 @@ fn a_mouse_moving_over_the_screen_draws_nothing_and_isnt_timed_as_input_waiting_
         hands.press(KeyCode::Down);
         std::thread::sleep(Duration::from_millis(300));
     };
-    let (_, drawn) = run_beside(|_| {}, script);
+    let drawn = run_beside(|_| {}, script).drawn;
     let record = jobs::take();
 
     // Assert: no frame for the move, and the key's came at once: the
@@ -159,7 +175,7 @@ fn changes_only_outside_the_folder_on_screen_draw_at_most_two_frames_a_second() 
         }
         std::thread::sleep(Duration::from_millis(600));
     };
-    let (_, drawn) = run_beside(prepare, script);
+    let drawn = run_beside(prepare, script).drawn;
 
     // Assert: from when changes start to come in, half a second after the
     // first, to when the last has been read.
@@ -179,11 +195,36 @@ fn a_fresh_scan_of_everything_that_finishes_within_one_pass_is_still_noticed() {
         });
         std::thread::sleep(Duration::from_millis(1_500));
     };
-    let (app, _) = run_beside(|_| {}, script);
+    let app = run_beside(|_| {}, script).app;
 
     // Assert: it took the tree's place, so nothing waits on it.
     assert!(app.incoming.is_none(), "the fresh scan never took the tree's place");
     assert!(!app.scanning());
+}
+
+#[test]
+fn while_changes_keep_coming_after_the_os_lost_track_the_loop_sleeps_until_each_comes_rather_than_spin() {
+    // Act: the OS loses track of changes, and a folder goes on changing
+    // every 50 ms for a second and a half, as in a long replay or a build.
+    let script = |hands: &Hands| {
+        std::thread::sleep(Duration::from_millis(300));
+        hands.feed.send(Changes {
+            rescan_all: true,
+            ..Changes::default()
+        });
+        for _ in 0..30 {
+            hands.changed(Path::new("home"));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(1_000));
+    };
+    let ran = run_beside(|_| {}, script);
+
+    // Assert: woken for each change and each frame, about 30 times, not
+    // thousands; and once they stopped, everything scanned again.
+    let passes = between(&ran.passes, 0.4, 1.8);
+    assert!(passes < 300, "{passes} passes of the loop in 1.4 seconds");
+    assert!(ran.app.incoming.is_none() && !ran.app.scanning());
 }
 
 #[test]

@@ -1807,14 +1807,24 @@ impl App {
     /// When the next frame is due for something that changes by itself: a
     /// message running out, or the scan's progress.
     pub fn wake_in(&self) -> Option<f64> {
-        let mut soonest: Option<f64> = None;
-        let mut due = |s: f64| soonest = Some(soonest.map_or(s, |t| t.min(s)));
+        self.next_wake().map(|(due, _)| due)
+    }
+
+    /// As [`App::wake_in`], with what the wake is for: what the log names
+    /// should the loop spin, woken at once again and again for it.
+    pub fn next_wake(&self) -> Option<(f64, &'static str)> {
+        let mut soonest: Option<(f64, &'static str)> = None;
+        let mut due = |s: f64, why: &'static str| {
+            if soonest.is_none_or(|(t, _)| s < t) {
+                soonest = Some((s, why));
+            }
+        };
         // Quitting once a job stopped for it has ended: at once.
         if self.quit {
-            due(0.0);
+            due(0.0, "quitting");
         }
         if self.job_running() {
-            due(0.05);
+            due(0.05, "a delete or replace");
         }
         // Changes gathered are read in once they have stopped coming, and
         // only once nothing holds them up.
@@ -1822,38 +1832,43 @@ impl App {
             && !self.scanning()
             && let Some(gathered) = self.gathered_in()
         {
-            due(gathered);
+            due(gathered, "changes gathered");
         }
         // Listings left for the next pass, read in a slice at a time, and
         // the same for the Duplicates tab's readers.
-        if !self.listings.1.is_empty() || self.dupes.as_ref().is_some_and(crate::duplicates::Dupes::behind) {
-            due(0.0);
+        if !self.listings.1.is_empty() {
+            due(0.0, "listings left");
+        }
+        if self.dupes.as_ref().is_some_and(crate::duplicates::Dupes::behind) {
+            due(0.0, "the duplicates search");
         }
         // A scan running long enough for the status bar to say so.
         if let Some(at) = self.scanning_since.filter(|_| self.scanning())
             && !self.scanning_shown()
         {
-            due((at + SCANNING_SHOWN_AFTER - self.now).max(0.0));
+            due((at + SCANNING_SHOWN_AFTER - self.now).max(0.0), "the scan shown");
         }
         // The tab bar's spinners turn, whatever shows.
         if self.spinning() {
-            due(crate::ui::SPIN_STEP - self.now.rem_euclid(crate::ui::SPIN_STEP));
+            due(
+                crate::ui::SPIN_STEP - self.now.rem_euclid(crate::ui::SPIN_STEP),
+                "a spinner",
+            );
         }
         // Figures out of date, waiting for their pace.
-        for wake in [
-            self.smart.wake_in(self.now),
-            self.info_breakdown.wake_in(self.now),
-            self.list.wake_in(self.now),
-            self.space.wake_in(self.now),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            due(wake);
+        for (wake, why) in [
+            (self.smart.wake_in(self.now), "the Smart tab"),
+            (self.info_breakdown.wake_in(self.now), "the info panel"),
+            (self.list.wake_in(self.now), "the largest files"),
+            (self.space.wake_in(self.now), "the room left"),
+        ] {
+            if let Some(wake) = wake {
+                due(wake, why);
+            }
         }
         // A message's end: `tick` clears it.
         if let Some((_, at)) = &self.message {
-            due((MESSAGE_SECS - (self.now - at)).max(0.0));
+            due((MESSAGE_SECS - (self.now - at)).max(0.0), "a message");
         }
         soonest
     }
