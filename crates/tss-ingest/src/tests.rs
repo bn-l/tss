@@ -301,11 +301,69 @@ fn by_path(engine: &Engine) -> Vec<Folder> {
 
 /// A scan of the real folder `root`.
 fn real(root: &std::path::Path) -> Engine {
-    let scan = Scan::new(tss_scan::portable::Portable, root.to_owned(), ScanOptions::default());
+    real_with(root, ScanOptions::default())
+}
+
+/// A scan of the real folder `root` as tss scans one, by the system's own
+/// calls.
+#[cfg(unix)]
+fn native_with(root: &std::path::Path, options: ScanOptions) -> Engine {
+    let scan = Scan::new(tss_scan::Native::default(), root.to_owned(), options);
     let mut engine = Engine::new(&tss_scan::names::to_bytes(root.as_os_str()), Keep::Tree);
     run_scan(&scan, 2, 1, |m| engine.apply(m));
     engine.wait_sorted();
     engine
+}
+
+fn real_with(root: &std::path::Path, options: ScanOptions) -> Engine {
+    let scan = Scan::new(tss_scan::portable::Portable, root.to_owned(), options);
+    let mut engine = Engine::new(&tss_scan::names::to_bytes(root.as_os_str()), Keep::Tree);
+    run_scan(&scan, 2, 1, |m| engine.apply(m));
+    engine.wait_sorted();
+    engine
+}
+
+#[cfg(unix)]
+#[test]
+fn following_links_a_folder_scanned_again_follows_none_back_up_to_a_folder_above_it() {
+    // Arrange: links followed (-L); in `real/sub`, `up`, a link back to
+    // the top, which a scan of the whole tree knows for a loop.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().canonicalize().expect("its path").join("tree");
+    std::fs::create_dir_all(root.join("real/sub")).expect("folders");
+    std::fs::write(root.join("real/sub/a.bin"), vec![1u8; 40_000]).expect("a file");
+    std::fs::write(root.join("big.bin"), vec![2u8; 400_000]).expect("a file");
+    std::os::unix::fs::symlink(&root, root.join("real/sub/up")).expect("a link");
+    let follow = ScanOptions {
+        follow_symlinks: true,
+        ..ScanOptions::default()
+    };
+    let mut engine = native_with(&root, follow.clone());
+    let real = {
+        let tree = engine.tree().expect("a tree");
+        tree.children(DirId::ROOT)
+            .find(|&c| tree.name(c) == b"real")
+            .expect("real")
+    };
+    let ids = Arc::new(tss_scan::DirIds::starting_at(DirId(
+        engine.tree().expect("a tree").dir_capacity() as u32,
+    )));
+
+    // Act: `real` scanned again.
+    let fresh = ids.next();
+    let path = engine.rescan(real, fresh).expect("taken out");
+    let rescan = Scan::under(
+        tss_scan::Native::default(),
+        PathBuf::from(tss_scan::names::to_os(&path)),
+        follow.clone(),
+        Arc::clone(&ids),
+        fresh,
+    );
+    run_scan(&rescan, 1, 1, |m| engine.apply(m));
+    engine.wait_sorted();
+
+    // Assert: as a scan of the whole tree has it.
+    assert_eq!(by_path(&engine), by_path(&native_with(&root, follow)));
 }
 
 #[test]

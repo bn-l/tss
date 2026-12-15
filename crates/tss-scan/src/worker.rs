@@ -138,6 +138,35 @@ impl Lineage {
     fn holds(lineage: &Option<Arc<Lineage>>, device: u64, inode: u64) -> bool {
         std::iter::successors(lineage.as_deref(), |l| l.up.as_deref()).any(|l| (l.device, l.inode) == (device, inode))
     }
+
+    /// The folders above `path`, the nearest first: a link to one of them
+    /// from inside a folder scanned again is a loop, as it is in a scan of
+    /// the whole tree, which has them above it.
+    fn above(path: &std::path::Path) -> Option<Arc<Lineage>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let whole = std::path::absolute(path).ok()?;
+            let mut up = None;
+            let mut folders: Vec<&std::path::Path> = whole.ancestors().skip(1).collect();
+            folders.reverse();
+            for folder in folders {
+                if let Ok(m) = std::fs::metadata(folder) {
+                    up = Some(Arc::new(Lineage {
+                        device: m.dev(),
+                        inode: m.ino(),
+                        up,
+                    }));
+                }
+            }
+            up
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    }
 }
 
 /// A directory being read, shared by the worker listing it, the blocks it
@@ -833,7 +862,7 @@ impl<B: Backend> Worker<B> {
                     lineage: scan.options.follow_symlinks.then(|| {
                         let up = match &from {
                             From::Parent { parent, .. } => parent.lineage.clone(),
-                            From::Root(_) => None,
+                            From::Root(path) => Lineage::above(path),
                         };
                         Arc::new(Lineage {
                             device: identity.0,
