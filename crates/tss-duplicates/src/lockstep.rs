@@ -141,6 +141,8 @@ struct Member<F> {
     reading: bool,
     /// The hashes of its first bytes, to each block's end, as it is read.
     prefixes: Vec<Prefix>,
+    /// The hash of its last [`END`] bytes, if read this run.
+    end: Option<Prefix>,
     /// Which stored copy of its bytes it is ([`Candidate::data`]), read as
     /// it is opened.
     data: Option<(u64, u64)>,
@@ -160,6 +162,11 @@ fn files<F>(members: &[Member<F>]) -> usize {
 }
 
 impl<F> Member<F> {
+    /// The hash of its last [`END`] bytes: read this run, or learned before.
+    fn end(&self) -> Option<Prefix> {
+        self.end.or_else(|| self.learned.as_ref()?.end)
+    }
+
     /// It isn't read, its whole hash being known from what was learned.
     fn known_whole(&self) -> bool {
         !self.reading && self.learned.as_ref().is_some_and(|l| l.whole.is_some())
@@ -329,11 +336,11 @@ fn read_all<F>(
 }
 
 /// Splits each of `sets`, files of `size` bytes read to `offset`, by their
-/// last [`END`] bytes, where enough is left to be worth it. A file alone,
-/// which is set apart next anyway, is left as it is, as is a set holding a
-/// file whose whole hash was learned: that file would be opened only to read
-/// its end, and isn't read at all otherwise. Files that can't be read go to
-/// `failed`.
+/// last [`END`] bytes' hash, where enough is left to be worth it: learned
+/// before, or read now. A file alone, which is set apart next anyway, is
+/// left as it is, as is a set holding a file whose whole hash was learned
+/// and its end not: that file would be opened only to read its end, and
+/// isn't read at all otherwise. Files that can't be read go to `failed`.
 #[allow(clippy::too_many_arguments)]
 fn split_by_end<S: Source>(
     source: &S,
@@ -352,7 +359,7 @@ fn split_by_end<S: Source>(
     }
     let mut out = Vec::with_capacity(sets.len());
     for mut set in sets {
-        if files(&set) < 2 || set.iter().any(Member::known_whole) {
+        if files(&set) < 2 || set.iter().any(|m| m.known_whole() && m.end().is_none()) {
             out.push(set);
             continue;
         }
@@ -361,12 +368,16 @@ fn split_by_end<S: Source>(
             .par_iter_mut()
             .zip(buf.par_chunks_mut(END))
             .map(|(m, end)| {
+                if m.end().is_some() {
+                    return Ok(END);
+                }
                 if m.file.is_none() {
                     m.file = Some(reopen_member(source, m, size)?);
                 }
                 let n = source.read_at(m.file.as_mut().expect("opened above"), size - END as u64, end)?;
                 if n == END {
                     read.fetch_add(END as u64, Ordering::Relaxed);
+                    m.end = Some(prefix(&blake3::hash(end)));
                 }
                 if !keep_open {
                     m.file = None;
@@ -374,10 +385,10 @@ fn split_by_end<S: Source>(
                 Ok(n)
             })
             .collect();
-        let mut by_end: HashMap<&[u8], Vec<Member<S::File>>> = HashMap::new();
-        for ((m, end), got) in set.into_iter().zip(buf.chunks(END)).zip(got) {
+        let mut by_end: HashMap<Prefix, Vec<Member<S::File>>> = HashMap::new();
+        for (m, got) in set.into_iter().zip(got) {
             if let Some(m) = read_all(m, got, END, failed) {
-                by_end.entry(end).or_default().push(m);
+                by_end.entry(m.end().expect("learned or read")).or_default().push(m);
             }
         }
         out.extend(by_end.into_values());
@@ -444,6 +455,7 @@ pub fn lockstep<S: Source>(
                 learned: Some(learned),
                 reading: false,
                 prefixes: Vec::new(),
+                end: None,
                 data: None,
                 looked: true,
                 clones: Vec::new(),
@@ -477,6 +489,7 @@ pub fn lockstep<S: Source>(
                     reading: learned.is_none(),
                     learned,
                     prefixes: Vec::new(),
+                    end: None,
                     data,
                     looked: false,
                     clones: Vec::new(),
@@ -935,12 +948,15 @@ impl<'scope, 'env, S: Source> Ahead<'scope, 'env, S> {
 /// clones, which hold the same bytes, `whole` its hash if it was read to
 /// the end.
 fn remember<F>(cache: Option<&HashCache>, m: Member<F>, whole: Option<blake3::Hash>) {
-    let (Some(cache), true) = (cache, m.reading) else {
+    // Its last bytes read alone, it is remembered for those: what was
+    // learned of it before stays.
+    let (Some(cache), true) = (cache, m.reading || m.end.is_some()) else {
         return;
     };
     let learned = Learned {
         prefixes: m.prefixes,
         whole,
+        end: m.end,
     };
     for key in std::iter::once(m.key).chain(m.clones.iter().map(|c| c.key)).flatten() {
         cache.learn(key, learned.clone());

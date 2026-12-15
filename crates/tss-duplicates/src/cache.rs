@@ -41,11 +41,18 @@ use tracing::{info, warn};
 use crate::Identity;
 
 /// The file's first bytes, and the version of its layout: the hashes of
-/// files' first bytes too. An older cache is dropped and built again.
-const MAGIC: &[u8; 8] = b"tsshash3";
-/// Device (8), inode (16), length (8), two times (32), day (4), whether a
-/// whole hash follows (1), how many prefixes do (1).
+/// files' first bytes and last bytes too. A cache of the version before,
+/// [`BEFORE_ENDS`], reads as one whose entries learned no last bytes; an
+/// older one is dropped and built again.
+const MAGIC: &[u8; 8] = b"tsshash4";
+const BEFORE_ENDS: &[u8; 8] = b"tsshash3";
+/// Device (8), inode (16), length (8), two times (32), day (4), which
+/// hashes follow ([`WHOLE`], [`END`]) (1), how many prefixes do (1).
 const HEAD: usize = 8 + 16 + 8 + 16 * 2 + 4 + 2;
+/// An entry's whole hash follows its head.
+const WHOLE: u8 = 1;
+/// Its last bytes' hash follows its prefixes.
+const END: u8 = 2;
 /// A prefix's hash is kept to 16 bytes: it is only compared with another
 /// file's of the same length, never trusted alone.
 pub type Prefix = [u8; 16];
@@ -79,6 +86,10 @@ pub struct Learned {
     pub prefixes: Vec<Prefix>,
     /// Its whole contents' hash, if it was read to the end.
     pub whole: Option<blake3::Hash>,
+    /// The hash of its last bytes, lockstep's [`crate::lockstep::END`], if
+    /// they were read to tell it apart from files of its size: told apart
+    /// by them once, it is again without being read.
+    pub end: Option<Prefix>,
 }
 
 impl Learned {
@@ -88,6 +99,7 @@ impl Learned {
             self.prefixes = other.prefixes;
         }
         self.whole = other.whole.or(self.whole);
+        self.end = other.end.or(self.end);
     }
 }
 
@@ -132,6 +144,8 @@ struct Packed {
     key: PackedKey,
     whole: [u8; 32],
     has_whole: bool,
+    /// Its last bytes' hash follows its prefixes in [`Store::prefixes`].
+    has_end: bool,
     /// Its prefixes in [`Store::prefixes`]: where they start, how many.
     prefixes_at: u32,
     prefix_count: u8,
@@ -196,10 +210,17 @@ impl Store {
         &self.prefixes[at..at + usize::from(p.prefix_count)]
     }
 
+    /// Its last bytes' hash, if learned.
+    fn end_of(&self, p: &Packed) -> Option<Prefix> {
+        p.has_end
+            .then(|| self.prefixes[p.prefixes_at as usize + usize::from(p.prefix_count)])
+    }
+
     fn learned_of(&self, p: &Packed) -> Learned {
         Learned {
             prefixes: self.prefixes_of(p).to_vec(),
             whole: p.has_whole.then(|| blake3::Hash::from_bytes(p.whole)),
+            end: self.end_of(p),
         }
     }
 }
@@ -292,7 +313,7 @@ impl HashCache {
         let len = file.metadata().map_or(0, |m| m.len());
         let mut r = io::BufReader::with_capacity(1 << 16, file);
         let mut magic = [0u8; MAGIC.len()];
-        if r.read_exact(&mut magic).is_err() || magic != *MAGIC {
+        if r.read_exact(&mut magic).is_err() || (magic != *MAGIC && magic != *BEFORE_ENDS) {
             warn!(path = %self.path.display(), "the hash cache isn't one tss wrote, so starting without it");
             return Store::default();
         }
@@ -402,8 +423,8 @@ impl HashCache {
         self.learn(
             key,
             Learned {
-                prefixes: Vec::new(),
                 whole: Some(hash),
+                ..Learned::default()
             },
         );
     }
@@ -434,12 +455,13 @@ impl HashCache {
                     continue;
                 }
                 let whole = p.has_whole.then_some(&p.whole);
-                encode(w, &p.key.key(), whole, store.prefixes_of(p), used)?;
+                let end = store.end_of(p);
+                encode(w, &p.key.key(), whole, store.prefixes_of(p), end.as_ref(), used)?;
                 held += 1;
             }
             for (key, (learned, used)) in map.iter().filter(|(_, (_, used))| *used >= oldest) {
                 let whole = learned.whole.as_ref().map(blake3::Hash::as_bytes);
-                encode(w, key, whole, &learned.prefixes, *used)?;
+                encode(w, key, whole, &learned.prefixes, learned.end.as_ref(), *used)?;
                 held += 1;
             }
             Ok(())
@@ -477,10 +499,12 @@ impl Store {
         let prefix_count = u8::try_from(learned.prefixes.len().min(PREFIXES)).expect("PREFIXES fits a byte");
         self.prefixes
             .extend_from_slice(&learned.prefixes[..usize::from(prefix_count)]);
+        self.prefixes.extend(learned.end);
         self.packed.push(Packed {
             key: k,
             whole: learned.whole.map_or([0; 32], |h| *h.as_bytes()),
             has_whole: learned.whole.is_some(),
+            has_end: learned.end.is_some(),
             prefixes_at,
             prefix_count,
             used: AtomicU32::new(used),
@@ -558,9 +582,17 @@ fn today() -> u32 {
     u32::try_from(tss_os::time::unix_now().max(0) / 86_400).unwrap_or(u32::MAX)
 }
 
-/// Writes one entry: its key, the day it was last used, whether a whole
-/// hash follows and how many prefixes do, then those.
-fn encode(w: &mut impl Write, key: &Key, whole: Option<&[u8; 32]>, prefixes: &[Prefix], used: u32) -> io::Result<()> {
+/// Writes one entry: its key, the day it was last used, which hashes follow
+/// and how many prefixes do, then those: its whole hash, its prefixes, its
+/// last bytes' hash.
+fn encode(
+    w: &mut impl Write,
+    key: &Key,
+    whole: Option<&[u8; 32]>,
+    prefixes: &[Prefix],
+    end: Option<&Prefix>,
+    used: u32,
+) -> io::Result<()> {
     let prefixes = &prefixes[..prefixes.len().min(PREFIXES)];
     let mut head = [0u8; HEAD];
     head[0..8].copy_from_slice(&key.identity.device.to_le_bytes());
@@ -569,13 +601,13 @@ fn encode(w: &mut impl Write, key: &Key, whole: Option<&[u8; 32]>, prefixes: &[P
     head[32..48].copy_from_slice(&key.stamp.modified.to_le_bytes());
     head[48..64].copy_from_slice(&key.stamp.changed.to_le_bytes());
     head[64..68].copy_from_slice(&used.to_le_bytes());
-    head[68] = u8::from(whole.is_some());
+    head[68] = if whole.is_some() { WHOLE } else { 0 } | if end.is_some() { END } else { 0 };
     head[69] = prefixes.len() as u8;
     w.write_all(&head)?;
     if let Some(whole) = whole {
         w.write_all(whole)?;
     }
-    for p in prefixes {
+    for p in prefixes.iter().chain(end) {
         w.write_all(p)?;
     }
     Ok(())
@@ -610,14 +642,14 @@ fn read_entry(r: &mut impl Read) -> io::Result<Option<(Key, Learned, u32)>> {
         },
     };
     let used = u32::from_le_bytes(head[64..68].try_into().expect("4 bytes"));
-    let (has_whole, count) = (head[68], usize::from(head[69]));
-    if has_whole > 1 || count > PREFIXES {
+    let (follow, count) = (head[68], usize::from(head[69]));
+    if follow & !(WHOLE | END) != 0 || count > PREFIXES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "an entry says more than it may",
         ));
     }
-    let whole = if has_whole == 1 {
+    let whole = if follow & WHOLE != 0 {
         let mut w = [0u8; 32];
         r.read_exact(&mut w)?;
         Some(blake3::Hash::from_bytes(w))
@@ -628,5 +660,12 @@ fn read_entry(r: &mut impl Read) -> io::Result<Option<(Key, Learned, u32)>> {
     for p in &mut prefixes {
         r.read_exact(p)?;
     }
-    Ok(Some((key, Learned { prefixes, whole }, used)))
+    let end = if follow & END != 0 {
+        let mut e = [0u8; 16];
+        r.read_exact(&mut e)?;
+        Some(e)
+    } else {
+        None
+    };
+    Ok(Some((key, Learned { prefixes, whole, end }, used)))
 }

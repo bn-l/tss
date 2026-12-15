@@ -829,13 +829,13 @@ mod caching {
         let paranoid = look_with(&paths[..2], &file, true);
 
         // Assert: the copies read once, and their ends checked, then not at
-        // all; c.bin, never seen whole, read whole beside them, as their
-        // ends would have to be opened to check its end. Paranoid, nothing
+        // all; c.bin, never seen, read to its first block and its end, by
+        // which it is told apart from theirs, remembered. Paranoid, nothing
         // remembered stands in for reading.
         let ab = vec![vec!["a.bin".to_owned(), "b.bin".to_owned()]];
         assert_eq!(first, (ab.clone(), 2 * (size + END) as u64));
         assert_eq!(second, (ab.clone(), 0));
-        assert_eq!(with_c, (ab.clone(), size as u64));
+        assert_eq!(with_c, (ab.clone(), (crate::lockstep::FIRST_BLOCK + END) as u64));
         assert_eq!(paranoid, (ab, 2 * (size + END) as u64));
         #[cfg(unix)]
         {
@@ -876,7 +876,7 @@ mod caching {
     }
 
     #[test]
-    fn a_second_look_at_files_told_apart_by_their_end_reads_only_their_ends() {
+    fn a_second_look_at_files_told_apart_by_their_end_reads_nothing() {
         // Arrange: a.bin and b.bin of one size, differing in their last
         // byte, so the first look tells them apart by their ends.
         let dir = tempfile::tempdir().expect("a temporary folder");
@@ -894,11 +894,10 @@ mod caching {
         let second = look(&paths, &file);
 
         // Assert: the first look reads their first blocks and ends; the
-        // second knows their first blocks, so reads only their ends, not
-        // both whole, as it would if what the cache can't say were read.
+        // second knows both, so reads nothing.
         let (block, end) = (crate::lockstep::FIRST_BLOCK as u64, END as u64);
         assert_eq!(first, (Vec::new(), 2 * (block + end)));
-        assert_eq!(second, (Vec::new(), 2 * end));
+        assert_eq!(second, (Vec::new(), 0));
     }
 
     #[test]
@@ -1245,7 +1244,8 @@ mod caching {
     }
 
     /// What is learned of file number `i` of the round trip: most a whole
-    /// hash, one in ten only prefixes, one in ten both.
+    /// hash, one in ten only prefixes, one in ten both and its last bytes,
+    /// one in ten prefixes and its last bytes.
     fn learned_of(i: u64) -> crate::cache::Learned {
         let prefixes = |n: u64| {
             (0..n)
@@ -1253,20 +1253,56 @@ mod caching {
                 .collect()
         };
         let whole = Some(remembered(i).1);
+        let end = Some(crate::cache::prefix(&blake3::hash(&i.to_be_bytes())));
         match i % 10 {
             0 => crate::cache::Learned {
                 prefixes: prefixes(3),
                 whole: None,
+                end: None,
             },
             1 => crate::cache::Learned {
                 prefixes: prefixes(2),
                 whole,
+                end,
+            },
+            2 => crate::cache::Learned {
+                prefixes: prefixes(1),
+                whole: None,
+                end,
             },
             _ => crate::cache::Learned {
                 prefixes: Vec::new(),
                 whole,
+                end: None,
             },
         }
+    }
+
+    #[test]
+    fn a_cache_from_before_last_bytes_were_kept_reads_back_whole_knowing_none() {
+        // Arrange: whole hashes and prefixes alone, saved, then labelled as
+        // the version before, which wrote them so.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let file = dir.path().join("hashes.bin");
+        let before = |i: u64| crate::cache::Learned {
+            end: None,
+            ..learned_of(i)
+        };
+        let first = HashCache::at(file.clone());
+        for i in 0..1_000 {
+            first.learn(remembered(i).0, before(i));
+        }
+        first.save().expect("saved");
+        drop(first);
+        let mut bytes = std::fs::read(&file).expect("saved");
+        bytes[..8].copy_from_slice(b"tsshash3");
+        std::fs::write(&file, bytes).expect("written");
+
+        // Act
+        let cache = HashCache::at(file);
+
+        // Assert
+        assert!((0..1_000).all(|i| cache.learned(&remembered(i).0) == Some(before(i))));
     }
 
     #[test]
@@ -1290,6 +1326,7 @@ mod caching {
         let more = |i: u64| crate::cache::Learned {
             prefixes: learned_of(i ^ 1).prefixes,
             whole: Some(blake3::hash(&i.to_be_bytes())),
+            end: None,
         };
         for i in (0..FILES).step_by(1_000).chain(FILES..FILES + 1_000) {
             cache.learn(remembered(i).0, more(i));
