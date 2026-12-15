@@ -20,7 +20,7 @@ mod tests;
 pub use builtin::RULES;
 pub use matcher::{At, Changed, Found, Refound, Rules};
 pub use places::Places;
-pub use suggest::{Checks, Why, suggest, tracked_by_git};
+pub use suggest::{Checks, Why, guarded_inside, suggest, tracked_by_git};
 
 /// An operating system a rule's paths are known on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

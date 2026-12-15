@@ -1550,7 +1550,7 @@ pub static RULES: &[Rule] = &[
             exclude: ByOs::NONE,
             stop_descent: false,
             top_most: false,
-            siblings: &[&["{name_stem}"]],
+            siblings: &[&["{name_stem}/"]],
             children: &[],
             markers: &[],
             larger_than: 1048576,

@@ -39,6 +39,39 @@ impl Checks {
     }
 }
 
+impl Checks {
+    /// With the programs the matches `inside` it name as well: deleting it
+    /// deletes them, so any running holds it back as it does them.
+    pub fn with_inside<'a>(mut self, inside: impl IntoIterator<Item = &'a Found>, running: &HashSet<String>) -> Checks {
+        self.running = self.running.or_else(|| {
+            inside
+                .into_iter()
+                .flat_map(|f| f.rule.guard.not_running)
+                .copied()
+                .find(|p| running.contains(*p))
+        });
+        self
+    }
+}
+
+/// For each of `found` holding others, by its place in it, those inside it
+/// whose rules name programs that mustn't run, by theirs.
+pub fn guarded_inside(found: &[Found]) -> HashMap<usize, Vec<usize>> {
+    let at: HashMap<&Path, usize> = found.iter().enumerate().map(|(i, f)| (f.path.as_path(), i)).collect();
+    let mut out: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (j, f) in found.iter().enumerate() {
+        if f.rule.guard.not_running.is_empty() {
+            continue;
+        }
+        for above in f.path.ancestors().skip(1) {
+            if let Some(&i) = at.get(above) {
+                out.entry(i).or_default().push(j);
+            }
+        }
+    }
+    out
+}
+
 /// Whether a match is suggested, or why not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {

@@ -315,10 +315,12 @@ fn work(
         let mut kept = HashMap::new();
         let mut items = Vec::with_capacity(found.len());
         let shared = Arc::new(found.clone());
-        for f in found {
+        let inside = tss_smart::guarded_inside(&shared);
+        for (i, f) in found.into_iter().enumerate() {
             if cancel.is_cancelled() {
                 return None;
             }
+            let within = inside.get(&i).into_iter().flatten().map(|&j| &shared[j]);
             let checks = Checks::of(&f, &running, |p| {
                 if f.scanning {
                     return false;
@@ -326,7 +328,8 @@ fn work(
                 let tracked = asked.get(p).copied().unwrap_or(false);
                 kept.insert(p.to_owned(), tracked);
                 tracked
-            });
+            })
+            .with_inside(within, &running);
             let protected = deleter
                 .as_ref()
                 .and_then(|d| d.protect().refuses(&f.path))
@@ -774,13 +777,21 @@ fn delete(app: &mut App, asking: crate::delete::Asking) {
         app.marks.iter().copied().collect()
     };
     let wanted: HashSet<Item> = items.iter().copied().collect();
-    let again: Vec<(Item, Found)> = s
+    // Each with the matches inside it whose programs mustn't run: deleting
+    // it deletes them too.
+    let all: Vec<Found> = s.items().iter().map(|m| m.found.clone()).collect();
+    let inside = tss_smart::guarded_inside(&all);
+    let again: Vec<(Item, Found, Vec<Found>)> = s
         .items()
         .iter()
-        .filter(|m| wanted.contains(&m.item()))
-        .map(|m| (m.item(), m.found.clone()))
+        .enumerate()
+        .filter(|(_, m)| wanted.contains(&m.item()))
+        .map(|(i, m)| {
+            let within = inside.get(&i).into_iter().flatten().map(|&j| all[j].clone()).collect();
+            (m.item(), m.found.clone(), within)
+        })
         .collect();
-    let checked: HashSet<Item> = again.iter().map(|(i, _)| *i).collect();
+    let checked: HashSet<Item> = again.iter().map(|(i, ..)| *i).collect();
     let others: Vec<Item> = items.into_iter().filter(|i| !checked.contains(i)).collect();
     let waker = app.waker();
     let mut pass = Pass {
@@ -793,17 +804,17 @@ fn delete(app: &mut App, asking: crate::delete::Asking) {
         let running = tss_os::processes::running();
         let under_git: Vec<&Path> = again
             .iter()
-            .filter(|(_, f)| f.rule.guard.not_vcs_tracked)
-            .map(|(_, f)| f.path.as_path())
+            .filter(|(_, f, _)| f.rule.guard.not_vcs_tracked)
+            .map(|(_, f, _)| f.path.as_path())
             .collect();
         let tracked = tss_smart::tracked_by_git(&under_git, &|| cancel.is_cancelled())?;
         let mut keep = others;
         let mut notes = Vec::new();
-        for (item, found) in again {
+        for (item, found, within) in again {
             if cancel.is_cancelled() {
                 return None;
             }
-            let checks = Checks::of(&found, &running, |p| tracked.contains(p));
+            let checks = Checks::of(&found, &running, |p| tracked.contains(p)).with_inside(&within, &running);
             let refused = deleter.as_ref().and_then(|d| d.protect().refuses(&found.path));
             let why = match (checks.tracked, checks.running, refused) {
                 (true, _, _) => w.smart.tracked.to_owned(),

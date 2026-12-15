@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use tss_scan::names;
+use tss_strings::STRINGS;
 use tss_tree::{DirFlags, DirId, FileKind, Stats, Tree};
 
 use crate::{Kind, Os, Places, RULES, Rule, Safety};
@@ -437,12 +438,33 @@ impl Rules {
                 pass.subtree(dir, at, &mut fresh, stop)?;
             }
         }
-        // What is below a match kept may have changed size.
+        // What is below a match kept may have changed size; and one with a
+        // change inside is found again, as what it holds may make it less
+        // safe.
+        let kept: HashSet<DirId> = found
+            .iter()
+            .filter_map(|f| match f.at {
+                At::Dir(d) => Some(d),
+                At::File { .. } => None,
+            })
+            .collect();
+        let touched: HashSet<DirId> = changed
+            .listed
+            .iter()
+            .chain(&changed.scanned)
+            .filter(|&&d| tree.is_live(d))
+            .flat_map(|&d| std::iter::successors(Some(d), |&a| tree.parent(a)).filter(|a| kept.contains(a)))
+            .collect();
         for f in &mut found {
             if let At::Dir(d) = f.at {
                 let totals = tree.totals(d);
                 (f.allocated, f.newest) = (totals.allocated, totals.newest);
                 f.scanning = tree.flags(d).contains(DirFlags::SCANNING);
+                if touched.contains(&d)
+                    && let Some(r) = self.ready.iter().find(|r| std::ptr::eq(r.rule, f.rule))
+                {
+                    *f = r.found(tree, f.at.clone(), &names::to_bytes(f.path.as_os_str()), pass.blind);
+                }
             }
         }
         found.extend(fresh);
@@ -540,7 +562,7 @@ impl Ready {
             return false;
         }
         let stem = String::from_utf8_lossy(name);
-        let stem = stem_of(&stem);
+        let stem = stem_of(&stem, m.names, blind);
         if !m.siblings.iter().all(|any| holds(tree, dir, any, stem, blind)) {
             return false;
         }
@@ -564,6 +586,14 @@ impl Ready {
                 safety = d.safety;
                 degraded = Some(d.reason);
             }
+        }
+        if let At::Dir(d) = at
+            && self.rule.guard.not_vcs_tracked
+            && Safety::Review > safety
+            && holds_repository(tree, d, blind)
+        {
+            safety = Safety::Review;
+            degraded = Some(STRINGS.smart_rules.holds_repository);
         }
         let totals = tree.totals(dir);
         Found {
@@ -610,16 +640,37 @@ fn under(path: &str, root: &str) -> bool {
 }
 
 /// Whether folder `dir` holds something named any of `wanted`, each with
-/// `{name_stem}` as `stem`. Names are compared whole, letter case aside
-/// where the system ignores it (ASCII letters only).
+/// `{name_stem}` as `stem`, and one ending in `/` a folder. Names are
+/// compared whole, letter case aside where the system ignores it (ASCII
+/// letters only).
 fn holds(tree: &Tree, dir: DirId, wanted: &[&str], stem: &str, blind: bool) -> bool {
-    let is = |name: &[u8]| wanted.iter().any(|w| named(name, w, stem, blind));
-    if tree.children(dir).any(|c| is(tree.name(c))) {
+    let is = |name: &[u8], folder: bool| {
+        wanted.iter().any(|w| match w.strip_suffix('/') {
+            Some(w) => folder && named(name, w, stem, blind),
+            None => named(name, w, stem, blind),
+        })
+    };
+    if tree.children(dir).any(|c| is(tree.name(c), true)) {
         return true;
     }
     let mut found = false;
-    tree.for_each_file(dir, 0..file_count(tree, dir), |_, name| found = found || is(name));
+    tree.for_each_file(dir, 0..file_count(tree, dir), |_, name| {
+        found = found || is(name, false)
+    });
     found
+}
+
+/// Whether a `.git`, a folder or a file naming where one is, is anywhere
+/// below folder `dir`.
+fn holds_repository(tree: &Tree, dir: DirId, blind: bool) -> bool {
+    let mut stack = vec![dir];
+    while let Some(d) = stack.pop() {
+        if holds(tree, d, &[".git"], "", blind) {
+            return true;
+        }
+        stack.extend(tree.children(d));
+    }
+    false
 }
 
 /// Whether `name` is `pattern`, `{name_stem}` in it standing for `stem`.
@@ -642,9 +693,27 @@ fn named(name: &[u8], pattern: &str, stem: &str, blind: bool) -> bool {
     }
 }
 
-/// `name` without its extensions: `foo.tar.gz` is `foo`.
-fn stem_of(name: &str) -> &str {
-    name.split_once('.').map_or(name, |(s, _)| s).trim_end()
+/// `name` without the longest ending of `patterns` (`*.tar.gz`, `*.zip`)
+/// that it has, or else its last: `site.tar.gz` is `site`, and
+/// `release-1.2.zip` `release-1.2`.
+fn stem_of<'a>(name: &'a str, patterns: &[&str], blind: bool) -> &'a str {
+    let ends = |end: &str| {
+        name.len() > end.len()
+            && name.is_char_boundary(name.len() - end.len())
+            && if blind {
+                name[name.len() - end.len()..].eq_ignore_ascii_case(end)
+            } else {
+                name.ends_with(end)
+            }
+    };
+    let cut = patterns
+        .iter()
+        .filter_map(|p| p.strip_prefix('*'))
+        .filter(|end| !end.contains(['*', '?', '[', '{']) && ends(end))
+        .map(str::len)
+        .max()
+        .or_else(|| name.rfind('.').map(|dot| name.len() - dot));
+    cut.map_or(name, |n| &name[..name.len() - n]).trim_end()
 }
 
 fn joined(path: &[u8], name: &str) -> PathBuf {

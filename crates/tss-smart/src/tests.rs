@@ -15,6 +15,7 @@ use tss_scan::{Message, Scan, ScanOptions, names};
 use tss_tree::{DirFlags, DirId, Tree};
 
 use crate::*;
+use tss_strings::STRINGS;
 
 /// A valid `CACHEDIR.TAG`.
 const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n# a cache\n";
@@ -811,4 +812,111 @@ fn a_big_file_inside_a_repository_a_library_or_an_app_s_bundle_is_never_offered_
             "{os:?}"
         );
     }
+}
+
+#[test]
+fn a_dependencies_folder_holding_a_git_repository_needs_review() {
+    // Arrange: a .venv holding a package installed from a clone of its
+    // repository (pip install -e), with work in it; a node_modules holding
+    // one whose .git is a file naming where the repository is; and, beside
+    // them, plain ones.
+    let (_keep, root) = folder();
+    put(&root, "app/uv.lock", b"");
+    put(&root, "app/.venv/pyvenv.cfg", b"home = /usr");
+    put(&root, "app/.venv/src/mylib/.git/HEAD", b"ref: refs/heads/main\n");
+    put(&root, "app/.venv/src/mylib/work.py", b"saved nowhere else");
+    put(&root, "web/package.json", b"{}");
+    put(&root, "web/package-lock.json", b"{}");
+    put(&root, "web/node_modules/dep/.git", b"gitdir: /elsewhere\n");
+    put(&root, "plain/uv.lock", b"");
+    put(&root, "plain/.venv/pyvenv.cfg", b"home = /usr");
+
+    // Act
+    let found = matches(&root, Os::here());
+
+    // Assert
+    let reason = STRINGS.smart_rules.holds_repository;
+    assert_eq!(
+        named(&found, &root),
+        [
+            (
+                "node.node_modules",
+                "web/node_modules".to_owned(),
+                Safety::Review,
+                Some(reason)
+            ),
+            ("python.venv", "app/.venv".to_owned(), Safety::Review, Some(reason)),
+            ("python.venv", "plain/.venv".to_owned(), Safety::Regenerable, None),
+        ]
+    );
+}
+
+#[test]
+fn an_archive_is_taken_for_extracted_only_beside_a_folder_of_its_name_without_its_ending() {
+    // Arrange: archives in Downloads, each beside a folder named as it is
+    // without its ending, all of it; and two beside what only looks so.
+    let (_keep, root) = folder();
+    for (archive, beside) in [
+        ("photos.zip", "photos"),
+        ("site.tar.gz", "site"),
+        ("release-1.2.zip", "release-1.2"),
+        ("My.Thesis.Final.zip", "My"),
+    ] {
+        sparse(&root, &format!("Downloads/{archive}"), 2 << 20, 1);
+        fs::create_dir_all(root.join("Downloads").join(beside)).expect("a folder");
+    }
+    sparse(&root, "Downloads/backup.zip", 2 << 20, 1);
+    put(&root, "Downloads/backup", b"a file, not what the archive held");
+
+    // Act
+    let found = matches(&root, Os::MacOs);
+
+    // Assert
+    let extracted: Vec<String> = named(&found, &root)
+        .into_iter()
+        .filter(|(id, ..)| *id == "content.extracted-archives")
+        .map(|(_, path, ..)| path)
+        .collect();
+    assert_eq!(
+        extracted,
+        [
+            "Downloads/photos.zip",
+            "Downloads/release-1.2.zip",
+            "Downloads/site.tar.gz"
+        ]
+    );
+}
+
+#[test]
+fn a_folder_holding_a_match_whose_program_runs_is_held_back_as_that_match_is() {
+    // Arrange: a Mac's caches, Chrome's among them, Chrome running.
+    let (_keep, root) = folder();
+    put(&root, "Library/Caches/Google/Chrome/Default/Cache/data_0", b"c");
+    put(&root, "Library/Caches/com.example/b", b"b");
+    let running: HashSet<String> = ["Google Chrome".to_owned()].into();
+
+    // Act
+    let found = matches(&root, Os::MacOs);
+    let inside = guarded_inside(&found);
+    let mut checked: Vec<(&str, Option<&str>)> = found
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let within = inside.get(&i).into_iter().flatten().map(|&j| &found[j]);
+            (
+                f.rule.id,
+                Checks::of(f, &running, |_| false).with_inside(within, &running).running,
+            )
+        })
+        .collect();
+    checked.sort();
+
+    // Assert: deleting the caches deletes Chrome's too.
+    assert_eq!(
+        checked,
+        [
+            ("browser.chrome-cache", Some("Google Chrome")),
+            ("sys.user-caches", Some("Google Chrome"))
+        ]
+    );
 }
