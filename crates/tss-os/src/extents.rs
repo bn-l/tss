@@ -19,7 +19,7 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 use linux_raw_sys::general::FILE_DEDUPE_RANGE_DIFFERS;
 use linux_raw_sys::ioctl::{
     FIDEDUPERANGE, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_LAST,
-    FIEMAP_EXTENT_NOT_ALIGNED, FIEMAP_EXTENT_SHARED, FIEMAP_EXTENT_UNKNOWN, FS_IOC_FIEMAP,
+    FIEMAP_EXTENT_NOT_ALIGNED, FIEMAP_EXTENT_SHARED, FIEMAP_EXTENT_UNKNOWN, FIEMAP_FLAG_SYNC, FS_IOC_FIEMAP,
 };
 
 /// `struct fiemap_extent`, from `<linux/fiemap.h>`.
@@ -62,6 +62,10 @@ pub struct Physical {
 /// The physical extents of the open `file`'s data, in order; none if any is
 /// at no settled address (not yet written, inline, encoded/compressed, or
 /// packed with others), which can't be compared safely by physical offset.
+/// A clone changed since it was written out still maps to the extents it
+/// shared, on XFS at least, reading as other bytes meanwhile: the file is
+/// written out first (`FIEMAP_FLAG_SYNC`), so its extents are those of the
+/// bytes it reads as.
 ///
 /// # Errors
 ///
@@ -73,7 +77,7 @@ pub fn physical(file: BorrowedFd<'_>) -> io::Result<Option<Vec<Physical>>> {
         | FIEMAP_EXTENT_DATA_INLINE
         | FIEMAP_EXTENT_NOT_ALIGNED;
     let mut out = Vec::new();
-    let whole = extents(file, |e| {
+    let whole = extents(file, FIEMAP_FLAG_SYNC, |e| {
         if e.flags & unsettled != 0 {
             return ControlFlow::Break(());
         }
@@ -90,14 +94,16 @@ pub fn physical(file: BorrowedFd<'_>) -> io::Result<Option<Vec<Physical>>> {
 /// Bytes of the open `file`'s data no other file or snapshot shares, so
 /// deleting it alone would free them (`--exclusive-size`): its extents the
 /// kernel doesn't mark shared. A compressed extent counts at its length in
-/// the file, so callers cap it at what the file takes.
+/// the file, so callers cap it at what the file takes. Asked of every file
+/// a scan meets, so nothing is written out first: a clone changed since
+/// counts as shared until it is.
 ///
 /// # Errors
 ///
 /// If the file system doesn't map extents (`EOPNOTSUPP`), or the call fails.
 pub fn exclusive(file: BorrowedFd<'_>) -> io::Result<u64> {
     let mut own = 0u64;
-    extents(file, |e| {
+    extents(file, 0, |e| {
         if e.flags & FIEMAP_EXTENT_SHARED == 0 {
             own = own.saturating_add(e.length);
         }
@@ -107,14 +113,14 @@ pub fn exclusive(file: BorrowedFd<'_>) -> io::Result<u64> {
 }
 
 /// Calls `each` with each of the open `file`'s extents, in order, until it
-/// breaks. True if it saw them all.
-fn extents(file: BorrowedFd<'_>, mut each: impl FnMut(&Extent) -> ControlFlow<()>) -> io::Result<bool> {
+/// breaks, mapping them with FIEMAP's `flags`. True if it saw them all.
+fn extents(file: BorrowedFd<'_>, flags: u32, mut each: impl FnMut(&Extent) -> ControlFlow<()>) -> io::Result<bool> {
     let mut start = 0u64;
     loop {
         let mut map = Fiemap {
             start,
             length: u64::MAX - start,
-            flags: 0,
+            flags,
             mapped: 0,
             count: BATCH as u32,
             reserved: 0,

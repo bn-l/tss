@@ -1679,6 +1679,51 @@ mod linux {
     }
 
     #[test]
+    fn on_btrfs_and_xfs_a_clone_written_to_and_not_yet_written_out_is_never_taken_for_its_original() {
+        use std::os::unix::fs::FileExt;
+
+        for kind in ["xfs", "btrfs"] {
+            // Arrange: c.bin a reflink of a.bin, both on disk; then one byte
+            // of c.bin changed in place, the change still only in memory.
+            let dir = tempfile::tempdir().expect("a temporary folder");
+            let root = dir.path().join("mnt");
+            let Some(_mounted) = Mounted::new(kind, &dir.path().join("image"), &root) else {
+                continue;
+            };
+            let bytes: Vec<u8> = (0..(8u32 << 20)).map(|i| (i % 241) as u8).collect();
+            let at = |n: &str| root.join(n);
+            fs::write(at("a.bin"), &bytes).expect("a file");
+            let ok = Command::new("cp")
+                .args(["--reflink=always"])
+                .args([at("a.bin"), at("c.bin")])
+                .status()
+                .expect("cp runs")
+                .success();
+            assert!(ok, "{kind}: a reflink");
+            Command::new("sync").status().expect("sync runs");
+            fs::OpenOptions::new()
+                .write(true)
+                .open(at("c.bin"))
+                .and_then(|f| f.write_all_at(&[bytes[5 << 20] ^ 1], 5 << 20))
+                .expect("c.bin changed");
+
+            // Act
+            let found = lockstep(
+                &Disk,
+                ["a.bin", "c.bin"].iter().map(|n| seen(&at(n))).collect(),
+                &mut Vec::new(),
+                &AtomicU64::new(0),
+                &|| true,
+                None,
+                Compare::default(),
+            );
+
+            // Assert
+            assert!(found.groups.is_empty(), "{kind}: {:?}", found.groups);
+        }
+    }
+
+    #[test]
     fn reading_for_duplicates_leaves_nothing_of_the_file_in_the_page_cache() {
         // Arrange: on an XFS image, whose pages are cached as on any disk
         // (the container's own overlay hides them from fincore), a file
