@@ -723,11 +723,16 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, asking: 
     let width = usize::from(outer.saturating_sub(6));
     let demo = app.changes.as_ref().is_some_and(|c| c.deleter.is_none());
     let catching_up = app.catch_up().is_some() || app.incoming.is_some();
+    // A file changed since it was read is refused; a folder goes whole,
+    // whatever came into it that nothing watching could have shown.
+    let unwatched =
+        app.watch.is_none() && !catching_up && !demo && summary.items.iter().any(|i| matches!(i, Item::Dir(_)));
     let after = app.job_running() || !app.queued.is_empty();
     let warnings: Vec<String> = [
         (summary.hard_links, w.hard_links),
         (summary.hidden, w.filtered),
         (catching_up, w.catching_up),
+        (unwatched, w.not_watching),
         (demo, w.demo),
         (after, app.words.queue.after),
     ]

@@ -396,6 +396,9 @@ filtered = "A filter is on: folders hold files it hides, and they are deleted to
 # again behind the tree: a file changed since isn't deleted, but a folder
 # goes whole.
 catching_up = "tss is still catching up with what changed on disk: a folder may hold more or less than shown."
+# With nothing watching the disk (`--no-watch`, or the OS's watch failed):
+# a folder goes whole, whatever was added to it since it was read.
+not_watching = "tss isn't watching the disk for changes: a folder may hold more or less than shown."
 # In the status bar, when `d` or `D` can't open the dialog.
 read_only = "read-only: nothing can be deleted"
 scanning = "wait until the scan finishes to delete"

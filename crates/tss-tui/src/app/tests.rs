@@ -1903,6 +1903,46 @@ fn while_a_saved_scan_catches_up_a_file_it_isnt_reading_again_is_deleted_and_the
 }
 
 #[test]
+fn with_nothing_watching_the_disk_the_dialog_to_delete_a_folder_says_it_may_hold_more_than_shown() {
+    // Arrange: a file written into `a` behind tss's back, once with the
+    // OS's watch on, once without (`--no-watch`); `a` chosen.
+    let shown = |watching: bool| {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (mut app, _feed, _, _) = watched_on_disk(dir.path());
+        if !watching {
+            app.watch = None;
+        }
+        let mut app = into_trash(app, dir.path());
+        std::fs::write(dir.path().join("home/a/late.bin"), [1u8; 10]).expect("a file");
+        frame(&mut app);
+        let a = app
+            .tree()
+            .expect("a tree")
+            .children(DirId::ROOT)
+            .find(|&d| app.tree().expect("a tree").name(d) == b"a")
+            .expect("a");
+        app.selected = Some(Item::Dir(a));
+
+        // Act
+        press(&mut app, KeyCode::Char('d'));
+        until_asking(&mut app);
+        let dialog = text(&frame(&mut app));
+        press(&mut app, KeyCode::Esc);
+        (dialog, dir.path().join("home/a/late.bin").exists())
+    };
+    let note: Vec<&str> = STRINGS.delete.not_watching.split(' ').take(5).collect();
+    let note = note.join(" ");
+
+    // Assert: said only with nothing watching; nothing deleted either way.
+    let (unwatched, kept) = shown(false);
+    assert!(unwatched.contains(&note), "{unwatched}");
+    assert!(kept);
+    let (watched, kept) = shown(true);
+    assert!(!watched.contains(&note), "{watched}");
+    assert!(kept);
+}
+
+#[test]
 fn while_everything_is_scanned_again_behind_the_tree_a_file_is_deleted_and_stays_gone_once_the_fresh_scan_takes_its_place()
  {
     // Arrange: the OS lost track of changes, so everything is being
