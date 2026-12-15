@@ -162,6 +162,27 @@ fn files<F>(members: &[Member<F>]) -> usize {
 }
 
 impl<F> Member<F> {
+    /// Starts reading it, what was learned of it run out: its first `upto`
+    /// bytes, `file`'s, read again through `block` into a hash of its own,
+    /// which it takes, with the prefixes learned, only once they all are. A
+    /// read failing part way leaves it as it was, to be read from the start
+    /// again, not on from where the failure left its hash.
+    fn start_reading<S: Source<File = F>>(
+        &mut self,
+        source: &S,
+        file: &mut F,
+        upto: u64,
+        block: &mut [u8],
+        read: &AtomicU64,
+    ) -> io::Result<()> {
+        let mut hasher = blake3::Hasher::new();
+        catch_up(source, file, &mut hasher, upto, block, read)?;
+        self.hasher = hasher;
+        self.prefixes = self.learned.as_ref().map(|l| l.prefixes.clone()).unwrap_or_default();
+        self.reading = true;
+        Ok(())
+    }
+
     /// The hash of its last [`END`] bytes: read this run, or learned before.
     fn end(&self) -> Option<Prefix> {
         self.end.or_else(|| self.learned.as_ref()?.end)
@@ -601,23 +622,21 @@ pub fn lockstep<S: Source>(
                         .par_iter_mut()
                         .zip(buf.par_chunks_mut(len))
                         .map(|(m, block)| {
-                            if m.file.is_none() {
-                                m.file = Some(reopen_member(source, m, size)?);
-                            }
-                            let file = m.file.as_mut().expect("opened above");
+                            let mut file = match m.file.take() {
+                                Some(f) => f,
+                                None => reopen_member(source, m, size)?,
+                            };
                             // What was learned of it ran out: read from the start.
                             if !m.reading {
-                                m.reading = true;
-                                m.prefixes = m.learned.as_ref().map(|l| l.prefixes.clone()).unwrap_or_default();
-                                catch_up(source, file, &mut m.hasher, offset, block, read)?;
+                                m.start_reading(source, &mut file, offset, block, read)?;
                             }
-                            let n = source.read_at(file, offset, block)?;
+                            let n = source.read_at(&mut file, offset, block)?;
                             if n == len {
                                 read.fetch_add(len as u64, Ordering::Relaxed);
                                 feed(&mut m.hasher, block);
                             }
-                            if !keep_open {
-                                m.file = None;
+                            if keep_open {
+                                m.file = Some(file);
                             }
                             Ok(n)
                         })
@@ -861,9 +880,7 @@ impl<'scope, 'env, S: Source> Ahead<'scope, 'env, S> {
         let mut buf = self.spare.pop().unwrap_or_default();
         buf.resize(len, 0);
         if !m.reading {
-            m.reading = true;
-            m.prefixes = m.learned.as_ref().map(|l| l.prefixes.clone()).unwrap_or_default();
-            catch_up(source, &mut file, &mut m.hasher, offset, &mut buf, read)?;
+            m.start_reading(source, &mut file, offset, &mut buf, read)?;
         }
         let who = m.identity;
         self.ask

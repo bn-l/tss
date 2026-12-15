@@ -3644,3 +3644,115 @@ fn replacing_speed() {
         each(together)
     );
 }
+
+/// Reads as [`Disk`] does, but once armed, the first read of the file at
+/// `path` from its start fails, once: a read error, as a bad block or a
+/// network file system gives one.
+struct FailsOnce {
+    path: PathBuf,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl Source for FailsOnce {
+    /// The file, and whether it is the one to fail.
+    type File = (std::fs::File, bool);
+
+    fn open(&self, path: &Path) -> io::Result<Opened<Self::File>> {
+        let o = Disk.open(path)?;
+        Ok(Opened {
+            file: (o.file, path == self.path),
+            identity: o.identity,
+            len: o.len,
+            stamp: o.stamp,
+        })
+    }
+
+    fn look(&self, path: &Path) -> io::Result<Option<Looked>> {
+        Disk.look(path)
+    }
+
+    fn read_at(&self, (file, failing): &mut Self::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if *failing && offset == 0 && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("a read failed"));
+        }
+        Disk.read_at(file, offset, buf)
+    }
+
+    fn data(&self, (file, _): &Self::File, identity: Identity) -> Option<(u64, u64)> {
+        Disk.data(file, identity)
+    }
+
+    fn data_at(&self, path: &Path, identity: Identity, len: u64) -> Option<io::Result<Option<(u64, u64)>>> {
+        Disk.data_at(path, identity, len)
+    }
+}
+
+#[test]
+fn a_read_failing_once_as_a_file_is_caught_up_while_reading_ahead_leaves_no_wrong_hash() {
+    // Arrange: c1, c2 and d hold the same 3 MiB. c1 and c2 were each
+    // searched before beside e, which differs from them in their fourth
+    // block (448 to 960 KiB), so the cache knows their first four blocks'
+    // hashes and not their whole. Searched with d, both are read from
+    // their start once that runs out, at the fifth block, the first read
+    // ahead: c2 while c1's block is read, and c2's first read fails.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let size: usize = 3 << 20;
+    let same: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let mut other = same.clone();
+    other[500 << 10] ^= 1;
+    let file = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("a file");
+        path
+    };
+    let (c1, c2, d, e) = (
+        file("c1", &same),
+        file("c2", &same),
+        file("d", &same),
+        file("e", &other),
+    );
+    let source = FailsOnce {
+        path: c2.clone(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    };
+    let cache = HashCache::at(dir.path().join("hashes.bin"));
+    let search = |paths: &[&PathBuf]| {
+        let candidates = paths
+            .iter()
+            .map(|p| Candidate {
+                path: p.to_path_buf(),
+                name: p.file_name().expect("a name").as_encoded_bytes().to_vec(),
+                size: size as u64,
+                allocated: size as u64,
+                ..candidate("x", 0)
+            })
+            .collect();
+        let found = lockstep(
+            &source,
+            candidates,
+            &mut Vec::new(),
+            &AtomicU64::new(0),
+            &|| true,
+            Some(&cache),
+            Compare::default(),
+        );
+        let sizes: Vec<usize> = found.groups.iter().map(|g| g.members.len()).collect();
+        (sizes, found.failed.len())
+    };
+    for c in [&c1, &c2] {
+        assert_eq!(search(&[c, &e]), (vec![], 0), "e differs from them");
+    }
+
+    // Act
+    source.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let together = search(&[&c1, &c2, &d]);
+    let failed_once = !source.armed.load(std::sync::atomic::Ordering::SeqCst);
+    let again = search(&[&c2, &d]);
+
+    // Assert: the three found alike, the read failing once notwithstanding,
+    // none given up on; and what was learned of c2 then, its own, so it is
+    // found alike again.
+    assert!(failed_once, "the read failed");
+    assert_eq!(together, (vec![3], 0));
+    assert_eq!(again, (vec![2], 0));
+}
