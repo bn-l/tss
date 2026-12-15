@@ -363,16 +363,28 @@ pub struct Problems {
     pub errors: Vec<String>,
 }
 
-/// Whether the setting `key` of `group` guards what may be deleted: one
+/// The settings that guard what may be deleted, by group and key: one
 /// written wrong in the config file stops tss rather than leave it at its
-/// default, which guards less.
-fn guards(group: Group, key: &str) -> bool {
+/// default, which guards less. Comparing bytes is one: it is what may make
+/// two files copies.
+fn guarding() -> [(Group, &'static str); 4] {
     [
         (READ_ONLY.group, READ_ONLY.key),
         (PROTECT.group, PROTECT.key),
         (DUPLICATES_REFERENCE.group, DUPLICATES_REFERENCE.key),
+        (DUPLICATES_PARANOID.group, DUPLICATES_PARANOID.key),
     ]
-    .contains(&(group, key))
+}
+
+/// Whether the setting `key` of `group` guards what may be deleted.
+pub(crate) fn guards(group: Group, key: &str) -> bool {
+    guarding().contains(&(group, key))
+}
+
+/// Whether a setting that guards what may be deleted has the key `key`, in
+/// whatever group.
+pub(crate) fn names_a_guard(key: &str) -> bool {
+    guarding().iter().any(|&(_, k)| k == key)
 }
 
 /// Every setting this OS has. A setting for another OS's file systems
@@ -561,10 +573,7 @@ impl Settings {
     /// used: unknown keys and values that can't be read, warned of, and
     /// values of settings that guard what may be deleted, which stop tss.
     pub fn resolve(matches: &ArgMatches, file: Option<&ConfigFile>) -> (Settings, Problems) {
-        let mut problems = Problems {
-            warnings: file.map(ConfigFile::unknown_keys).unwrap_or_default(),
-            errors: Vec::new(),
-        };
+        let mut problems = file.map(ConfigFile::unknown_keys).unwrap_or_default();
         let values = ALL
             .iter()
             .map(|s| ((s.group(), s.key()), s.resolve(matches, file, &mut problems)))

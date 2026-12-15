@@ -911,6 +911,9 @@ no_group = "{at}: there's no group \"{group}\"{nearest}"
 not_object = "{at}: \"{group}\" must be an object of settings"
 no_setting = "{at}: \"{group}\" has no setting \"{key}\"{nearest}"
 nearest = "; did you mean \"{name}\"?"
+# The same, for a key that looks meant for a setting that guards what may
+# be deleted; {problem} is one of the three above.
+misplaced_guard = "{problem}; it looks meant to guard what may be deleted, so tss won't start until it is put right"
 bad_value = "{at}: \"{key}\" in \"{group}\": {error}; using the default"
 # The same for a setting that guards what may be deleted (read-only,
 # protect, reference), at which tss stops.

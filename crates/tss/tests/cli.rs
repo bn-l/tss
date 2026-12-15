@@ -670,6 +670,12 @@ fn a_setting_that_guards_what_may_go_written_wrong_in_the_config_file_stops_tss_
         (r#"{ "changes": { "protect": ["Documents/taxes"] } }"#, "protect"),
         (r#"{ "changes": { "read-only": "true" } }"#, "read-only"),
         (r#"{ "duplicates": { "reference": ["~/originals", 3] } }"#, "reference"),
+        // Put in the wrong place, or misspelt: not protecting either.
+        (r#"{ "protect": ["~/work"] }"#, "protect"),
+        (r#"{ "scan": { "protect": ["~/work"] } }"#, "protect"),
+        (r#"{ "changes": { "protected": ["~/work"] } }"#, "protected"),
+        (r#"{ "changes": { "readonly": true } }"#, "readonly"),
+        (r#"{ "duplicates": { "paranoid": "yes" } }"#, "paranoid"),
     ];
 
     for (config, key) in wrong {

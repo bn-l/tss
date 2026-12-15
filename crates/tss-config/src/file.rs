@@ -9,7 +9,7 @@ use serde_json::{Map, Value as Json};
 
 use tss_strings::{STRINGS, fill};
 
-use crate::settings::{ALL, RETIRED, Setting};
+use crate::settings::{ALL, Problems, RETIRED, Setting, guards, names_a_guard};
 use crate::value::Value;
 
 /// What went wrong with the config file. Each says what caused it itself,
@@ -76,22 +76,38 @@ impl ConfigFile {
     /// A message for every group and key that isn't a setting's, naming the
     /// nearest one that is, so a typo never silently does nothing. A setting
     /// tss no longer has isn't one: [`ConfigFile::retired_keys`] says those.
-    pub fn unknown_keys(&self) -> Vec<String> {
+    /// What the file names that tss has no setting for: warned of; but
+    /// one that looks meant for a setting that guards what may be deleted,
+    /// put in the wrong group or misspelt, which then guards nothing, is an
+    /// error, as one of those written wrong is.
+    pub fn unknown_keys(&self) -> Problems {
         let at = self.path.display();
         let mut groups: Vec<&str> = ALL.iter().map(|s| s.group().key()).collect();
         groups.dedup();
-        let mut out = Vec::new();
+        let mut out = Problems::default();
+        let mut say = |said: String, guard: bool| {
+            if guard {
+                out.errors
+                    .push(fill(STRINGS.config.misplaced_guard, &[("problem", &said)]));
+            } else {
+                out.warnings.push(said);
+            }
+        };
         for (group, keys) in &self.groups {
             let retired_group = RETIRED.iter().any(|(g, _)| g == group);
             if !groups.contains(&group.as_str()) && !retired_group {
-                out.push(fill(
-                    STRINGS.config.no_group,
-                    &[("at", &at), ("group", group), ("nearest", &nearest(group, &groups))],
-                ));
+                let holds_guard = matches!(keys, Json::Object(k) if k.keys().any(|k| names_a_guard(k)));
+                say(
+                    fill(
+                        STRINGS.config.no_group,
+                        &[("at", &at), ("group", group), ("nearest", &nearest(group, &groups))],
+                    ),
+                    names_a_guard(group) || holds_guard,
+                );
                 continue;
             }
             let Json::Object(keys) = keys else {
-                out.push(fill(STRINGS.config.not_object, &[("at", &at), ("group", group)]));
+                say(fill(STRINGS.config.not_object, &[("at", &at), ("group", group)]), false);
                 continue;
             };
             let known: Vec<&str> = ALL
@@ -102,15 +118,22 @@ impl ConfigFile {
             let unknown =
                 |k: &&String| !known.contains(&k.as_str()) && !RETIRED.contains(&(group.as_str(), k.as_str()));
             for key in keys.keys().filter(unknown) {
-                out.push(fill(
-                    STRINGS.config.no_setting,
-                    &[
-                        ("at", &at),
-                        ("group", group),
-                        ("key", key),
-                        ("nearest", &nearest(key, &known)),
-                    ],
-                ));
+                let meant = closest(key, &known).is_some_and(|c| {
+                    ALL.iter()
+                        .any(|s| s.key() == c && s.group().key() == group && guards(s.group(), c))
+                });
+                say(
+                    fill(
+                        STRINGS.config.no_setting,
+                        &[
+                            ("at", &at),
+                            ("group", group),
+                            ("key", key),
+                            ("nearest", &nearest(key, &known)),
+                        ],
+                    ),
+                    names_a_guard(key) || meant,
+                );
             }
         }
         out
@@ -132,13 +155,19 @@ impl ConfigFile {
 /// "; did you mean ...?" for the word among `among` nearest to `word`, if
 /// one is near enough to be a likely typo.
 fn nearest(word: &str, among: &[&str]) -> String {
+    closest(word, among)
+        .map(|c| fill(STRINGS.config.nearest, &[("name", &c)]))
+        .unwrap_or_default()
+}
+
+/// Of `among`, the name nearest `word`, if any is near.
+fn closest<'a>(word: &str, among: &[&'a str]) -> Option<&'a str> {
     among
         .iter()
         .map(|c| (strsim::levenshtein(word, c), *c))
         .filter(|&(d, _)| d <= 3)
         .min()
-        .map(|(_, c)| fill(STRINGS.config.nearest, &[("name", &c)]))
-        .unwrap_or_default()
+        .map(|(_, c)| c)
 }
 
 /// Sets `setting` to `value` in the config file at `path`, creating it if
