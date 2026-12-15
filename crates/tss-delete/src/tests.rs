@@ -1166,6 +1166,41 @@ fn a_folder_deleted_for_good_leaves_a_disk_mounted_inside_it_and_everything_on_t
     assert!(!s.path("scan/stuff/inner/x").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_disk_mounted_at_a_folder_is_never_deleted_whole_either_way() {
+    // Arrange: a disk mounted at `stuff/mnt`, a file and a folder on it.
+    let s = Setup::new();
+    let Some(_disk) = Mounted::at(&s.path("scan/stuff/mnt"), &s.path("disk.dmg"), None) else {
+        return;
+    };
+    fs::create_dir_all(s.path("scan/stuff/mnt/sub")).expect("a folder on the disk");
+    fs::write(s.path("scan/stuff/mnt/precious.txt"), b"on another disk").expect("a file on the disk");
+    let target = s.seen("scan/stuff/mnt");
+
+    // Act
+    let mut results = Vec::new();
+    for way in [Way::ForGood, Way::Trash] {
+        s.deleter().delete_all(
+            &[(target.clone(), way)],
+            &Progress::default(),
+            || {},
+            |_, r| results.push(r),
+        );
+    }
+
+    // Assert
+    assert!(
+        results.iter().all(|r| matches!(r, Err(Refused::Protected(_)))),
+        "{results:?}"
+    );
+    assert_eq!(
+        fs::read(s.path("scan/stuff/mnt/precious.txt")).expect("still there"),
+        b"on another disk"
+    );
+    assert!(s.path("scan/stuff/mnt/sub").is_dir());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_folder_deleted_for_good_leaves_another_folder_bound_inside_it_on_the_same_disk() {

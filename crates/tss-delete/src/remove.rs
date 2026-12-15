@@ -106,6 +106,11 @@ pub(crate) fn folder(path: &Path, inode: u64, progress: &Progress) -> Result<(),
     // lists a folder mounted there as a link, removed without going in.
     #[cfg(unix)]
     let mount = tss_os::identity::mount_of(&top).map_err(failed)?;
+    // Nor is the folder itself, if a disk is mounted there.
+    #[cfg(unix)]
+    if tss_os::identity::mount_of(&above).map_err(failed)? != mount {
+        return Err(Refused::Protected(STRINGS.protected.disk_top));
+    }
     let enter = |dir: Dir, name: OsString| {
         #[cfg(unix)]
         if tss_os::identity::mount_of(&dir)? != mount {

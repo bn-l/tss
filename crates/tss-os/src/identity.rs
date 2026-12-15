@@ -122,6 +122,44 @@ pub fn mount_of(fd: impl std::os::fd::AsFd) -> io::Result<Mount> {
     })
 }
 
+/// The mount the file or folder at `path` is on, not following a last
+/// link.
+///
+/// # Errors
+///
+/// If the OS can't say.
+#[cfg(unix)]
+pub fn mount_at(path: &Path) -> io::Result<Mount> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, CWD, StatxFlags};
+        if let Ok(st) = rustix::fs::statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID) {
+            return Ok(Mount {
+                device: rustix::fs::makedev(st.stx_dev_major, st.stx_dev_minor),
+                id: StatxFlags::from_bits_retain(st.stx_mask)
+                    .contains(StatxFlags::MNT_ID)
+                    .then_some(st.stx_mnt_id),
+            });
+        }
+    }
+    Ok(Mount {
+        device: rustix::fs::lstat(path)?.st_dev,
+        id: None,
+    })
+}
+
+/// Whether the folder at `path` is the top of a disk, or of a folder bound
+/// there: on another mount than the folder above it. False for one that
+/// isn't a folder, or can't be looked at.
+#[cfg(unix)]
+pub fn is_mount_top(path: &Path) -> bool {
+    let Some(above) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
+    };
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        && matches!((mount_at(path), mount_at(above)), (Ok(here), Ok(there)) if here != there)
+}
+
 #[cfg(windows)]
 mod windows_imp {
     use std::io;
