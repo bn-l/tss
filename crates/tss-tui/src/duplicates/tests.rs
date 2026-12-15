@@ -2853,3 +2853,54 @@ fn duplicates_keys_say_what_they_did_or_why_they_couldnt() {
 
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
+
+#[test]
+fn with_no_file_to_read_the_tab_says_why_not_that_there_are_no_duplicates() {
+    // Arrange: two files alike in size, and so maybe copies; opened from a
+    // file, as -f does, with no readers; and with readers that can't start.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    std::fs::write(root.join("a.bin"), bytes(1, 2 << 20)).expect("a file");
+    std::fs::write(root.join("b.bin"), bytes(1, 2 << 20)).expect("a file");
+    let opened = App::new(
+        scan(&root),
+        Options {
+            tab: Tab::Duplicates,
+            view_only: true,
+            ..Options::default()
+        },
+    );
+    let failing = App::new(
+        scan(&root),
+        Options {
+            tab: Tab::Duplicates,
+            ..Options::default()
+        },
+    )
+    .with_finder(Box::new(|| Err(std::io::Error::other("no threads left"))));
+    let w = &STRINGS.duplicates;
+    let cant = tss_strings::fill(w.cant_read, &[("error", &"no threads left")]);
+
+    for (mut app, why) in [(opened, w.opened_from_file.to_owned()), (failing, cant)] {
+        // Act: passes of the loop until the tab has settled.
+        let start = Instant::now();
+        let mut buf = Buffer::empty(AREA);
+        while app.dupes.as_ref().is_none_or(|d| !d.done()) && start.elapsed() < Duration::from_secs(20) {
+            pass(&mut app, &mut buf);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pass(&mut app, &mut buf);
+        let rows = screen_rows(&buf);
+
+        // Assert: why, and what sizes alone tell; nothing saying the search
+        // was done, or found none.
+        let shown = rows.join("\n");
+        // What the copies beyond the first take: one of the two.
+        let bound = tss_strings::fill(w.sizes_only, &[("size", &crate::text::size(2 << 20))]);
+        assert!(shown.contains(&why), "{shown}");
+        assert!(shown.contains(&bound), "{shown}");
+        assert!(!shown.contains(w.none), "{shown}");
+        assert!(!rows[0].contains(STRINGS.status.done_mark), "the tab bar: {}", rows[0]);
+    }
+}

@@ -258,6 +258,19 @@ pub struct Dupes {
     /// The filter in force when the list was last asked for, by the
     /// number that changes with it ([`crate::filter::FilterState::in_force`]).
     filter_seen: u64,
+    /// Why no file could be read, if none could: then sizes alone tell
+    /// what may be copies, and the tab says so, not that there are none.
+    unread: Option<Unread>,
+}
+
+/// Why the search read no file.
+#[derive(Debug)]
+enum Unread {
+    /// The scan was opened from a file (`-f`): its files may be on
+    /// another machine.
+    OpenedFromFile,
+    /// The readers couldn't start.
+    CantStart(String),
 }
 
 /// While results come in, the list is built at most this often.
@@ -314,6 +327,7 @@ impl Dupes {
             progress: progress::Progress::default(),
             began: None,
             filter_seen: 0,
+            unread: None,
         }
     }
 
@@ -846,10 +860,12 @@ fn start(d: &mut Dupes, groups: Vec<Vec<Candidate>>, start: Option<&StartFinder>
         Some(Ok(f)) => f,
         Some(Err(e)) => {
             warn!("can't start reading files for duplicates: {e}");
+            d.unread = Some(Unread::CantStart(e.to_string()));
             d.stage = Stage::Done;
             return;
         }
         None => {
+            d.unread = Some(Unread::OpenedFromFile);
             d.stage = Stage::Done;
             return;
         }
@@ -1323,6 +1339,9 @@ fn lines_of<'a>(open: &HashSet<Key>, l: &'a Listed, i: usize) -> impl Iterator<I
 /// it is, and a tick once it is.
 pub fn tab_figure(app: &App) -> Option<String> {
     let d = app.dupes.as_ref()?;
+    if d.unread.is_some() {
+        return Some(format!("≤ {}", text::size(d.bound)));
+    }
     if d.done() {
         return Some(format!("{} {}", app.words.status.done_mark, text::size(d.low)));
     }
@@ -1624,6 +1643,10 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let remembered = d.finder.as_ref().map_or(d.remembered, |f| f.stats().cache_hits);
     ui::fill(buf, Rect::new(r.x, r.y, r.width, 2), th.panel);
     let (head, ink) = match d.stage {
+        _ if d.unread.is_some() => (
+            tss_strings::fill(w.sizes_only, &[("size", &text::size(d.bound))]),
+            Ink::new(th.warn, th.panel).bold(),
+        ),
         Stage::Waiting | Stage::Sizing => (
             tss_strings::fill(w.estimate, &[("size", &text::size(d.bound))]),
             Ink::new(th.warn, th.panel).bold(),
@@ -1708,6 +1731,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             )),
         ),
         Stage::Matching => (None, w.matching.to_owned()),
+        Stage::Done if d.unread.is_some() => (None, String::new()),
         Stage::Done => (None, w.keys.to_owned()),
     };
     let mut x = r.x + 2;
@@ -1737,15 +1761,16 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         d.scroll = d.cursor + 1 - h;
     }
     if d.rows.is_empty() {
-        let msg = if d.stage == Stage::Done { w.none } else { w.waiting };
-        ui::put(
-            buf,
-            r.x + 4,
-            body.y + 1,
-            msg,
-            r.width.saturating_sub(8),
-            Ink::new(th.dim, th.bg),
-        );
+        let msg = match &d.unread {
+            Some(Unread::OpenedFromFile) => w.opened_from_file.to_owned(),
+            Some(Unread::CantStart(e)) => tss_strings::fill(w.cant_read, &[("error", e)]),
+            None if d.stage == Stage::Done => w.none.to_owned(),
+            None => w.waiting.to_owned(),
+        };
+        let room = r.width.saturating_sub(8);
+        for (y, line) in (body.y + 1..body.bottom()).zip(text::wrap(&msg, usize::from(room))) {
+            ui::put(buf, r.x + 4, y, &line, room, Ink::new(th.dim, th.bg));
+        }
         return;
     }
     let top = tree.path(d.view);

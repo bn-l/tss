@@ -546,6 +546,12 @@ keys = "↵ open a group · ★ proposed original · c clone · L hard link · d
 # In place of the list: no copies found, or none yet.
 none = "No duplicates below this folder."
 waiting = "Groups appear here as hashing confirms them."
+# When no file can be read: a scan opened from a file (-f), or readers
+# that couldn't start. The line along the top then says what sizes alone
+# tell, in place of the list why no more.
+sizes_only = "≤ {size} could be duplicates, from sizes alone"
+opened_from_file = "Finding duplicates means reading files, which a scan opened from a file can't do: they may be on another machine."
+cant_read = "Can't read files to find duplicates: {error}"
 # A group's line: what its copies are, and their size.
 folder = "folder"
 file = "file"
