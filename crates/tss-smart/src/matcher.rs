@@ -660,15 +660,23 @@ fn holds(tree: &Tree, dir: DirId, wanted: &[&str], stem: &str, blind: bool) -> b
     found
 }
 
-/// Whether a `.git`, a folder or a file naming where one is, is anywhere
-/// below folder `dir`.
+/// How deep below a match a repository is looked for: a package cloned
+/// into a `.venv` is at `src/<name>/.git`, one in a `node_modules` at
+/// `<name>/.git` or `@<scope>/<name>/.git`. Deeper would mean reading
+/// every folder of every `node_modules` on each match.
+const REPOSITORY_DEPTH: usize = 3;
+
+/// Whether a `.git`, a folder or a file naming where one is, is in folder
+/// `dir` or in the folders below it, [`REPOSITORY_DEPTH`] deep.
 fn holds_repository(tree: &Tree, dir: DirId, blind: bool) -> bool {
-    let mut stack = vec![dir];
-    while let Some(d) = stack.pop() {
+    let mut stack = vec![(dir, 0)];
+    while let Some((d, depth)) = stack.pop() {
         if holds(tree, d, &[".git"], "", blind) {
             return true;
         }
-        stack.extend(tree.children(d));
+        if depth < REPOSITORY_DEPTH {
+            stack.extend(tree.children(d).map(|c| (c, depth + 1)));
+        }
     }
     false
 }

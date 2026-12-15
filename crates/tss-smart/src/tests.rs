@@ -827,7 +827,7 @@ fn a_dependencies_folder_holding_a_git_repository_needs_review() {
     put(&root, "app/.venv/src/mylib/work.py", b"saved nowhere else");
     put(&root, "web/package.json", b"{}");
     put(&root, "web/package-lock.json", b"{}");
-    put(&root, "web/node_modules/dep/.git", b"gitdir: /elsewhere\n");
+    put(&root, "web/node_modules/@scope/dep/.git", b"gitdir: /elsewhere\n");
     put(&root, "plain/uv.lock", b"");
     put(&root, "plain/.venv/pyvenv.cfg", b"home = /usr");
 
