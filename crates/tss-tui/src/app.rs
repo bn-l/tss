@@ -242,6 +242,16 @@ struct Carried {
     file: Option<Vec<u8>>,
 }
 
+/// The folder on screen and the item chosen, which a scan of a folder at
+/// or above them took away, kept by where they are until the scan brings
+/// them back, as marks are: the view goes back to them, unless the user
+/// has moved on meanwhile.
+#[derive(Clone, Debug)]
+struct Returning {
+    cwd: Option<Carried>,
+    selected: Option<Carried>,
+}
+
 /// Where a carried mark is, so far.
 enum Found {
     Here(Item),
@@ -502,6 +512,8 @@ pub struct App {
     pub view_only: bool,
     /// Marks in folders being scanned again, until they come back.
     carried: Vec<Carried>,
+    /// The view a scan of a folder at or above it took away, to go back to.
+    returning: Option<Returning>,
     pub show_only: Option<Tab>,
     /// The Smart tab.
     pub smart: crate::smart::Smart,
@@ -603,6 +615,7 @@ impl App {
             demo: options.demo,
             view_only: options.view_only,
             carried: Vec::new(),
+            returning: None,
             show_only: options.show_only,
             smart: crate::smart::Smart::new(options.smart.clone()),
             dupes: None,
@@ -1464,6 +1477,8 @@ impl App {
         // folders after they were asked for.
         self.replaced += 1;
         self.reading.clear();
+        // The fresh scan's folders are matched to the view's below.
+        self.returning = None;
         // Freeing a whole tree takes a while: not on this thread.
         let freeing = std::thread::Builder::new()
             .name("tss-free".into())
@@ -1656,6 +1671,10 @@ impl App {
         let fresh = rescanner.fresh();
         let above = self.tree().and_then(|t| t.parent(dir));
         let carried = self.carry_marks(dir);
+        let view = Returning {
+            cwd: self.carry(dir, Item::Dir(self.cwd)),
+            selected: self.selected.and_then(|s| self.carry(dir, s)),
+        };
         match self.engine.rescan(dir, fresh) {
             Ok(path) => {
                 if let Some(c) = &mut self.catch_up {
@@ -1674,16 +1693,20 @@ impl App {
                 }
                 let tree = self.engine.tree().expect("a tree, since it rescans");
                 // The folder on screen may have gone with it: then the view
-                // goes to where it fills in again.
+                // waits where it fills in again, and goes back once it has.
                 let top = std::iter::successors(Some(self.cwd), |&d| tree.parent(d)).last();
                 if top != Some(DirId::ROOT) {
                     self.cwd = above.unwrap_or(DirId::ROOT);
+                    self.list.scroll = 0;
                 }
                 if self
                     .selected
                     .is_some_and(|s| model::entry(tree, s).is_none_or(|_| !tree.is_within(s.folder(), DirId::ROOT)))
                 {
                     self.selected = None;
+                }
+                if view.cwd.is_some() || view.selected.is_some() {
+                    self.returning = Some(view);
                 }
                 let os = PathBuf::from(tss_scan::names::to_os(&path));
                 if let Err(e) = self.rescanner.as_ref().expect("checked above").start(os, fresh) {
@@ -1701,34 +1724,72 @@ impl App {
     /// The marks at or below `dir`, each with where it is from `dir`'s
     /// parent down.
     fn carry_marks(&self, dir: DirId) -> Vec<(Item, Carried)> {
-        let Some(tree) = self.tree() else {
-            return Vec::new();
-        };
-        let Some(parent) = tree.parent(dir) else {
-            return Vec::new();
-        };
         self.marks
             .iter()
-            .filter(|m| tree.is_within(m.folder(), dir))
-            .filter_map(|&m| {
-                let file = match m {
-                    Item::Dir(_) => None,
-                    Item::File { .. } => Some(model::entry(tree, m)?.name.to_vec()),
-                };
-                let mut below: Vec<Vec<u8>> = std::iter::successors(Some(m.folder()), |&d| tree.parent(d))
-                    .take_while(|&d| d != dir)
-                    .map(|d| tree.name(d).to_vec())
-                    .collect();
-                below.reverse();
-                let carried = Carried {
-                    parent,
-                    name: tree.name(dir).to_vec(),
-                    below,
-                    file,
-                };
-                Some((m, carried))
-            })
+            .filter_map(|&m| Some((m, self.carry(dir, m)?)))
             .collect()
+    }
+
+    /// Where `item` is from `dir`'s parent down; none if it isn't at or
+    /// below `dir`, or `dir` is the top.
+    fn carry(&self, dir: DirId, item: Item) -> Option<Carried> {
+        let tree = self.tree()?;
+        let parent = tree.parent(dir)?;
+        if !tree.is_within(item.folder(), dir) {
+            return None;
+        }
+        let file = match item {
+            Item::Dir(_) => None,
+            Item::File { .. } => Some(model::entry(tree, item)?.name.to_vec()),
+        };
+        let mut below: Vec<Vec<u8>> = std::iter::successors(Some(item.folder()), |&d| tree.parent(d))
+            .take_while(|&d| d != dir)
+            .map(|d| tree.name(d).to_vec())
+            .collect();
+        below.reverse();
+        Some(Carried {
+            parent,
+            name: tree.name(dir).to_vec(),
+            below,
+            file,
+        })
+    }
+
+    /// Goes back to the folder and item a scan of a folder at or above them
+    /// took away, as it brings each back; one it won't, the view stays.
+    fn take_back_view(&mut self) {
+        let Some(mut view) = self.returning.take() else {
+            return;
+        };
+        let Some(tree) = self.engine.tree() else {
+            return;
+        };
+        let scanning = !self.engine.is_finished();
+        if let Some(cwd) = &view.cwd {
+            match find_carried(tree, cwd, scanning) {
+                Found::Here(Item::Dir(d)) => {
+                    self.cwd = d;
+                    self.list.scroll = 0;
+                    self.dirty = true;
+                    view.cwd = None;
+                }
+                Found::NotYet => {
+                    self.returning = Some(view);
+                    return;
+                }
+                Found::Here(Item::File { .. }) | Found::Gone => return,
+            }
+        }
+        if let Some(chosen) = &view.selected {
+            match find_carried(tree, chosen, scanning) {
+                Found::Here(item) => {
+                    self.selected = Some(item);
+                    self.dirty = true;
+                }
+                Found::NotYet => self.returning = Some(view),
+                Found::Gone => {}
+            }
+        }
     }
 
     /// Puts back each carried mark the scan has brought back, and drops
@@ -1942,7 +2003,10 @@ impl App {
             self.adopt_once_free();
             self.take_matched();
         });
-        crate::jobs::timed("tick: carried marks", || self.take_back_marks());
+        crate::jobs::timed("tick: carried marks", || {
+            self.take_back_marks();
+            self.take_back_view();
+        });
         crate::jobs::timed("tick: keep view", || self.keep_view());
         crate::jobs::timed("tick: filter", || self.refresh_filter());
         crate::jobs::timed("tick: below", || self.refresh_below());
@@ -2302,6 +2366,12 @@ impl App {
     /// Applies one input event.
     pub fn handle(&mut self, event: &Event) {
         self.used_outline |= self.outlined && matches!(event, Event::Key(_) | Event::Mouse(_));
+        // Moved on: the view a scan took away isn't gone back to.
+        if matches!(event, Event::Key(k) if k.kind != KeyEventKind::Release)
+            || matches!(event, Event::Mouse(m) if !matches!(m.kind, MouseEventKind::Moved))
+        {
+            self.returning = None;
+        }
         match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(*k),
             Event::Mouse(m) => self.mouse(*m),

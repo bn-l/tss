@@ -1698,6 +1698,86 @@ fn a_hard_link_made_after_the_scan_to_a_file_tss_has_with_one_name_counts_it_onc
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+#[test]
+fn a_folder_on_screen_or_above_it_scanned_again_leaves_the_view_where_it_was_once_read_back() {
+    // Arrange: a/b on screen, its folder c chosen; then that or a folder
+    // above it scanned again: as the OS has it after many changes there,
+    // or with `r`.
+    type Rescanning<'a> = &'a dyn Fn(&mut App, &tss_watch::WatchFeed, &std::path::Path);
+    let at = |app: &App, path: &std::path::Path| model::dir_at(app.tree().expect("a tree"), path).expect("a folder");
+    let os_above: Rescanning<'_> = &|_, feed, root| {
+        feed.send(tss_watch::Changes {
+            subtrees: [root.join("a")].into(),
+            ..tss_watch::Changes::default()
+        });
+    };
+    let r_above: Rescanning<'_> = &|app, _, root| {
+        let a = at(app, &root.join("a"));
+        app.rescan(a);
+    };
+    let r_here: Rescanning<'_> = &|app, _, root| {
+        let b = at(app, &root.join("a/b"));
+        app.rescan(b);
+    };
+    let cases: [(&str, Rescanning<'_>); 3] = [
+        ("the OS, a folder above", os_above),
+        ("r on a folder above", r_above),
+        ("r on the folder on screen", r_here),
+    ];
+
+    // Act
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|&(name, rescanning)| {
+            let dir = tempfile::tempdir().expect("a temporary folder");
+            let (mut app, feed, _, sent) = watched_on_disk(dir.path());
+            let root = dir.path().join("home");
+            app.cwd = at(&app, &root.join("a/b"));
+            app.selected = Some(Item::Dir(at(&app, &root.join("a/b/c"))));
+            frame(&mut app);
+            // Something new in it, which only the scan reads in.
+            std::fs::write(root.join("a/b/c/late.bin"), [1u8; 10]).expect("a file");
+            rescanning(&mut app, &feed, &root);
+            if let Err(e) = until_shown_as_on_disk(&mut app, &sent, &root) {
+                return Some(format!("{name}: {e}"));
+            }
+            frame(&mut app);
+            let here = app.os_path(Item::Dir(app.cwd));
+            let chosen = app.selected.and_then(|s| app.os_path(s));
+            let want = (Some(root.join("a/b")), Some(root.join("a/b/c")));
+            ((here.clone(), chosen.clone()) != want).then(|| format!("{name}: on {here:?}, {chosen:?} chosen"))
+        })
+        .collect();
+
+    // Assert
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn moving_on_while_the_folder_on_screen_is_scanned_again_the_view_stays_where_it_was_taken() {
+    // Arrange: a/b on screen, and a scanned again (`r`), which takes the
+    // view to the top until a is read back.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, _feed, _, sent) = watched_on_disk(dir.path());
+    let root = dir.path().join("home");
+    let at = |app: &App, p: &str| model::dir_at(app.tree().expect("a tree"), &root.join(p)).expect("a folder");
+    app.cwd = at(&app, "a/b");
+    frame(&mut app);
+    std::fs::write(root.join("a/b/late.bin"), [1u8; 10]).expect("a file");
+    let a = at(&app, "a");
+    app.rescan(a);
+
+    // Act: a key pressed meanwhile, then a read back.
+    press(&mut app, KeyCode::Down);
+    let taken_to = app.os_path(Item::Dir(app.cwd));
+    until_shown_as_on_disk(&mut app, &sent, &root).expect("read back");
+    frame(&mut app);
+
+    // Assert
+    assert_eq!(taken_to, Some(root.clone()));
+    assert_eq!(app.os_path(Item::Dir(app.cwd)), Some(root));
+}
+
 /// Where tss is told a generated tree is.
 const GENERATED: &str = "home";
 
