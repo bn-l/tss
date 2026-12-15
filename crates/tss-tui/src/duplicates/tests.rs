@@ -646,6 +646,90 @@ fn once_c_has_cloned_a_copy_tss_shows_every_folder_as_a_fresh_scan_of_the_disk_d
 }
 
 #[test]
+fn a_copy_cloned_while_everything_is_scanned_again_behind_the_tree_shows_as_a_fresh_scan_has_it_once_that_takes_its_place()
+ {
+    replaced_behind('c', "with clones");
+}
+
+#[test]
+fn a_copy_hard_linked_while_everything_is_scanned_again_behind_the_tree_counts_once_that_scan_takes_its_place() {
+    replaced_behind('L', "with hard links");
+}
+
+/// The copy replaced by `key`, as said by `with`, while everything is
+/// scanned again behind the tree: once that scan has taken the tree's
+/// place, tss shows every folder as a fresh scan of the disk does.
+fn replaced_behind(key: char, with: &str) {
+    // Arrange: as above, a.bin and its copy in sub/, sub/ an hour old; the
+    // search settled. Then the OS loses track of changes, so everything is
+    // scanned again behind the tree, reading sub/ as it still is.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(root.join("sub")).expect("a folder");
+    std::fs::write(root.join("a.bin"), bytes(1, 2 << 20)).expect("a file");
+    std::fs::write(root.join("sub/b.bin"), bytes(1, 2 << 20)).expect("a file");
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3_600);
+    for p in ["sub/b.bin", "sub", ""] {
+        tss_os::fs::set_modified(&root.join(p), hour_ago).expect("an hour back");
+    }
+    older(&root, &["a.bin"]);
+    let (engine, ids) = crate::testing::on_disk(&root);
+    let sent: Arc<std::sync::Mutex<Vec<tss_scan::Message>>> = Arc::default();
+    let (watch, feed) = tss_watch::Watch::manual(&root, tss_watch::Reach::Whole);
+    let app = App::new(
+        engine,
+        Options {
+            tab: Tab::Duplicates,
+            ..Options::default()
+        },
+    )
+    .with_rescanner(Box::new(crate::testing::DiskRescanner {
+        root: root.clone(),
+        ids: ids.into(),
+        sent: Arc::clone(&sent),
+    }))
+    .with_watch(watch);
+    let mut app = settled_over(app, &root, &dir.path().join("trash"));
+    feed.send(tss_watch::Changes {
+        rescan_all: true,
+        ..tss_watch::Changes::default()
+    });
+    app.watch_tick();
+    app.now += 1.0;
+    app.watch_tick();
+    let behind = app.incoming.is_some();
+
+    // Act: the copy replaced; then the loop goes on until the fresh scan
+    // has taken the tree's place, and what changed behind it is read in.
+    choose(&mut app, |r, _| matches!(r, Row::Group(_)));
+    press(&mut app, KeyCode::Char(key));
+    press(&mut app, KeyCode::Char('y'));
+    let said = replaced(&mut app);
+    for _ in 0..6 {
+        app.watch_tick();
+        for m in sent.lock().expect("the messages").drain(..) {
+            app.scanning_engine().apply(m);
+        }
+        app.scan_finished();
+        crate::testing::until(&mut app, |a| a.incoming.is_none());
+        app.now += 1.0;
+    }
+
+    // Assert: where the disk does it (APFS clones), sub/ as the disk has
+    // it, newer than the scan behind the tree read it.
+    assert!(behind, "everything wasn't being scanned again");
+    assert!(!cfg!(target_os = "macos") || said.contains(with), "{said}");
+    if !said.contains(with) {
+        return;
+    }
+    let (fresh, _) = crate::testing::on_disk(&root);
+    assert_eq!(
+        app.tree().map(crate::testing::folders_of),
+        fresh.tree().map(crate::testing::folders_of)
+    );
+}
+
+#[test]
 fn folders_are_replaced_file_by_file_only_when_laid_out_alike_and_deleting_one_names_what_only_it_has() {
     // Arrange: x/ the original; y/ alike; z/ the same contents, one file
     // under another name.

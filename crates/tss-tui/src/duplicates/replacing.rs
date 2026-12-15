@@ -334,6 +334,12 @@ fn finish(app: &mut App, r: &Replacing) {
         .filter(|(_, ok)| **ok)
         .map(|(p, _)| p)
         .collect();
+    // A scan of everything running behind the tree may have read the
+    // copies' folders before: each is read again once that scan takes its
+    // place. A link's ends are scanned again below in any case.
+    for (copy, _) in &done {
+        app.changed_behind(copy.dir);
+    }
     let freed: u64 = done.iter().map(|(copy, _)| copy.allocated).sum();
     info!(
         replaced = done.len(),
