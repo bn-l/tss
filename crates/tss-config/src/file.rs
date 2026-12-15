@@ -9,7 +9,7 @@ use serde_json::{Map, Value as Json};
 
 use tss_strings::{STRINGS, fill};
 
-use crate::settings::{ALL, Problems, RETIRED, Setting, guards, names_a_guard};
+use crate::settings::{ALL, Problems, RETIRED, Setting, guard_keys, guards};
 use crate::value::Value;
 
 /// What went wrong with the config file. Each says what caused it itself,
@@ -96,13 +96,13 @@ impl ConfigFile {
         for (group, keys) in &self.groups {
             let retired_group = RETIRED.iter().any(|(g, _)| g == group);
             if !groups.contains(&group.as_str()) && !retired_group {
-                let holds_guard = matches!(keys, Json::Object(k) if k.keys().any(|k| names_a_guard(k)));
+                let holds_guard = matches!(keys, Json::Object(k) if k.keys().any(|k| meant_guard(k, &[])));
                 say(
                     fill(
                         STRINGS.config.no_group,
                         &[("at", &at), ("group", group), ("nearest", &nearest(group, &groups))],
                     ),
-                    names_a_guard(group) || holds_guard,
+                    meant_guard(group, &groups) || holds_guard,
                 );
                 continue;
             }
@@ -121,7 +121,7 @@ impl ConfigFile {
                 let meant = closest(key, &known).is_some_and(|c| {
                     ALL.iter()
                         .any(|s| s.key() == c && s.group().key() == group && guards(s.group(), c))
-                });
+                }) || meant_guard(key, &known);
                 say(
                     fill(
                         STRINGS.config.no_setting,
@@ -132,7 +132,7 @@ impl ConfigFile {
                             ("nearest", &nearest(key, &known)),
                         ],
                     ),
-                    names_a_guard(key) || meant,
+                    meant,
                 );
             }
         }
@@ -158,6 +158,15 @@ fn nearest(word: &str, among: &[&str]) -> String {
     closest(word, among)
         .map(|c| fill(STRINGS.config.nearest, &[("name", &c)]))
         .unwrap_or_default()
+}
+
+/// Whether `word`, a name the file uses that tss has no setting or group
+/// for, is nearer the key of a setting that guards what may be deleted, in
+/// any group, than any of `names`, the ones it might have meant instead.
+fn meant_guard(word: &str, names: &[&str]) -> bool {
+    let guards = guard_keys();
+    let all: Vec<&str> = names.iter().copied().chain(guards).collect();
+    closest(word, &all).is_some_and(|c| guards.contains(&c))
 }
 
 /// Of `among`, the name nearest `word`, if any is near.

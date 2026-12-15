@@ -381,10 +381,10 @@ pub(crate) fn guards(group: Group, key: &str) -> bool {
     guarding().contains(&(group, key))
 }
 
-/// Whether a setting that guards what may be deleted has the key `key`, in
-/// whatever group.
-pub(crate) fn names_a_guard(key: &str) -> bool {
-    guarding().iter().any(|&(_, k)| k == key)
+/// The keys of the settings that guard what may be deleted, in whatever
+/// group.
+pub(crate) fn guard_keys() -> [&'static str; 4] {
+    guarding().map(|(_, k)| k)
 }
 
 /// Every setting this OS has. A setting for another OS's file systems

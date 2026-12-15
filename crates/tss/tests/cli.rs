@@ -676,6 +676,10 @@ fn a_setting_that_guards_what_may_go_written_wrong_in_the_config_file_stops_tss_
         (r#"{ "changes": { "protected": ["~/work"] } }"#, "protected"),
         (r#"{ "changes": { "readonly": true } }"#, "readonly"),
         (r#"{ "duplicates": { "paranoid": "yes" } }"#, "paranoid"),
+        // Both misspelt and put in the wrong place.
+        (r#"{ "protected": ["~/work"] }"#, "protected"),
+        (r#"{ "scan": { "protected": ["~/work"] } }"#, "protected"),
+        (r#"{ "chnages": { "protected": ["~/work"] } }"#, "chnages"),
     ];
 
     for (config, key) in wrong {
