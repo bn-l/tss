@@ -539,7 +539,8 @@ pub struct Recovered {
 pub fn recover(path: &Path) -> io::Result<Vec<Recovered>> {
     let journal = Journal::at(path.to_owned());
     let mut out = Vec::new();
-    for r in journal.interrupted()? {
+    let interrupted = journal.interrupted()?;
+    for r in &interrupted {
         let (Some(copy), Some(temp)) = (
             r["replace"].as_str().and_then(unhex),
             r["temp"].as_str().and_then(unhex),
@@ -561,7 +562,7 @@ pub fn recover(path: &Path) -> io::Result<Vec<Recovered>> {
         debug!(copy = %copy.display(), "recovered an interrupted replacement");
         out.push(Recovered { copy, removed });
     }
-    journal.clear()?;
+    journal.dealt_with(&interrupted)?;
     Ok(out)
 }
 

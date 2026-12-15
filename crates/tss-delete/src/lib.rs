@@ -422,7 +422,8 @@ static TRASH: std::sync::LazyLock<trash::TrashContext> = std::sync::LazyLock::ne
 pub fn recover(path: &Path, protect: &Protect) -> io::Result<Vec<Recovered>> {
     let journal = Journal::at(path.to_owned());
     let mut out = Vec::new();
-    for (target, mode) in journal.interrupted()?.iter().filter_map(journal::read_deleting) {
+    let interrupted = journal.interrupted()?;
+    for (target, mode) in interrupted.iter().filter_map(journal::read_deleting) {
         let result = if !target.path.is_absolute() || matches!(&mode, Mode::Folder(f) if !f.is_absolute()) {
             Err(Refused::Failed(STRINGS.refused.relative_path.into()))
         } else {
@@ -444,7 +445,7 @@ pub fn recover(path: &Path, protect: &Protect) -> io::Result<Vec<Recovered>> {
         };
         out.push(Recovered { target, result });
     }
-    journal.clear()?;
+    journal.dealt_with(&interrupted)?;
     Ok(out)
 }
 

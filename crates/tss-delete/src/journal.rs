@@ -7,13 +7,18 @@
 //!
 //! Several tss processes may share a journal: each write, and each look at
 //! what is unfinished, holds the file's lock, so one never empties the
-//! journal under an intent another has just written.
+//! journal under an intent another has just written. Each run writes its
+//! id with its intents and, while it runs, holds a lock on a file of its
+//! own beside the journal: another run's intents are taken for interrupted
+//! only once that lock is free, so no tss finishes or reports what another
+//! still running is doing.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Value as Json, json};
 
@@ -32,6 +37,11 @@ pub struct Recovered {
 pub struct Journal {
     path: PathBuf,
     next: AtomicU64,
+    /// This run's id, written with each of its intents.
+    run: u64,
+    /// The file beside the journal this run holds locked once it has
+    /// written an intent, while it runs.
+    running: Mutex<Option<File>>,
 }
 
 impl Journal {
@@ -41,6 +51,67 @@ impl Journal {
         Journal {
             path,
             next: AtomicU64::new(start),
+            run: start,
+            running: Mutex::new(None),
+        }
+    }
+
+    /// The file run `run` holds locked while it runs.
+    fn run_path(&self, run: u64) -> PathBuf {
+        let mut name = self.path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".run-{run}"));
+        self.path.with_file_name(name)
+    }
+
+    /// Makes this run's file and locks it, once, before its first intent
+    /// is written: with the journal's lock held, so no other run tidying
+    /// takes it for one ended.
+    fn hold_run(&self) -> io::Result<()> {
+        let mut held = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_none() {
+            let file = tss_os::fs::open_append_nofollow(&self.run_path(self.run))?;
+            file.lock()?;
+            *held = Some(file);
+        }
+        Ok(())
+    }
+
+    /// Whether the run that wrote `intent` is running still: this one, or
+    /// another whose file is locked.
+    fn still_running(&self, intent: &Json) -> bool {
+        let Some(run) = intent["run"].as_u64() else {
+            return false;
+        };
+        run == self.run
+            || tss_os::fs::open_read_nofollow(&self.run_path(run))
+                .is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
+    }
+
+    /// Removes the files of runs ended, none of whose intents are left.
+    fn forget_ended_runs(&self) {
+        let (Some(folder), Some(name)) = (self.path.parent(), self.path.file_name()) else {
+            return;
+        };
+        let mut prefix = name.to_os_string();
+        prefix.push(".run-");
+        let prefix = prefix.to_string_lossy().into_owned();
+        let Ok(entries) = fs::read_dir(if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        }) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let ended = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix(&prefix))
+                .and_then(|run| run.parse::<u64>().ok())
+                .is_some_and(|run| run != self.run && !self.still_running(&json!({ "run": run })));
+            if ended {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 
@@ -52,6 +123,9 @@ impl Journal {
         let existed = fs::symlink_metadata(&self.path).is_ok();
         let mut f = tss_os::fs::open_append_nofollow(&self.path)?;
         f.lock()?;
+        if records.iter().any(|r| r["run"].is_u64()) {
+            self.hold_run()?;
+        }
         let mut buf = Vec::with_capacity(256 * records.len() + 1);
         // A line a crash cut off is ended first: a record written after it
         // on the same line would be lost with it.
@@ -86,6 +160,7 @@ impl Journal {
             .map(|record| {
                 let id = self.next.fetch_add(1, Ordering::Relaxed);
                 record["intent"] = json!(id);
+                record["run"] = json!(self.run);
                 id
             })
             .collect();
@@ -116,7 +191,8 @@ impl Journal {
         self.append(&records, true)
     }
 
-    /// The intents written and never finished.
+    /// The intents written and never finished by runs that have ended: a
+    /// crash cut them off. Another run's, still running, aren't.
     pub fn interrupted(&self) -> io::Result<Vec<Json>> {
         let file = match tss_os::fs::open_read_nofollow(&self.path) {
             Ok(f) => f,
@@ -124,13 +200,35 @@ impl Journal {
             Err(e) => return Err(e),
         };
         file.lock_shared()?;
-        unfinished(&file)
+        Ok(unfinished(&file)?
+            .into_iter()
+            .filter(|r| !self.still_running(r))
+            .collect())
+    }
+
+    /// Writes down that `intents`, interrupted, were dealt with: recovered
+    /// or reported, never to be again. Then empties the journal if it can.
+    ///
+    /// # Errors
+    ///
+    /// If it can't be written.
+    pub fn dealt_with(&self, intents: &[Json]) -> io::Result<()> {
+        let ends: Vec<Json> = intents
+            .iter()
+            .filter_map(|r| r["intent"].as_u64())
+            .map(|id| json!({ "done": id }))
+            .collect();
+        if !ends.is_empty() {
+            self.append(&ends, true)?;
+        }
+        self.tidy()
     }
 
     /// Empties the journal if nothing in it is unfinished, so it doesn't
-    /// grow with every change ever made. Emptied in place under the lock,
-    /// never removed: another process waiting to write would write to the
-    /// file removed, and its intent be lost.
+    /// grow with every change ever made, and forgets the runs ended.
+    /// Emptied in place under the lock, never removed: another process
+    /// waiting to write would write to the file removed, and its intent be
+    /// lost.
     pub fn tidy(&self) -> io::Result<()> {
         let file = match tss_os::fs::open_read_write_nofollow(&self.path) {
             Ok(f) => f,
@@ -140,15 +238,20 @@ impl Journal {
         file.lock()?;
         if unfinished(&file)?.is_empty() {
             file.set_len(0)?;
+            self.forget_ended_runs();
         }
         Ok(())
     }
+}
 
-    /// Empties the journal, once what it held is dealt with.
-    pub fn clear(&self) -> io::Result<()> {
-        match fs::remove_file(&self.path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+impl Drop for Journal {
+    /// This run's file goes, unlocked first: what it left unfinished is
+    /// then interrupted, for the next run to finish.
+    fn drop(&mut self) {
+        let held = self.running.get_mut().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(file) = held {
+            drop(file);
+            let _ = fs::remove_file(self.run_path(self.run));
         }
     }
 }

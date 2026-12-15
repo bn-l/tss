@@ -159,6 +159,8 @@ fn an_interrupted_deletion_is_finished_if_unchanged_and_reported_if_not_and_twic
     fs::write(s.path("scan/stuff/new"), b"since").expect("the folder changes inside");
     fs::write(&file.path, b"longer than twelve bytes").expect("the file changes");
     let protect = Protect::new(None, &s.path("scan"), &[]);
+    // The run that wrote them has ended, as a crash ends it.
+    drop(journal);
 
     // Act
     let first = recover(&s.path("journal.jsonl"), &protect).expect("recovered");
@@ -511,6 +513,7 @@ fn recover_reports_failed_not_gone_for_unreadable_parent() {
     journal
         .intend(journal::deleting(&target, &Mode::Folder(s.path("trash"))))
         .expect("intent");
+    drop(journal);
 
     // Lock the parent directory so stat fails with PermissionDenied.
     fs::set_permissions(&secret_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
@@ -773,6 +776,7 @@ fn a_batch_cut_short_by_a_crash_is_finished_by_recover_without_redoing_what_was_
         );
     }));
     let after_crash: Vec<bool> = items.iter().map(|(t, _)| t.path.exists()).collect();
+    drop(deleter);
     let protect = Protect::new(Some(&s.path("home")), &s.path("scan"), &[]);
     let recovered = recover(&s.path("journal.jsonl"), &protect).expect("recover");
 
@@ -863,6 +867,39 @@ fn a_batch_stopped_part_way_finishes_the_item_in_hand_and_leaves_recover_nothing
 }
 
 #[test]
+fn another_runs_delete_under_way_is_neither_said_unfinished_nor_recovered_until_that_run_has_ended() {
+    // Arrange: another tss, sharing the journal, mid-delete: its intent
+    // written, its item not yet gone.
+    let s = Setup::new();
+    let journal = s.path("journal.jsonl");
+    let protect = Protect::new(Some(&s.path("home")), &s.path("scan"), &[]);
+    let other = Journal::at(journal.clone());
+    let doomed = s.seen("scan/doomed.txt");
+    let theirs = other
+        .intend(journal::deleting(&doomed, &Mode::Folder(s.path("trash"))))
+        .expect("their intent");
+
+    // Act: this tss starts, and is asked to recover; then the other ends
+    // without finishing, as a crash ends it, and recovery is asked again.
+    let said = s.deleter().unfinished();
+    let while_it_ran = recover(&journal, &protect).expect("recovered");
+    let kept = fs::read_to_string(&journal).unwrap_or_default();
+    drop(other);
+    let once_it_ended = recover(&journal, &protect).expect("recovered");
+
+    // Assert: left to it while it ran, its intent kept; finished once it
+    // had ended.
+    assert_eq!(said, Some(0));
+    assert!(while_it_ran.is_empty(), "{while_it_ran:?}");
+    assert!(kept.contains(&format!("\"intent\":{theirs}")), "{kept}");
+    assert!(
+        matches!(&once_it_ended[..], [Recovered { result: Ok(()), .. }]),
+        "{once_it_ended:?}"
+    );
+    assert!(!s.path("scan/doomed.txt").exists());
+}
+
+#[test]
 fn the_journal_is_emptied_once_nothing_in_it_is_unfinished_and_never_loses_another_runs_intent() {
     // Arrange: another tss, sharing the journal, mid-delete: its intent
     // written, its item not yet gone.
@@ -875,7 +912,7 @@ fn the_journal_is_emptied_once_nothing_in_it_is_unfinished_and_never_loses_anoth
     // Act: a delete of ours while theirs is unfinished; theirs ends; then
     // another of ours.
     s.deleter().delete_all(&ours, &Progress::default(), || {}, |_, _| {});
-    let while_theirs_ran = Journal::at(journal.clone()).interrupted().expect("readable");
+    let while_theirs_ran = fs::read_to_string(&journal).expect("readable");
     other.done(theirs).expect("their end");
     fs::write(s.path("scan/later.txt"), b"later").expect("a file");
     let later = [(s.seen("scan/later.txt"), Way::Trash)];
@@ -883,8 +920,20 @@ fn the_journal_is_emptied_once_nothing_in_it_is_unfinished_and_never_loses_anoth
     let size_after = fs::metadata(&journal).expect("the journal").len();
 
     // Assert: their intent kept while it ran; once it ended, all emptied.
-    assert_eq!(while_theirs_ran.len(), 1, "{while_theirs_ran:?}");
-    assert_eq!(while_theirs_ran[0]["intent"].as_u64(), Some(theirs));
+    let records: Vec<serde_json::Value> = while_theirs_ran
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    let ended: Vec<u64> = records
+        .iter()
+        .filter_map(|r| ["done", "failed", "cancelled"].iter().find_map(|e| r[e].as_u64()))
+        .collect();
+    let unended: Vec<u64> = records
+        .iter()
+        .filter_map(|r| r["intent"].as_u64())
+        .filter(|id| !ended.contains(id))
+        .collect();
+    assert_eq!(unended, [theirs], "{while_theirs_ran}");
     assert_eq!(size_after, 0);
 }
 
@@ -1512,6 +1561,7 @@ fn a_copy_cut_short_by_a_crash_is_left_by_recover_as_what_held_its_bytes_was_not
     let mode = Mode::Permanent;
     journal.intend(journal::deleting(&one, &mode)).expect("written");
     journal.intend(journal::deleting(&plain, &mode)).expect("written");
+    drop(journal);
 
     // Act
     let recovered = recover(&s.path("journal.jsonl"), &Protect::new(None, &s.path("scan"), &[])).expect("recovered");
