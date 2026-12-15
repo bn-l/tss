@@ -339,12 +339,17 @@ pub fn compressed(file: &std::fs::File) -> bool {
 /// The id of the open `file`'s data on its volume, where the file system
 /// has one (APFS): files that are pure clones of each other have the same,
 /// so their bytes are stored once (`getattrlist(2)`). Unlike the private
-/// size, it isn't fooled by blocks a snapshot holds.
+/// size, it isn't fooled by blocks a snapshot holds. A clone changed through
+/// a memory map keeps the id it shared until the changed pages are written
+/// out, reading as other bytes meanwhile; they are written out first
+/// (`fsync(2)`, a moment's work for a file with none), so a file's id is
+/// that of the bytes it reads as.
 ///
 /// # Errors
 ///
 /// If the call fails, or returns what can't be parsed.
 pub fn clone_id(file: BorrowedFd<'_>) -> io::Result<Option<u64>> {
+    rustix::fs::fsync(file)?;
     let mut attrs = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,

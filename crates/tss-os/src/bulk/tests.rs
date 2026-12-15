@@ -508,3 +508,53 @@ fn a_clone_has_its_originals_clone_id_and_a_copy_or_a_changed_clone_has_not() {
     assert_ne!(copy, original);
     assert_ne!(changed, original);
 }
+
+#[test]
+fn a_clone_changed_through_a_map_has_an_id_of_its_own_while_the_change_is_in_memory() {
+    // Arrange: `b` a clone of `a`; a byte of `b` changed through a shared
+    // map, still mapped, as a program writing a file through one leaves it:
+    // the page not yet written out, `b`'s blocks on the disk still `a`'s.
+    use std::os::fd::AsFd;
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    let len = 1 << 20;
+    std::fs::write(&a, vec![5u8; len]).expect("a file");
+    let path = |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_bytes()).expect("no NUL");
+    let (from, to) = (path(&a), path(&b));
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        eprintln!("this volume can't clone files, so nothing is tested");
+        return;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&b)
+        .expect("b, to write");
+    // SAFETY: maps the `len` bytes `file` holds, shared, for this test only;
+    // nothing else maps it, and it is unmapped below before `file` closes.
+    let map = unsafe {
+        rustix::mm::mmap(
+            std::ptr::null_mut(),
+            len,
+            rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE,
+            rustix::mm::MapFlags::SHARED,
+            &file,
+            0,
+        )
+    }
+    .expect("mapped");
+    // SAFETY: byte 100 is inside the `len` bytes just mapped, written to.
+    unsafe { map.cast::<u8>().add(100).write(9) };
+    let id = |p: &std::path::Path| clone_id(std::fs::File::open(p).expect("opened").as_fd()).expect("an id");
+
+    // Act
+    let (of_a, of_b) = (id(&a), id(&b));
+
+    // Assert: read, `b` differs from `a`; so its id must.
+    assert_eq!(std::fs::read(&b).expect("read")[100], 9);
+    assert!(of_a.is_some() && of_b.is_some(), "{of_a:?} {of_b:?}");
+    assert_ne!(of_a, of_b, "a clone changed through a map kept the id it shared");
+    // SAFETY: the map made above, of `len` bytes, not used after.
+    unsafe { rustix::mm::munmap(map, len) }.expect("unmapped");
+}
