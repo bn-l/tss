@@ -208,6 +208,35 @@ fn composed(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether a `git` is there to ask. On a Mac without the developer tools,
+/// `/usr/bin/git` only offers to install them, in a dialog of the
+/// system's, each time it is run: so it is asked of the system once,
+/// whether they are installed, before that `git` is ever run.
+fn git_there() -> bool {
+    static THERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *THERE.get_or_init(|| {
+        if !cfg!(target_os = "macos") {
+            return true;
+        }
+        let first = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|d| d.join("git"))
+                .find(|g| g.is_file())
+        });
+        let there = first.as_deref() != Some(Path::new("/usr/bin/git"))
+            || std::process::Command::new("xcode-select")
+                .arg("-p")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+        if !there {
+            tracing::warn!("no git: the developer tools aren't installed, so all git would be asked about is kept");
+        }
+        there
+    })
+}
+
 /// A `git` that reads only what it is asked to. A repository found on the
 /// disk, from an archive, a stick or a shared folder, can name in its own
 /// settings a program for git to run as it reads its index, so that is
@@ -228,8 +257,12 @@ fn git() -> std::process::Command {
 /// repository at `repo`, git tracks anything at or below: what it lists of
 /// them, each listed file marking the paths at and above it. Where `git`
 /// fails, as it does in a repository a newer git made or someone else
-/// owns, it can't say, so all it was asked about are kept.
+/// owns, or isn't there, it can't say, so all it was asked about are
+/// kept.
 fn ask_git<'a>(repo: &Path, paths: &[(PathBuf, &'a Path)]) -> Vec<&'a Path> {
+    if !git_there() {
+        return paths.iter().map(|(_, asked)| *asked).collect();
+    }
     let mut tracked = Vec::new();
     for some in paths.chunks(GIT_PATHS) {
         let inside: Vec<(&Path, &'a Path)> = some
