@@ -295,7 +295,8 @@ mod tests {
 
         // Assert
         assert_eq!(settled(&job), Polled::Done(items));
-        assert_eq!(job.poll(), Polled::GaveUp, "given once");
+        // Once its thread has ended, which may be a moment after.
+        assert_eq!(settled(&job), Polled::GaveUp, "given once");
         assert_eq!(job.cursor, cursor);
     }
 
