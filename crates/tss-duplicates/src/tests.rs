@@ -2383,6 +2383,46 @@ fn a_clone_of_a_locked_original_takes_the_copys_own_lock_list_flags_and_creation
 
 #[cfg(unix)]
 #[test]
+fn a_copy_is_never_hard_linked_to_an_original_that_runs_as_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    use tss_delete::{Journal, Protect};
+
+    // Arrange: an original set to run as its owner (setuid), its copy not.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bytes = vec![42u8; 4096];
+    let (orig_path, copy_path) = (dir.path().join("original"), dir.path().join("copy"));
+    std::fs::write(&orig_path, &bytes).expect("orig");
+    std::fs::write(&copy_path, &bytes).expect("copy");
+    std::fs::set_permissions(&orig_path, std::fs::Permissions::from_mode(0o4755)).expect("setuid");
+    std::fs::set_permissions(&copy_path, std::fs::Permissions::from_mode(0o755)).expect("0755");
+    let seen = |p: &Path| {
+        let m = std::fs::metadata(p).expect("meta");
+        Candidate {
+            dir: tss_tree::DirId::ROOT,
+            name: p.file_name().expect("name").as_encoded_bytes().to_vec(),
+            size: m.len(),
+            allocated: m.len(),
+            mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
+            path: p.to_owned(),
+            data: None,
+        }
+    };
+    let replacer = replace::Replacer::new(
+        Protect::new(None, &dir.path().join("root"), &[]),
+        Journal::at(dir.path().join("journal.jsonl")),
+    );
+
+    // Act
+    let result = replacer.replace(&seen(&copy_path), &seen(&orig_path), replace::How::Link);
+
+    // Assert: refused, and the copy runs as whoever runs it, as before.
+    assert!(matches!(result, Err(replace::Refused::Permissions)), "{result:?}");
+    let mode = std::fs::metadata(&copy_path).expect("meta").permissions().mode();
+    assert_eq!(mode & 0o7777, 0o755);
+}
+
+#[cfg(unix)]
+#[test]
 fn replace_hard_link_refuses_wider_permissions_on_original() {
     use std::os::unix::fs::PermissionsExt;
     use tss_delete::{Journal, Protect};

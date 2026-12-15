@@ -397,8 +397,10 @@ fn check_link_metadata(copy: &fs::Metadata, original: &fs::Metadata) -> Result<(
     if (original.uid(), original.gid()) != (copy.uid(), copy.gid()) {
         return Err(Refused::Owner);
     }
-    let orig_mode = original.permissions().mode() & 0o777;
-    let copy_mode = copy.permissions().mode() & 0o777;
+    // Setuid, setgid and sticky too: a copy linked to an original that
+    // runs as its owner would run so.
+    let orig_mode = original.permissions().mode() & 0o7777;
+    let copy_mode = copy.permissions().mode() & 0o7777;
     if (orig_mode & !copy_mode) != 0 {
         return Err(Refused::Permissions);
     }
