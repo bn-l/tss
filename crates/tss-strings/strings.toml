@@ -820,9 +820,10 @@ no_folder_above = "it has no folder above it"
 cant_move = "can't move it to {folder}: {error}"
 # Deleting a folder for good: what it holds couldn't all be deleted.
 entries_left = "{count} entries couldn't be deleted, the first: {first}"
-# Deleting a folder for good: a disk, or a folder bound there, is mounted
-# inside it; {name} is the folder it is mounted at.
-mounted = "another disk is mounted at {name}, and was left as it is"
+# Deleting a folder for good: a file system of its own begins inside it, a
+# disk or a folder bound there mounted, or a btrfs subvolume; {name} is
+# the folder it begins at.
+mounted = "another file system begins at {name}, and was left as it is"
 # Replacing a copy with a clone or hard link; {path} is the copy or its
 # original.
 read_since = "{path} has changed since it was read"
@@ -838,6 +839,9 @@ permissions = "the original has wider permissions than the copy, which a hard li
 # scanned, your home folder, one the config file's "protect" names, and
 # one holding any of these.
 disk_top = "it is the top of the disk"
+# A folder where a file system of its own begins: a disk mounted there, a
+# folder bound there, or a btrfs subvolume.
+own_file_system = "it is the top of a file system of its own"
 drive_top = "it is the top of the drive"
 system = "it is a system folder"
 scanned = "it is the folder being scanned"

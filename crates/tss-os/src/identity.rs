@@ -148,8 +148,9 @@ pub fn mount_at(path: &Path) -> io::Result<Mount> {
     })
 }
 
-/// Whether the folder at `path` is the top of a disk, or of a folder bound
-/// there: on another mount than the folder above it. False for one that
+/// Whether the folder at `path` is the top of a file system of its own: a
+/// disk mounted there, a folder bound there, or a btrfs subvolume, on
+/// another device or mount than the folder above it. False for one that
 /// isn't a folder, or can't be looked at.
 #[cfg(unix)]
 pub fn is_mount_top(path: &Path) -> bool {

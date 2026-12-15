@@ -188,7 +188,7 @@ impl Protect {
         // would take all on that disk.
         #[cfg(unix)]
         if !is_symlink && tss_os::identity::is_mount_top(&target) {
-            return Some(STRINGS.protected.disk_top);
+            return Some(STRINGS.protected.own_file_system);
         }
 
         if had_trailing || ends_with_dot_or_dotdot(stripped) {

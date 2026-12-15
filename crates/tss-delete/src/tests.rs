@@ -1189,7 +1189,7 @@ fn a_folder_deleted_for_good_leaves_a_disk_mounted_inside_it_and_everything_on_t
         b"on another disk"
     );
     assert!(
-        matches!(&results[..], [(0, Err(Refused::Partly { why, .. }))] if why.contains("mnt") && why.contains("mounted")),
+        matches!(&results[..], [(0, Err(Refused::Partly { why, .. }))] if why.contains("mnt") && why.contains("file system")),
         "{results:?}"
     );
     assert!(!s.path("scan/stuff/inner/x").exists());
