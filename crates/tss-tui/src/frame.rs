@@ -30,6 +30,7 @@ pub fn render(app: &mut App, buf: &mut Buffer, area: Rect) {
 
 fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
     app.dirty = false;
+    app.drawn = true;
     let th = app.theme.clone();
     ui::fill(buf, area, th.bg);
     if area.height < 6 || area.width < 30 {
@@ -214,6 +215,13 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
     if let Some(job) = app.job() {
         // A delete or replace: how far it has got, or what it did.
         x = ui::put(buf, x, r.y, &job, r.width / 2, Ink::new(th.accent, th.chrome).bold());
+    } else if let Some(opening) = app.still_opening() {
+        let s = match opening {
+            crate::app::Opening::Scan => words.status.opening,
+            crate::app::Opening::Saved => words.status.opening_saved,
+            crate::app::Opening::Folders => words.status.opening_files,
+        };
+        x = ui::put(buf, x, r.y, s, r.width / 2, Ink::new(th.warn, th.chrome).bold());
     } else if let Some(catch_up) = app.catch_up() {
         let age = text::ago(tss_os::time::unix_now() - catch_up.since);
         let s = if catch_up.folders == 0 {

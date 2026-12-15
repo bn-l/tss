@@ -878,8 +878,6 @@ fn play(only_duplicates: bool, changes: bool, steps: Vec<Step>) -> Result<Reache
     let root = world.root.clone();
     let name = names::to_bytes(root.as_os_str()).into_owned();
     let scan = Arc::new(Scan::new(Portable, root.clone(), ScanOptions::default()));
-    let mut engine = Engine::new(&name, Keep::Tree);
-    tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
     let (send, receive) = queue::bounded(64);
     let setup = ScanSetup {
         options: ScanOptions::default(),
@@ -887,8 +885,24 @@ fn play(only_duplicates: bool, changes: bool, steps: Vec<Step>) -> Result<Reache
         stall: Duration::from_secs(30),
         backends: Arc::new(|_: &Path| Ok(Portable)),
         path: root.clone(),
-        root: name,
+        root: name.clone(),
         limit: None,
+    };
+    // As tss opens for real: on nothing, the scan worked out once the
+    // interface is on screen, while what is pressed already comes.
+    let open: crate::app::Open = {
+        let name = name.clone();
+        Box::new(move |_| {
+            let mut engine = Engine::new(&name, Keep::Tree);
+            tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
+            Ok(crate::app::Opened {
+                engine,
+                rescanner: Box::new(ScanRescanner::after(&scan, send, setup)),
+                watch: None,
+                origin: crate::app::Origin::Scan { cursor: None },
+                begin: None,
+            })
+        })
     };
     let protect = || tss_delete::Protect::new(None, &root, &[]);
     let options = Options {
@@ -901,8 +915,8 @@ fn play(only_duplicates: bool, changes: bool, steps: Vec<Step>) -> Result<Reache
         smart: Some(Arc::new(tss_smart::Rules::here())),
         ..Options::default()
     };
-    let app = App::new(engine, options)
-        .with_rescanner(Box::new(ScanRescanner::after(&scan, send, setup)))
+    let app = App::new(Engine::new(&name, Keep::Tree), options)
+        .opening(open, false)
         .with_finder(Box::new(|| Finder::start(Arc::new(Disk), 2, Reading::default())))
         .with_changes(crate::delete::Changes {
             deleter: Some(Arc::new(tss_delete::Deleter::new(

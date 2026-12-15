@@ -30,6 +30,11 @@ filter = "filter: {filter}"
 
 # The status bar along the bottom, after the keys on its left.
 [status]
+# As tss opens: a saved scan being read, its folders shown while their
+# files are read, or the scan starting.
+opening_saved = "⟳ opening the saved scan"
+opening_files = "⟳ opening the saved scan: its files"
+opening = "⟳ starting the scan"
 # While the scan runs.
 scanning = "⟳ scanning {percent}% · {rate}/s · {items} items"
 # Opened from the scan cache, catching up on what changed on disk since

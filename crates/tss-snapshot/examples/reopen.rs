@@ -1,6 +1,8 @@
 //! How long a cached scan takes to reopen (plan, phase 7: a 10M-entry scan
 //! in under 1 s): a generated tree scanned in memory, saved as a snapshot,
-//! then read back and rebuilt, timed.
+//! then read back and rebuilt, timed; and its largest folder opened from
+//! it, as a folder inside one scanned before is: its folders, then all of
+//! it.
 //!
 //!   cargo run --release -p tss-snapshot --example reopen -- [ENTRIES]
 //!
@@ -72,5 +74,32 @@ fn main() {
         total.as_secs_f64(),
         unpacked.as_secs_f64(),
         (total - unpacked).as_secs_f64(),
+    );
+
+    // A folder inside opened from it, as the home folder opens from a kept
+    // scan of `/`: the largest at the top, taken from the sections read,
+    // its folders shown first, then all of it.
+    let top = back
+        .children(DirId::ROOT)
+        .max_by_key(|&d| back.totals(d).items)
+        .expect("a folder at the top");
+    let t = Instant::now();
+    let part = read
+        .part([back.name(top)], b"/home/someone/top")
+        .expect("sound sections")
+        .expect("read whole");
+    let taken = t.elapsed();
+    let outline = Tree::outline(&part).expect("valid");
+    let outlined = t.elapsed();
+    let whole = Tree::from_sections(&part).expect("valid");
+    let opened = t.elapsed();
+    assert_eq!(outline.totals(DirId::ROOT), back.totals(top));
+    assert_eq!(whole.totals(DirId::ROOT), back.totals(top));
+    println!(
+        "its largest folder, {} entries: its folders in {:.2} s ({:.2} s to take it out), all of it in {:.2} s",
+        whole.totals(DirId::ROOT).items,
+        outlined.as_secs_f64(),
+        taken.as_secs_f64(),
+        opened.as_secs_f64(),
     );
 }

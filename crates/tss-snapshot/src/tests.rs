@@ -153,16 +153,16 @@ fn the_cache_gives_back_a_folders_snapshot_only_for_that_folder_and_settings_and
 
     // Act
     cache.save(&header(), &tree).expect("saved");
-    let hit = cache.load(&header().root, 42);
-    let other_settings = cache.load(&header().root, 43);
+    let hit = cache.read(&header().root, 42);
+    let other_settings = cache.read(&header().root, 43);
     std::thread::sleep(std::time::Duration::from_millis(20));
     cache.save(&other, &tree).expect("saved");
-    let first_after = cache.load(&header().root, 42);
-    let second = cache.load(&other.root, 42);
+    let first_after = cache.read(&header().root, 42);
+    let second = cache.read(&other.root, 42);
 
     // Assert: a hit, then none for other settings; saving a second pushed
     // the first, the older, out.
-    assert!(hit.is_some_and(|(_, t)| seen(&t) == seen(&tree)));
+    assert!(hit.is_some_and(|(_, s)| Tree::from_sections(&s).is_ok_and(|t| seen(&t) == seen(&tree))));
     assert!(other_settings.is_none());
     assert!(first_after.is_none(), "the older snapshot went");
     assert!(second.is_some());
@@ -187,7 +187,7 @@ fn a_snapshot_filed_under_another_folders_name_is_set_aside() {
     fs::copy(cache.file(&header().root, 42), cache.file(theirs, 42)).expect("copied");
 
     // Act and assert
-    assert!(cache.load(theirs, 42).is_none());
+    assert!(cache.read(theirs, 42).is_none());
 }
 
 #[test]

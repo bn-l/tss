@@ -138,8 +138,17 @@ thread_local! {
     static UNPACK: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many blocks this thread has decompressed, for tests of how often
+    /// a walk reads one again.
+    pub(crate) static UNPACKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Block `packed` decompressed, by this thread's context.
 fn unpack(packed: &[u8]) -> std::io::Result<Vec<u8>> {
+    #[cfg(test)]
+    UNPACKED.set(UNPACKED.get() + 1);
     UNPACK.with_borrow_mut(|zstd| {
         let zstd = match zstd {
             Some(z) => z,
@@ -434,6 +443,12 @@ impl Names {
     /// How many names the store holds.
     pub fn len(&self) -> u32 {
         self.count
+    }
+
+    /// How many blocks hold them.
+    #[cfg(test)]
+    pub fn blocks(&self) -> usize {
+        self.blocks.len()
     }
 
     pub fn get(&self, index: u32) -> Name<'_> {

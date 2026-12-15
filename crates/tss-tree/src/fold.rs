@@ -18,7 +18,7 @@ use tss_scan::DirId;
 
 use crate::chunked::Chunked;
 use crate::names::Names;
-use crate::records::{DirFlags, FileRec, NONE};
+use crate::records::{DirFlags, FileFlags, FileRec, NONE};
 use crate::{ARENA_CHUNK, BigMap, Tree};
 
 /// A tree's file arena compacted, worked out from a clone of it on another
@@ -60,9 +60,13 @@ impl Compacted {
     pub(crate) fn copy(&mut self, tree: &Tree, start: u32, len: u32) -> u32 {
         let at = u32::try_from(self.files.len()).expect("fewer than 2^32 files");
         for (place, name) in (start..start + len).zip(tree.file_names.from(start)) {
-            self.files.push(tree.files[place as usize]);
+            let rec = tree.files[place as usize];
+            self.files.push(rec);
             self.names.push(&name);
-            if let Some(b) = tree.big.get(&place) {
+            // Only a file too big for its record has values aside.
+            if rec.flags().contains(FileFlags::OVERFLOW)
+                && let Some(b) = tree.big.get(&place)
+            {
                 self.big.insert(at + (place - start), *b);
             }
         }

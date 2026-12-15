@@ -1306,6 +1306,41 @@ fn small_tree(dir: &tempfile::TempDir) -> std::path::PathBuf {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn the_interface_is_on_screen_before_a_saved_scan_is_looked_for_or_read() {
+    // Arrange: a folder, scanned fresh the first time and its scan saved.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let tree = small_tree(&dir);
+    let cache = dir.path().join("cache");
+    let first = scanned_once(&tree, &cache, &[]);
+
+    // Act: tss on it again, which opens the saved scan.
+    let mut again = Session::run(
+        tempfile::tempdir().expect("state"),
+        &[&tree.to_string_lossy()],
+        &[("TSS_CACHE_DIR", &cache.to_string_lossy())],
+    );
+    wait_logged(&again, "caught up with the changes since the snapshot");
+    again.press(b"q");
+    assert_eq!(again.end(), 0, "{}", again.text());
+    let second = again.log();
+
+    // Assert: each time, the interface opened first.
+    let at = |log: &str, what: &str| {
+        log.find(what)
+            .unwrap_or_else(|| panic!("never logged {what:?}:\n{log}"))
+    };
+    assert!(
+        at(&first, "the interface opened") < at(&first, "scan cache miss"),
+        "{first}"
+    );
+    assert!(
+        at(&second, "the interface opened") < at(&second, "scan cache hit"),
+        "{second}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn each_reason_a_folder_opened_again_is_scanned_afresh_is_logged() {
     // Arrange: a first run, which finds no snapshot and saves one.
     let dir = tempfile::tempdir().expect("a temporary folder");

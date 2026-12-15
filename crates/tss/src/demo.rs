@@ -59,16 +59,9 @@ pub fn run(cli: &Cli, settings: &Settings, config: Option<PathBuf>) -> eyre::Res
         Ok(Paced::new(MemFs::new(Arc::clone(&rescans)).rooted_at(entry), rate))
     });
     let backend = Paced::new(MemFs::with_faults(Arc::clone(&sim), test_faults(&sim)), rate);
-    let started = crate::start(
-        backend,
-        backends,
-        Path::new(ROOT),
-        ROOT.as_bytes(),
-        settings,
-        Keep::Tree,
-        threads,
-    )
-    .map_err(|e| eyre::eyre!("{e}"))?;
+    let (send, receive) = tss_scan::queue::bounded(crate::QUEUE);
+    let setup = crate::scan_setup(settings, backends, threads, Path::new(ROOT), ROOT.as_bytes());
+    let started = crate::start(backend, setup, Keep::Tree, send).map_err(|e| eyre::eyre!("{e}"))?;
     // The tree is known whole, so progress is measured against its size.
     // It goes to the engine itself: the queue fills before the interface
     // starts taking from it.
@@ -101,7 +94,7 @@ pub fn run(cli: &Cli, settings: &Settings, config: Option<PathBuf>) -> eyre::Res
                 },
             )
         }));
-    tss_tui::run(app, started.receive).wrap_err(tss_strings::STRINGS.cli.running)?;
+    tss_tui::run(app, receive).wrap_err(tss_strings::STRINGS.cli.running)?;
     Ok(ExitCode::SUCCESS)
 }
 

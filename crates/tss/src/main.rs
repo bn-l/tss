@@ -233,8 +233,8 @@ fn interact(
     // is caught up with next time.
     let cursor = tss_watch::current_cursor();
     let started_at = tss_os::time::unix_now();
-    let mut snapshots = snapshots::Snapshots::open(cli, settings, locations, path);
-    let reopened = snapshots.as_mut().and_then(|s| s.reopen(path));
+    let snapshots = snapshots::Snapshots::open(cli, settings, locations, path);
+    let saved = snapshots.as_ref().is_some_and(snapshots::Snapshots::kept);
     let options = interface_options(cli, settings, config, false)?;
     let changes = tss_tui::delete::Changes {
         deleter: Some(Arc::new(deleter(settings, locations, path))),
@@ -252,37 +252,16 @@ fn interact(
         priority: readers_priority(settings, Priority::Utility),
         spinning: tss_duplicates::order::spinning(path),
     };
-    let (app, rescanner, receive) = match reopened {
-        // The snapshot, caught up with what changed since: nothing else is
-        // scanned. With `--no-watch` the watch stops once caught up.
-        Some(r) => {
-            let (rescanner, receive) = rescans_of_loaded(&r.tree, path, &root, settings);
-            let app = tss_tui::App::new(Engine::loaded(&root, r.tree), options)
-                .with_watch(r.watch)
-                .catching_up(r.since, r.cursor, cli.no_watch);
-            (app, rescanner, receive)
-        }
-        None => {
-            // Watching starts with the scan, so a change to a folder already
-            // read isn't missed (plan, section 10.4).
-            let watch = if cli.no_watch {
-                None
-            } else {
-                tss_watch::Watch::start(path)
-                    .inspect_err(|e| warn!("can't watch for changes: {e}"))
-                    .ok()
-            };
-            let started = start_native(path, &root, settings, Keep::Tree).map_err(|e| eyre::eyre!("{e}"))?;
-            let known = snapshots.as_ref().and_then(snapshots::Snapshots::estimate);
-            find_total(path, started.send.clone(), known, scan_options(settings));
-            let app = tss_tui::App::new(started.engine, options).with_cursor(cursor);
-            let app = match watch {
-                Some(watch) => app.with_watch(watch),
-                None => app,
-            };
-            (app, started.rescanner, started.receive)
-        }
+    // The interface opens before anything is read: what it shows, a saved
+    // scan or a fresh one, is worked out once it is on screen, everything
+    // read going into the queue it reads.
+    let (send, receive) = queue::bounded(QUEUE);
+    let open: tss_tui::Open = {
+        let (path, backend, setup) = (path.clone(), native(settings), native_setup(settings, path, &root));
+        let (snapshots, no_watch) = (snapshots.clone(), cli.no_watch);
+        Box::new(move |outline| opened(&path, backend, setup, snapshots, no_watch, cursor, send, outline))
     };
+    let app = tss_tui::App::new(Engine::new(&root, Keep::Tree), options).opening(open, saved);
     let saves: Saves = Arc::default();
     let mut save = snapshots.map(|s| s.saver(started_at, Arc::clone(&saves)));
     let app = app.on_finished(Box::new(move |tree, settled| {
@@ -300,19 +279,16 @@ fn interact(
         }
     }));
     let held = Arc::clone(&hashes);
-    let app = app
-        .with_rescanner(Box::new(rescanner))
-        .with_changes(changes)
-        .with_finder(Box::new(move || {
-            tss_duplicates::Finder::start(
-                Arc::new(tss_duplicates::Disk),
-                tss_duplicates::order::readers(),
-                tss_duplicates::Reading {
-                    cache: Some(held.hold()),
-                    ..reading.clone()
-                },
-            )
-        }));
+    let app = app.with_changes(changes).with_finder(Box::new(move || {
+        tss_duplicates::Finder::start(
+            Arc::new(tss_duplicates::Disk),
+            tss_duplicates::order::readers(),
+            tss_duplicates::Reading {
+                cache: Some(held.hold()),
+                ..reading.clone()
+            },
+        )
+    }));
     tss_tui::run(app, receive).wrap_err(STRINGS.cli.running)?;
     // A snapshot cut off by exiting would be lost: the one before stays.
     for save in std::mem::take(&mut *saves.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
@@ -321,6 +297,78 @@ fn interact(
     // So would the hashes a search was saving as it stopped.
     hashes.settle(Duration::from_secs(10));
     Ok(ExitCode::SUCCESS)
+}
+
+/// What the interface opens on, worked out once it is on screen: the saved
+/// scan of `path`, or of a folder above it, catching up with what changed
+/// since, its folders given to `outline` as soon as they are read; failing
+/// that, a fresh scan with `backend`, the OS's change cursor `cursor` taken
+/// before it. Each reads as `setup` says, into `send`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "what it opens on, worked out on a thread of its own: each argument is taken there"
+)]
+fn opened(
+    path: &Path,
+    backend: Native,
+    setup: ScanSetup<Native>,
+    mut snapshots: Option<snapshots::Snapshots>,
+    no_watch: bool,
+    cursor: Option<u64>,
+    send: queue::Sender,
+    outline: &dyn Fn(Engine),
+) -> std::io::Result<tss_tui::Opened> {
+    // The snapshot, caught up with what changed since: nothing else is
+    // scanned. With `--no-watch` the watch stops once caught up.
+    let root = setup.root.clone();
+    let outlined = |tree| outline(Engine::loaded(&root, tree));
+    if let Some(r) = snapshots.as_mut().and_then(|s| s.reopen(path, &outlined)) {
+        // Rescans take ids past every one the tree has.
+        let next = DirId(u32::try_from(r.tree.dir_capacity()).unwrap_or(u32::MAX));
+        return Ok(tss_tui::Opened {
+            engine: Engine::loaded(&setup.root, r.tree),
+            rescanner: Box::new(ScanRescanner::loaded(next, send, setup)),
+            watch: Some(r.watch),
+            origin: tss_tui::Origin::Saved {
+                since: r.since,
+                cursor: r.cursor,
+                then_stop: no_watch,
+            },
+            begin: None,
+        });
+    }
+    // Watching starts with the scan, so a change to a folder already read
+    // isn't missed (plan, section 10.4).
+    let watch = if no_watch {
+        None
+    } else {
+        tss_watch::Watch::start(path)
+            .inspect_err(|e| warn!("can't watch for changes: {e}"))
+            .ok()
+    };
+    let options = setup.options.clone();
+    let known = snapshots.as_ref().and_then(snapshots::Snapshots::estimate);
+    let Started {
+        scan,
+        send,
+        engine,
+        threads,
+        stall,
+        rescanner,
+        ..
+    } = prepare(backend, setup, Keep::Tree, send);
+    let path = path.to_owned();
+    Ok(tss_tui::Opened {
+        engine,
+        rescanner: Box::new(rescanner),
+        watch,
+        origin: tss_tui::Origin::Scan { cursor },
+        begin: Some(Box::new(move || {
+            run_threads(&scan, threads, stall, &send).map_err(|e| std::io::Error::other(e.to_string()))?;
+            find_total(&path, send, known, options);
+            Ok(())
+        })),
+    })
 }
 
 /// The priority the duplicate finder's readers run at: `usual`, or the
@@ -692,26 +740,25 @@ struct Started<B: Backend> {
     scan: Arc<Scan<B>>,
     /// Into the scan's queue, for a total found beside it.
     send: queue::Sender,
-    receive: queue::Receiver,
     engine: Engine,
     threads: usize,
+    /// How long a call may take before the scan says it is stuck.
+    stall: Duration,
     start: Instant,
     /// Scans folders again for the interface, into the same queue.
     rescanner: ScanRescanner<B>,
 }
 
 /// Starts scanning `path` on the disk, whose name as tss keeps it is
-/// `root`.
-fn start_native(path: &Path, root: &[u8], settings: &Settings, keep: Keep) -> Result<Started<Native>, ScanError> {
-    start(
-        native(settings),
-        native_backends(settings),
-        path,
-        root,
-        settings,
-        keep,
-        threads(settings),
-    )
+/// `root`, into the queue `send` goes into.
+fn start_native(
+    path: &Path,
+    root: &[u8],
+    settings: &Settings,
+    keep: Keep,
+    send: queue::Sender,
+) -> Result<Started<Native>, ScanError> {
+    start(native(settings), native_setup(settings, path, root), keep, send)
 }
 
 /// The native backend, as the settings say.
@@ -752,18 +799,10 @@ fn scan_options(settings: &Settings) -> ScanOptions {
     }
 }
 
-/// Rescans for a tree read back from a snapshot, with nothing scanned:
-/// ids past every one the tree has, and a queue of their own.
-fn rescans_of_loaded(
-    tree: &tss_tree::Tree,
-    path: &Path,
-    root: &[u8],
-    settings: &Settings,
-) -> (ScanRescanner<Native>, queue::Receiver) {
-    let (send, receive) = queue::bounded(QUEUE);
-    let next = DirId(u32::try_from(tree.dir_capacity()).unwrap_or(u32::MAX));
-    let setup = scan_setup(settings, native_backends(settings), threads(settings), path, root);
-    (ScanRescanner::loaded(next, send, setup), receive)
+/// What every scan of `path` on the disk, whose name as tss keeps it is
+/// `root`, reads with, as the settings say.
+fn native_setup(settings: &Settings, path: &Path, root: &[u8]) -> ScanSetup<Native> {
+    scan_setup(settings, native_backends(settings), threads(settings), path, root)
 }
 
 /// What every scan of `path`, whose name as tss keeps it is `root`, reads
@@ -780,41 +819,54 @@ fn scan_setup<B>(settings: &Settings, backends: Backends<B>, threads: usize, pat
     }
 }
 
-/// Starts scanning `path` with `backend` on `threads` threads, whose name
-/// as tss keeps it is `root`; rescans read with what `backends` gives.
-fn start<B>(
-    backend: B,
-    backends: Backends<B>,
-    path: &Path,
-    root: &[u8],
-    settings: &Settings,
-    keep: Keep,
-    threads: usize,
-) -> Result<Started<B>, ScanError>
+/// Starts scanning with `backend` as `setup` says, into the queue `send`
+/// goes into; rescans read as it says too.
+fn start<B>(backend: B, setup: ScanSetup<B>, keep: Keep, send: queue::Sender) -> Result<Started<B>, ScanError>
 where
     B: Backend + 'static,
     B::Dir: 'static,
     B::Listing: 'static,
 {
-    let scan = Arc::new(Scan::new(backend, path.to_owned(), scan_options(settings)));
-    let (send, receive) = queue::bounded(QUEUE);
-    let setup = scan_setup(settings, backends, threads, path, root);
-    let rescanner = ScanRescanner::after(&scan, send.clone(), setup);
-    let start = Instant::now();
-    if let Err(e) = tss_scan::start(Arc::clone(&scan), threads, settings.get(&STALL_TIMEOUT), send.clone()) {
-        error!("can't start the scan's threads: {e}");
-        return Err(ScanError::Stopped);
-    }
-    let mut engine = Engine::new(root, keep).with_limit(settings.get(&MEMORY_LIMIT).0);
+    let mut started = prepare(backend, setup, keep, send);
+    started.start = Instant::now();
+    run_threads(&started.scan, started.threads, started.stall, &started.send)?;
+    Ok(started)
+}
+
+/// A scan with `backend` as `setup` says, into the queue `send` goes into,
+/// set up but not yet reading: [`run_threads`] starts it.
+fn prepare<B>(backend: B, setup: ScanSetup<B>, keep: Keep, send: queue::Sender) -> Started<B>
+where
+    B: Backend + 'static,
+    B::Dir: 'static,
+    B::Listing: 'static,
+{
+    let scan = Arc::new(Scan::new(backend, setup.path.clone(), setup.options.clone()));
+    let (threads, stall) = (setup.threads, setup.stall);
+    let mut engine = Engine::new(&setup.root, keep).with_limit(setup.limit);
     engine.give_batches_back(scan.batches());
-    Ok(Started {
+    let rescanner = ScanRescanner::after(&scan, send.clone(), setup);
+    Started {
         scan,
         send,
-        receive,
         engine,
         threads,
-        start,
+        stall,
+        start: Instant::now(),
         rescanner,
+    }
+}
+
+/// Starts `scan` reading on `threads` threads, into `send`.
+fn run_threads<B>(scan: &Arc<Scan<B>>, threads: usize, stall: Duration, send: &queue::Sender) -> Result<(), ScanError>
+where
+    B: Backend + 'static,
+    B::Dir: 'static,
+    B::Listing: 'static,
+{
+    tss_scan::start(Arc::clone(scan), threads, stall, send.clone()).map_err(|e| {
+        error!("can't start the scan's threads: {e}");
+        ScanError::Stopped
     })
 }
 
@@ -828,15 +880,15 @@ fn scan(
 ) -> Result<Finished, ScanError> {
     // Without the interface nothing is scanned again, so the queue ends
     // with the scan.
+    let (send, receive) = queue::bounded(QUEUE);
     let Started {
         scan,
         send,
-        receive,
         mut engine,
         threads,
         start,
-        rescanner: _,
-    } = start_native(path, root, settings, keep)?;
+        ..
+    } = start_native(path, root, settings, keep, send)?;
     // The estimate reads the tree too, so it runs only for progress that
     // someone sees. The queue ends once every sender is gone.
     if progress.is_shown() {

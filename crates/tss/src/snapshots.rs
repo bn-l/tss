@@ -28,8 +28,8 @@ mod imp {
     use tss_config::settings::CACHE_MAX;
     use tss_config::{Locations, Settings};
     use tss_scan::{DirId, names};
-    use tss_snapshot::Header;
     use tss_snapshot::cache::Cache;
+    use tss_snapshot::{Header, Sections};
     use tss_tree::Tree;
     use tss_tui::{Finished, Settled};
 
@@ -38,6 +38,7 @@ mod imp {
     use crate::cli::Cli;
 
     /// The snapshots of one folder, opened in the interface.
+    #[derive(Clone)]
     pub struct Snapshots {
         cache: Cache,
         /// The folder's canonical path: `tss .` and its full path are the
@@ -74,18 +75,29 @@ mod imp {
             })
         }
 
+        /// Whether a saved scan may open the folder: its own, or one of a
+        /// folder above it. Only looked for, nothing read.
+        pub fn kept(&self) -> bool {
+            !self.refresh
+                && Path::new(std::ffi::OsStr::from_bytes(&self.canonical))
+                    .ancestors()
+                    .any(|folder| self.cache.has(&names::to_bytes(folder.as_os_str()), self.options))
+        }
+
         /// The last snapshot of the folder, if it can be caught up with: it
         /// records where in its volume's change history it was up to date,
         /// and that history still reaches back there. Failing that, the
         /// nearest of a folder above it that can be, holding this folder
         /// read whole, as a scan of `/` holds the home folder: this folder's
         /// part of it, caught up with the changes in it alone. Otherwise the
-        /// folder is scanned afresh, and the reason logged.
-        pub fn reopen(&mut self, path: &Path) -> Option<Reopened> {
+        /// folder is scanned afresh, and the reason logged. Its folders are
+        /// given to `outline` as soon as they are read, before its files.
+        pub fn reopen(&mut self, path: &Path, outline: &dyn Fn(Tree)) -> Option<Reopened> {
             let own = self.cache.load_header(&self.canonical, self.options);
             self.estimate = own.as_ref().and_then(|h| h.allocated);
             let canonical = self.canonical.clone();
-            if let Some(reopened) = own.and_then(|h| self.catch_up(path, &canonical, &h, self.volume.as_deref())) {
+            let mine = self.volume.clone();
+            if let Some(reopened) = own.and_then(|h| self.catch_up(path, &canonical, &h, mine.as_deref(), outline)) {
                 return Some(reopened);
             }
             if self.refresh {
@@ -99,29 +111,50 @@ mod imp {
                 }
                 info!(above = %above.display(), "the scan of a folder above this one is kept");
                 let header = self.cache.load_header(&root, self.options)?;
-                self.catch_up(path, &root, &header, tss_watch::volume_id(above).as_deref())
+                self.catch_up(path, &root, &header, tss_watch::volume_id(above).as_deref(), outline)
             })
         }
 
         /// The snapshot of the folder `root`, this folder or one above it,
         /// which `header` describes, caught up with from where it was, if it
         /// can be: `volume` is the history of the volume `root` is on now.
-        fn catch_up(&self, path: &Path, root: &[u8], header: &Header, volume: Option<&str>) -> Option<Reopened> {
+        /// Its folders go to `outline` first.
+        fn catch_up(
+            &self,
+            path: &Path,
+            root: &[u8],
+            header: &Header,
+            volume: Option<&str>,
+            outline: &dyn Fn(Tree),
+        ) -> Option<Reopened> {
             let cursor = self.can_catch_up(header, volume)?;
             let watch = tss_watch::Watch::start_from(path, Some(cursor))
                 .inspect_err(|e| warn!("can't replay the changes since the snapshot, so scanning afresh: {e}"))
                 .ok()?;
-            let (header, tree) = self.cache.load(root, self.options)?;
+            let (header, sections) = self.cache.read(root, self.options)?;
             // Saved again by another tss since its header was read.
             if header.cursor != Some(cursor) {
                 info!("the snapshot changed as it was read; scanning afresh");
                 return None;
             }
-            let tree = if root == self.canonical {
-                tree
+            let started = std::time::Instant::now();
+            let sections = if root == self.canonical {
+                sections
             } else {
-                self.part_of(tree, root)?
+                self.part_of(sections, root)?
             };
+            let unsound =
+                |e: &tss_tree::snapshot::Invalid| warn!("the saved scan doesn't read back, so scanning afresh: {e}");
+            outline(Tree::outline(&sections).inspect_err(unsound).ok()?);
+            let outlined = started.elapsed().as_secs_f64();
+            let tree = Tree::from_sections(&sections).inspect_err(unsound).ok()?;
+            info!(
+                entries = tree.totals(DirId::ROOT).items,
+                tree_bytes = tree.memory(),
+                folders_seconds = outlined,
+                seconds = started.elapsed().as_secs_f64(),
+                "the saved scan read back, its folders first"
+            );
             info!(cursor, "catching up with the changes since the snapshot");
             Some(Reopened {
                 tree,
@@ -131,29 +164,24 @@ mod imp {
             })
         }
 
-        /// This folder's part of `tree`, the scan of the folder `above` it:
-        /// none, the reason logged, if the scan didn't read it whole.
-        fn part_of(&self, tree: Tree, above: &[u8]) -> Option<Tree> {
+        /// This folder's part of `sections`, the scan of the folder `above`
+        /// it: none, the reason logged, if the scan didn't read it whole.
+        fn part_of(&self, sections: Sections, above: &[u8]) -> Option<Sections> {
             let below = self.canonical.strip_prefix(above)?;
-            let Some(top) = tree.dir_at(below.split(|&b| b == b'/').filter(|n| !n.is_empty())) else {
-                info!("scanning afresh: the scan of the folder above doesn't hold this one");
-                return None;
-            };
-            let Some(sections) = tree.sections_from(top) else {
-                info!("scanning afresh: the scan of the folder above didn't read this one whole");
-                return None;
-            };
-            drop(tree);
-            let part = Tree::from_sections(&sections)
-                .inspect_err(|e| {
-                    warn!("can't take this folder from the scan of the one above, so scanning afresh: {e}")
-                })
-                .ok()?;
-            info!(
-                entries = part.totals(DirId::ROOT).items,
-                "this folder taken from the scan of the one above"
-            );
-            Some(part)
+            match sections.part(below.split(|&b| b == b'/').filter(|n| !n.is_empty()), &self.canonical) {
+                Ok(Some(part)) => {
+                    info!("this folder taken from the scan of the one above");
+                    Some(part)
+                }
+                Ok(None) => {
+                    info!("scanning afresh: the scan of the folder above doesn't hold this one read whole");
+                    None
+                }
+                Err(e) => {
+                    warn!("can't take this folder from the scan of the one above, so scanning afresh: {e}");
+                    None
+                }
+            }
         }
 
         /// The cursor to catch up from, if the snapshot `header` describes
@@ -307,6 +335,7 @@ mod imp {
     use crate::cli::Cli;
 
     /// No snapshots are kept here: there is nothing of one to have.
+    #[derive(Clone)]
     pub enum Snapshots {}
 
     impl Snapshots {
@@ -314,7 +343,11 @@ mod imp {
             None
         }
 
-        pub fn reopen(&mut self, _: &Path) -> Option<Reopened> {
+        pub fn kept(&self) -> bool {
+            match *self {}
+        }
+
+        pub fn reopen(&mut self, _: &Path, _: &dyn Fn(tss_tree::Tree)) -> Option<Reopened> {
             match *self {}
         }
 

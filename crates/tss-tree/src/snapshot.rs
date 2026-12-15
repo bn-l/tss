@@ -79,26 +79,10 @@ pub struct Invalid(pub &'static str);
 impl Tree {
     /// The tree as sections; none while it is still being scanned.
     pub fn to_sections(&self) -> Option<Sections> {
-        self.sections_from(DirId::ROOT)
-    }
-
-    /// The part of the tree from folder `top` down, as the sections of a
-    /// tree of its own with `top` at its root, named by its path: what a
-    /// scan of that folder finds, so it can open from a scan of a folder
-    /// above it. None while the tree is being scanned, or if `top` isn't in
-    /// it or was folded, its contents gone. Reading the sections back
-    /// checks the part as it checks any snapshot.
-    pub fn sections_from(&self, top: DirId) -> Option<Sections> {
         if self.dirs[0].flags.contains(DirFlags::SCANNING) || !self.staging.is_empty() {
             return None;
         }
-        // A folder not read whole is no scan of it: folded, unreadable, or
-        // not entered, as another file system or a firmlink's target.
-        let unread =
-            DirFlags::FOLDED | DirFlags::UNREADABLE | DirFlags::OTHER_FS | DirFlags::EXCLUDED | DirFlags::FIRMLINK;
-        if top.index() >= self.dirs.len() || (top != DirId::ROOT && self.dirs[top.index()].flags.intersects(unread)) {
-            return None;
-        }
+        let top = DirId::ROOT;
         // Reachable folders, breadth first, and each one's new number.
         let order = self.top_down(top);
         if order.is_empty() {
@@ -108,22 +92,24 @@ impl Tree {
         for (i, &d) in order.iter().enumerate() {
             new[d.index()] = i as u32;
         }
-        // The whole tree's arena is written as it is. A part's folders'
-        // files are copied into an arena of their own, so the part holds
-        // nothing of the rest of the tree.
-        let part = (top != DirId::ROOT).then(|| {
-            let mut arena = crate::fold::Compacted::empty();
-            let starts: Vec<u32> = order
-                .iter()
-                .map(|&d| {
-                    let r = &self.dirs[d.index()];
-                    if r.files_len == 0 {
-                        0
-                    } else {
-                        arena.copy(self, r.files_start, r.files_len)
-                    }
-                })
+        // The arena is written as it is, holes and all, unless a quarter or
+        // more of it is holes, as in a tree opened from the saved scan of a
+        // folder above it ([`Sections::part`]): then the folders' files are
+        // copied into an arena of their own, in the order they lie in this
+        // one, so each block of names is decompressed once. Folder by
+        // folder, a block was decompressed again for most folders, as
+        // folders far apart in the tree lie side by side in the arena.
+        let part = (self.dead_files() * 4 >= self.files.len().max(1)).then(|| {
+            let mut placed: Vec<usize> = (0..order.len())
+                .filter(|&i| self.dirs[order[i].index()].files_len > 0)
                 .collect();
+            placed.sort_unstable_by_key(|&i| self.dirs[order[i].index()].files_start);
+            let mut arena = crate::fold::Compacted::empty();
+            let mut starts = vec![0; order.len()];
+            for i in placed {
+                let r = &self.dirs[order[i].index()];
+                starts[i] = arena.copy(self, r.files_start, r.files_len);
+            }
             (arena.into_arena(), starts)
         });
         let (files, file_names, big_map) = match &part {
@@ -225,9 +211,7 @@ impl Tree {
                 Operation::Stat => 2,
             });
         }
-        // Entries that went mid-scan were counted for the whole scan, not
-        // by folder.
-        put_u64(rest, if top == DirId::ROOT { self.vanished } else { 0 });
+        put_u64(rest, self.vanished);
         Some(s)
     }
 
@@ -238,75 +222,9 @@ impl Tree {
     /// The first thing found wrong.
     pub fn from_sections(s: &Sections) -> Result<Tree, Invalid> {
         let mut rest = Reader(&s.rest);
-        let devices: Vec<u64> = (0..rest.count(8)?).map(|_| rest.u64()).collect::<Result<_, _>>()?;
-        if devices.len() > usize::from(u16::MAX) + 1 {
-            return Err(Invalid("too many devices"));
-        }
-
-        // Folders: each after its parent.
-        let mut r = Reader(&s.dirs);
-        let n = r.count(DIR_BYTES)?;
-        if n == 0 || n >= NONE as usize {
-            return Err(Invalid("no root, or too many folders"));
-        }
-        let mut dirs: Chunked<DirRec, 16_384> = Chunked::default();
-        let mut depths: Vec<u32> = Vec::with_capacity(n);
-        let mut dir_names = Names::default();
-        let mut names = Reader(&s.dir_names);
-        for i in 0..n {
-            let parent = r.u32()?;
-            if (i == 0) != (parent == NONE) || (i > 0 && parent as usize >= i) {
-                return Err(Invalid("a folder before its parent"));
-            }
-            let depth = if i == 0 { 0 } else { depths[parent as usize] + 1 };
-            if depth > MAX_DEPTH {
-                return Err(Invalid("folders nested too deeply"));
-            }
-            depths.push(depth);
-            let rec = DirRec {
-                parent,
-                files_len: r.u32()?,
-                name_at: i as u32,
-                newest: r.u32()?,
-                allocated: r.u64()?,
-                apparent: r.u64()?,
-                items: r.u64()?,
-                inode: r.u64()?,
-                device: r.u16()?,
-                flags: DirFlags::from_bits(r.u16()?),
-                files_start: r.u32()?,
-                version: 1,
-                ..DirRec::EMPTY
-            };
-            if rec.flags.bits() & !FINISHED != 0 || !rec.flags.contains(DirFlags::LISTED) {
-                return Err(Invalid("a folder not finished, or with unknown flags"));
-            }
-            if rec.flags.contains(DirFlags::FOLDED) && (i == 0 || rec.files_len > 0) {
-                return Err(Invalid("a folder folded while holding contents or at the root"));
-            }
-            if usize::from(rec.device) >= devices.len() {
-                return Err(Invalid("a folder on an unknown device"));
-            }
-            let name = names.bytes()?;
-            if i > 0 {
-                single_name(name)?;
-            } else if name.is_empty() || name.len() > crate::names::MAX_NAME_LEN {
-                return Err(Invalid("the root's path"));
-            }
-            dir_names.push(name);
-            dirs.push(rec);
-        }
-        r.end()?;
-        names.end()?;
-        // Each folder's children, worked out from the parents.
-        for i in (1..n).rev() {
-            let p = dirs[i].parent as usize;
-            if dirs[p].flags.contains(DirFlags::FOLDED) {
-                return Err(Invalid("a folder folded while holding contents or at the root"));
-            }
-            dirs[i].next_sibling = dirs[p].first_child;
-            dirs[p].first_child = i as u32;
-        }
+        let devices = read_devices(&mut rest)?;
+        let (dirs, dir_names) = read_folders(s, devices.len())?;
+        let n = dirs.len();
 
         // Files: the arena's records, and each folder's place in it, no two
         // folders' files overlapping.
@@ -434,46 +352,88 @@ impl Tree {
         for (from, _, d) in ranges {
             close_order.push((from, d));
         }
-        let mut dir_live = vec![u64::MAX; n.div_ceil(64)];
+        let mut tree = Tree::with_folders(dirs, dir_names, devices);
+        tree.files = files;
+        tree.file_names = file_names;
+        tree.big = big.into();
+        tree.links = links.into();
+        tree.more_names = more_names.into();
+        tree.errors = errors.into();
+        tree.close_order = close_order;
+        tree.vanished = vanished;
+        tree.live_files = tree.files.len() as u64 - tree.dead_files_counted() as u64;
+        tree.keep_own_sizes();
+        tree.check_totals()?;
+        tree.finish();
+        Ok(tree)
+    }
+
+    /// The folders of the tree `s` holds, each with its totals, and none of
+    /// their files: what a saved scan shows while its files are read in.
+    /// The folders are checked as [`Tree::from_sections`] checks them, and
+    /// numbered as it numbers them.
+    ///
+    /// # Errors
+    ///
+    /// The first thing found wrong with the folders.
+    pub fn outline(s: &Sections) -> Result<Tree, Invalid> {
+        let devices = read_devices(&mut Reader(&s.rest))?;
+        let (mut dirs, dir_names) = read_folders(s, devices.len())?;
+        for i in 0..dirs.len() {
+            dirs[i].files_len = 0;
+            dirs[i].files_start = 0;
+        }
+        let mut tree = Tree::with_folders(dirs, dir_names, devices);
+        tree.keep_own_sizes();
+        tree.finish();
+        Ok(tree)
+    }
+
+    /// A finished tree of the folders `dirs`, named by `dir_names`, on
+    /// `devices`, holding nothing else yet.
+    fn with_folders(dirs: Chunked<DirRec, 16_384>, dir_names: Names, devices: Vec<u64>) -> Tree {
+        let n = dirs.len();
+        let mut live = vec![u64::MAX; n.div_ceil(64)];
         if !n.is_multiple_of(64) {
-            *dir_live.last_mut().expect("non-empty") = (1u64 << (n % 64)) - 1;
+            *live.last_mut().expect("non-empty") = (1u64 << (n % 64)) - 1;
         }
         let device_map = if devices.len() > 16 {
             devices.iter().enumerate().map(|(i, &d)| (d, i as u16)).collect()
         } else {
             HashMap::new()
         };
-        let mut tree = Tree {
+        Tree {
             dirs,
-            live: dir_live,
-            files,
-            file_names,
+            live,
+            files: Chunked::default(),
+            file_names: Names::packed(),
             dir_names,
-            big: big.into(),
+            big: Default::default(),
             staging: HashMap::new(),
             closing: HashMap::new(),
             pending: HashMap::new(),
-            links: links.into(),
-            more_names: more_names.into(),
+            links: Default::default(),
+            more_names: Default::default(),
             devices,
             device_map,
-            errors: errors.into(),
-            close_order,
+            errors: Default::default(),
+            close_order: Chunked::default(),
             shared: imbl::HashMap::new(),
             named_in: imbl::HashMap::new(),
             held: imbl::HashMap::new(),
             most_names: 0,
-            vanished,
+            vanished: 0,
             own: Chunked::default(),
             live_files: 0,
-        };
-        tree.live_files = tree.files.len() as u64 - tree.dead_files_counted() as u64;
-        for (i, (allocated, apparent)) in tree.own_sizes().into_iter().enumerate() {
-            tree.keep_own(DirId(i as u32), (allocated, apparent));
         }
-        tree.check_totals()?;
-        tree.finish();
-        Ok(tree)
+    }
+
+    /// Each folder's own sizes, kept: what is left of its totals once its
+    /// folders and what it shares are taken off.
+    fn keep_own_sizes(&mut self) {
+        for (i, own) in self.own_sizes().into_iter().enumerate() {
+            self.keep_own(DirId(i as u32), own);
+        }
     }
 
     /// Checks every folder's totals against what is in it: its items
@@ -511,6 +471,240 @@ impl Tree {
 
 /// Refuses anything but one name: empty, `.`, `..`, too long, or holding a
 /// separator or NUL would put the tree's paths somewhere else.
+/// The devices the rest section starts with, read off `rest`.
+fn read_devices(rest: &mut Reader<'_>) -> Result<Vec<u64>, Invalid> {
+    let devices: Vec<u64> = (0..rest.count(8)?).map(|_| rest.u64()).collect::<Result<_, _>>()?;
+    if devices.len() > usize::from(u16::MAX) + 1 {
+        return Err(Invalid("too many devices"));
+    }
+    Ok(devices)
+}
+
+/// The folders `s` holds, each after its parent and linked to its
+/// children, on one of `devices` devices, and their names: each checked.
+fn read_folders(s: &Sections, devices: usize) -> Result<(Chunked<DirRec, 16_384>, Names), Invalid> {
+    let mut r = Reader(&s.dirs);
+    let n = r.count(DIR_BYTES)?;
+    if n == 0 || n >= NONE as usize {
+        return Err(Invalid("no root, or too many folders"));
+    }
+    let mut dirs: Chunked<DirRec, 16_384> = Chunked::default();
+    let mut depths: Vec<u32> = Vec::with_capacity(n);
+    let mut dir_names = Names::default();
+    let mut names = Reader(&s.dir_names);
+    for i in 0..n {
+        let parent = r.u32()?;
+        if (i == 0) != (parent == NONE) || (i > 0 && parent as usize >= i) {
+            return Err(Invalid("a folder before its parent"));
+        }
+        let depth = if i == 0 { 0 } else { depths[parent as usize] + 1 };
+        if depth > MAX_DEPTH {
+            return Err(Invalid("folders nested too deeply"));
+        }
+        depths.push(depth);
+        let rec = DirRec {
+            parent,
+            files_len: r.u32()?,
+            name_at: i as u32,
+            newest: r.u32()?,
+            allocated: r.u64()?,
+            apparent: r.u64()?,
+            items: r.u64()?,
+            inode: r.u64()?,
+            device: r.u16()?,
+            flags: DirFlags::from_bits(r.u16()?),
+            files_start: r.u32()?,
+            version: 1,
+            ..DirRec::EMPTY
+        };
+        if rec.flags.bits() & !FINISHED != 0 || !rec.flags.contains(DirFlags::LISTED) {
+            return Err(Invalid("a folder not finished, or with unknown flags"));
+        }
+        if rec.flags.contains(DirFlags::FOLDED) && (i == 0 || rec.files_len > 0) {
+            return Err(Invalid("a folder folded while holding contents or at the root"));
+        }
+        if usize::from(rec.device) >= devices {
+            return Err(Invalid("a folder on an unknown device"));
+        }
+        let name = names.bytes()?;
+        if i > 0 {
+            single_name(name)?;
+        } else if name.is_empty() || name.len() > crate::names::MAX_NAME_LEN {
+            return Err(Invalid("the root's path"));
+        }
+        dir_names.push(name);
+        dirs.push(rec);
+    }
+    r.end()?;
+    names.end()?;
+    // Each folder's children, worked out from the parents.
+    for i in (1..n).rev() {
+        let p = dirs[i].parent as usize;
+        if dirs[p].flags.contains(DirFlags::FOLDED) {
+            return Err(Invalid("a folder folded while holding contents or at the root"));
+        }
+        dirs[i].next_sibling = dirs[p].first_child;
+        dirs[p].first_child = i as u32;
+    }
+    Ok((dirs, dir_names))
+}
+
+impl Sections {
+    /// The part of the tree these sections hold from the folder at `below`,
+    /// the names of the folders down to it from the root, as the sections of
+    /// a tree of its own with that folder at its root, named `name`: what a
+    /// scan of that folder finds, so it can open from the saved scan of a
+    /// folder above it without that tree being built. Its folders are
+    /// numbered breadth first, as [`Tree::to_sections`] numbers them. The
+    /// arena, files and names, is kept whole, so nothing is copied or
+    /// compressed again: the rest of the tree's files are holes in it, which
+    /// a snapshot written of the part leaves out.
+    ///
+    /// None if no folder is there, or it wasn't read whole: folded,
+    /// unreadable, or not entered.
+    ///
+    /// # Errors
+    ///
+    /// What is found wrong with the folders, the hard links or the errors
+    /// on the way; reading the part back checks the rest, as it checks any
+    /// snapshot.
+    pub fn part<'a>(self, below: impl IntoIterator<Item = &'a [u8]>, name: &[u8]) -> Result<Option<Sections>, Invalid> {
+        // Each folder's record and name, as written; each one's children,
+        // in the order reading them back links them.
+        let mut r = Reader(&self.dirs);
+        let n = r.count(DIR_BYTES)?;
+        if n == 0 || n >= NONE as usize {
+            return Err(Invalid("no root, or too many folders"));
+        }
+        let records = r.take(n * DIR_BYTES)?;
+        r.end()?;
+        let record = |i: usize| &records[i * DIR_BYTES..(i + 1) * DIR_BYTES];
+        let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"));
+        let mut names = Reader(&self.dir_names);
+        let names: Vec<&[u8]> = (0..n).map(|_| names.bytes()).collect::<Result<_, _>>()?;
+        let (mut first, mut next) = (vec![NONE; n], vec![NONE; n]);
+        for i in (1..n).rev() {
+            let p = u32_at(record(i), 0) as usize;
+            if p >= i {
+                return Err(Invalid("a folder before its parent"));
+            }
+            next[i] = first[p];
+            first[p] = i as u32;
+        }
+        let children = |d: usize| {
+            std::iter::successors(Some(first[d]).filter(|&c| c != NONE), |&c| {
+                Some(next[c as usize]).filter(|&c| c != NONE)
+            })
+        };
+        let mut top = 0usize;
+        for step in below {
+            match children(top).find(|&c| names[c as usize] == step) {
+                Some(c) => top = c as usize,
+                None => return Ok(None),
+            }
+        }
+        // As `Tree::sections_from` refuses a folder not read whole.
+        let unread =
+            DirFlags::FOLDED | DirFlags::UNREADABLE | DirFlags::OTHER_FS | DirFlags::EXCLUDED | DirFlags::FIRMLINK;
+        let flags = DirFlags::from_bits(u16::from_le_bytes([record(top)[46], record(top)[47]]));
+        if top != 0 && flags.intersects(unread) {
+            return Ok(None);
+        }
+
+        // The part's folders, breadth first, each one's new number.
+        let mut order = vec![top as u32];
+        let mut at = 0;
+        while let Some(&d) = order.get(at) {
+            order.extend(children(d as usize));
+            at += 1;
+        }
+        let mut new = vec![NONE; n];
+        for (i, &d) in order.iter().enumerate() {
+            new[d as usize] = i as u32;
+        }
+        let mut dirs = Vec::with_capacity(4 + order.len() * DIR_BYTES);
+        let mut dir_names =
+            Vec::with_capacity(named(name) + order.iter().map(|&d| named(names[d as usize])).sum::<usize>());
+        put_u32(&mut dirs, order.len() as u32);
+        for &d in &order {
+            let rec = record(d as usize);
+            let parent = if d as usize == top {
+                NONE
+            } else {
+                new[u32_at(rec, 0) as usize]
+            };
+            put_u32(&mut dirs, parent);
+            dirs.extend_from_slice(&rec[4..]);
+            put_name(&mut dir_names, if d as usize == top { name } else { names[d as usize] });
+        }
+
+        // The rest: the devices and oversized files' values as they are, as
+        // the arena is; the hard links and errors of the part's folders.
+        let mut rest = Reader(&self.rest);
+        let mut out = Vec::with_capacity(self.rest.len());
+        let devices = rest.count(8)?;
+        out.extend_from_slice(&self.rest[..4 + devices * 8]);
+        rest.take(devices * 8)?;
+        let big = rest.count(28)?;
+        put_u32(&mut out, big as u32);
+        out.extend_from_slice(rest.take(big * 28)?);
+        let links = rest.count(46)?;
+        let mut kept = Vec::new();
+        let mut linked = 0u32;
+        for _ in 0..links {
+            // Its device, inode, sizes and name count; then its names.
+            let head = rest.take(30)?;
+            let entries = rest.count(12)?;
+            let mut part = Vec::new();
+            for _ in 0..entries {
+                let (dir, hash) = (rest.u32()?, rest.u64()?);
+                match new.get(dir as usize) {
+                    None => return Err(Invalid("a hard link on an unknown device or in an unknown folder")),
+                    Some(&d) if d != NONE => part.push((d, hash)),
+                    Some(_) => {}
+                }
+            }
+            if !part.is_empty() {
+                linked += 1;
+                kept.extend_from_slice(head);
+                put_u32(&mut kept, part.len() as u32);
+                for (d, h) in part {
+                    put_u32(&mut kept, d);
+                    put_u64(&mut kept, h);
+                }
+            }
+        }
+        put_u32(&mut out, linked);
+        out.extend_from_slice(&kept);
+        let errors = rest.count(9)?;
+        let mut kept = Vec::new();
+        for _ in 0..errors {
+            let error = rest.take(9)?;
+            match new.get(u32_at(error, 0) as usize) {
+                None => return Err(Invalid("an error in an unknown folder")),
+                Some(&d) if d != NONE => {
+                    put_u32(&mut kept, d);
+                    kept.extend_from_slice(&error[4..]);
+                }
+                Some(_) => {}
+            }
+        }
+        put_u32(&mut out, (kept.len() / 9) as u32);
+        out.extend_from_slice(&kept);
+        rest.u64()?;
+        rest.end()?;
+        // Entries that went mid-scan were counted for the whole scan.
+        put_u64(&mut out, 0);
+        Ok(Some(Sections {
+            dirs,
+            dir_names,
+            files: self.files,
+            file_names: self.file_names,
+            rest: out,
+        }))
+    }
+}
+
 fn single_name(name: &[u8]) -> Result<(), Invalid> {
     if tss_scan::names::is_valid_single_name(name, NAME_MAX) {
         Ok(())

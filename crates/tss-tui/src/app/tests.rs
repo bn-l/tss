@@ -3467,3 +3467,261 @@ fn ctrl_or_cmd_backspace_and_ctrl_u_clear_the_help_search_and_a_filter_pattern_b
         );
     }
 }
+
+/// An interface on nothing yet, opening on what `open` works out.
+fn opening(open: Open, saved: bool) -> App {
+    App::new(
+        tss_ingest::Engine::new(b"home", tss_ingest::Keep::Tree),
+        Options::default(),
+    )
+    .opening(open, saved)
+}
+
+#[test]
+fn the_interface_is_drawn_and_answers_keys_before_what_it_opens_on_is_worked_out_then_shows_it() {
+    // Arrange: what it opens on, a saved scan, given only once let go, as
+    // reading one from the cache takes seconds.
+    let (engine, sim, ids) = crate::testing::scan(12, 4_000);
+    let items = engine.tree().expect("a tree").totals(DirId::ROOT).items;
+    let rescanner = crate::testing::SimRescanner {
+        sim,
+        ids: ids.into(),
+        sent: std::sync::Arc::default(),
+        focused: std::sync::Arc::default(),
+    };
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (go, wait) = crossbeam_channel::bounded::<()>(1);
+    let open: Open = {
+        let started = std::sync::Arc::clone(&started);
+        Box::new(move |_| {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = wait.recv();
+            Ok(Opened {
+                engine,
+                rescanner: Box::new(rescanner),
+                watch: None,
+                origin: Origin::Saved {
+                    since: tss_os::time::unix_now() - 3_600,
+                    cursor: 10,
+                    then_stop: false,
+                },
+                begin: None,
+            })
+        })
+    };
+    let mut app = opening(open, true);
+
+    // Act: a pass of the loop before any frame; then frames, and keys of
+    // every kind, while it waits; then it is let go.
+    app.tick();
+    let before_a_frame = started.load(std::sync::atomic::Ordering::SeqCst);
+    let first = text(&frame(&mut app));
+    let keys = [
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Backspace,
+        KeyCode::Char(' '),
+        KeyCode::Char('2'),
+        KeyCode::Char('3'),
+        KeyCode::Char('1'),
+        KeyCode::Char('i'),
+        KeyCode::Char('d'),
+        KeyCode::Char('r'),
+        KeyCode::Char('/'),
+        KeyCode::Char('x'),
+        KeyCode::Esc,
+        KeyCode::Char('?'),
+        KeyCode::Esc,
+    ];
+    for key in keys {
+        press(&mut app, key);
+    }
+    until(&mut app, |_| started.load(std::sync::atomic::Ordering::SeqCst));
+    let waiting = text(&frame(&mut app));
+    go.send(()).expect("the opener waits");
+    until(&mut app, |a| a.still_opening().is_none());
+    let opened = text(&frame(&mut app));
+
+    // Assert: nothing worked out before the first frame; the status bar
+    // said what was coming meanwhile; then the tree, catching up.
+    assert!(!before_a_frame, "worked out before the interface was drawn");
+    for shown in [&first, &waiting] {
+        assert!(shown.contains("opening the saved scan"), "{shown}");
+    }
+    assert_eq!(app.tree().map(|t| t.totals(DirId::ROOT).items), Some(items));
+    assert!(opened.contains("catching up on the last"), "{opened}");
+    assert!(!opened.contains("opening the saved scan"), "{opened}");
+}
+
+#[test]
+fn an_opening_that_fails_says_why_and_the_interface_still_answers_and_quits() {
+    // Arrange
+    let mut app = opening(
+        Box::new(|_| Err(std::io::Error::other("no threads to scan with"))),
+        false,
+    );
+
+    // Act
+    let first = text(&frame(&mut app));
+    until(&mut app, |a| a.still_opening().is_none());
+    let failed = text(&frame(&mut app));
+    press(&mut app, KeyCode::Char('2'));
+    press(&mut app, KeyCode::Char('q'));
+
+    // Assert
+    assert!(first.contains("starting the scan"), "{first}");
+    assert!(failed.contains("no threads to scan with"), "{failed}");
+    assert!(app.quit);
+}
+
+#[test]
+fn q_quits_while_what_it_opens_on_is_still_being_worked_out() {
+    // Arrange: an opening that never ends while the test runs.
+    let (_hold, wait) = crossbeam_channel::bounded::<()>(1);
+    let mut app = opening(
+        Box::new(move |_| {
+            let _ = wait.recv();
+            Err(std::io::Error::other("let go"))
+        }),
+        true,
+    );
+    frame(&mut app);
+    frame(&mut app);
+
+    // Act
+    press(&mut app, KeyCode::Char('q'));
+
+    // Assert
+    assert!(app.still_opening().is_some());
+    assert!(app.quit);
+}
+
+#[test]
+fn a_saved_scans_folders_show_first_and_where_you_went_and_what_you_marked_in_them_stay_when_their_files_come() {
+    // Arrange: a saved scan's sections; the opener shows their folders,
+    // then gives the whole tree only once let go.
+    let (engine, _, _) = crate::testing::scan(12, 4_000);
+    let s = engine.tree().expect("a tree").to_sections().expect("a finished tree");
+    let outline = tss_ingest::Engine::loaded(b"home", tss_tree::Tree::outline(&s).expect("sound sections"));
+    let whole = tss_ingest::Engine::loaded(b"home", tss_tree::Tree::from_sections(&s).expect("sound sections"));
+    let (go, wait) = crossbeam_channel::bounded::<()>(1);
+    let open: Open = Box::new(move |show| {
+        show(outline);
+        let _ = wait.recv();
+        Ok(Opened {
+            engine: whole,
+            rescanner: Box::new(crate::testing::SimRescanner {
+                sim: std::sync::Arc::new(tss_fakefs::generate(&tss_fakefs::Shape::new(12, 10))),
+                ids: std::sync::Mutex::default(),
+                sent: std::sync::Arc::default(),
+                focused: std::sync::Arc::default(),
+            }),
+            watch: None,
+            origin: Origin::Saved {
+                since: tss_os::time::unix_now(),
+                cursor: 10,
+                then_stop: false,
+            },
+            begin: None,
+        })
+    });
+    let mut app = opening(open, true);
+    frame(&mut app);
+    until(&mut app, |a| a.still_opening() == Some(Opening::Folders));
+    let tree = app.tree().expect("the folders");
+    let folder = tree
+        .children(DirId::ROOT)
+        .filter(|&d| tree.children(d).next().is_some())
+        .max_by_key(|&d| tree.totals(d).items)
+        .expect("a folder holding folders");
+    let path = tree.path(folder);
+
+    // Act: into the folder, a folder in it marked, d pressed, while the
+    // files are read; then they come.
+    app.selected = Some(Item::Dir(folder));
+    press(&mut app, KeyCode::Enter);
+    let marked = app
+        .tree()
+        .and_then(|t| t.children(folder).next())
+        .expect("a folder in it");
+    app.selected = Some(Item::Dir(marked));
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('d'));
+    let shown = text(&frame(&mut app));
+    let asked = app.overlay.is_some();
+    let files_before = app.tree().map(|t| t.file_count(folder));
+    go.send(()).expect("the opener waits");
+    until(&mut app, |a| a.still_opening().is_none());
+    let after = text(&frame(&mut app));
+
+    // Assert: the folders, with their sizes, before the files; nothing
+    // asked of what can't be acted on yet; then the same place and mark,
+    // the files there.
+    assert!(shown.contains("opening the saved scan: its files"), "{shown}");
+    assert!(!asked, "a delete was asked of folders whose files aren't in:\n{shown}");
+    assert_eq!(files_before, Some(0));
+    let tree = app.tree().expect("the whole tree");
+    assert_eq!(tree.path(app.cwd), path);
+    assert!(app.marks.contains(&Item::Dir(marked)));
+    assert_eq!(tree.path(marked)[..path.len()], path[..]);
+    assert!(tree.file_count(folder) > 0 || tree.children(folder).count() > 0);
+    assert!(!after.contains("opening the saved scan"), "{after}");
+}
+
+#[test]
+fn with_nothing_pressed_while_a_saved_scans_folders_showed_it_opens_on_its_top_row_as_it_would_have() {
+    // Arrange: a saved scan whose top row is a file, so its folders alone
+    // start on another, and where an interface opened on it whole starts;
+    // and the interface opened on it at once.
+    let loaded = |s: &tss_tree::snapshot::Sections| {
+        tss_ingest::Engine::loaded(b"home", tss_tree::Tree::from_sections(s).expect("sound sections"))
+    };
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    std::fs::create_dir_all(dir.path().join("folder/inner")).expect("folders");
+    std::fs::write(dir.path().join("folder/small.bin"), [1u8; 100]).expect("a file");
+    std::fs::write(dir.path().join("large.bin"), vec![1u8; 1 << 20]).expect("the largest");
+    let s = crate::testing::on_disk(dir.path())
+        .0
+        .tree()
+        .expect("a tree")
+        .to_sections()
+        .expect("a finished tree");
+    let mut direct = App::new(loaded(&s), Options::default());
+    frame(&mut direct);
+    let outline = tss_ingest::Engine::loaded(b"home", tss_tree::Tree::outline(&s).expect("sound sections"));
+    let whole = loaded(&s);
+    let (go, wait) = crossbeam_channel::bounded::<()>(1);
+    let open: Open = Box::new(move |show| {
+        show(outline);
+        let _ = wait.recv();
+        Ok(Opened {
+            engine: whole,
+            rescanner: Box::new(crate::testing::SimRescanner {
+                sim: std::sync::Arc::new(tss_fakefs::generate(&tss_fakefs::Shape::new(12, 10))),
+                ids: std::sync::Mutex::default(),
+                sent: std::sync::Arc::default(),
+                focused: std::sync::Arc::default(),
+            }),
+            watch: None,
+            origin: Origin::Saved {
+                since: tss_os::time::unix_now(),
+                cursor: 10,
+                then_stop: false,
+            },
+            begin: None,
+        })
+    });
+    let mut app = opening(open, true);
+
+    // Act: frames only, while its folders show; then its files come.
+    frame(&mut app);
+    until(&mut app, |a| a.still_opening() == Some(Opening::Folders));
+    let on_folders = app.selected;
+    go.send(()).expect("the opener waits");
+    until(&mut app, |a| a.still_opening().is_none());
+    frame(&mut app);
+
+    // Assert
+    assert_ne!(on_folders, direct.selected);
+    assert_eq!(app.selected, direct.selected);
+}

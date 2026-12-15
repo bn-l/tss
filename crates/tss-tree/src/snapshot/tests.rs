@@ -132,9 +132,32 @@ fn scanned_alone(sim: &tss_fakefs::Tree, top: EntryId, name: &[u8], seed: u64) -
     tree
 }
 
+/// Folder `dir`'s part of `tree` saved, the part named `name`, read back:
+/// none if the part says there is none to take.
+fn part_of(tree: &Tree, dir: DirId, name: &[u8]) -> Option<Tree> {
+    let mut path: Vec<&[u8]> = std::iter::successors(Some(dir), |&d| tree.parent(d))
+        .filter(|&d| d != DirId::ROOT)
+        .map(|d| tree.name(d))
+        .collect();
+    path.reverse();
+    let s = tree
+        .to_sections()
+        .expect("a finished tree")
+        .part(path, name)
+        .unwrap_or_else(|e| panic!("{}: {e}", name.escape_ascii()))?;
+    Some(Tree::from_sections(&s).unwrap_or_else(|e| panic!("{}: {e}", name.escape_ascii())))
+}
+
+/// `tree`'s largest folder at its top.
+fn largest_at_top(tree: &Tree) -> DirId {
+    tree.children(DirId::ROOT)
+        .max_by_key(|&d| tree.totals(d).items)
+        .expect("a folder at the top")
+}
+
 #[test]
-fn a_folder_cut_from_a_scan_of_a_folder_above_it_is_what_a_scan_of_it_alone_finds() {
-    let (mut parts, mut linked_across) = (0, 0);
+fn a_folder_taken_from_the_saved_scan_of_one_above_it_is_what_a_scan_of_it_alone_finds_and_is_saved_so() {
+    let (mut parts, mut linked_across, mut left_out) = (0, 0, 0);
     for seed in 0..8 {
         // Arrange: a scanned tree; every folder at its top two levels; and
         // for each hard link, the folder holding the link's name but not
@@ -165,26 +188,65 @@ fn a_folder_cut_from_a_scan_of_a_folder_above_it_is_what_a_scan_of_it_alone_find
             let dir = of[&top];
             let name = tree.path(dir);
 
-            // Act
-            let s = tree.sections_from(dir).expect("a finished folder");
-            let part = Tree::from_sections(&s).unwrap_or_else(|e| panic!("seed {seed}, {}: {e}", name.escape_ascii()));
+            // Act: the part taken, then saved and read back, as tss saves
+            // the folder's own scan once it has caught up.
+            let part = part_of(&tree, dir, &name).expect("a folder read whole");
+            let saved = again(&part);
 
-            // Assert
+            // Assert: both are what a scan of the folder alone finds; saved,
+            // the rest of the tree's files are left out once they are a
+            // quarter or more of what it holds.
             let alone = scanned_alone(&sim, top, &name, seed);
-            assert_same(&part, &alone, &format!("seed {seed}, {}", name.escape_ascii()));
-            assert_eq!(part.dead_files(), 0, "only the part's files, none of the rest");
+            for (what, t) in [("taken", &part), ("saved", &saved)] {
+                assert_same(t, &alone, &format!("seed {seed}, {}, {what}", name.escape_ascii()));
+            }
+            let holes = part.dead_files() * 4 >= part.files.len();
+            assert!(
+                !holes || saved.dead_files() == 0,
+                "seed {seed}, {}",
+                name.escape_ascii()
+            );
             parts += 1;
             linked_across += usize::from(tree.shared(dir) > 0);
+            left_out += usize::from(holes);
         }
     }
     assert!(
-        parts > 50 && linked_across > 0,
-        "{parts} parts, {linked_across} sharing a file with names outside them"
+        parts > 50 && linked_across > 0 && left_out > 0,
+        "{parts} parts, {linked_across} sharing a file with names outside them, {left_out} saved without the rest"
     );
 }
 
 #[test]
-fn a_folder_not_read_whole_isnt_cut_out_but_one_holding_a_folded_folder_keeps_it_folded() {
+fn a_part_of_a_saved_scan_is_saved_reading_each_block_of_its_names_once() {
+    // Arrange: a scan on four threads, so files lie in no order of their
+    // folders; its largest top folder taken from it saved, holding the
+    // whole arena, its names in more blocks than are kept decompressed.
+    let sim = tss_fakefs::generate(&Shape::new(3, 1_200_000));
+    let (tree, _) = scan(&sim, 3);
+    let top = largest_at_top(&tree);
+    let part = part_of(&tree, top, &tree.path(top)).expect("a folder read whole");
+    let blocks = part.file_names.blocks();
+
+    // Act
+    let before = crate::names::UNPACKED.get();
+    let s = part.to_sections().expect("a finished tree");
+    let unpacked = crate::names::UNPACKED.get() - before;
+
+    // Assert
+    assert!(blocks > 64, "{blocks} blocks, too few to tell");
+    assert!(part.dead_files() * 4 >= part.files.len(), "the rest is to be left out");
+    assert!(
+        unpacked <= blocks,
+        "{unpacked} blocks decompressed saving a tree of {blocks}"
+    );
+    let saved = Tree::from_sections(&s).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(saved.totals(DirId::ROOT), tree.totals(top));
+    assert_eq!(saved.dead_files(), 0);
+}
+
+#[test]
+fn a_folder_not_read_whole_isnt_taken_but_one_holding_a_folded_folder_keeps_it_folded() {
     // Arrange: a scanned tree; at its top, its largest folder, one of that
     // folder's folders folded, and an unreadable folder.
     let sim = tss_fakefs::generate(&Shape::new(3, 3_000));
@@ -208,20 +270,56 @@ fn a_folder_not_read_whole_isnt_cut_out_but_one_holding_a_folded_folder_keeps_it
         .expect("an unreadable folder");
 
     // Act
-    let folded = tree.sections_from(of[&inside]);
-    let unread = tree.sections_from(of[&unreadable]);
-    let holding = Tree::from_sections(&tree.sections_from(of[&largest]).expect("a folder read whole"))
-        .unwrap_or_else(|e| panic!("{e}"));
+    let folded = part_of(&tree, of[&inside], b"/x");
+    let unread = part_of(&tree, of[&unreadable], b"/x");
+    let nowhere = tree
+        .to_sections()
+        .expect("a finished tree")
+        .part([b"no such folder".as_slice()], b"/x");
+    let holding = part_of(&tree, of[&largest], b"/x").expect("a folder read whole");
 
     // Assert
     assert!(folded.is_none(), "a folded folder's contents aren't in the tree");
     assert!(unread.is_none(), "an unreadable folder's contents aren't in the tree");
+    assert_eq!(nowhere, Ok(None));
     let kept = holding
-        .dir_at([sim.entry(inside).name.as_ref()])
+        .children(DirId::ROOT)
+        .find(|&c| holding.name(c) == sim.entry(inside).name.as_ref())
         .expect("the folded folder, by its name");
     assert!(holding.flags(kept).contains(DirFlags::FOLDED));
     assert_eq!(holding.totals(kept), tree.totals(of[&inside]), "its totals kept");
     assert_eq!(holding.totals(DirId::ROOT), tree.totals(of[&largest]));
+}
+
+#[test]
+fn an_outline_holds_every_folder_numbered_named_and_totalled_as_the_tree_read_back_and_none_of_their_files() {
+    for seed in 0..4 {
+        // Arrange: a scanned tree's sections, and its largest top folder's.
+        let sim = tss_fakefs::generate(&Shape::new(seed, 3_000));
+        let (tree, _) = scan(&sim, seed);
+        let top = largest_at_top(&tree);
+        let whole = tree.to_sections().expect("a finished tree");
+        let part = whole
+            .clone()
+            .part([tree.name(top)], b"/top")
+            .expect("sound sections")
+            .expect("a folder read whole");
+        for s in [whole, part] {
+            // Act
+            let outline = Tree::outline(&s).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            let full = Tree::from_sections(&s).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+
+            // Assert
+            assert_eq!(outline.dir_capacity(), full.dir_capacity(), "seed {seed}");
+            for i in 0..full.dir_capacity() {
+                let d = DirId(i as u32);
+                assert_eq!(outline.path(d), full.path(d), "seed {seed}");
+                assert_eq!(outline.totals(d), full.totals(d), "seed {seed}");
+                assert_eq!(outline.flags(d), full.flags(d), "seed {seed}");
+                assert_eq!(outline.file_count(d), 0, "seed {seed}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -335,6 +433,7 @@ proptest! {
         cut in any::<bool>(),
     ) {
         let mut s = sections();
+        let first_folder = Tree::outline(&s).expect("sound sections").name(DirId(1)).to_vec();
         let part = match section {
             0 => &mut s.dirs,
             1 => &mut s.dir_names,
@@ -350,10 +449,17 @@ proptest! {
                 part[i] = byte;
             }
         }
-        // Whatever comes back, the tree it gives, if any, can be read whole.
+        // Whatever comes back, the tree it gives, if any, can be read whole;
+        // so can its outline, and the part of it below its root.
         if let Ok(tree) = Tree::from_sections(&s) {
             let _ = readable(&tree);
             let _ = by_path(&tree);
+        }
+        if let Ok(outline) = Tree::outline(&s) {
+            let _ = readable(&outline);
+        }
+        if let Ok(Some(part)) = s.part([first_folder.as_slice()], b"/part") {
+            let _ = Tree::from_sections(&part).map(|t| readable(&t));
         }
     }
 }

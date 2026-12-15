@@ -69,22 +69,25 @@ impl Cache {
         }
     }
 
-    /// The snapshot of `root`, scanned as `options` say: none if there is
-    /// none, or it is of another folder or settings, or doesn't read back,
-    /// each said in the log.
-    pub fn load(&self, root: &[u8], options: u64) -> Option<(Header, Tree)> {
+    /// The snapshot of `root`, scanned as `options` say, as its sections,
+    /// for the tree they hold to be checked and built from them: none if
+    /// there is none, or it is of another folder or settings, or doesn't
+    /// read back, each said in the log.
+    pub fn read(&self, root: &[u8], options: u64) -> Option<(Header, crate::Sections)> {
         let file = self.file(root, options);
         let began = std::time::Instant::now();
-        match crate::load(&file) {
-            Ok((header, tree)) if header.root == root && header.options == options => {
+        match crate::read(&file) {
+            Ok((header, sections)) if header.root == root && header.options == options => {
                 info!(
                     path = %file.display(),
                     seconds = began.elapsed().as_secs_f64(),
-                    entries = tree.totals(tss_tree::DirId::ROOT).items,
-                    tree_bytes = tree.memory(),
+                    bytes = [&sections.dirs, &sections.dir_names, &sections.files, &sections.file_names, &sections.rest]
+                        .iter()
+                        .map(|s| s.len())
+                        .sum::<usize>(),
                     "scan cache hit"
                 );
-                Some((header, tree))
+                Some((header, sections))
             }
             Ok(_) => {
                 warn!(path = %file.display(), "a cached snapshot of another folder or settings, set aside");

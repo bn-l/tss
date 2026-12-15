@@ -249,6 +249,56 @@ const MESSAGE_SECS: f64 = 3.0;
 /// thread (PLAN_responsive-interface.md, 3.4).
 pub type Finished = Box<dyn FnMut(Tree, Settled)>;
 
+/// Works out what the interface opens on: a saved scan to catch up from,
+/// which can take seconds to read, or a fresh scan. It runs on a thread of
+/// its own once the interface is on screen, so nothing comes before it. A
+/// saved scan's folders, read first, it shows at once through what it is
+/// given: an engine of them alone, numbered as the tree it opens on.
+pub type Open = Box<dyn FnOnce(&dyn Fn(Engine)) -> std::io::Result<Opened> + Send>;
+
+/// What the thread working out what the interface opens on sends it.
+enum Stage {
+    /// A saved scan's folders, without their files.
+    Outline(Box<Engine>),
+    Opened(Box<std::io::Result<Opened>>),
+}
+
+/// How far working out what the interface opens on has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opening {
+    /// A fresh scan is about to start.
+    Scan,
+    /// A saved scan is being read.
+    Saved,
+    /// A saved scan's folders are shown, their files being read.
+    Folders,
+}
+
+/// What [`Open`] gives the interface to show.
+pub struct Opened {
+    pub engine: Engine,
+    /// Scans folders again, into the queue the interface reads.
+    pub rescanner: Box<dyn Rescanner + Send>,
+    /// For live updates, and to catch up with what changed since a saved
+    /// scan; none with `--no-watch` and a fresh scan.
+    pub watch: Option<tss_watch::Watch>,
+    pub origin: Origin,
+    /// Starts what fills the tree in, once the interface has taken it in:
+    /// a fresh scan's threads, whose first messages would otherwise come
+    /// before the tree they belong to.
+    pub begin: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>,
+}
+
+/// Where the tree [`Opened`] holds comes from.
+pub enum Origin {
+    /// A saved scan, up to date at `since` (seconds since 1970) and to the
+    /// OS's change cursor `cursor`, catching up with what changed since;
+    /// with `then_stop`, the watch stops once caught up (`--no-watch`).
+    Saved { since: i64, cursor: u64, then_stop: bool },
+    /// A fresh scan, started after the OS's change cursor was `cursor`.
+    Scan { cursor: Option<u64> },
+}
+
 /// What [`Finished`] is told beside the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settled {
@@ -414,6 +464,18 @@ pub struct App {
     /// The terminal has been asked for its colours: once is enough, whether
     /// or not it answered.
     colours_asked: bool,
+    /// What the interface opens on, to work out once it is on screen.
+    open: Option<Open>,
+    /// It, being worked out.
+    opening: Option<crossbeam_channel::Receiver<Stage>>,
+    /// A saved scan's folders are shown, their files still being read.
+    outlined: bool,
+    /// Keys or the mouse were used while they were.
+    used_outline: bool,
+    /// A saved scan is there to open: the status bar says so meanwhile.
+    opening_saved: bool,
+    /// A frame has been drawn.
+    pub(crate) drawn: bool,
 }
 
 impl App {
@@ -489,6 +551,12 @@ impl App {
             start_finder: None,
             saver: None,
             colours_asked: false,
+            open: None,
+            opening: None,
+            opening_saved: false,
+            outlined: false,
+            used_outline: false,
+            drawn: false,
         };
         if let Some(only) = app.show_only {
             app.tab = only;
@@ -517,6 +585,11 @@ impl App {
     /// its watch, started from that cursor, replays what changed since.
     /// With `then_stop`, the watch stops once caught up (`--no-watch`).
     pub fn catching_up(mut self, since: i64, cursor: u64, then_stop: bool) -> App {
+        self.catch_up_from(since, cursor, then_stop);
+        self
+    }
+
+    fn catch_up_from(&mut self, since: i64, cursor: u64, then_stop: bool) {
         self.catch_up = Some(CatchUp {
             since,
             folders: 0,
@@ -524,7 +597,139 @@ impl App {
         });
         self.cursor = Some(cursor);
         self.watch_to_catch_up = then_stop;
+    }
+
+    /// The same interface, on nothing until `open` has worked out what it
+    /// opens on, which it starts doing once the interface is on screen.
+    /// With `saved`, a saved scan is there to open, and the status bar
+    /// says so meanwhile.
+    pub fn opening(mut self, open: Open, saved: bool) -> App {
+        self.open = Some(open);
+        self.opening_saved = saved;
         self
+    }
+
+    /// How far working out what the interface opens on has got, until it
+    /// has.
+    pub fn still_opening(&self) -> Option<Opening> {
+        if self.open.is_none() && self.opening.is_none() {
+            None
+        } else if self.outlined {
+            Some(Opening::Folders)
+        } else if self.opening_saved {
+            Some(Opening::Saved)
+        } else {
+            Some(Opening::Scan)
+        }
+    }
+
+    /// Once a frame is on screen, starts working out what the interface
+    /// opens on, on a thread of its own; takes in what it sends, as it
+    /// sends it.
+    fn open_once_drawn(&mut self) {
+        if self.drawn
+            && let Some(open) = self.open.take()
+        {
+            let (give, take) = crossbeam_channel::unbounded();
+            let waker = self.waker();
+            let started = std::thread::Builder::new().name("tss-open".into()).spawn(move || {
+                let send = |stage| {
+                    let _ = give.send(stage);
+                    if let Some(w) = &waker {
+                        w.wake();
+                    }
+                };
+                let got = open(&|outline| send(Stage::Outline(Box::new(outline))));
+                send(Stage::Opened(Box::new(got)));
+            });
+            match started {
+                Ok(_) => self.opening = Some(take),
+                Err(e) => self.opened(Err(e)),
+            }
+        }
+        loop {
+            let stage = match self.opening.as_ref().map(crossbeam_channel::Receiver::try_recv) {
+                None | Some(Err(crossbeam_channel::TryRecvError::Empty)) => return,
+                Some(Ok(stage)) => stage,
+                // The thread panicked, as the panic hook has logged: as it
+                // would have before the interface opened, tss ends.
+                Some(Err(crossbeam_channel::TryRecvError::Disconnected)) => {
+                    panic!("what tss opens on couldn't be worked out")
+                }
+            };
+            match stage {
+                Stage::Outline(engine) => self.outlined(*engine),
+                Stage::Opened(got) => {
+                    self.opening = None;
+                    let untouched = std::mem::take(&mut self.outlined) && !std::mem::take(&mut self.used_outline);
+                    self.opened(*got);
+                    // On its top row, as it would have opened with no
+                    // folders shown first, unless someone moved meanwhile.
+                    if untouched {
+                        self.selected = None;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Shows a saved scan's folders, `engine`'s, while their files are
+    /// read in: the tree that comes next numbers them as it does.
+    fn outlined(&mut self, engine: Engine) {
+        self.engine = engine;
+        self.outlined = true;
+        if let Some(waker) = self.waker() {
+            self.set_waker(waker);
+        }
+        self.shown = None;
+        self.dirty = true;
+    }
+
+    /// Takes in what the interface opens on: the tree, and what keeps it
+    /// up to date.
+    fn opened(&mut self, got: std::io::Result<Opened>) {
+        self.dirty = true;
+        let opened = match got {
+            Ok(opened) => opened,
+            Err(e) => {
+                warn!("can't open the folder: {e}");
+                self.say(e.to_string());
+                return;
+            }
+        };
+        self.engine = opened.engine;
+        self.rescanner = Some(opened.rescanner);
+        self.watch = opened.watch;
+        match opened.origin {
+            Origin::Saved {
+                since,
+                cursor,
+                then_stop,
+            } => self.catch_up_from(since, cursor, then_stop),
+            // Numbered afresh: nothing shown or marked of a saved scan's
+            // folders, if they were, is the same folder in it.
+            Origin::Scan { cursor } => {
+                self.cursor = cursor;
+                self.cwd = DirId::ROOT;
+                self.selected = None;
+                self.marks.clear();
+            }
+        }
+        // What wakes the loop, given to what is new.
+        if let Some(waker) = self.waker() {
+            self.set_waker(waker.clone());
+            if let Some(watch) = &self.watch {
+                watch.wake_with(move || waker.wake());
+            }
+        }
+        self.shown = None;
+        if let Some(begin) = opened.begin
+            && let Err(e) = begin()
+        {
+            warn!("can't start the scan: {e}");
+            self.say(e.to_string());
+        }
     }
 
     /// Where catching up with a snapshot's changes has got to, while it
@@ -1379,9 +1584,11 @@ impl App {
 
     /// True while a scan runs: the first, a rescan, or a fresh one of
     /// everything behind the tree on screen, until it takes the tree's
-    /// place. Nothing on disk is changed meanwhile.
+    /// place; or while what the interface opens on is worked out, a saved
+    /// scan's folders perhaps shown already. Nothing on disk is changed
+    /// meanwhile.
     pub fn scanning(&self) -> bool {
-        !self.engine.is_finished() || self.incoming.is_some()
+        !self.engine.is_finished() || self.incoming.is_some() || self.still_opening().is_some()
     }
 
     /// Whether the status bar says a scan runs: one has run
@@ -1408,6 +1615,7 @@ impl App {
     /// tab's readers and workers are listened to whichever tab shows, and
     /// what they bring is drawn, as the tab bar shows it on every tab.
     pub fn tick(&mut self) {
+        crate::jobs::timed("tick: opening", || self.open_once_drawn());
         self.scanning_since = self.scanning().then(|| self.scanning_since.unwrap_or(self.now));
         self.telemetry.read(self.now, || crate::telemetry::Doing {
             tree: self.engine.tree().map_or(0, |t| t.memory() as u64),
@@ -1714,6 +1922,7 @@ impl App {
 
     /// Applies one input event.
     pub fn handle(&mut self, event: &Event) {
+        self.used_outline |= self.outlined && matches!(event, Event::Key(_) | Event::Mouse(_));
         match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(*k),
             Event::Mouse(m) => self.mouse(*m),

@@ -39,6 +39,6 @@ mod fuzz;
 #[cfg(test)]
 mod testing;
 
-pub use app::{App, CatchUp, Finished, Options, Rescanner, Settled, Tab};
+pub use app::{App, CatchUp, Finished, Open, Opened, Opening, Options, Origin, Rescanner, Settled, Tab};
 pub use ncdu::ListOptions;
 pub use run::run;
