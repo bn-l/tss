@@ -41,12 +41,18 @@ static NEXT: std::sync::LazyLock<AtomicU64> =
 /// Journals opened by this process, for each one's run id.
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
+/// When this process first opened a journal: with its id, what tells it
+/// from an earlier process the system gave the same id.
+static STARTED: std::sync::LazyLock<u64> =
+    std::sync::LazyLock::new(|| tss_os::time::unix_nanos(std::time::SystemTime::now()) as u64);
+
 /// The journal file.
 #[derive(Debug)]
 pub struct Journal {
     path: PathBuf,
-    /// This run's id, written with each of its intents: the process's id
-    /// and the journal's count in it, never another running's.
+    /// This run's id, written with each of its intents: of the process's
+    /// id, when it started, and the journal's count in it, so never
+    /// another's, running or ended.
     run: u64,
     /// The file beside the journal this run holds locked once it has
     /// written an intent, while it runs.
@@ -55,10 +61,14 @@ pub struct Journal {
 
 impl Journal {
     pub fn at(path: PathBuf) -> Journal {
-        let count = OPENED.fetch_add(1, Ordering::Relaxed) & u64::from(u32::MAX);
+        let count = OPENED.fetch_add(1, Ordering::Relaxed);
+        let mut id = Vec::with_capacity(20);
+        id.extend(std::process::id().to_le_bytes());
+        id.extend(STARTED.to_le_bytes());
+        id.extend(count.to_le_bytes());
         Journal {
             path,
-            run: (u64::from(std::process::id()) << 32) | count,
+            run: tss_os::fs::fnv1a64(&id),
             running: Mutex::new(None),
         }
     }
@@ -88,15 +98,15 @@ impl Journal {
         Ok(())
     }
 
-    /// Whether the run that wrote `intent` is running still: this one, or
-    /// another whose file is locked.
+    /// Whether the run that wrote `intent` is running still: this one, once
+    /// it has written one, or another whose file is locked.
     fn still_running(&self, intent: &Json) -> bool {
         let Some(run) = intent["run"].as_u64() else {
             return false;
         };
-        run == self.run
-            || tss_os::fs::open_read_nofollow(&self.run_path(run))
-                .is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
+        let ours = run == self.run && self.running.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+        ours || tss_os::fs::open_read_nofollow(&self.run_path(run))
+            .is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
     }
 
     /// Removes the files of runs ended, none of whose intents are left.
