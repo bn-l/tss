@@ -334,6 +334,9 @@ pub struct App {
     /// The cursor to record once the fresh scan of everything takes the
     /// tree's place: taken as it started.
     incoming_cursor: Option<u64>,
+    /// The fresh scan of everything has finished, and takes the tree's
+    /// place once nothing acts on the tree's folders by their ids.
+    pub(crate) incoming_done: bool,
     /// The fresh scan of everything, finished, has its folders matched to
     /// the tree's on a worker before it takes the tree's place.
     adopting: Option<Running<HashMap<DirId, DirId>>>,
@@ -486,6 +489,7 @@ impl App {
             engine,
             incoming: None,
             incoming_cursor: None,
+            incoming_done: false,
             adopting: None,
             catch_up: None,
             cursor: None,
@@ -771,7 +775,13 @@ impl App {
     /// the tree once a scan of everything, or catching up, has finished.
     pub fn scan_finished(&mut self) {
         if self.incoming.is_some() {
-            self.match_folders();
+            self.incoming_done = true;
+            if self.acting() {
+                info!(
+                    "the fresh scan of everything finished; it takes the tree's place once the dialog or job on it ends"
+                );
+            }
+            self.adopt_once_free();
             return;
         }
         self.settle();
@@ -1143,6 +1153,12 @@ impl App {
     pub(crate) fn rescan_subtree(&mut self, dir: DirId) {
         if dir == DirId::ROOT {
             self.rescan_all = true;
+        } else if self.incoming.is_some() {
+            // What a scan reads goes to the fresh scan of everything, by its
+            // own ids: this folder is read once that takes the tree's place.
+            if let Some(path) = self.os_path(Item::Dir(dir)) {
+                self.subtrees.insert(path, self.now);
+            }
         } else {
             self.start_rescan(dir);
         }
@@ -1290,7 +1306,8 @@ impl App {
             self.say(self.words.message.view_only);
             return;
         }
-        if self.mutating_at(&[Item::Dir(dir)]) {
+        // While everything is scanned again, that scan reads it.
+        if self.incoming.is_some() || self.mutating_at(&[Item::Dir(dir)]) {
             self.say(self.words.message.rescan_busy);
             return;
         }
@@ -1307,13 +1324,16 @@ impl App {
         self.scanning() || self.catch_up.is_some() || self.job_running()
     }
 
-    /// True while what `items` are may still change: catching up, a fresh
-    /// scan of everything, deleting or replacing; or one of them, or
-    /// something inside it, being scanned or read again. A scan elsewhere,
-    /// as of a folder new anywhere on a disk that never stops changing,
-    /// holds them up no longer (PLAN_responsive-interface.md, 5.7).
+    /// True while what `items` are may still change: deleting or
+    /// replacing, or a fresh scan of everything taking the tree's place,
+    /// its ids with it; or one of them, or something inside it, being
+    /// scanned or read again. A scan elsewhere, as of a folder new anywhere
+    /// on a disk that never stops changing, holds them up no longer
+    /// (PLAN_responsive-interface.md, 5.7); nor does catching up with a
+    /// saved scan, or a fresh scan of everything behind the tree: a file
+    /// changed since the tree saw it isn't deleted.
     pub fn mutating_at(&self, items: &[Item]) -> bool {
-        if self.incoming.is_some() || self.catch_up.is_some() || self.job_running() {
+        if self.adopting.is_some() || self.job_running() {
             return true;
         }
         let Some(tree) = self.tree() else {
@@ -1648,7 +1668,10 @@ impl App {
             self.say(failure);
         }
         crate::jobs::timed("tick: delete dialog", || crate::delete::take_captured(self));
-        crate::jobs::timed("tick: adopting", || self.take_matched());
+        crate::jobs::timed("tick: adopting", || {
+            self.adopt_once_free();
+            self.take_matched();
+        });
         crate::jobs::timed("tick: carried marks", || self.take_back_marks());
         crate::jobs::timed("tick: keep view", || self.keep_view());
         crate::jobs::timed("tick: filter", || self.refresh_filter());
@@ -1736,6 +1759,27 @@ impl App {
             .copied()
             .reduce(f64::max);
         Some(newest.map_or(0.0, |at| (GATHER_SECS - (self.now - at)).max(0.0)))
+    }
+
+    /// The fresh scan of everything, finished, takes the tree's place once
+    /// nothing acts on the tree's folders by their ids.
+    fn adopt_once_free(&mut self) {
+        if self.incoming_done && !self.acting() {
+            self.incoming_done = false;
+            self.match_folders();
+        }
+    }
+
+    /// Folder `dir` changed by tss itself, as a delete does, while a fresh
+    /// scan of everything runs behind the tree: that scan may have read it
+    /// before, so it is read again once the scan takes the tree's place.
+    pub(crate) fn changed_behind(&mut self, dir: DirId) {
+        if self.incoming.is_none() {
+            return;
+        }
+        if let Some(path) = self.os_path(Item::Dir(dir)) {
+            self.changed.insert(path, self.now);
+        }
     }
 
     /// What the status bar says of a delete or replace: under way, how far

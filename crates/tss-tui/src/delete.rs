@@ -525,6 +525,13 @@ pub fn poll(app: &mut App) -> bool {
                 app.dirty = true;
                 match result {
                     Ok(()) => {
+                        let holder = app.tree().and_then(|t| match item {
+                            Item::Dir(d) => t.parent(d),
+                            Item::File { dir, .. } => Some(dir),
+                        });
+                        if let Some(holder) = holder {
+                            app.changed_behind(holder);
+                        }
                         let size = app
                             .tree()
                             .and_then(|t| model::entry(t, item))
@@ -679,9 +686,11 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, asking: 
     let outer = 72.min(area.width.saturating_sub(4));
     let width = usize::from(outer.saturating_sub(6));
     let demo = app.changes.as_ref().is_some_and(|c| c.deleter.is_none());
+    let catching_up = app.catch_up().is_some() || app.incoming.is_some();
     let warnings: Vec<String> = [
         (summary.hard_links, w.hard_links),
         (summary.hidden, w.filtered),
+        (catching_up, w.catching_up),
         (demo, w.demo),
     ]
     .into_iter()

@@ -52,15 +52,16 @@ fn whatever_is_pressed_pasted_clicked_or_changed_on_disk_tss_loses_nothing_it_wa
     });
 
     // Assert: no rule broken, and the cases got far enough for the rules
-    // to bite: a quarter of them deleting something, some replacing, a
-    // burst a case on average that could have deleted something.
+    // to bite: a quarter of them deleting something, some replacing, some
+    // deleting while everything was scanned again, a burst a case on
+    // average that could have deleted something.
     if let Err(e) = outcome {
         panic!("{e}");
     }
     let r = reached.into_inner().expect("the tally");
     eprintln!("reached: {r:?}");
     assert!(
-        r.deleted * 4 >= r.cases && r.replaced > 0 && r.guarded >= r.cases,
+        r.deleted * 4 >= r.cases && r.replaced > 0 && r.deleted_behind > 0 && r.guarded >= r.cases,
         "too few cases got far enough: {r:?}"
     );
 }
@@ -133,6 +134,9 @@ struct Reached {
     deleted: usize,
     /// Cases that replaced a copy with a clone or a hard link.
     replaced: usize,
+    /// Cases that deleted something while everything was scanned again
+    /// behind the tree.
+    deleted_behind: usize,
     /// Bursts that began with no dialog open, each checked to change
     /// nothing on disk.
     guarded: usize,
@@ -143,6 +147,7 @@ impl Reached {
         self.cases += r.cases;
         self.deleted += r.deleted;
         self.replaced += r.replaced;
+        self.deleted_behind += r.deleted_behind;
         self.guarded += r.guarded;
     }
 }
@@ -187,6 +192,9 @@ enum Step {
         twinned: bool,
         how: Change,
     },
+    /// The OS says it lost track of changes, as macOS does when its events
+    /// overflow: everything is scanned again behind the tree on screen.
+    LostTrack,
 }
 
 /// A key as pressed.
@@ -269,10 +277,23 @@ fn step(only_duplicates: bool, changes: bool) -> BoxedStrategy<Step> {
     ]
     .prop_map(|(w, h)| Step::Resize(w, h));
     if changes {
-        prop_oneof![16 => burst, 1 => resize, 2 => change()].boxed()
+        prop_oneof![16 => burst, 1 => resize, 2 => change(), 1 => Just(Step::LostTrack)].boxed()
     } else {
-        prop_oneof![16 => burst, 1 => resize].boxed()
+        prop_oneof![16 => burst, 1 => resize, 1 => Just(Step::LostTrack)].boxed()
     }
+}
+
+/// The OS loses track, and the user acts at once, each key read without
+/// waiting for the scan of everything that starts: what is deleted while
+/// it runs must stay gone once it takes the tree's place.
+fn lost_then_acted() -> impl Strategy<Value = Vec<Step>> {
+    acts().prop_map(|steps| {
+        let eager = steps.into_iter().map(|s| match s {
+            Step::Burst { inputs, .. } => Step::Burst { inputs, eager: true },
+            other => other,
+        });
+        std::iter::once(Step::LostTrack).chain(eager).collect()
+    })
 }
 
 /// A file changed behind tss's back, most often one with a twin.
@@ -341,6 +362,7 @@ fn cases() -> impl Strategy<Value = (bool, bool, Vec<Step>)> {
             10 => step(only_duplicates, changes).prop_map(|s| vec![s]),
             4 => acts(),
             u32::from(changes) * 3 => changed_then_acted(),
+            1 => lost_then_acted(),
             // The same keys arriving together, as a paste of them does in
             // a terminal that doesn't mark pastes.
             1 => acts().prop_map(|steps| {
@@ -627,13 +649,15 @@ fn set_modified(path: &Path, at: SystemTime) {
 }
 
 /// Whether tss has settled: the last input drawn, nothing being checked,
-/// deleted, replaced, scanned or searched, nothing due at once.
+/// deleted, replaced, scanned or searched, nothing due at once. A scan of
+/// everything done, waiting for a dialog to close to take the tree's
+/// place, waits on the user.
 fn quiet(app: &App) -> bool {
     !app.dirty
         && app.capturing.is_none()
         && !app.smart.rechecking()
         && !app.job_running()
-        && !app.scanning()
+        && (!app.scanning() || (app.incoming_done && asking(app)))
         && !app.spinning()
         && app.dupes.as_ref().is_none_or(crate::duplicates::Dupes::settled)
         && app.wake_in().is_none_or(|d| d > 0.5)
@@ -671,6 +695,8 @@ struct Script {
     buf: Buffer,
     events: Sender<(Instant, Event)>,
     waker: queue::Waker,
+    /// What the OS's watch says, as the steps have it.
+    feed: tss_watch::WatchFeed,
     world: World,
     only_duplicates: bool,
     /// The disk as a burst that could confirm nothing began.
@@ -763,6 +789,10 @@ impl Script {
                 self.world.change(at, twinned, &how);
                 self.held_then = self.world.contents(false);
             }
+            Step::LostTrack => self.feed.send(tss_watch::Changes {
+                rescan_all: true,
+                ..tss_watch::Changes::default()
+            }),
         }
         self.unchecked = true;
         self.waker.wake();
@@ -785,6 +815,9 @@ impl Surface for Script {
         }
         if app.replacing.is_some() {
             self.reached.replaced = 1;
+        }
+        if app.deleting.is_some() && app.incoming.is_some() {
+            self.reached.deleted_behind = 1;
         }
         if self.broken.is_some() || self.done {
             app.quit = true;
@@ -888,6 +921,8 @@ fn play(only_duplicates: bool, changes: bool, steps: Vec<Step>) -> Result<Reache
         root: name.clone(),
         limit: None,
     };
+    // The OS's watch says only what the steps have it say.
+    let (watch, feed) = tss_watch::Watch::manual(&root, tss_watch::Reach::Whole);
     // As tss opens for real: on nothing, the scan worked out once the
     // interface is on screen, while what is pressed already comes.
     let open: crate::app::Open = {
@@ -898,7 +933,7 @@ fn play(only_duplicates: bool, changes: bool, steps: Vec<Step>) -> Result<Reache
             Ok(crate::app::Opened {
                 engine,
                 rescanner: Box::new(ScanRescanner::after(&scan, send, setup)),
-                watch: None,
+                watch: Some(watch),
                 origin: crate::app::Origin::Scan { cursor: None },
                 begin: None,
             })
@@ -938,6 +973,7 @@ fn play(only_duplicates: bool, changes: bool, steps: Vec<Step>) -> Result<Reache
         buf: Buffer::empty(Rect::new(0, 0, 140, 40)),
         events: events_send,
         waker: receive.waker(),
+        feed,
         world,
         only_duplicates,
         guarded: None,

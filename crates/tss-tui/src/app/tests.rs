@@ -1449,6 +1449,122 @@ fn catching_up_reads_what_changed_holds_off_changes_and_saving_until_the_replay_
     );
 }
 
+/// The same interface, deleting into a stand-in Trash in `dir`, as `d`
+/// and `y` do.
+fn into_trash(app: App, dir: &std::path::Path) -> App {
+    let deleter = tss_delete::Deleter::new(
+        tss_delete::Mode::Folder(dir.join("trash")),
+        tss_delete::Protect::new(None, &dir.join("home"), &[]),
+        tss_delete::Journal::at(dir.join("journal.jsonl")),
+    );
+    app.with_changes(crate::delete::Changes {
+        deleter: Some(std::sync::Arc::new(deleter)),
+        replacer: None,
+        between: None,
+    })
+}
+
+/// `d` on the chosen item, and if the dialog opens, `y` once it has
+/// checked the item on disk, then the delete to its end, as the loop
+/// polls it. Whether the dialog opened, and what it said.
+fn delete_chosen(app: &mut App) -> Option<String> {
+    press(app, KeyCode::Char('d'));
+    if !matches!(app.overlay, Some(Overlay::Delete { .. })) {
+        return None;
+    }
+    until_asking(app);
+    let dialog = text(&frame(app));
+    press(app, KeyCode::Char('y'));
+    let start = std::time::Instant::now();
+    while crate::delete::poll(app) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Some(dialog)
+}
+
+#[test]
+fn while_a_saved_scan_catches_up_a_file_it_isnt_reading_again_is_deleted_and_the_dialog_says_sizes_may_be_out_of_date()
+{
+    // Arrange: a saved scan's tree, the OS still replaying what changed
+    // since; top.bin chosen.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (app, _feed, _, _) = watched_on_disk(dir.path());
+    let mut app = into_trash(app.catching_up(0, 10, false), dir.path());
+    frame(&mut app);
+    app.selected = Some(Item::file(DirId::ROOT, b"top.bin"));
+
+    // Act
+    let dialog = delete_chosen(&mut app);
+
+    // Assert: asked, with a word on the catching up; moved to the Trash,
+    // the tree as a scan of what is left sees it, the catching up going on.
+    let dialog = dialog.unwrap_or_else(|| panic!("no dialog: {:?}", app.message()));
+    let note: Vec<&str> = app.words.delete.catching_up.split(' ').take(5).collect();
+    assert!(dialog.contains(&note.join(" ")), "{dialog}");
+    assert!(!dir.path().join("home/top.bin").exists());
+    assert_eq!(
+        std::fs::read(dir.path().join("trash/top.bin")).expect("in the Trash"),
+        vec![2u8; 1_000]
+    );
+    let (fresh, _) = crate::testing::on_disk(&dir.path().join("home"));
+    assert_eq!(
+        folders_of(app.tree().expect("a tree")),
+        folders_of(fresh.tree().expect("a tree"))
+    );
+    assert!(app.catch_up().is_some());
+}
+
+#[test]
+fn while_everything_is_scanned_again_behind_the_tree_a_file_is_deleted_and_stays_gone_once_the_fresh_scan_takes_its_place()
+ {
+    // Arrange: the OS lost track of changes, so everything is being
+    // scanned again behind the tree on screen; top.bin chosen.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (app, feed, _, sent) = watched_on_disk(dir.path());
+    let mut app = into_trash(app, dir.path());
+    feed.send(tss_watch::Changes {
+        rescan_all: true,
+        ..tss_watch::Changes::default()
+    });
+    app.watch_tick();
+    app.now += 1.0;
+    app.watch_tick();
+    let behind = app.incoming.is_some();
+    app.selected = Some(Item::file(DirId::ROOT, b"top.bin"));
+
+    // Act: d; the fresh scan, which read top.bin, finishes while the
+    // dialog asks; then y; then the loop goes on.
+    press(&mut app, KeyCode::Char('d'));
+    let asked = matches!(app.overlay, Some(Overlay::Delete { .. }));
+    if asked {
+        until_asking(&mut app);
+    }
+    app.scan_finished();
+    frame(&mut app);
+    let held = app.incoming.is_some();
+    if asked {
+        press(&mut app, KeyCode::Char('y'));
+        while crate::delete::poll(&mut app) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    until(&mut app, |a| a.incoming.is_none());
+    settle_changes(&mut app, &sent);
+
+    // Assert: asked; the fresh tree held back until the delete was done,
+    // then the tree as a scan of what is left on disk sees it.
+    let root = dir.path().join("home");
+    assert!(behind && asked, "behind {behind}, asked {asked}: {:?}", app.message());
+    assert!(held, "the fresh scan took the tree's place under the dialog");
+    assert!(!root.join("top.bin").exists() && dir.path().join("trash/top.bin").exists());
+    let (fresh, _) = crate::testing::on_disk(&root);
+    assert_eq!(
+        folders_of(app.tree().expect("a tree")),
+        folders_of(fresh.tree().expect("a tree"))
+    );
+    assert!(!app.scanning() && app.catch_up().is_none());
+}
+
 #[test]
 fn while_changes_keep_coming_after_the_os_lost_track_the_loop_sleeps_until_they_stop_then_scans_everything_again() {
     // Arrange: the OS lost track of changes, and a folder changed just now.

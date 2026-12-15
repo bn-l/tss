@@ -339,6 +339,10 @@ frees = "This frees {size}"
 frees_later = "This frees {size} once the Trash is emptied"
 hard_links = "Some of these files have other names elsewhere, so their space isn't freed."
 filtered = "A filter is on: folders hold files it hides, and they are deleted too."
+# While a saved scan catches up with the disk, or everything is scanned
+# again behind the tree: a file changed since isn't deleted, but a folder
+# goes whole.
+catching_up = "tss is still catching up with what changed on disk: a folder may hold more or less than shown."
 # In the status bar, when `d` or `D` can't open the dialog.
 read_only = "read-only: nothing can be deleted"
 scanning = "wait until the scan finishes to delete"
