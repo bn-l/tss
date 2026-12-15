@@ -375,6 +375,32 @@ fn a_folder_deeper_than_a_whole_path_may_be_long_is_listed_and_scanned_again_as_
 
 #[cfg(unix)]
 #[test]
+fn following_links_a_scan_of_a_path_through_a_link_knows_the_folders_really_above_its_top() {
+    // Arrange: `a/b/tree`, reached as `alias/tree` too, `alias` leading to
+    // `a/b`; in `tree/sub`, `up`, a link to `a`, above the top either way.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let base = dir.path().canonicalize().expect("its path");
+    std::fs::create_dir_all(base.join("a/b/tree/sub")).expect("folders");
+    std::fs::write(base.join("a/b/tree/sub/f.bin"), vec![1u8; 40_000]).expect("a file");
+    std::fs::write(base.join("a/other.bin"), vec![2u8; 400_000]).expect("a file");
+    std::os::unix::fs::symlink(base.join("a/b"), base.join("alias")).expect("a link");
+    std::os::unix::fs::symlink(base.join("a"), base.join("a/b/tree/sub/up")).expect("a link");
+    let follow = ScanOptions {
+        follow_symlinks: true,
+        ..ScanOptions::default()
+    };
+
+    // Act
+    let through = native_with(&base.join("alias/tree"), follow.clone());
+    let direct = native_with(&base.join("a/b/tree"), follow);
+
+    // Assert
+    let total = |e: &Engine| e.tree().expect("a tree").totals(DirId::ROOT);
+    assert_eq!(total(&through), total(&direct));
+}
+
+#[cfg(unix)]
+#[test]
 fn following_links_a_folder_scanned_again_follows_none_back_up_to_a_folder_above_it() {
     // Arrange: links followed (-L); in `real/sub`, `up`, a link back to
     // the top, which a scan of the whole tree knows for a loop.
