@@ -290,9 +290,7 @@ pub fn open(path: &Path) -> Result<(Tree, Opened), Error> {
     if head.starts_with(MAGIC) {
         // Read on from what is open, never opened again: a pipe, as
         // /dev/stdin is, can be read only once.
-        let mut bytes = Vec::new();
-        io::Read::read_to_end(&mut input, &mut bytes)?;
-        let (header, sections) = decode(&bytes)?;
+        let (header, sections) = read_snapshot_from(input, MAX_SNAPSHOT_READ)?;
         return Ok((Tree::from_sections(&sections)?, Opened::Snapshot(header)));
     }
     if head.starts_with(&ZSTD) {
@@ -309,6 +307,26 @@ pub fn open(path: &Path) -> Result<(Tree, Opened), Error> {
 /// As [`load`].
 pub fn read(path: &Path) -> Result<(Header, Sections), Error> {
     let bytes = fs::read(path)?;
+    decode(&bytes)
+}
+
+/// The most of a snapshot read from a stream: its sections at their
+/// biggest, with room for the header and the frames' own bytes. A stream
+/// that goes on past it, as a pipe fed forever does, is no snapshot.
+const MAX_SNAPSHOT_READ: u64 = (MAX_SNAPSHOT_RAW + MAX_SNAPSHOT_RAW / 8 + HEADER_MAX) as u64;
+
+/// The header and sections of the snapshot `input` holds, read to its end
+/// but no further than `most` bytes.
+///
+/// # Errors
+///
+/// As [`load`], and if it goes on past `most`.
+fn read_snapshot_from(input: impl io::Read, most: u64) -> Result<(Header, Sections), Error> {
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(input, most + 1), &mut bytes)?;
+    if bytes.len() as u64 > most {
+        return Err(Error::Damaged("a snapshot too large"));
+    }
     decode(&bytes)
 }
 

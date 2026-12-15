@@ -279,3 +279,16 @@ fn decode_rejects_zero_length_frame_and_decompression_bomb_before_allocating() {
         "decompression bomb must be rejected before allocation"
     );
 }
+
+#[test]
+fn a_stream_that_starts_as_a_snapshot_and_never_ends_is_refused_once_bigger_than_any_snapshot() {
+    // Arrange: a snapshot's first bytes, then nothing but more, as a pipe
+    // fed forever gives.
+    let endless = std::io::Read::chain(&MAGIC[..], std::io::repeat(7));
+
+    // Act
+    let read = read_snapshot_from(endless, 1 << 20);
+
+    // Assert
+    assert!(matches!(read, Err(Error::Damaged(_))), "{read:?}");
+}
