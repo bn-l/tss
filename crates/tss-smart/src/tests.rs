@@ -216,7 +216,7 @@ fn a_target_folder_beside_cargo_toml_is_one_regenerable_match_and_nothing_inside
     assert_eq!(
         named(&found, &root),
         [
-            ("generic.cachedir-tag", "tagged/target".to_owned(), Safety::Safe, None),
+            ("generic.cachedir-tag", "tagged/target".to_owned(), Safety::Review, None),
             ("rust.target", "proj/target".to_owned(), Safety::Regenerable, None),
         ]
     );
@@ -276,7 +276,7 @@ fn a_cachedir_tag_matches_only_with_the_right_signature() {
     // Assert
     assert_eq!(
         named(&found, &root),
-        [("generic.cachedir-tag", "right".to_owned(), Safety::Safe, None)]
+        [("generic.cachedir-tag", "right".to_owned(), Safety::Review, None)]
     );
 }
 

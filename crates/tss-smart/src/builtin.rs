@@ -53,7 +53,9 @@ pub static RULES: &[Rule] = &[
         id: "generic.cachedir-tag",
         category: "sys.cache",
         name: STRINGS.smart_rules.generic_cachedir_tag_name,
-        safety: Safety::Safe,
+        // Some tag folders of their own only to keep them out of backups:
+        // the tag says a program could make it again, not that one will.
+        safety: Safety::Review,
         action: Action::Delete,
         explanation: STRINGS.smart_rules.generic_cachedir_tag_explanation,
         lost: STRINGS.smart_rules.generic_cachedir_tag_lost,

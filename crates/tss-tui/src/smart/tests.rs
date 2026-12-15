@@ -29,9 +29,21 @@ fn put(root: &Path, rel: &str, bytes: &[u8]) {
 
 const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n";
 
+/// The system's folder of caches below a home folder, as [`rules`] has
+/// it: one safe to empty on every system.
+const CACHES: &str = if cfg!(target_os = "macos") {
+    "Library/Caches"
+} else if cfg!(windows) {
+    "AppData/Local/Temp"
+} else {
+    ".cache"
+};
+
 /// A home folder holding, all of it two months old:
 /// - `proj/node_modules`, beside its lockfile: regenerable, suggested;
-/// - `cache`, a tagged cache: safe, suggested;
+/// - [`CACHES`], the system's caches: safe, suggested;
+/// - `cache`, tagged as a cache, which says what may be, not what is: to
+///   review, not suggested;
 /// - `loose/node_modules`, with no lockfile: to review, not suggested;
 /// - `.config/tool`, a tagged cache in a protected folder;
 /// - `keep.txt`, nothing.
@@ -41,6 +53,7 @@ fn home() -> Home {
     put(&root, "proj/package.json", b"{}");
     put(&root, "proj/package-lock.json", b"{}");
     put(&root, "proj/node_modules/x/index.js", &[1; 9_000]);
+    put(&root, &format!("{CACHES}/app/blob"), &[4; 20_000]);
     put(&root, "cache/CACHEDIR.TAG", TAG);
     put(&root, "cache/blob", &[2; 30_000]);
     put(&root, "loose/package.json", b"{}");
@@ -72,7 +85,10 @@ fn walk(root: &Path) -> Vec<PathBuf> {
 fn rules(home: &Path) -> Arc<Rules> {
     let any_size: Vec<Rule> = RULES.iter().map(|r| Rule { min_size: 0, ..*r }).collect();
     let rules: &'static [Rule] = Box::leak(any_size.into_boxed_slice());
-    let places = Places::on(Os::here(), Some(home.to_string_lossy().into_owned()), Vec::new());
+    let home = home.to_string_lossy().into_owned();
+    // Windows has its caches where TEMP says; the others, below home.
+    let env = vec![("TEMP".to_owned(), format!("{home}/{CACHES}"))];
+    let places = Places::on(Os::here(), Some(home), env);
     Arc::new(Rules::new(rules, Os::here(), &places))
 }
 
@@ -175,15 +191,15 @@ fn the_matches_are_grouped_by_level_protected_last_and_none_is_ticked_as_the_tab
     // Assert
     let mut found = listed(&app, &home);
     found.sort();
-    assert_eq!(
-        found,
-        [
-            (".config/tool".to_owned(), Level::Protected),
-            ("cache".to_owned(), Level::Safe),
-            ("loose/node_modules".to_owned(), Level::Review),
-            ("proj/node_modules".to_owned(), Level::Regenerable),
-        ]
-    );
+    let mut wanted = vec![
+        (".config/tool".to_owned(), Level::Protected),
+        (CACHES.to_owned(), Level::Safe),
+        ("cache".to_owned(), Level::Review),
+        ("loose/node_modules".to_owned(), Level::Review),
+        ("proj/node_modules".to_owned(), Level::Regenerable),
+    ];
+    wanted.sort();
+    assert_eq!(found, wanted);
     let levels: Vec<Level> = app.smart.items().iter().map(Match::level).collect();
     assert!(levels.is_sorted(), "{levels:?}");
     assert!(app.marks.is_empty());
@@ -198,7 +214,7 @@ fn s_ticks_exactly_the_suggested_items_and_the_label_shows_what_they_free() {
     // Arrange
     let home = home();
     let mut app = app(&home, Options::default());
-    let suggested = [item(&app, &home, "proj/node_modules"), item(&app, &home, "cache")];
+    let suggested = [item(&app, &home, "proj/node_modules"), item(&app, &home, CACHES)];
     let tree = app.tree().expect("a tree");
     let frees: u64 = suggested
         .iter()
@@ -217,6 +233,34 @@ fn s_ticks_exactly_the_suggested_items_and_the_label_shows_what_they_free() {
         app.smart.found.waiting_for()
     );
     assert_eq!(app.smart.matches().map(|m| m.suggested), Some(frees));
+}
+
+#[test]
+fn a_folder_tagged_only_to_keep_it_out_of_backups_is_left_to_review_and_s_leaves_it() {
+    // Arrange: a folder of the user's own tagged as a cache, as people tag
+    // VM images and datasets so borg and restic leave them out of backups;
+    // as old as everything else, so its age suggests nothing.
+    let home = home();
+    put(&home.root, "vms/CACHEDIR.TAG", TAG);
+    put(&home.root, "vms/disk.img", &[7; 40_000]);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 86_400);
+    for e in walk(&home.root.join("vms")) {
+        tss_os::fs::set_modified(&e, old).expect("two months back");
+    }
+    let mut app = app(&home, Options::default());
+
+    // Act
+    press(&mut app, KeyCode::Char('s'));
+
+    // Assert: shown, to look at, but never ticked as safe to delete.
+    let vms = item(&app, &home, "vms");
+    assert!(!app.marks.is_empty(), "s ticked what is suggested");
+    assert!(!app.marks.contains(&vms), "s ticked a folder of the user's own");
+    assert!(
+        listed(&app, &home).contains(&("vms".to_owned(), Level::Review)),
+        "{:?}",
+        listed(&app, &home)
+    );
 }
 
 #[test]
@@ -429,17 +473,17 @@ fn d_deletes_only_the_ticked_items_once_checked_again_and_the_totals_drop() {
     }
     frame(&mut app);
     let at_once = (app.smart.items().len(), app.smart.matches().map(|m| m.suggested));
-    until(&mut app, |a| a.smart.items().len() == 2);
+    until(&mut app, |a| a.smart.items().len() == 3);
 
     // Assert: on disk, gone to the stand-in Trash; the rest stays.
     assert!(dialog.contains("Move 2 items"), "{dialog}");
     assert_eq!(
         at_once,
-        (2, Some(0)),
+        (3, Some(0)),
         "the matches deleted go at once, not at the next match"
     );
-    assert!(!home.root.join("proj/node_modules").exists() && !home.root.join("cache").exists());
-    assert!(home.root.join("loose/node_modules").exists());
+    assert!(!home.root.join("proj/node_modules").exists() && !home.root.join(CACHES).exists());
+    assert!(home.root.join("loose/node_modules").exists() && home.root.join("cache").exists());
     let tree = app.tree().expect("a tree");
     let (fresh, _) = on_disk(&home.root);
     assert_eq!(
@@ -453,6 +497,7 @@ fn d_deletes_only_the_ticked_items_once_checked_again_and_the_totals_drop() {
         left,
         [
             (".config/tool".to_owned(), Level::Protected),
+            ("cache".to_owned(), Level::Review),
             ("loose/node_modules".to_owned(), Level::Review),
         ]
     );
@@ -461,10 +506,14 @@ fn d_deletes_only_the_ticked_items_once_checked_again_and_the_totals_drop() {
 
 #[test]
 fn an_item_git_tracks_by_the_time_d_is_pressed_is_left_out_of_the_dialog_with_a_note() {
-    // Arrange: both suggestions ticked, then the cache added to git.
+    // Arrange: node_modules and the tagged cache ticked, then the cache
+    // added to git.
     let home = home();
     let mut app = app(&home, Options::default());
-    press(&mut app, KeyCode::Char('s'));
+    for rel in ["proj/node_modules", "cache"] {
+        choose_item(&mut app, &home, rel);
+        press(&mut app, KeyCode::Char(' '));
+    }
     for args in [&["init", "-q"][..], &["add", "cache/blob"]] {
         let ok = std::process::Command::new("git")
             .arg("-C")
@@ -1260,7 +1309,8 @@ fn shift_d_deletes_the_ticked_items_for_good_once_checked_again_on_its_third_pre
         dialog.contains("Delete for good") && dialog.contains("Delete 2 items"),
         "{dialog}"
     );
-    assert!(!home.root.join("proj/node_modules").exists() && !home.root.join("cache").exists());
+    assert!(!home.root.join("proj/node_modules").exists() && !home.root.join(CACHES).exists());
+    assert!(home.root.join("cache").exists(), "only what was ticked went");
     let trash = home.dir.path().join("trash");
     assert!(!trash.exists() || std::fs::read_dir(&trash).expect("the Trash").next().is_none());
 }

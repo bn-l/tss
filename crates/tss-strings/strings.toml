@@ -1124,7 +1124,7 @@ hours = "{count} h"
 [smart_rules]
 generic_cachedir_tag_name = "Tagged cache directory"
 generic_cachedir_tag_explanation = "The directory holds a valid CACHEDIR.TAG (bford.info/cachedir), which marks its whole subtree as cache; some people tag a folder only to keep it out of their backups, so check what it holds."
-generic_cachedir_tag_lost = "Cached data; the owning program recreates it."
+generic_cachedir_tag_lost = "A program's cache, which it recreates; or, tagged only to stay out of backups, whatever it holds."
 rust_target_name = "Rust build output (target/)"
 rust_target_explanation = "Build output of a Cargo project. Cargo writes CACHEDIR.TAG into the default target directory."
 rust_target_lost = "All compiled artifacts; the next build recompiles every crate."
