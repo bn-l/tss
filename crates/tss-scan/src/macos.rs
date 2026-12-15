@@ -78,7 +78,7 @@ type Targets = HashMap<(u64, u64), Vec<Box<[u8]>>>;
 /// nothing to do.
 #[derive(Debug, Default)]
 pub struct Bulk {
-    /// Set when the scan starts at `/`.
+    /// Set when the scan starts at `/`, or reads below it.
     firmlinked: OnceLock<Targets>,
     /// Each file's size on disk is what it alone holds.
     exclusive: bool,
@@ -93,6 +93,31 @@ impl Bulk {
     pub fn exclusive_size(self, on: bool) -> Bulk {
         Bulk { exclusive: on, ..self }
     }
+
+    /// For reading folders below `top`, the top of the whole scan: below
+    /// `/`, the firmlinks' targets are marked wherever it reads them, as a
+    /// scan of `/` marks them, so a folder of the data volume scanned
+    /// again doesn't count them a second time.
+    #[must_use]
+    pub fn below(self, top: &Path) -> Bulk {
+        if std::fs::canonicalize(top).is_ok_and(|p| p == Path::new("/")) {
+            self.know_firmlinks();
+        }
+        self
+    }
+
+    /// Reads where the firmlinks lead, once.
+    fn know_firmlinks(&self) {
+        self.firmlinked.get_or_init(|| {
+            let list = std::fs::read_to_string(FIRMLINKS).unwrap_or_default();
+            let found = targets(&list, Path::new(DATA_VOLUME));
+            info!(
+                targets = found.values().map(Vec::len).sum::<usize>(),
+                "scanning /: the firmlinks' targets on the data volume are counted through their firmlinks"
+            );
+            found
+        });
+    }
 }
 
 impl Backend for Bulk {
@@ -105,13 +130,7 @@ impl Backend for Bulk {
         let dir = crate::backend::open_dir(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC)?;
         let entry = from_stat(&rustix::fs::fstat(&dir)?);
         if std::fs::canonicalize(path).is_ok_and(|p| p == Path::new("/")) {
-            let list = std::fs::read_to_string(FIRMLINKS).unwrap_or_default();
-            let found = targets(&list, Path::new(DATA_VOLUME));
-            info!(
-                targets = found.values().map(Vec::len).sum::<usize>(),
-                "scanning /: the firmlinks' targets on the data volume are counted through their firmlinks"
-            );
-            let _ = self.firmlinked.set(found);
+            self.know_firmlinks();
         }
         Ok((dir, entry))
     }

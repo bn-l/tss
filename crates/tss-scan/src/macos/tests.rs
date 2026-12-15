@@ -210,3 +210,28 @@ fn a_scan_that_doesnt_start_at_the_root_marks_nothing() {
     assert!(bulk.firmlinked.get().is_none());
     assert!(entries.values().all(|e| !e.flags.contains(EntryFlags::FIRMLINKED)));
 }
+
+#[test]
+fn a_backend_reading_below_a_scan_of_the_root_marks_the_firmlinks_targets_as_that_scan_does() {
+    // Arrange: one for a folder of the data volume scanned again, the
+    // scan's top `/`; and one whose scan's top is elsewhere.
+    let data = Path::new(DATA_VOLUME);
+    if !data.join("Users").is_dir() || !Path::new(FIRMLINKS).is_file() {
+        eprintln!("no data volume of its own here, so nothing is tested");
+        return;
+    }
+    let below_root = Bulk::default().below(Path::new("/"));
+    let below_home = Bulk::default().below(&std::env::temp_dir());
+
+    // Act
+    let marked = |bulk: &Bulk| {
+        let (entries, _) = read_all(bulk, data);
+        entries
+            .get(b"Users".as_slice())
+            .is_some_and(|e| e.flags.contains(EntryFlags::FIRMLINKED))
+    };
+
+    // Assert
+    assert!(marked(&below_root));
+    assert!(!marked(&below_home));
+}

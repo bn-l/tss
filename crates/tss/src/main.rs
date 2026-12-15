@@ -797,9 +797,20 @@ fn native(settings: &Settings) -> Native {
     clippy::default_constructed_unit_structs,
     reason = "the native backends keep state, but the portable one, native elsewhere, is a unit struct"
 )]
-fn native_backends(settings: &Settings) -> Backends<Native> {
+fn native_backends(settings: &Settings, top: &Path) -> Backends<Native> {
     let exclusive = settings.get(&EXCLUSIVE_SIZE);
-    Arc::new(move |_: &Path| Ok(Native::default().exclusive_size(exclusive)))
+    #[cfg(target_os = "macos")]
+    let top = top.to_owned();
+    #[cfg(not(target_os = "macos"))]
+    let _ = top;
+    Arc::new(move |_: &Path| {
+        let backend = Native::default().exclusive_size(exclusive);
+        // A folder of the data volume scanned again below a scan of `/`
+        // marks the firmlinks' targets in it, as that scan did.
+        #[cfg(target_os = "macos")]
+        let backend = backend.below(&top);
+        Ok(backend)
+    })
 }
 
 /// The threads a scan reads with.
@@ -824,7 +835,7 @@ fn scan_options(settings: &Settings) -> ScanOptions {
 /// What every scan of `path` on the disk, whose name as tss keeps it is
 /// `root`, reads with, as the settings say.
 fn native_setup(settings: &Settings, path: &Path, root: &[u8]) -> ScanSetup<Native> {
-    scan_setup(settings, native_backends(settings), threads(settings), path, root)
+    scan_setup(settings, native_backends(settings, path), threads(settings), path, root)
 }
 
 /// What every scan of `path`, whose name as tss keeps it is `root`, reads

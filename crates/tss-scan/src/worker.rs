@@ -148,7 +148,9 @@ impl Lineage {
             use std::os::unix::fs::MetadataExt;
             // Where it really is, through every link: a path through a
             // link has above it, on the disk, folders its words don't name.
-            let whole = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path)).ok()?;
+            let whole = std::fs::canonicalize(path)
+                .or_else(|_| std::path::absolute(path))
+                .ok()?;
             let mut up = None;
             let mut folders: Vec<&std::path::Path> = whole.ancestors().skip(1).collect();
             folders.reverse();
