@@ -453,7 +453,10 @@ pub fn lockstep<S: Source>(
                 hasher: blake3::Hasher::new(),
                 key: Some(key),
                 learned: Some(learned),
-                reading: false,
+                // An empty file is read as it is opened: there is nothing
+                // to read, and its hash is that of nothing, whatever was
+                // learned of it.
+                reading: size == 0,
                 prefixes: Vec::new(),
                 end: None,
                 data: None,
@@ -486,7 +489,7 @@ pub fn lockstep<S: Source>(
                     known_len: opened.len.is_some(),
                     hasher: blake3::Hasher::new(),
                     key,
-                    reading: learned.is_none(),
+                    reading: size == 0 || learned.is_none(),
                     learned,
                     prefixes: Vec::new(),
                     end: None,

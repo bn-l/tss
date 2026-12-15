@@ -808,6 +808,27 @@ mod caching {
     }
 
     #[test]
+    fn an_empty_file_looked_at_alone_then_beside_another_is_its_copy() {
+        // Arrange: an empty file and another name of it, then a second
+        // empty file; one cache throughout.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (a, b, c) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
+        fs::write(&a, b"").expect("a");
+        fs::hard_link(&a, &b).expect("b");
+        fs::write(&c, b"").expect("c");
+        let file = dir.path().join("cache");
+
+        // Act: the two names alone, so the file is set apart, remembered;
+        // then beside the other.
+        let alone = look(&[a.clone(), b.clone()], &file);
+        let beside = look(&[a, b, c], &file);
+
+        // Assert
+        assert_eq!(alone, (vec![], 0));
+        assert_eq!(beside, (vec![vec!["a".to_owned(), "c".to_owned()]], 0));
+    }
+
+    #[test]
     fn a_second_look_reads_nothing_of_copies_it_has_seen_and_finds_them_again() {
         // Arrange: a.bin and b.bin the same; c.bin as long, differing.
         let dir = tempfile::tempdir().expect("a temporary folder");
