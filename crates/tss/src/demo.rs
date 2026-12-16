@@ -13,8 +13,6 @@ use std::time::Instant;
 use eyre::WrapErr;
 use tracing::info;
 use tss_config::Settings;
-use tss_config::Threads;
-use tss_config::settings::THREADS;
 use tss_fakefs::memfs::{Fault, Faults, MemFs};
 use tss_fakefs::{Kind, Paced, Shape, Tree};
 use tss_ingest::Keep;
@@ -45,10 +43,7 @@ pub fn run(cli: &Cli, settings: &Settings, config: Option<PathBuf>) -> eyre::Res
         seconds = made.elapsed().as_secs_f64(),
         "generated the demo's tree"
     );
-    let threads = match settings.get(&THREADS) {
-        Threads::Auto => std::thread::available_parallelism().map_or(1, |n| n.get()),
-        Threads::Count(n) => n.get(),
-    };
+    let threads = crate::threads(settings);
     let rescans = Arc::clone(&sim);
     let backends = Arc::new(move |path: &Path| -> io::Result<Paced<MemFs>> {
         let bytes = names::to_bytes(path.as_os_str());
