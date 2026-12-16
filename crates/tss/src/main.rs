@@ -448,7 +448,11 @@ fn deleter(settings: &Settings, locations: &Locations, root: &Path) -> tss_delet
         Some(folder) => tss_delete::Mode::Folder(folder.clone()),
         None => tss_delete::Mode::Trash,
     };
-    tss_delete::Deleter::new(mode, protect(settings, root), journal(locations))
+    tss_delete::Deleter::new(
+        mode,
+        protect(settings, root),
+        tss_delete::Journal::at(locations.cache.join(JOURNAL)),
+    )
 }
 
 /// `paths`, each with `~` standing for the home folder.
@@ -467,9 +471,7 @@ fn protect(settings: &Settings, root: &Path) -> tss_delete::Protect {
 }
 
 /// Where deletions are written down before they happen.
-fn journal(locations: &Locations) -> tss_delete::Journal {
-    tss_delete::Journal::at(locations.cache.join("journal.jsonl"))
-}
+const JOURNAL: &str = "journal.jsonl";
 
 /// Where replacements of duplicates are written down before they happen.
 const REPLACE_JOURNAL: &str = "replace-journal.jsonl";
@@ -675,7 +677,7 @@ fn hashes_file(locations: &Locations) -> PathBuf {
 /// `--recover`: finishes or reports what a crash interrupted.
 fn recover(cli: &Cli, settings: &Settings, locations: &Locations) -> eyre::Result<ExitCode> {
     let root = cli.paths().into_iter().next().unwrap_or_else(|| ".".into());
-    let found = tss_delete::recover(&locations.cache.join("journal.jsonl"), &protect(settings, &root))
+    let found = tss_delete::recover(&locations.cache.join(JOURNAL), &protect(settings, &root))
         .wrap_err(STRINGS.cli.reading_journal)?;
     // What was finished of the deletions is said even if the replacements
     // can't be recovered.
