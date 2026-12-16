@@ -22,13 +22,13 @@ const TICK: Duration = Duration::from_millis(250);
 
 /// A folder whose call has been stuck this many stall timeouts is given up
 /// on: 30 s at the default of 10.
-pub const GIVE_UP: u32 = 3;
+const GIVE_UP: u32 = 3;
 
 /// How long an idle worker sleeps between looks for work, once yielding a
 /// few times has found none.
 const IDLE: Duration = Duration::from_micros(200);
 
-/// The scan threads to use when the user doesn't say: as [`threads_for`]
+/// The scan threads to use when the user doesn't say: as `threads_for`
 /// says for this machine's cores.
 ///
 /// A spinning disk gets as many. A scan's reads are small, of folders and
@@ -54,7 +54,7 @@ pub fn default_threads() -> usize {
 /// 16 there, and on ten million entries 16 beat 8 by 3–6%, level with
 /// diskus, which runs three a core. So 16 on macOS, and elsewhere three a
 /// core, at least 4 and at most 48.
-pub fn threads_for(cores: usize, macos: bool) -> usize {
+fn threads_for(cores: usize, macos: bool) -> usize {
     if macos { 16 } else { (3 * cores).clamp(4, 48) }
 }
 
