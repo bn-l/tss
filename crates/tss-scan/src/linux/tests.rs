@@ -27,11 +27,19 @@ fn read_all<B: Backend>(backend: &B, path: &Path) -> (BTreeMap<Vec<u8>, RawEntry
     }
 }
 
-/// What the tree takes from an entry, but its device: this backend gives
-/// mount ids, the portable one device numbers.
-fn kept(e: &RawEntry) -> (EntryKind, i32, u64, u64, u64, i64, Option<u32>) {
+/// What the tree takes from an entry.
+fn kept(e: &RawEntry) -> (EntryKind, i32, u64, u64, u64, u64, i64, Option<u32>) {
     let links = (e.kind != EntryKind::Dir).then_some(e.links);
-    (e.kind, e.error, e.allocated, e.apparent, e.inode, e.mtime, links)
+    (
+        e.kind,
+        e.error,
+        e.allocated,
+        e.apparent,
+        e.inode,
+        e.device,
+        e.mtime,
+        links,
+    )
 }
 
 /// Mounts a file system of `kind` on `at`. False, saying the test is

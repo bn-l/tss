@@ -77,7 +77,8 @@ pub struct RawEntry {
     pub allocated: u64,
     pub apparent: u64,
     pub inode: u64,
-    /// The device, or on Linux the mount id, the entry is on.
+    /// The device the entry is on: `st_dev` on Unix, the volume's serial
+    /// number on Windows.
     pub device: u64,
 }
 
