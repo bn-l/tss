@@ -620,13 +620,38 @@ fn told_to_end(signalled: &Arc<AtomicBool>, waker: queue::Waker) -> io::Result<(
     Ok(())
 }
 
-/// Puts `text` on the pasteboard with `pbcopy`, on a thread of its own so
-/// the interface never waits for it: whatever the terminal does with OSC 52,
-/// the paths are there to paste. If they aren't, the status bar says why,
-/// in place of what `y` said.
+/// Runs `job`, which waits on a program of the system's, on a thread named
+/// `name`, so the interface never waits for it. If it fails, the log says
+/// it couldn't `what`, and the status bar says `failed` with the error, in
+/// place of what the key said.
+fn aside<E: std::fmt::Display>(
+    app: &App,
+    name: &str,
+    what: &'static str,
+    failed: &'static str,
+    job: impl FnOnce() -> Result<(), E> + Send + 'static,
+) {
+    let (notes, waker) = (app.notes(), app.waker());
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        if let Err(e) = job() {
+            warn!("can't {what}: {e}");
+            let said = tss_strings::fill(failed, &[("error", &e)]);
+            if notes.send(said).is_ok()
+                && let Some(w) = waker
+            {
+                w.wake();
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        warn!("can't start a thread to {what}: {e}");
+    }
+}
+
+/// Puts `text` on the pasteboard with `pbcopy`: whatever the terminal does
+/// with OSC 52, the paths are there to paste.
 #[cfg(target_os = "macos")]
 fn pasteboard(text: String, app: &App) {
-    let (notes, waker, failed) = (app.notes(), app.waker(), app.words.message.copy_failed);
     let copy = move || -> io::Result<()> {
         let mut child = std::process::Command::new("pbcopy")
             // Its input's encoding comes from the locale: UTF-8, whatever
@@ -646,20 +671,8 @@ fn pasteboard(text: String, app: &App) {
             Err(io::Error::other(format!("pbcopy ended with {status}")))
         }
     };
-    let spawned = std::thread::Builder::new().name("tss-pbcopy".into()).spawn(move || {
-        if let Err(e) = copy() {
-            warn!("can't put the paths on the pasteboard with pbcopy: {e}");
-            let said = tss_strings::fill(failed, &[("error", &e)]);
-            if notes.send(said).is_ok()
-                && let Some(w) = waker
-            {
-                w.wake();
-            }
-        }
-    });
-    if let Err(e) = spawned {
-        warn!("can't start a thread to run pbcopy: {e}");
-    }
+    let what = "put the paths on the pasteboard with pbcopy";
+    aside(app, "tss-pbcopy", what, app.words.message.copy_failed, copy);
 }
 
 /// Carries out what the app asked for that needs the terminal.
@@ -677,12 +690,12 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
                 pasteboard(text, app);
             }
             Request::Reveal(path) => {
-                if let Err(e) = opener::reveal(&path) {
-                    warn!("can't reveal: {e}");
-                    debug!(path = %path.display(), "can't reveal");
-                    let said = tss_strings::fill(app.words.message.reveal_failed, &[("error", &e)]);
-                    app.say(said);
-                }
+                // `open -R` returns once Finder has the request, which a
+                // busy Finder takes its time over.
+                let reveal =
+                    move || opener::reveal(&path).inspect_err(|_| debug!(path = %path.display(), "can't reveal"));
+                let failed = app.words.message.reveal_failed;
+                aside(app, "tss-reveal", "reveal", failed, reveal);
             }
             Request::Colours => {
                 // The answer comes back on the keyboard, so its thread
