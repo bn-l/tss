@@ -37,7 +37,7 @@ pub struct Cli {
     #[arg(help = STRINGS.flags.output, short = 'o', long = "output", value_name = "FILE", help_heading = STRINGS.flags.heading_without_ui, conflicts_with_all = ["summarize", "duplicates"])]
     pub output: Option<PathBuf>,
 
-    #[arg(help = STRINGS.flags.input, short = 'f', long = "input", value_name = "FILE", help_heading = STRINGS.flags.heading_without_ui, conflicts_with_all = ["paths", "demo", "duplicates", "output"])]
+    #[arg(help = STRINGS.flags.input, short = 'f', long = "input", value_name = "FILE", help_heading = STRINGS.flags.heading_without_ui, conflicts_with_all = ["paths", "duplicates", "output"])]
     pub input: Option<PathBuf>,
 
     #[arg(help = STRINGS.flags.progress, long, value_enum, default_value_t = ProgressMode::Auto, help_heading = STRINGS.flags.heading_without_ui)]
@@ -69,18 +69,25 @@ pub struct Cli {
     #[arg(help = STRINGS.flags.no_watch, long, help_heading = STRINGS.flags.heading_scanning)]
     pub no_watch: bool,
 
-    #[arg(help = STRINGS.flags.demo, long, help_heading = STRINGS.flags.heading_demo, conflicts_with = "paths")]
+    // Demo mode, and what it is generated from, are for working on tss:
+    // a release build leaves them out.
+    #[cfg(debug_assertions)]
+    #[arg(help = STRINGS.flags.demo, long, help_heading = STRINGS.flags.heading_demo, conflicts_with_all = ["paths", "input"])]
     pub demo: bool,
 
+    #[cfg(debug_assertions)]
     #[arg(help = STRINGS.flags.seed, long, value_name = "N", requires = "demo", help_heading = STRINGS.flags.heading_demo)]
     pub seed: Option<u64>,
 
+    #[cfg(debug_assertions)]
     #[arg(help = STRINGS.flags.entries, long, value_name = "N", requires = "demo", help_heading = STRINGS.flags.heading_demo, value_parser = clap::value_parser!(u64).range(1..=100_000_000))]
     pub entries: Option<u64>,
 
+    #[cfg(debug_assertions)]
     #[arg(help = STRINGS.flags.wide, long, value_name = "N", requires = "demo", help_heading = STRINGS.flags.heading_demo)]
     pub wide: Option<u64>,
 
+    #[cfg(debug_assertions)]
     #[arg(help = STRINGS.flags.rate, long, value_name = "N", requires = "demo", help_heading = STRINGS.flags.heading_demo)]
     pub rate: Option<u64>,
 

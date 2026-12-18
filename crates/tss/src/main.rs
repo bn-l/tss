@@ -6,6 +6,7 @@
 //! when some folders couldn't be, 2 for errors such as an unreadable root.
 
 mod cli;
+#[cfg(debug_assertions)]
 mod demo;
 mod logging;
 mod output;
@@ -122,6 +123,7 @@ fn run(
     if let Some(file) = &cli.input {
         return open_input(cli, &settings, file, shown, config, matcher);
     }
+    #[cfg(debug_assertions)]
     if cli.demo {
         eyre::ensure!(shown, STRINGS.cli.demo_needs_terminal);
         return demo::run(cli, &settings, config);
