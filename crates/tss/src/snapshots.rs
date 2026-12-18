@@ -197,8 +197,18 @@ mod imp {
             let (Some(cursor), Some(header_volume)) = (header.cursor, header.volume_id.as_deref()) else {
                 return fresh("the snapshot records no place in a change history");
             };
-            if volume != Some(header_volume) {
-                return fresh("the volume's change history isn't the one the snapshot was made in");
+            let Some(volume) = volume else {
+                return fresh("the volume has no change history now");
+            };
+            // A history purged, or the volume formatted again, starts over
+            // with a new id, restarts or none.
+            if volume != header_volume {
+                info!(
+                    snapshot = header_volume,
+                    now = volume,
+                    "scanning afresh: the volume's change history isn't the one the snapshot was made in"
+                );
+                return None;
             }
             if tss_watch::current_cursor().is_none_or(|now| cursor > now) {
                 return fresh("the snapshot is ahead of the volume's change history, as after a restore");

@@ -1390,6 +1390,11 @@ fn each_reason_a_folder_opened_again_is_scanned_afresh_is_logged() {
         assert!(log.contains(why), "never logged {why:?}:\n{log}");
         assert!(!log.contains("catching up with the changes"), "{log}");
     }
+    // Which history each was, so a history started over shows as one.
+    let now = tss_watch::volume_id(&tree).expect("the volume keeps a history");
+    for id in [r#"snapshot="another volume""#, &format!(r#"now="{now}""#)] {
+        assert!(other_volume.contains(id), "never logged {id}:\n{other_volume}");
+    }
 }
 
 #[cfg(target_os = "macos")]
