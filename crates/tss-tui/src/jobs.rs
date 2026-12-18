@@ -48,7 +48,7 @@ pub fn record(name: &'static str, took: Duration) {
     });
 }
 
-/// What one job took, over the interface's life so far.
+/// What one job took since the last summary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Summary {
     pub name: &'static str,
@@ -60,10 +60,15 @@ pub struct Summary {
     pub total: Duration,
 }
 
-/// Each job's summary, the longest in all first, and the record emptied.
+/// Each job's summary since the last, the longest in all first, and the
+/// next begun. The window being summed ([`take_window`]) goes on as it was.
 pub fn take() -> Vec<Summary> {
-    let jobs = JOBS.with_borrow_mut(std::mem::take);
-    let mut all: Vec<Summary> = jobs.iter().map(Job::summary).collect();
+    let mut all: Vec<Summary> = JOBS.with_borrow_mut(|jobs| {
+        jobs.iter_mut()
+            .filter(|j| j.times.count > 0)
+            .map(Job::take_summary)
+            .collect()
+    });
     all.sort_by_key(|s| std::cmp::Reverse(s.total));
     all
 }
@@ -160,14 +165,16 @@ impl Job {
         self.slow_since = 0;
     }
 
-    fn summary(&self) -> Summary {
+    /// Its summary since the last, and the next begun.
+    fn take_summary(&mut self) -> Summary {
+        let times = std::mem::take(&mut self.times);
         Summary {
             name: self.name,
-            count: self.times.count,
-            p50: self.times.at(0.5),
-            p99: self.times.at(0.99),
-            max: self.max,
-            total: self.total,
+            count: times.count,
+            p50: times.at(0.5),
+            p99: times.at(0.99),
+            max: std::mem::take(&mut self.max),
+            total: std::mem::take(&mut self.total),
         }
     }
 }
@@ -297,5 +304,32 @@ mod tests {
         assert!(take_window().is_empty());
         let all = take();
         assert_eq!(all.iter().find(|s| s.name == "a").map(|s| s.count), Some(3));
+    }
+
+    #[test]
+    fn a_summary_logged_part_way_through_a_window_leaves_the_window_whole() {
+        // Arrange: five seconds of a loop mostly waiting, the summary of
+        // the last few minutes logged near their end.
+        let _ = take();
+        let _ = take_window();
+        waited(Duration::from_millis(4_800));
+        record("tick", Duration::from_millis(100));
+
+        // Act
+        log();
+        waited(Duration::from_millis(100));
+        let window = take_window();
+
+        // Assert: the window still says the loop mostly waited, and the
+        // next summary starts afresh.
+        assert_eq!(
+            window,
+            [
+                (WAITING, Duration::from_millis(4_900), 2),
+                ("tick", Duration::from_millis(100), 1)
+            ]
+        );
+        let after: Vec<_> = take().into_iter().map(|s| (s.name, s.count)).collect();
+        assert_eq!(after, [(WAITING, 1)], "only what came after the summary");
     }
 }
