@@ -633,6 +633,7 @@ impl App {
         if let Some(only) = app.show_only {
             app.tab = only;
         }
+        app.share_order();
         app
     }
 
@@ -2706,8 +2707,8 @@ impl App {
         Some(PathBuf::from(tss_scan::names::to_os(&path)))
     }
 
-    /// Changes how the ncdu list is sorted: again to reverse. Both are
-    /// saved.
+    /// Changes how every tab's list is sorted: again to reverse. Both are
+    /// saved, and the status bar says how it is sorted now.
     pub fn sort_by(&mut self, by: NcduSort) {
         if self.list.sort == by {
             self.list.reverse = !self.list.reverse;
@@ -2718,6 +2719,29 @@ impl App {
         }
         let reverse = self.list.reverse;
         self.save(&NCDU_REVERSE, &reverse);
+        self.share_order();
+        let m = &self.words.message;
+        let how = match (by, reverse) {
+            (NcduSort::Size, false) => m.by_size,
+            (NcduSort::Size, true) => m.by_size_reverse,
+            (NcduSort::Name, false) => m.by_name,
+            (NcduSort::Name, true) => m.by_name_reverse,
+            (NcduSort::Items, false) => m.by_items,
+            (NcduSort::Items, true) => m.by_items_reverse,
+            (NcduSort::Modified, false) => m.by_modified,
+            (NcduSort::Modified, true) => m.by_modified_reverse,
+        };
+        self.say(tss_strings::fill(m.sorted, &[("how", &how)]));
+    }
+
+    /// The Smart and Duplicates tabs' lists put in the order the ncdu
+    /// list's settings hold.
+    fn share_order(&mut self) {
+        let order = self.list.order();
+        self.smart.set_order(order);
+        if let Some(d) = &mut self.dupes {
+            d.set_order(order);
+        }
     }
 
     /// The chosen item, if it is still there.

@@ -1532,7 +1532,7 @@ fn smart_never_suggests_what_git_tracks_in_a_repository_above_the_folder_tss_was
     smart_done(&s);
 
     // Act: mark everything suggested.
-    s.press(b"s");
+    s.press(b"S");
 
     // Assert
     s.wait_for("nothing is suggested");

@@ -210,7 +210,7 @@ fn the_matches_are_grouped_by_level_protected_last_and_none_is_ticked_as_the_tab
 }
 
 #[test]
-fn s_ticks_exactly_the_suggested_items_and_the_label_shows_what_they_free() {
+fn capital_s_ticks_exactly_the_suggested_items_and_the_label_shows_what_they_free() {
     // Arrange
     let home = home();
     let mut app = app(&home, Options::default());
@@ -222,7 +222,7 @@ fn s_ticks_exactly_the_suggested_items_and_the_label_shows_what_they_free() {
         .sum();
 
     // Act
-    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Char('S'));
     let bar = text(&frame(&mut app)).chars().take(140).collect::<String>();
 
     // Assert
@@ -236,7 +236,7 @@ fn s_ticks_exactly_the_suggested_items_and_the_label_shows_what_they_free() {
 }
 
 #[test]
-fn a_folder_tagged_only_to_keep_it_out_of_backups_is_left_to_review_and_s_leaves_it() {
+fn a_folder_tagged_only_to_keep_it_out_of_backups_is_left_to_review_and_capital_s_leaves_it() {
     // Arrange: a folder of the user's own tagged as a cache, as people tag
     // VM images and datasets so borg and restic leave them out of backups;
     // as old as everything else, so its age suggests nothing.
@@ -250,12 +250,12 @@ fn a_folder_tagged_only_to_keep_it_out_of_backups_is_left_to_review_and_s_leaves
     let mut app = app(&home, Options::default());
 
     // Act
-    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Char('S'));
 
     // Assert: shown, to look at, but never ticked as safe to delete.
     let vms = item(&app, &home, "vms");
-    assert!(!app.marks.is_empty(), "s ticked what is suggested");
-    assert!(!app.marks.contains(&vms), "s ticked a folder of the user's own");
+    assert!(!app.marks.is_empty(), "S ticked what is suggested");
+    assert!(!app.marks.contains(&vms), "S ticked a folder of the user's own");
     assert!(
         listed(&app, &home).contains(&("vms".to_owned(), Level::Review)),
         "{:?}",
@@ -373,6 +373,73 @@ fn a_category_whose_items_are_all_marked_looks_as_they_do_once_they_are() {
 }
 
 #[test]
+fn s_n_capital_c_and_capital_m_sort_each_categorys_items_as_on_the_ncdu_tab_and_again_reverse_them() {
+    // Arrange: three projects' node_modules, each beside its lockfile: `a`
+    // the largest and oldest, with the fewest items; `b` the newest, with
+    // the most; `c` between.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    for (project, files, size, days) in [("a", 1, 30_000, 90), ("b", 5, 2_000, 10), ("c", 2, 9_000, 50)] {
+        put(&root, &format!("{project}/package.json"), b"{}");
+        put(&root, &format!("{project}/package-lock.json"), b"{}");
+        for f in 0..files {
+            put(&root, &format!("{project}/node_modules/m{f}/index.js"), &vec![1; size]);
+        }
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        for e in walk(&root.join(project)) {
+            tss_os::fs::set_modified(&e, then).expect("set back");
+        }
+    }
+    let home = Home {
+        root: root.canonicalize().expect("its path"),
+        dir,
+    };
+    let mut app = app(&home, Options::default());
+    choose_item(&mut app, &home, "b/node_modules");
+    let shown = |app: &mut App| -> Vec<String> {
+        let rows = app.smart.rows().to_vec();
+        rows.iter()
+            .filter_map(|r| match r {
+                Row::Item(i) => Some(below(&home, &app.smart.items()[*i].found.path)),
+                Row::Group(_) => None,
+            })
+            .filter(|p| p.ends_with("node_modules"))
+            .map(|p| p.replace("/node_modules", ""))
+            .collect()
+    };
+
+    // Act
+    let as_it_opens = shown(&mut app);
+    let mut after = Vec::new();
+    for key in ['n', 'n', 'M', 'C', 's', 's'] {
+        press(&mut app, KeyCode::Char(key));
+        after.push((key, shown(&mut app), app.message().map(str::to_owned)));
+    }
+
+    // Assert: as on the ncdu tab, and the item chosen stays chosen.
+    let m = &STRINGS.message;
+    let said = |how: &str| Some(tss_strings::fill(m.sorted, &[("how", &how)]));
+    assert_eq!(as_it_opens, ["a", "c", "b"], "the largest first");
+    assert_eq!(
+        after,
+        [
+            ('n', vec!["a", "b", "c"], said(m.by_name)),
+            ('n', vec!["c", "b", "a"], said(m.by_name_reverse)),
+            ('M', vec!["b", "c", "a"], said(m.by_modified)),
+            ('C', vec!["b", "c", "a"], said(m.by_items)),
+            ('s', vec!["a", "c", "b"], said(m.by_size)),
+            ('s', vec!["b", "c", "a"], said(m.by_size_reverse)),
+        ]
+        .map(|(k, v, s)| (k, v.into_iter().map(str::to_owned).collect::<Vec<_>>(), s))
+    );
+    let chosen = app.smart.row();
+    assert!(
+        matches!(chosen, Some(Row::Item(i)) if app.smart.items()[i].found.path == home.root.join("b/node_modules")),
+        "{chosen:?}"
+    );
+}
+
+#[test]
 fn space_ticks_the_chosen_item_and_moves_to_the_next_row() {
     // Arrange
     let home = home();
@@ -398,7 +465,7 @@ fn a_protected_item_can_t_be_ticked_by_hand_or_as_a_suggestion() {
     // Act
     press(&mut app, KeyCode::Char(' '));
     let by_hand = app.marks.clone();
-    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Char('S'));
 
     // Assert
     let tool = item(&app, &home, ".config/tool");
@@ -459,7 +526,7 @@ fn d_deletes_only_the_ticked_items_once_checked_again_and_the_totals_drop() {
     // Arrange: the suggestions ticked.
     let home = home();
     let mut app = app(&home, Options::default());
-    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Char('S'));
     let before = app.tree().expect("a tree").totals(DirId::ROOT).allocated;
 
     // Act
@@ -558,7 +625,7 @@ fn read_only_ticks_nothing_and_says_so() {
     );
 
     // Act
-    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Char('S'));
 
     // Assert
     assert!(app.marks.is_empty());
@@ -639,6 +706,7 @@ fn a_match(id: &str, path: &str, size: u64, suggested: bool) -> Match {
             degraded: None,
             allocated: size,
             newest: 0,
+            items: 1,
             scanning: false,
         },
         why: if suggested { Why::Suggested } else { Why::Recent(7) },
@@ -1048,7 +1116,7 @@ fn as_folders_change_on_disk_the_matches_kept_are_what_a_whole_match_finds() {
             );
             let open: Vec<Row> = {
                 let s = &w.app.smart;
-                rows(s.matches().expect("matches"), |g| s.open(g))
+                rows(s.matches().expect("matches"), s.order, |g| s.open(g))
             };
             assert_eq!(w.app.smart.rows(), open, "seed {seed}, step {step}: the lines");
         }
@@ -1290,7 +1358,7 @@ fn shift_d_deletes_the_ticked_items_for_good_once_checked_again_on_its_third_pre
     // Arrange: the suggestions ticked.
     let home = home();
     let mut app = app(&home, Options::default());
-    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Char('S'));
 
     // Act: D, then twice more.
     press(&mut app, KeyCode::Char('D'));
@@ -1426,13 +1494,13 @@ fn smart_keys_say_what_they_did_or_why_they_couldnt() {
         },
     );
     fresh.handle(&crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
-        KeyCode::Char('s'),
+        KeyCode::Char('S'),
         crossterm::event::KeyModifiers::NONE,
     )));
     let mut buf = ratatui::buffer::Buffer::empty(AREA);
     crate::frame::render(&mut fresh, &mut buf, AREA);
     check(
-        "s before matching",
+        "S before matching",
         screen_rows(&buf).pop().unwrap_or_default(),
         s.still_finding,
     );

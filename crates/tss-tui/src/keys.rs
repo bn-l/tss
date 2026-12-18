@@ -116,6 +116,9 @@ pub enum Action {
     Right,
     PageUp,
     PageDown,
+    /// `Ctrl-u` and `Ctrl-d`: half a page, as in vim and less.
+    HalfPageUp,
+    HalfPageDown,
     Home,
     End,
     Open,
@@ -288,6 +291,20 @@ const ARROWS: &[(Key, Action)] = &[
 
 const TABS: &[(Key, Action)] = &[(C('1'), A::Tab(0)), (C('2'), A::Tab(1)), (C('3'), A::Tab(2))];
 
+// What every tab's list moves and sorts by, alike on each.
+const PAGES: &[(Key, Action)] = &[(Code(K::PageUp), A::PageUp), (Code(K::PageDown), A::PageDown)];
+const HALF_PAGES: &[(Key, Action)] = &[(Ctrl('u'), A::HalfPageUp), (Ctrl('d'), A::HalfPageDown)];
+const ENDS: &[(Key, Action)] = &[
+    (Code(K::Home), A::Home),
+    (Code(K::End), A::End),
+    (C('g'), A::Home),
+    (C('G'), A::End),
+];
+const BY_SIZE: &[(Key, Action)] = &[(C('s'), A::Sort(NcduSort::Size))];
+const BY_NAME: &[(Key, Action)] = &[(C('n'), A::Sort(NcduSort::Name))];
+const BY_ITEMS: &[(Key, Action)] = &[(C('C'), A::Sort(NcduSort::Items))];
+const BY_MODIFIED: &[(Key, Action)] = &[(C('M'), A::Sort(NcduSort::Modified))];
+
 /// Every key, by where it applies, in the help's order.
 pub static ROWS: &[Row] = &[
     // Every tab.
@@ -313,14 +330,9 @@ pub static ROWS: &[Row] = &[
     pointer(Scope::All, &[], |w| w.keys.click_unreadable, |w| w.keys.errors_open),
     // The ncdu list.
     row(Scope::Ncdu, ARROWS, |w| w.keys.navigate),
-    row(
-        Scope::Ncdu,
-        &[(Code(K::PageUp), A::PageUp), (Code(K::PageDown), A::PageDown)],
-        |w| w.keys.page,
-    ),
-    row(Scope::Ncdu, &[(Code(K::Home), A::Home), (Code(K::End), A::End)], |w| {
-        w.keys.first_last
-    }),
+    row(Scope::Ncdu, PAGES, |w| w.keys.page),
+    row(Scope::Ncdu, HALF_PAGES, |w| w.keys.half_page),
+    row(Scope::Ncdu, ENDS, |w| w.keys.first_last),
     pointer(Scope::Ncdu, &[], |w| w.keys.click, |w| w.keys.list_click),
     pointer(
         Scope::Ncdu,
@@ -338,14 +350,10 @@ pub static ROWS: &[Row] = &[
         ],
         |w| w.keys.parent,
     ),
-    row(Scope::Ncdu, &[(C('s'), A::Sort(NcduSort::Size))], |w| w.keys.sort_size),
-    row(Scope::Ncdu, &[(C('n'), A::Sort(NcduSort::Name))], |w| w.keys.sort_name),
-    row(Scope::Ncdu, &[(C('C'), A::Sort(NcduSort::Items))], |w| {
-        w.keys.sort_items
-    }),
-    row(Scope::Ncdu, &[(C('M'), A::Sort(NcduSort::Modified))], |w| {
-        w.keys.sort_modified
-    }),
+    row(Scope::Ncdu, BY_SIZE, |w| w.keys.sort_size),
+    row(Scope::Ncdu, BY_NAME, |w| w.keys.sort_name),
+    row(Scope::Ncdu, BY_ITEMS, |w| w.keys.sort_items),
+    row(Scope::Ncdu, BY_MODIFIED, |w| w.keys.sort_modified),
     row(Scope::Ncdu, &[(C('t'), A::FoldersFirst)], |w| w.keys.folders_first),
     row(Scope::Ncdu, &[(C('c'), A::ShowItems)], |w| w.keys.show_items),
     row(Scope::Ncdu, &[(C('m'), A::ShowModified)], |w| w.keys.show_modified),
@@ -358,14 +366,13 @@ pub static ROWS: &[Row] = &[
     }),
     // The Smart tab.
     row(Scope::Smart, ARROWS, |w| w.keys.navigate),
-    row(
-        Scope::Smart,
-        &[(Code(K::PageUp), A::PageUp), (Code(K::PageDown), A::PageDown)],
-        |w| w.keys.page,
-    ),
-    row(Scope::Smart, &[(Code(K::Home), A::Home), (Code(K::End), A::End)], |w| {
-        w.keys.first_last
-    }),
+    row(Scope::Smart, PAGES, |w| w.keys.page),
+    row(Scope::Smart, HALF_PAGES, |w| w.keys.half_page),
+    row(Scope::Smart, ENDS, |w| w.keys.first_last),
+    row(Scope::Smart, BY_SIZE, |w| w.keys.sort_size),
+    row(Scope::Smart, BY_NAME, |w| w.keys.sort_name),
+    row(Scope::Smart, BY_ITEMS, |w| w.keys.sort_items),
+    row(Scope::Smart, BY_MODIFIED, |w| w.keys.sort_modified),
     row(Scope::Smart, &[(Code(K::Right), A::Expand), (C('l'), A::Expand)], |w| {
         w.keys.open_group
     }),
@@ -374,13 +381,20 @@ pub static ROWS: &[Row] = &[
     }),
     row(Scope::Smart, &[(Code(K::Enter), A::Open)], |w| w.keys.show_or_open),
     row(Scope::Smart, &[(C(' '), A::Mark)], |w| w.keys.tick),
-    row(Scope::Smart, &[(C('s'), A::TickSuggested)], |w| w.keys.tick_suggested),
+    row(Scope::Smart, &[(C('S'), A::TickSuggested)], |w| w.keys.tick_suggested),
     row(Scope::Smart, &[(C('d'), A::Delete)], |w| w.keys.delete_ticked),
     row(Scope::Smart, &[(C('D'), A::DeleteForGood)], |w| {
         w.keys.delete_ticked_for_good
     }),
     // The Duplicates tab.
     row(Scope::Duplicates, ARROWS, |w| w.keys.navigate),
+    row(Scope::Duplicates, PAGES, |w| w.keys.page),
+    row(Scope::Duplicates, HALF_PAGES, |w| w.keys.half_page),
+    row(Scope::Duplicates, ENDS, |w| w.keys.first_last),
+    row(Scope::Duplicates, BY_SIZE, |w| w.keys.sort_size),
+    row(Scope::Duplicates, BY_NAME, |w| w.keys.sort_name),
+    row(Scope::Duplicates, BY_ITEMS, |w| w.keys.sort_items),
+    row(Scope::Duplicates, BY_MODIFIED, |w| w.keys.sort_modified),
     row(Scope::Duplicates, &[(Code(K::Enter), A::Open)], |w| w.keys.expand),
     row(Scope::Duplicates, &[(C(' '), A::Mark)], |w| w.keys.mark_copies),
     row(
@@ -510,7 +524,26 @@ pub static ROWS: &[Row] = &[
     row(Scope::Help, &[(Code(K::Enter), A::Close)], |w| w.keys.close),
 ];
 
-/// What `k` does in `scope`, if anything.
+/// Where a list's cursor at row `cursor` goes with `action`, the list's
+/// last row being `last` and `page` rows showing; none if `action` doesn't
+/// move it.
+pub fn moved(action: Action, cursor: usize, last: usize, page: usize) -> Option<usize> {
+    let page = page.max(1);
+    let half = (page / 2).max(1);
+    let to = match action {
+        Action::Down => cursor + 1,
+        Action::Up => cursor.saturating_sub(1),
+        Action::PageDown => cursor + page,
+        Action::PageUp => cursor.saturating_sub(page),
+        Action::HalfPageDown => cursor + half,
+        Action::HalfPageUp => cursor.saturating_sub(half),
+        Action::Home => 0,
+        Action::End => last,
+        _ => return None,
+    };
+    Some(to.min(last))
+}
+
 /// `k` typed into the line of text `line`, as in the help's search and the
 /// filter's patterns: a letter added; Backspace deletes one; with Ctrl or
 /// ⌘, or as Ctrl-u, it clears the line. False if `k` is none of those, for
@@ -529,6 +562,7 @@ pub fn typed(line: &mut String, k: &KeyEvent) -> bool {
     true
 }
 
+/// What `k` does in `scope`, if anything.
 pub fn action(scope: Scope, k: &KeyEvent) -> Option<Action> {
     ROWS.iter()
         .filter(|r| r.scope == scope)

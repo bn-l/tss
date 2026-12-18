@@ -33,7 +33,8 @@ Press `?` in tss to search these shortcuts. Unlisted keys have no effect.
 |---|---|
 | `↑` `↓`, `j` `k` | Move up or down one row. |
 | `Page Up` `Page Down` | Move a page up or down. |
-| `Home` `End` | Go to the first or last row. |
+| `Ctrl-u` `Ctrl-d` | Move half a page up or down. |
+| `Home` `End`, `g` `G` | Go to the first or last row. |
 | Click | Select the row. |
 | `Enter`, `→`, `l`, double-click | Open the selected folder. |
 | `←`, `h` `<`, `Backspace` | Go to the parent folder. |
@@ -56,12 +57,17 @@ Press `?` in tss to search these shortcuts. Unlisted keys have no effect.
 |---|---|
 | `↑` `↓`, `j` `k` | Move up or down one row. |
 | `Page Up` `Page Down` | Move a page up or down. |
-| `Home` `End` | Go to the first or last row. |
+| `Ctrl-u` `Ctrl-d` | Move half a page up or down. |
+| `Home` `End`, `g` `G` | Go to the first or last row. |
+| `s` | Sort by size. Press again to reverse the order. |
+| `n` | Sort by name. Press again to reverse the order. |
+| `C` | Sort by item count. Press again to reverse the order. |
+| `M` | Sort by modification date. Press again to reverse the order. |
 | `→`, `l` | Expand the selected group. |
 | `←`, `h` | Collapse the selected group. From an item, move up to its group heading. |
 | `Enter` | Expand or collapse a group, or show the selected item in ncdu. |
 | `Space` | Mark or unmark the selected item or group, then move down one row. |
-| `s` | Mark all suggested items. |
+| `S` | Mark all suggested items. |
 | `d` | Recheck marked items and move them to the Trash. If nothing is marked, use the selected item. |
 | `D` | Recheck marked items before deleting them permanently. If nothing is marked, use the selected item. Press `D` twice more to confirm. |
 
@@ -72,6 +78,13 @@ Marks carry over to every tab. You can't mark protected items or items that requ
 | Key | What it does |
 |---|---|
 | `↑` `↓`, `j` `k` | Move up or down one row. |
+| `Page Up` `Page Down` | Move a page up or down. |
+| `Ctrl-u` `Ctrl-d` | Move half a page up or down. |
+| `Home` `End`, `g` `G` | Go to the first or last row. |
+| `s` | Sort by size. Press again to reverse the order. |
+| `n` | Sort by name. Press again to reverse the order. |
+| `C` | Sort by item count. Press again to reverse the order. |
+| `M` | Sort by modification date. Press again to reverse the order. |
 | `Enter` | Show or hide a group's copies. |
 | `Space` | Mark or unmark the selected copy or all eligible copies in the group, then move down one row. |
 | `→`, `l` | Expand the selected group. |

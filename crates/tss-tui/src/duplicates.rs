@@ -151,6 +151,19 @@ struct Listed {
     clones: bool,
 }
 
+impl Listed {
+    /// What it is put in order by: what removing its copies frees, its
+    /// original's name, how many copies, and the newest of them.
+    fn keyed(&self) -> model::Keyed<'_> {
+        model::Keyed {
+            size: self.waste,
+            name: &self.copies[self.original].name,
+            items: self.copies.len() as u64,
+            modified: self.copies.iter().map(|c| c.mtime).max().unwrap_or(0),
+        }
+    }
+}
+
 /// Where each copy listed is: its group's line, by the group's hash for a
 /// file, by the folder for a folder. Built with the list.
 #[derive(Debug, Default)]
@@ -213,6 +226,10 @@ pub struct Dupes {
     remembered: u64,
     pub cursor: usize,
     pub scroll: usize,
+    /// The rows it showed as last drawn: a page.
+    page: usize,
+    /// The order of the groups: every tab's list's.
+    order: model::Order,
     open: HashSet<Key>,
     pub references: Vec<PathBuf>,
     pub first: First,
@@ -302,6 +319,8 @@ impl Dupes {
             remembered: 0,
             cursor: 0,
             scroll: 0,
+            page: 0,
+            order: model::Order::default(),
             open: HashSet::new(),
             references: settings.references.clone(),
             first: settings.first,
@@ -539,6 +558,14 @@ impl Dupes {
         self.take(tree, edit);
     }
 
+    /// Puts the groups in `order`, the list built again at once.
+    pub fn set_order(&mut self, order: model::Order) {
+        if self.order != order {
+            self.order = order;
+            self.relist();
+        }
+    }
+
     /// The list is to be built again at once: what the user asked for
     /// changed.
     fn relist(&mut self) {
@@ -635,7 +662,9 @@ pub fn poll(app: &mut App) -> bool {
             app.dupes.as_mut().expect("checked").show(cwd);
         } else if app.dupes.as_ref().is_none_or(|d| d.before.is_none()) {
             let seen = app.engine.feed_now();
-            app.dupes = Some(Dupes::new(cwd, &app.dupes_settings, seen));
+            let mut d = Dupes::new(cwd, &app.dupes_settings, seen);
+            d.order = app.list.order();
+            app.dupes = Some(d);
         }
     }
     if app.dupes.is_none() {
@@ -1022,6 +1051,7 @@ fn list(app: &mut App) -> bool {
         data: d.data.clone(),
         view: d.view,
         filter: matcher.cloned(),
+        order: d.order,
     };
     d.listing = background::start_on("duplicates: the list", engine, waker, move |t, cancel| {
         build(t, &input, cancel)
@@ -1039,6 +1069,8 @@ struct ListInput {
     data: HashMap<PathBuf, (u64, u64)>,
     /// Only copies at or below this folder are listed.
     view: DirId,
+    /// The order of the groups: every tab's list's.
+    order: model::Order,
     /// The filter in force: only the copies it keeps are listed (plan,
     /// section 8.4).
     filter: Option<Matcher>,
@@ -1123,13 +1155,20 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
             files.push(l);
         }
     }
-    // Ties in a steady order, so the list doesn't shuffle.
-    files.sort_by_cached_key(|l| (std::cmp::Reverse((l.waste, l.size)), l.copies[0].path.clone()));
-    out.sort_by_cached_key(|l| (std::cmp::Reverse((l.waste, l.size)), l.copies[0].path.clone()));
-    out.extend(files);
-    for l in &mut out {
+    for l in out.iter_mut().chain(&mut files) {
         (l.original, l.removable) = chosen(&l.copies, (&input.references, input.first, &input.kept));
     }
+    // Folders, then files, each in the list's order; ties in a steady one,
+    // so the list doesn't shuffle.
+    for part in [&mut out, &mut files] {
+        part.sort_by(|a, b| {
+            input
+                .order
+                .cmp(&a.keyed(), &b.keyed())
+                .then_with(|| a.copies[0].path.cmp(&b.copies[0].path))
+        });
+    }
+    out.extend(files);
     let lines = Lines::of(&out);
     Some((out, lines))
 }
@@ -1381,9 +1420,11 @@ pub fn act(app: &mut App, action: Action) {
         return;
     }
     let last = d.rows.len().saturating_sub(1);
+    if let Some(to) = crate::keys::moved(action, d.cursor, last, d.page) {
+        d.cursor = to;
+        return;
+    }
     match action {
-        Action::Down => d.cursor = (d.cursor + 1).min(last),
-        Action::Up => d.cursor = d.cursor.saturating_sub(1),
         // Enter opens or closes the chosen group, → and l only open it, ←
         // and h only close it: as on the Smart tab.
         Action::Open | Action::Expand | Action::Parent => {
@@ -1406,6 +1447,7 @@ pub fn act(app: &mut App, action: Action) {
             // Closing it from one of its copies leaves the cursor on it.
             d.cursor = d.rows.iter().position(|r| *r == Row::Group(group)).unwrap_or(0);
         }
+        Action::Sort(by) => app.sort_by(by),
         Action::Pause => {
             let w = &app.words.duplicates;
             let said = match &d.finder {
@@ -1754,6 +1796,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     );
     let body = Rect::new(r.x, r.y + 3, r.width, r.height.saturating_sub(3));
     let h = usize::from(body.height);
+    d.page = h;
     d.cursor = d.cursor.min(d.rows.len().saturating_sub(1));
     if d.cursor < d.scroll {
         d.scroll = d.cursor;

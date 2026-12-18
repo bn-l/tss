@@ -23,6 +23,33 @@ fn no_key_does_two_things_in_one_place() {
 }
 
 #[test]
+fn every_tabs_list_moves_by_the_same_keys_vims_among_them() {
+    // Arrange
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+    let moves = [
+        (key(KeyCode::Char('g'), KeyModifiers::NONE), Action::Home),
+        (key(KeyCode::Char('G'), KeyModifiers::SHIFT), Action::End),
+        (key(KeyCode::Home, KeyModifiers::NONE), Action::Home),
+        (key(KeyCode::End, KeyModifiers::NONE), Action::End),
+        (key(KeyCode::Char('d'), KeyModifiers::CONTROL), Action::HalfPageDown),
+        (key(KeyCode::Char('u'), KeyModifiers::CONTROL), Action::HalfPageUp),
+        (key(KeyCode::PageDown, KeyModifiers::NONE), Action::PageDown),
+        (key(KeyCode::PageUp, KeyModifiers::NONE), Action::PageUp),
+        (key(KeyCode::Char('j'), KeyModifiers::NONE), Action::Down),
+        (key(KeyCode::Char('k'), KeyModifiers::NONE), Action::Up),
+    ];
+
+    for scope in [Scope::Ncdu, Scope::Smart, Scope::Duplicates] {
+        // Act
+        let got: Vec<Option<Action>> = moves.iter().map(|(k, _)| action(scope, k)).collect();
+
+        // Assert
+        let wanted: Vec<Option<Action>> = moves.iter().map(|&(_, a)| Some(a)).collect();
+        assert_eq!(got, wanted, "{scope:?}");
+    }
+}
+
+#[test]
 fn a_key_is_found_with_its_modifiers_and_only_with_them() {
     // Arrange
     let key = |code, modifiers| KeyEvent::new(code, modifiers);

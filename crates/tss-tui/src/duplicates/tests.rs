@@ -385,6 +385,125 @@ fn a_folder_reached_through_a_link_is_never_a_copy_of_the_folder_it_leads_into()
 }
 
 #[test]
+fn g_and_capital_g_go_to_the_ends_of_the_list_and_ctrl_d_and_ctrl_u_move_half_what_shows() {
+    // Arrange: more groups of copies than the list shows at once, the
+    // last group the smallest, so listed last; files this small searched.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    for i in 0..60u8 {
+        let data = bytes(i, 20_000 - usize::from(i) * 100);
+        for copy in ["a", "b"] {
+            std::fs::write(root.join(format!("{copy}{i:02}.bin")), &data).expect("a file");
+        }
+    }
+    let options = Options {
+        tab: Tab::Duplicates,
+        duplicates: Settings {
+            min_size: 4 << 10,
+            ..Settings::default()
+        },
+        ..Options::default()
+    };
+    let mut app = settled_over(App::new(scan(&root), options), &root, &dir.path().join("trash"));
+    rest(&mut app);
+    let rows = app.dupes.as_ref().expect("the tab").rows.len();
+    let cursor = |app: &App| app.dupes.as_ref().expect("the tab").cursor;
+    let ctrl = |app: &mut App, c: char| {
+        app.handle(&Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)));
+        rest(app)
+    };
+
+    // Act
+    let at_bottom = press(&mut app, KeyCode::Char('G'));
+    let bottom = cursor(&app);
+    press(&mut app, KeyCode::Char('g'));
+    let top = cursor(&app);
+    ctrl(&mut app, 'd');
+    let half = cursor(&app);
+    press(&mut app, KeyCode::PageDown);
+    let and_a_page = cursor(&app);
+    ctrl(&mut app, 'u');
+    let back_half = cursor(&app);
+    press(&mut app, KeyCode::End);
+    let end = cursor(&app);
+    press(&mut app, KeyCode::Home);
+    let home = cursor(&app);
+    press(&mut app, KeyCode::PageUp);
+
+    // Assert: a page is what shows, half a page half of it.
+    assert!(rows >= 60, "{rows} rows");
+    assert_eq!((bottom, end), (rows - 1, rows - 1));
+    assert!(at_bottom.contains("a59.bin"), "the last group shows:\n{at_bottom}");
+    assert_eq!((top, home, cursor(&app)), (0, 0, 0));
+    let page = and_a_page - half;
+    assert!(page > 10, "a page of {page} rows");
+    assert_eq!(half, page / 2);
+    assert_eq!(back_half, and_a_page - page / 2);
+}
+
+#[test]
+fn s_n_capital_c_and_capital_m_sort_the_groups_as_on_the_ncdu_tab_and_again_reverse_them() {
+    // Arrange: `big`, freeing the most, the oldest; `many`, four copies,
+    // the newest; `mid`, between in age, freeing the least.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    for (name, copies, size, days, seed) in [
+        ("big", 2, 40_000, 90, 1),
+        ("many", 4, 8_000, 10, 2),
+        ("mid", 2, 20_000, 50, 3),
+    ] {
+        let then = std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
+        for c in 0..copies {
+            let path = root.join(format!("{name}{c}.bin"));
+            std::fs::write(&path, bytes(seed, size)).expect("a file");
+            tss_os::fs::set_modified(&path, then).expect("set back");
+        }
+    }
+    let options = Options {
+        tab: Tab::Duplicates,
+        duplicates: Settings {
+            min_size: 4 << 10,
+            ..Settings::default()
+        },
+        ..Options::default()
+    };
+    let mut app = settled_over(App::new(scan(&root), options), &root, &dir.path().join("trash"));
+    rest(&mut app);
+    // Each group by its copies' names: `big0.bin` and `big1.bin` are `big`.
+    let groups = |app: &App| -> Vec<String> {
+        names_of(app)
+            .into_iter()
+            .map(|names| names[0].chars().take_while(char::is_ascii_alphabetic).collect())
+            .collect()
+    };
+
+    // Act
+    let as_it_opens = groups(&app);
+    let mut after = Vec::new();
+    for key in ['n', 'n', 'M', 'C', 's', 's'] {
+        press(&mut app, KeyCode::Char(key));
+        after.push((key, groups(&app)));
+    }
+
+    // Assert
+    assert_eq!(as_it_opens, ["big", "many", "mid"], "what each frees, the most first");
+    assert_eq!(
+        after,
+        [
+            ('n', vec!["big", "many", "mid"]),
+            ('n', vec!["mid", "many", "big"]),
+            ('M', vec!["many", "mid", "big"]),
+            ('C', vec!["many", "big", "mid"]),
+            ('s', vec!["big", "many", "mid"]),
+            ('s', vec!["mid", "many", "big"]),
+        ]
+        .map(|(k, v)| (k, v.into_iter().map(str::to_owned).collect::<Vec<_>>()))
+    );
+}
+
+#[test]
 fn y_copies_every_copy_of_the_chosen_group_or_the_chosen_copy_and_capital_y_the_folders_holding_them() {
     // Arrange: a.bin, and its copy in sub/.
     let dir = tempfile::tempdir().expect("a temporary folder");

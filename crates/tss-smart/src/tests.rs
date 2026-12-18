@@ -451,6 +451,7 @@ fn found(id: &str, allocated: u64, age: i64) -> Found {
         degraded: None,
         allocated,
         newest: NOW - age * DAY,
+        items: 1,
         scanning: false,
     }
 }

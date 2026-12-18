@@ -33,6 +33,49 @@ impl Item {
     }
 }
 
+/// The order every tab's list is in, set by `s`, `n`, `C` and `M`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Order {
+    pub by: tss_config::NcduSort,
+    pub reverse: bool,
+}
+
+/// What a line is put in order by.
+pub struct Keyed<'a> {
+    pub size: u64,
+    pub name: &'a [u8],
+    pub items: u64,
+    pub modified: i64,
+}
+
+impl Order {
+    /// `a` against `b`: the largest, the most items and the newest first,
+    /// names A to Z; the other way round reversed. Ties go by name.
+    pub fn cmp(self, a: &Keyed<'_>, b: &Keyed<'_>) -> std::cmp::Ordering {
+        use tss_config::NcduSort;
+        let o = match self.by {
+            NcduSort::Size => b.size.cmp(&a.size),
+            NcduSort::Name => a.name.cmp(b.name),
+            NcduSort::Items => b.items.cmp(&a.items),
+            NcduSort::Modified => b.modified.cmp(&a.modified),
+        };
+        let o = if self.reverse { o.reverse() } else { o };
+        o.then_with(|| a.name.cmp(b.name))
+    }
+}
+
+impl Entry<'_> {
+    /// What it is put in order by.
+    pub fn keyed(&self) -> Keyed<'_> {
+        Keyed {
+            size: self.allocated,
+            name: &self.name,
+            items: self.items,
+            modified: self.mtime,
+        }
+    }
+}
+
 /// Whether there are `items` and every one is among `marks`: a group's
 /// line is drawn marked then, as Space on it marks just those.
 pub fn all_marked(mut items: impl Iterator<Item = Item>, marks: &std::collections::BTreeSet<Item>) -> bool {

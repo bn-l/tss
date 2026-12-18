@@ -388,6 +388,8 @@ pub struct Smart {
     scroll: usize,
     /// The list's height as last drawn, for a page.
     page: usize,
+    /// The order of each category's items: every tab's list's.
+    order: model::Order,
     rechecking: Option<Running<Rechecked>>,
 }
 
@@ -404,6 +406,7 @@ impl Smart {
             chosen: None,
             scroll: 0,
             page: 10,
+            order: model::Order::default(),
             rechecking: None,
         }
     }
@@ -445,7 +448,7 @@ impl Smart {
         let stamp = self.matches().map(|m| m.stamp);
         if self.built.is_none() || self.built != stamp {
             self.rows = match self.matches() {
-                Some(m) => rows(m, |g| self.open(g)),
+                Some(m) => rows(m, self.order, |g| self.open(g)),
                 None => Vec::new(),
             };
             self.built = stamp;
@@ -479,6 +482,14 @@ impl Smart {
         self.rows().get(cursor).copied()
     }
 
+    /// Puts each category's items in `order`, the line chosen kept.
+    pub fn set_order(&mut self, order: model::Order) {
+        if self.order != order {
+            self.order = order;
+            self.built = None;
+        }
+    }
+
     /// Opens or closes group `g`, the cursor on it.
     fn toggle(&mut self, g: Group) {
         if !self.toggled.remove(&g) {
@@ -491,12 +502,29 @@ impl Smart {
 }
 
 /// The lines of the list: each level, its categories where it is open, and
-/// their items where each is.
-fn rows(m: &Matches, open: impl Fn(Group) -> bool) -> Vec<Row> {
+/// their items where each is, in `order`. The levels and categories keep
+/// theirs: the safest first, then the largest.
+fn rows(m: &Matches, order: model::Order, open: impl Fn(Group) -> bool) -> Vec<Row> {
+    // The items come by level, then by category: each category's in order,
+    // by name its path, which the list shows.
+    let mut each: Vec<usize> = (0..m.items.len()).collect();
+    for category in each.chunk_by_mut(|&a, &b| m.items[a].groups() == m.items[b].groups()) {
+        category.sort_by(|&a, &b| {
+            let (a, b) = (&m.items[a].found, &m.items[b].found);
+            let (pa, pb) = (names::to_bytes(a.path.as_os_str()), names::to_bytes(b.path.as_os_str()));
+            let keyed = |f: &tss_smart::Found, name| model::Keyed {
+                size: f.allocated,
+                name,
+                items: f.items,
+                modified: f.newest,
+            };
+            order.cmp(&keyed(a, &pa), &keyed(b, &pb))
+        });
+    }
     let mut out = Vec::new();
     let (mut level, mut category) = (None, None);
-    // The items come by level, then by category.
-    for (i, x) in m.items.iter().enumerate() {
+    for i in each {
+        let x = &m.items[i];
         let [l, c] = x.groups();
         if level != Some(l) {
             out.push(Row::Group(l));
@@ -515,7 +543,6 @@ fn rows(m: &Matches, open: impl Fn(Group) -> bool) -> Vec<Row> {
     }
     out
 }
-
 /// Each pass of the loop: the matches brought up to date with the tree,
 /// and the ticked items checked again come back. True when what the tab
 /// shows changed.
@@ -580,14 +607,12 @@ pub fn spinning(app: &App) -> bool {
 pub fn act(app: &mut App, action: Action) {
     let s = &mut app.smart;
     let cursor = s.cursor;
-    let page = s.page.max(1);
+    let last = s.rows().len().saturating_sub(1);
+    if let Some(to) = crate::keys::moved(action, cursor, last, s.page) {
+        s.choose(to);
+        return;
+    }
     match action {
-        Action::Down => s.choose(cursor + 1),
-        Action::Up => s.choose(cursor.saturating_sub(1)),
-        Action::PageDown => s.choose(cursor + page),
-        Action::PageUp => s.choose(cursor.saturating_sub(page)),
-        Action::Home => s.choose(0),
-        Action::End => s.choose(usize::MAX),
         Action::Expand => {
             if let Some(Row::Group(g)) = s.row()
                 && !s.open(g)
@@ -623,6 +648,7 @@ pub fn act(app: &mut App, action: Action) {
             s.choose(s.cursor + 1);
         }
         Action::TickSuggested => tick_suggested(app),
+        Action::Sort(by) => app.sort_by(by),
         Action::Delete => delete(app, crate::delete::Asking::Trash),
         Action::DeleteForGood => delete(app, crate::delete::Asking::ForGood(1)),
         _ => {}

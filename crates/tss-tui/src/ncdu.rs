@@ -39,6 +39,8 @@ pub struct ListState {
     /// The largest files anywhere below the folder, instead of its children.
     pub largest: bool,
     pub scroll: usize,
+    /// The rows it showed as last drawn: a page.
+    pub page: usize,
     rows: RefCell<Rows>,
 }
 
@@ -131,6 +133,14 @@ impl ListState {
         }
     }
 
+    /// The order every tab's list is in.
+    pub fn order(&self) -> model::Order {
+        model::Order {
+            by: self.sort,
+            reverse: self.reverse,
+        }
+    }
+
     fn key(&self, view: View<'_>, dir: DirId) -> RowsKey {
         let tree = view.tree;
         RowsKey {
@@ -220,15 +230,9 @@ impl ListState {
             .chain(files)
             .filter(|(_, e)| !(self.hide_hidden && e.name.starts_with(b".")))
             .collect();
+        let order = self.order();
         rows.sort_by(|(_, a), (_, b)| {
-            let o = match self.sort {
-                NcduSort::Size => b.allocated.cmp(&a.allocated),
-                NcduSort::Name => a.name.cmp(&b.name),
-                NcduSort::Items => b.items.cmp(&a.items),
-                NcduSort::Modified => b.mtime.cmp(&a.mtime),
-            };
-            let o = if self.reverse { o.reverse() } else { o };
-            let o = o.then(a.name.cmp(&b.name));
+            let o = order.cmp(&a.keyed(), &b.keyed());
             if self.dirs_first {
                 b.is_dir().cmp(&a.is_dir()).then(o)
             } else {
@@ -383,23 +387,16 @@ pub fn act(app: &mut App, action: Action) {
             .unwrap_or(0);
         let last = listed.items.len().saturating_sub(1);
         let at = |i: usize| listed.rows.get(i).copied().zip(listed.items.get(i).copied());
-        let to = match action {
-            Action::Down => Some((cur + 1).min(last)),
-            Action::Up => Some(cur.saturating_sub(1)),
-            Action::PageDown => Some((cur + 20).min(last)),
-            Action::PageUp => Some(cur.saturating_sub(20)),
-            Action::Home => Some(0),
-            Action::End => Some(last),
-            _ => None,
-        };
-        (to.and_then(at), at(cur))
+        let to = crate::keys::moved(action, cur, last, app.list.page);
+        (to.map(at), at(cur))
     };
-    match action {
-        Action::Down | Action::Up | Action::PageDown | Action::PageUp | Action::Home | Action::End => {
-            if let Some((_, item)) = moved {
-                app.selected = Some(item);
-            }
+    if let Some(to) = moved {
+        if let Some((_, item)) = to {
+            app.selected = Some(item);
         }
+        return;
+    }
+    match action {
         Action::Open => match current {
             Some((Row::Dir(d), _)) => app.open(d, None),
             Some((Row::File { dir, .. }, item)) if app.list.largest => {
@@ -414,21 +411,7 @@ pub fn act(app: &mut App, action: Action) {
         Action::Sort(_) | Action::FoldersFirst | Action::ShowHidden if app.list.largest => {
             app.say(app.words.message.largest_by_size);
         }
-        Action::Sort(by) => {
-            app.sort_by(by);
-            let m = &app.words.message;
-            let how = match (by, app.list.reverse) {
-                (NcduSort::Size, false) => m.by_size,
-                (NcduSort::Size, true) => m.by_size_reverse,
-                (NcduSort::Name, false) => m.by_name,
-                (NcduSort::Name, true) => m.by_name_reverse,
-                (NcduSort::Items, false) => m.by_items,
-                (NcduSort::Items, true) => m.by_items_reverse,
-                (NcduSort::Modified, false) => m.by_modified,
-                (NcduSort::Modified, true) => m.by_modified_reverse,
-            };
-            app.say(tss_strings::fill(m.sorted, &[("how", &how)]));
-        }
+        Action::Sort(by) => app.sort_by(by),
         Action::FoldersFirst => {
             app.list.dirs_first = !app.list.dirs_first;
             app.save(&NCDU_FOLDERS_FIRST, &app.list.dirs_first.clone());
@@ -525,6 +508,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     // with nothing showing, nothing is.
     app.selected = chosen;
     let body = usize::from(r.height - 2);
+    app.list.page = body;
     if cur < app.list.scroll {
         app.list.scroll = cur;
     } else if cur >= app.list.scroll + body {

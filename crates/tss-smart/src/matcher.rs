@@ -57,6 +57,8 @@ pub struct Found {
     /// seconds since 1970.
     pub allocated: u64,
     pub newest: i64,
+    /// Entries at and below it: 1 for a file.
+    pub items: u64,
     /// Something in it is still being scanned.
     pub scanning: bool,
 }
@@ -188,6 +190,7 @@ impl<'a> Pass<'a> {
                 let mut one = r.found(self.tree, At::File { dir, name }, &file_path, self.blind);
                 one.allocated = stats.allocated;
                 one.newest = stats.mtime;
+                one.items = 1;
                 found.push(one);
             }
         }
@@ -458,7 +461,7 @@ impl Rules {
         for f in &mut found {
             if let At::Dir(d) = f.at {
                 let totals = tree.totals(d);
-                (f.allocated, f.newest) = (totals.allocated, totals.newest);
+                (f.allocated, f.newest, f.items) = (totals.allocated, totals.newest, totals.items);
                 f.scanning = tree.flags(d).contains(DirFlags::SCANNING);
                 if touched.contains(&d)
                     && let Some(r) = self.ready.iter().find(|r| std::ptr::eq(r.rule, f.rule))
@@ -604,6 +607,7 @@ impl Ready {
             degraded,
             allocated: totals.allocated,
             newest: totals.newest,
+            items: totals.items,
             scanning,
         }
     }

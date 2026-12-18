@@ -89,10 +89,11 @@ smart = [
     "`Space` mark",
     "`d` trash",
     "`D` delete",
-    "`s` suggested",
+    "`S` suggested",
     "`↵` show",
     "`?` help",
     "`y` copy",
+    "`s n C M` sort",
 ]
 duplicates = [
     "`Space` mark",
@@ -103,6 +104,7 @@ duplicates = [
     "`↵` expand",
     "`?` help",
     "`y` copy",
+    "`s n C M` sort",
 ]
 
 # Messages in the status bar, said after a key and gone after a few
@@ -238,7 +240,7 @@ click_unreadable = "click the unreadable count"
 click = "click"
 double_click = "double-click"
 # The ncdu tab; `copy` and `copy_folder` are for every tab, and
-# `navigate`, `page` and `first_last` for the other tabs too.
+# the moves (`navigate` to `first_last`) and sorts for the other tabs too.
 mark = "Mark or unmark the selected item, then move down one row."
 copy = "Copy the path of the item under the cursor, or all paths in the group under it. Marks don't change what's copied."
 copy_folder = "In ncdu, copy the current folder's path. In Smart and Duplicates, copy the parent folders of the items `y` would copy."
@@ -246,6 +248,7 @@ delete_open = "Move marked items to the Trash, or the selected item if nothing i
 delete_open_for_good = "Permanently delete marked items, or the selected item if nothing is marked. Press `D` twice more to confirm."
 navigate = "Move up or down one row."
 page = "Move a page up or down."
+half_page = "Move half a page up or down."
 first_last = "Go to the first or last row."
 list_click = "Select the row."
 open = "Open the selected folder."
