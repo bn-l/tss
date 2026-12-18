@@ -248,7 +248,7 @@ fn open(app: &mut App, items: Vec<Item>, mut backed: BTreeMap<Item, Backing>, no
 
 /// Sizes and warnings for `items`, those still in the tree; one inside a
 /// folder among them goes with it, so it is counted and deleted once.
-fn summarise(app: &App, items: Vec<Item>) -> Option<Summary> {
+pub(crate) fn summarise(app: &App, items: Vec<Item>) -> Option<Summary> {
     let tree = app.tree()?;
     let folders: std::collections::HashSet<DirId> = items
         .iter()

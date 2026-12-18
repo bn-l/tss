@@ -51,6 +51,9 @@ live = "● live"
 live_here = "● live: the folders on screen"
 # How many items the folder scanned holds, once the scan is done.
 items = "{count} items"
+# How many items are marked, and their size, as deleting them counts
+# them: what is inside a marked folder goes with it.
+marked = "{count} marked · {size}"
 # A delete or replace under way, and how far it has got.
 moving = "trashing · {done} of {count} · {size} of {total}"
 deleting = "deleting · {done} of {count} · {size} of {total}"

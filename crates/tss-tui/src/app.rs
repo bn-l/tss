@@ -494,6 +494,9 @@ pub struct App {
     pub mouse: bool,
     /// Items marked to act on together (plan, section 8.5).
     pub marks: BTreeSet<Item>,
+    /// How many items the marks come to and their size, for the marks and
+    /// the tree as they were: finding a file among its folder's takes time.
+    marked_sum: Cell<Option<MarkedSum>>,
     /// For the loop to carry out.
     pub requests: Vec<Request>,
     rescanner: Option<Box<dyn Rescanner>>,
@@ -604,6 +607,7 @@ impl App {
             config: options.config,
             mouse: options.mouse,
             marks: BTreeSet::new(),
+            marked_sum: Cell::new(None),
             requests: Vec::new(),
             rescanner: None,
             read_only: options.read_only,
@@ -2744,6 +2748,28 @@ impl App {
         }
     }
 
+    /// How many items the marks come to and how big they are, as deleting
+    /// them would count them; none with nothing marked. Worked out again
+    /// only once the marks or the tree change.
+    pub fn marked(&self) -> Option<(usize, u64)> {
+        use std::hash::{Hash, Hasher};
+        if self.marks.is_empty() {
+            return None;
+        }
+        let mut hasher = std::hash::DefaultHasher::new();
+        self.marks.hash(&mut hasher);
+        let key = (self.engine.feed_now(), hasher.finish());
+        if let Some((k, sum)) = self.marked_sum.get()
+            && k == key
+        {
+            return Some(sum);
+        }
+        let summary = crate::delete::summarise(self, self.marks.iter().copied().collect())?;
+        let sum = (summary.items.len(), summary.size);
+        self.marked_sum.set(Some((key, sum)));
+        Some(sum)
+    }
+
     /// The chosen item, if it is still there.
     pub fn chosen(&self) -> Option<model::Entry<'_>> {
         let tree = self.tree()?;
@@ -2787,6 +2813,10 @@ impl App {
         tss_strings::fill(template, values)
     }
 }
+
+/// The marks' count and size, for the tree as the feed's cursor had it and
+/// the marks as their hash.
+type MarkedSum = ((tss_ingest::Cursor, u64), (usize, u64));
 
 /// Where carried mark `c` is in `tree`, `scanning` or not.
 fn find_carried(tree: &Tree, c: &Carried, scanning: bool) -> Found {

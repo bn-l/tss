@@ -533,6 +533,47 @@ fn space_marks_items_y_copies_the_path_under_the_cursor_not_the_marks_esc_clears
 }
 
 #[test]
+fn every_tab_s_status_bar_says_how_many_items_are_marked_and_their_size_counting_what_is_inside_another_once() {
+    // Arrange: two folders at the top marked, then something inside the
+    // first, which goes with it.
+    let mut app = app(Options {
+        tab: Tab::Ncdu,
+        ..Options::default()
+    });
+    frame(&mut app);
+    let none_marked = text(&frame(&mut app));
+    let tree = app.tree().expect("a tree");
+    let tops: Vec<DirId> = tree.children(DirId::ROOT).take(2).collect();
+    let inside = tree.children(tops[0]).next().expect("a folder inside the first");
+    let size: u64 = tops.iter().map(|&d| tree.totals(d).allocated).sum();
+    let said = tss_strings::fill(
+        STRINGS.status.marked,
+        &[("count", &2), ("size", &crate::text::size(size))],
+    );
+
+    // Act
+    app.marks
+        .extend(tops.iter().map(|&d| Item::Dir(d)).chain([Item::Dir(inside)]));
+    let bars: Vec<String> = ['1', '2', '3']
+        .into_iter()
+        .map(|tab| {
+            press(&mut app, KeyCode::Char(tab));
+            let rows = crate::testing::screen_rows(&frame(&mut app));
+            rows.last().expect("a status bar").clone()
+        })
+        .collect();
+    press(&mut app, KeyCode::Esc);
+    let cleared = text(&frame(&mut app));
+
+    // Assert
+    assert!(!none_marked.contains(&said));
+    for bar in &bars {
+        assert!(bar.contains(&said), "{said:?} not in\n{bar}");
+    }
+    assert!(!cleared.contains(&said), "Esc cleared the marks");
+}
+
+#[test]
 fn capital_y_copies_the_open_folder_s_path_whatever_is_marked() {
     // Arrange: a folder open, an item in another marked.
     let mut app = app(Options {
@@ -902,6 +943,49 @@ fn settle_changes(app: &mut App, sent: &std::sync::Mutex<Vec<tss_scan::Message>>
     // A fresh scan of everything takes the tree's place once its folders
     // are matched, on a worker.
     until(app, |a| a.incoming.is_none());
+}
+
+#[test]
+fn the_marked_items_size_follows_a_file_inside_them_growing_on_disk() {
+    // Arrange: the folder `a` marked, a file three levels down in it.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, feed, file, sent) = watched_on_disk(dir.path());
+    let tree = app.tree().expect("a tree");
+    let a = tree.children(DirId::ROOT).find(|&d| tree.name(d) == b"a").expect("a");
+    app.marks.insert(Item::Dir(a));
+    let bar = |app: &mut App| {
+        crate::testing::screen_rows(&frame(app))
+            .last()
+            .expect("a status bar")
+            .clone()
+    };
+    let said = |app: &App| {
+        let size = app.tree().expect("a tree").totals(a).allocated;
+        tss_strings::fill(
+            STRINGS.status.marked,
+            &[("count", &1), ("size", &crate::text::size(size))],
+        )
+    };
+    let before = (bar(&mut app), said(&app));
+
+    // Act: the file grows, and the watch says its folder changed.
+    std::fs::write(&file, vec![1u8; 300_000]).expect("grown");
+    let deep = file.parent().expect("its folder").to_owned();
+    told(
+        &mut app,
+        &feed,
+        tss_watch::Changes {
+            dirs: [deep].into(),
+            ..tss_watch::Changes::default()
+        },
+    );
+    settle_changes(&mut app, &sent);
+    let after = (bar(&mut app), said(&app));
+
+    // Assert
+    assert_ne!(before.1, after.1, "the folder grew");
+    assert!(before.0.contains(&before.1), "{:?} not in\n{}", before.1, before.0);
+    assert!(after.0.contains(&after.1), "{:?} not in\n{}", after.1, after.0);
 }
 
 #[test]

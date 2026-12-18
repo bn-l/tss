@@ -314,6 +314,14 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
             Ink::new(th.accent, th.chrome).bold(),
         );
     }
+    // What is marked, on every tab: what `d` would take.
+    if let Some((count, size)) = app.marked() {
+        let s = tss_strings::fill(
+            words.status.marked,
+            &[("count", &text::count(count as u64)), ("size", &text::size(size))],
+        );
+        x = ui::put(buf, x + 2, r.y, &s, 30, Ink::new(th.accent, th.chrome).bold());
+    }
     let free = app.tree().and_then(|t| app.space.free(t.dir_device(app.cwd)));
     if let Some(bytes) = free {
         let s = tss_strings::fill(words.status.available, &[("size", &text::size(bytes))]);
