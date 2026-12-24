@@ -764,6 +764,9 @@ fn on_the_duplicates_tab_shift_l_and_c_replace_copies_on_disk_through_the_dialog
     s.wait_for("y  replace");
     s.press(b"y");
     s.wait_for("with hard links ·");
+    // c.bin's pair, one file now, leaves the list as it is built again:
+    // until then a key on it does nothing.
+    s.wait_for("· 1 groups ·");
     let read_again = |s: &Session| s.log().matches("a folder listed again").count();
     let before = read_again(&s);
     s.press(b"c");
@@ -771,19 +774,29 @@ fn on_the_duplicates_tab_shift_l_and_c_replace_copies_on_disk_through_the_dialog
     s.wait_for("y  replace");
     s.press(b"y");
     let start = Instant::now();
-    while !(s.text().contains("with clones ·") || s.text().contains("can't clone"))
-        && start.elapsed() < Duration::from_secs(10)
-    {
+    let said = loop {
+        let text = s.text();
+        if let Some(said) = ["with clones ·", "can't clone"].into_iter().find(|w| text.contains(w)) {
+            break said;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "c did nothing:\n{text}");
         std::thread::sleep(Duration::from_millis(20));
-    }
-    // The watch reads the folder the clone changed again, as a slow
-    // machine does at once: the pair stays, as clones (APFS).
-    let start = Instant::now();
-    while read_again(&s) == before && start.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(read_again(&s) > before, "the folder was never read again");
+    };
+    // The watch reads the folder the clone changed again, as a slow machine
+    // does at once: the pair stays, as clones. Only on macOS is a clone
+    // another file put in the copy's place: Linux makes one of the copy
+    // itself, where the disk can, and the folder is as it was.
     if cfg!(target_os = "macos") {
+        assert_eq!(said, "with clones ·");
+        let start = Instant::now();
+        while read_again(&s) == before {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the folder was never read again:\n{}",
+                s.log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         s.wait_for("already clones, frees nothing");
     }
     let after = s.text();

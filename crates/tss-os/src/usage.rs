@@ -31,6 +31,17 @@ pub struct Usage {
     pub disk_read: Option<u64>,
 }
 
+/// How long the calling thread has run on a processor, which waiting for
+/// one, on a busy machine, doesn't add to; none where it isn't asked for.
+pub fn thread_cpu() -> Option<Duration> {
+    #[cfg(unix)]
+    return rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime)
+        .try_into()
+        .ok();
+    #[cfg(not(unix))]
+    None
+}
+
 /// The process's use of the machine now; none where the OS won't say.
 pub fn now() -> Option<Usage> {
     imp()

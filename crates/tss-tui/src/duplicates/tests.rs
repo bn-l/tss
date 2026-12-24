@@ -1687,9 +1687,13 @@ fn the_folder_stage_takes_in_and_hands_out_a_slice_at_a_time_the_loop_coming_str
     let mut passes = Vec::new();
     while app.dupes.as_ref().is_some_and(|d| d.search.stage == Stage::Folders) && passes.len() < 10_000 {
         std::thread::sleep(Duration::from_millis(20));
-        let began = Instant::now();
+        // The time it runs for, where the OS tells: a busy machine takes the
+        // thread off its core part way.
+        let (began, ran) = (Instant::now(), tss_os::usage::thread_cpu());
         poll(&mut app);
-        let took = began.elapsed();
+        let took = tss_os::usage::thread_cpu()
+            .zip(ran)
+            .map_or_else(|| began.elapsed(), |(now, then)| now.saturating_sub(then));
         let behind = app.dupes.as_ref().is_some_and(Dupes::behind);
         passes.push((took, behind, app.wake_in()));
     }
