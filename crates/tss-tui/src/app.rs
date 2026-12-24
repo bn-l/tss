@@ -375,7 +375,7 @@ pub struct App {
     incoming_cursor: Option<u64>,
     /// The fresh scan of everything has finished, and takes the tree's
     /// place once nothing acts on the tree's folders by their ids.
-    pub(crate) incoming_done: bool,
+    incoming_done: bool,
     /// The fresh scan of everything, finished, has its folders matched to
     /// the tree's on a worker before it takes the tree's place.
     adopting: Option<Running<Matched>>,
@@ -909,6 +909,27 @@ impl App {
             }
             self.dirty = true;
         }
+    }
+
+    /// A fresh scan of everything is done, and takes the tree's place once
+    /// nothing acts on the tree.
+    #[cfg(all(test, unix))]
+    pub(crate) fn fresh_tree_ready(&self) -> bool {
+        self.incoming_done || self.adopting.is_some()
+    }
+
+    /// What a scan still waits on, to say why the fuzzer found tss never
+    /// settled.
+    #[cfg(all(test, unix))]
+    pub(crate) fn scan_waits_on(&self) -> String {
+        format!(
+            "the tree finished {}, a fresh one {}, done {}, its folders being matched {}, acting {}",
+            self.engine.is_finished(),
+            self.incoming.is_some(),
+            self.incoming_done,
+            self.adopting.is_some(),
+            self.acting()
+        )
     }
 
     /// What catching up still waits on, to say why the fuzzer found it

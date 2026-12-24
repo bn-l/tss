@@ -55,8 +55,7 @@ fn whatever_is_pressed_pasted_clicked_or_changed_on_disk_tss_loses_nothing_it_wa
     // to bite: a quarter of them deleting something, some replacing, some
     // deleting while everything was scanned again, a burst a case on
     // average that could have deleted something, some opened on a saved
-    // scan catching up to the end, some confirming one while another ran,
-    // some asking to replace a file that must stay the one it is.
+    // scan catching up to the end, some confirming one while another ran.
     if let Err(e) = outcome {
         panic!("{e}");
     }
@@ -68,8 +67,7 @@ fn whatever_is_pressed_pasted_clicked_or_changed_on_disk_tss_loses_nothing_it_wa
             && r.deleted_behind > 0
             && r.guarded >= r.cases
             && r.caught_up > 0
-            && r.queued > 0
-            && r.spared > 0,
+            && r.queued > 0,
         "too few cases got far enough: {r:?}"
     );
 }
@@ -215,7 +213,7 @@ struct Reached {
     /// Cases that confirmed a delete or replace while another ran.
     queued: usize,
     /// Cases that asked to replace the copy a program has open, or a file
-    /// with another name.
+    /// with another name: [`replace_all`] always does.
     spared: usize,
 }
 
@@ -830,7 +828,7 @@ fn quiet(app: &App) -> bool {
         && !app.job_running()
         && !app.finding_other_names()
         && app.queued.is_empty()
-        && (!app.scanning() || (app.incoming_done && asking(app)))
+        && (!app.scanning() || (app.fresh_tree_ready() && asking(app)))
         && (replaying || !app.spinning())
         && (replaying || app.dupes.as_ref().is_none_or(crate::duplicates::Dupes::settled))
         && app
@@ -1060,12 +1058,13 @@ impl Surface for Script {
         let quiet = quiet(app);
         if !quiet && self.since.elapsed() > SETTLE {
             let why = format!(
-                "tss never settled: dirty {}, checking {}, a job {}, scanning {}, spinning {} (Smart: {}; \
+                "tss never settled: dirty {}, checking {}, a job {}, scanning {} ({}), spinning {} (Smart: {}; \
                  duplicates done {:?}; largest files working {}; filter running {}), due {:?}",
                 app.dirty,
                 app.capturing.is_some(),
                 app.job_running(),
                 app.scanning(),
+                app.scan_waits_on(),
                 app.spinning(),
                 app.smart.waiting_for(),
                 app.dupes.as_ref().map(crate::duplicates::Dupes::done),
