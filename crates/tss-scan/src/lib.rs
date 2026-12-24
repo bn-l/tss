@@ -34,7 +34,7 @@ pub use message::{DirStatus, Message, Operation, error_text};
 pub use runtime::{default_threads, start};
 pub use total::{Total, estimate, volume};
 pub use watchdog::Watchdog;
-pub use worker::{Scan, ScanOptions, Slot, Step, Worker};
+pub use worker::{Held, Scan, ScanOptions, Slot, Step, Worker};
 
 // The fastest backend for the platform, which `tss` scans with (plan,
 // section 4).

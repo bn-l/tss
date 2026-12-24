@@ -53,11 +53,13 @@ pub trait Rescanner {
     /// An id no folder has had.
     fn fresh(&self) -> DirId;
 
-    /// Starts scanning `path` again, its root given `root`.
+    /// Has `path` scanned again, its root given `root`, by a thread of the
+    /// rescanner's: starting a scan, or a thousand, takes the interface's no
+    /// time. One that can't be scanned is closed, as one that can't be read.
     ///
     /// # Errors
     ///
-    /// If the scan's threads can't start.
+    /// If there is no thread to ask: then nothing comes of it.
     fn start(&self, path: PathBuf, root: DirId) -> std::io::Result<()>;
 
     /// Reads `dirs` and what is below them before anything else waiting,

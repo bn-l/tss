@@ -3,17 +3,18 @@
 //! settings, its ids, and into its queue, on whatever backend the first
 //! scan read with: the disk, or the in-memory tree of demo mode and the
 //! benchmarks. One started while another runs joins it, sharing its
-//! threads.
+//! threads. They are started on a thread of the rescanner's own, never the
+//! interface's.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender};
 use tracing::warn;
 use tss_ingest::{Engine, Keep};
-use tss_scan::{Backend, DirId, DirIds, Message, Scan, ScanOptions, Total, queue};
+use tss_scan::{Backend, DirId, DirIds, DirStatus, Held, Message, Operation, Scan, ScanOptions, Total, queue};
 
 use crate::app::{Listed, Rescanner};
 
@@ -24,9 +25,20 @@ pub type Backends<B> = Arc<dyn Fn(&Path) -> io::Result<B> + Send + Sync>;
 /// holds one up, and the others go on.
 const LISTERS: usize = 4;
 
-/// A folder to read, the device it must be on with `-x`, and who to give
-/// its listing to.
-type ListRequest = (PathBuf, Option<u64>, Listed);
+/// How long the thread starting scans waits for another folder before it
+/// lets the scan the last one joined end: the interface asks for a
+/// thousand, one after another, slower than they are read.
+const MORE_WITHIN: Duration = Duration::from_millis(20);
+
+/// A folder to read, and who to give its listing to.
+type ListRequest = (PathBuf, Listed);
+
+/// A folder to scan, the id its root is given, and the ids that one is of.
+struct Asked {
+    path: PathBuf,
+    root: DirId,
+    ids: Arc<DirIds>,
+}
 
 /// What every scan of the tree reads with.
 pub struct ScanSetup<B> {
@@ -65,52 +77,24 @@ pub struct ScanRescanner<B: Backend> {
     /// The ids of the scan rescans belong to: a fresh scan of everything's
     /// once one has started.
     ids: Mutex<Arc<DirIds>>,
+    shared: Arc<Shared<B>>,
+    /// To the thread starting scans, once a folder has been asked for.
+    starter: Mutex<Option<Sender<Asked>>>,
+    /// The threads reading changed folders, once one has been asked for.
+    listers: OnceLock<Option<Sender<ListRequest>>>,
+}
+
+/// What the rescanner's threads share with it.
+struct Shared<B: Backend> {
     send: queue::Sender,
     setup: ScanSetup<B>,
     /// The first scan and every rescan still running, for the user's focus.
     scans: Mutex<Vec<Arc<Scan<B>>>>,
-    /// The rescan the next joins while it runs ([`Scan::add`]): a folder
-    /// gaining a thousand new ones costs one scan's threads, not a
-    /// thousand scans'.
-    joining: Mutex<Option<Arc<Scan<B>>>>,
-    /// The threads reading changed folders, once one has been asked for.
-    listers: OnceLock<Option<Sender<ListRequest>>>,
     /// With `-x`, the device of the folder the tree is of, once asked for.
     top_device: OnceLock<Option<u64>>,
 }
 
-impl<B: Backend> ScanRescanner<B> {
-    /// Rescans of the tree `first` scans, into its queue, `send`.
-    pub fn after(first: &Arc<Scan<B>>, send: queue::Sender, setup: ScanSetup<B>) -> ScanRescanner<B> {
-        ScanRescanner {
-            ids: Mutex::new(first.ids()),
-            send,
-            setup,
-            scans: Mutex::new(vec![Arc::clone(first)]),
-            joining: Mutex::default(),
-            listers: OnceLock::new(),
-            top_device: OnceLock::new(),
-        }
-    }
-
-    /// Rescans of a tree read back with nothing scanned: ids from `next`
-    /// on, past every one the tree has.
-    pub fn loaded(next: DirId, send: queue::Sender, setup: ScanSetup<B>) -> ScanRescanner<B> {
-        ScanRescanner {
-            ids: Mutex::new(Arc::new(DirIds::starting_at(next))),
-            send,
-            setup,
-            scans: Mutex::default(),
-            joining: Mutex::default(),
-            listers: OnceLock::new(),
-            top_device: OnceLock::new(),
-        }
-    }
-
-    fn ids(&self) -> Arc<DirIds> {
-        Arc::clone(&self.ids.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-
+impl<B: Backend> Shared<B> {
     /// With `-x`, the device every folder scanned or read again must be on:
     /// the one the folder the tree is of is on, which a scan of it all stays
     /// on. Read from the disk as it is now, once.
@@ -138,6 +122,122 @@ impl<B: Backend> ScanRescanner<B> {
     }
 }
 
+/// Starts the scans asked for, on a thread of its own: a scan's threads can
+/// take a busy machine a tenth of a second to start, and a thousand folders
+/// at once would hold the interface up for all of it.
+struct Starter<B: Backend> {
+    shared: Arc<Shared<B>>,
+    /// The scan the next folder joins while it runs ([`Scan::add`]): a
+    /// folder gaining a thousand new ones costs one scan's threads, not a
+    /// thousand scans'.
+    scan: Option<Arc<Scan<B>>>,
+    /// Keeps it running while more are to come, else each may find the one
+    /// before read, its scan done, and start one of its own.
+    held: Option<Held<B>>,
+}
+
+impl<B> Starter<B>
+where
+    B: Backend + 'static,
+    B::Dir: 'static,
+    B::Listing: 'static,
+{
+    fn new(shared: Arc<Shared<B>>) -> Starter<B> {
+        Starter {
+            shared,
+            scan: None,
+            held: None,
+        }
+    }
+
+    /// Starts each folder `asked` for, until the rescanner is gone.
+    fn run(mut self, asked: &Receiver<Asked>) {
+        while let Ok(first) = asked.recv() {
+            let mut next = Some(first);
+            while let Some(folder) = next {
+                self.start(folder);
+                next = asked.recv_timeout(MORE_WITHIN).ok();
+            }
+            self.held = None;
+        }
+    }
+
+    /// Has `asked` scanned. If it can't be, it is closed as unreadable, or
+    /// gone: the tree would wait for it forever.
+    fn start(&mut self, asked: Asked) {
+        let root = asked.root;
+        if let Err(e) = self.join_or_begin(asked) {
+            warn!("can't scan a folder: {e}");
+            // Refused only once the interface is gone.
+            let _ = self.shared.send.send(Message::Close {
+                dir: root,
+                status: DirStatus::Unreadable {
+                    error: tss_os::errno::code(&e),
+                    operation: Operation::Open,
+                },
+            });
+        }
+    }
+
+    fn join_or_begin(&mut self, Asked { path, root, ids }: Asked) -> io::Result<()> {
+        let s = &self.shared.setup;
+        let backend = (s.backends)(&path)?;
+        // One begun before a fresh scan of everything numbers its folders as
+        // the tree before did: a folder of the tree after can't join it.
+        if let Some(scan) = self.scan.as_ref().filter(|scan| Arc::ptr_eq(&scan.ids(), &ids)) {
+            if self.held.is_none() {
+                self.held = scan.hold();
+            }
+            if scan.add(backend, path.clone(), root) {
+                return Ok(());
+            }
+        }
+        let options = ScanOptions {
+            stay_on: self.shared.stay_on(),
+            ..s.options.clone()
+        };
+        let scan = Arc::new(Scan::under((s.backends)(&path)?, path, options, ids, root));
+        // Before its threads start, which may read the folder at once.
+        let held = scan.hold();
+        tss_scan::start(Arc::clone(&scan), s.threads, s.stall, self.shared.send.clone())?;
+        self.held = held;
+        self.scan = Some(Arc::clone(&scan));
+        self.shared.keep(scan);
+        Ok(())
+    }
+}
+
+impl<B: Backend> ScanRescanner<B> {
+    /// Rescans of the tree `first` scans, into its queue, `send`.
+    pub fn after(first: &Arc<Scan<B>>, send: queue::Sender, setup: ScanSetup<B>) -> ScanRescanner<B> {
+        ScanRescanner::new(first.ids(), vec![Arc::clone(first)], send, setup)
+    }
+
+    /// Rescans of a tree read back with nothing scanned: ids from `next`
+    /// on, past every one the tree has.
+    pub fn loaded(next: DirId, send: queue::Sender, setup: ScanSetup<B>) -> ScanRescanner<B> {
+        ScanRescanner::new(Arc::new(DirIds::starting_at(next)), Vec::new(), send, setup)
+    }
+
+    fn new(ids: Arc<DirIds>, scans: Vec<Arc<Scan<B>>>, send: queue::Sender, setup: ScanSetup<B>) -> ScanRescanner<B> {
+        ScanRescanner {
+            ids: Mutex::new(ids),
+            shared: Arc::new(Shared {
+                send,
+                setup,
+                scans: Mutex::new(scans),
+                top_device: OnceLock::new(),
+            }),
+            starter: Mutex::default(),
+            listers: OnceLock::new(),
+        }
+    }
+
+    fn ids(&self) -> Arc<DirIds> {
+        Arc::clone(&self.ids.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 impl<B> Rescanner for ScanRescanner<B>
 where
     B: Backend + 'static,
@@ -149,27 +249,25 @@ where
     }
 
     fn start(&self, path: PathBuf, root: DirId) -> io::Result<()> {
-        let s = &self.setup;
-        let mut joining = self.joining.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(scan) = joining.as_ref()
-            && scan.add((s.backends)(&path)?, path.clone(), root)
-        {
-            return Ok(());
-        }
-        let backend = (s.backends)(&path)?;
-        let options = ScanOptions {
-            stay_on: self.stay_on(),
-            ..s.options.clone()
+        let ids = self.ids();
+        let mut starter = self.starter.lock().unwrap_or_else(PoisonError::into_inner);
+        let send = match &*starter {
+            Some(send) => send,
+            None => {
+                let (send, asked) = crossbeam_channel::unbounded();
+                let run = Starter::new(Arc::clone(&self.shared));
+                std::thread::Builder::new()
+                    .name("tss-rescan".into())
+                    .spawn(move || run.run(&asked))?;
+                &*starter.insert(send)
+            }
         };
-        let scan = Arc::new(Scan::under(backend, path, options, self.ids(), root));
-        tss_scan::start(Arc::clone(&scan), s.threads, s.stall, self.send.clone())?;
-        *joining = Some(Arc::clone(&scan));
-        self.keep(scan);
-        Ok(())
+        send.send(Asked { path, root, ids })
+            .map_err(|_| io::Error::other("the thread that starts scans has ended"))
     }
 
     fn focus(&self, dirs: &[DirId]) {
-        let mut scans = self.scans.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut scans = self.shared.scans.lock().unwrap_or_else(PoisonError::into_inner);
         scans.retain(|s| !s.is_done());
         for s in scans.iter() {
             s.focus(dirs);
@@ -180,12 +278,12 @@ where
         let send = self.listers.get_or_init(|| {
             let (send, take) = crossbeam_channel::unbounded::<ListRequest>();
             for i in 0..LISTERS {
-                let (take, backends) = (take.clone(), Arc::clone(&self.setup.backends));
+                let (take, shared) = (take.clone(), Arc::clone(&self.shared));
                 let started = std::thread::Builder::new()
                     .name(format!("tss-list-{i}"))
                     .spawn(move || {
-                        for (path, stay_on, done) in take {
-                            done(listing(&backends, &path, stay_on));
+                        for (path, done) in take {
+                            done(listing(&shared.setup.backends, &path, shared.stay_on()));
                         }
                     });
                 if let Err(e) = started {
@@ -195,26 +293,23 @@ where
             }
             Some(send)
         });
-        let stay_on = self.stay_on();
         let refused = match send {
-            Some(s) => s.send((path, stay_on, done)).err().map(|e| e.0),
-            None => Some((path, stay_on, done)),
+            Some(s) => s.send((path, done)).err().map(|e| e.0),
+            None => Some((path, done)),
         };
         // No thread to read it on: read here, rather than never.
-        if let Some((path, stay_on, done)) = refused {
-            done(listing(&self.setup.backends, &path, stay_on));
+        if let Some((path, done)) = refused {
+            done(listing(&self.shared.setup.backends, &path, self.shared.stay_on()));
         }
     }
 
     fn everything(&self, estimate: Option<u64>) -> io::Result<Engine> {
-        let s = &self.setup;
+        let s = &self.shared.setup;
         let backend = (s.backends)(&s.path)?;
         let scan = Arc::new(Scan::new(backend, s.path.clone(), s.options.clone()));
-        tss_scan::start(Arc::clone(&scan), s.threads, s.stall, self.send.clone())?;
+        tss_scan::start(Arc::clone(&scan), s.threads, s.stall, self.shared.send.clone())?;
+        // Rescans from here on number their folders as the fresh scan does.
         *self.ids.lock().unwrap_or_else(PoisonError::into_inner) = scan.ids();
-        // A rescan under way takes its folders' ids from the tree before:
-        // the next starts afresh, with the fresh scan's.
-        *self.joining.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let mut engine = Engine::new(&s.root, Keep::Tree).with_limit(s.limit);
         // Straight to the engine: the queue's only reader is the thread
         // asking, which a blocking send into a full queue would hang.
@@ -224,7 +319,207 @@ where
             });
         }
         engine.give_batches_back(scan.batches());
-        self.keep(scan);
+        self.shared.keep(scan);
         Ok(engine)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use tss_fakefs::memfs::MemFs;
+    use tss_fakefs::{EntryId, Kind, Shape, Tree};
+
+    use super::*;
+
+    /// A generated tree and its folders that can be read, `most` of them.
+    fn folders(most: usize) -> (Arc<Tree>, Vec<EntryId>) {
+        let sim = Arc::new(tss_fakefs::generate(&Shape::new(3, 2_000)));
+        let folders = sim
+            .ids()
+            .filter(|&id| id != EntryId::ROOT)
+            .filter(|&id| matches!(&sim.entry(id).kind, Kind::Dir(d) if !d.unreadable))
+            .take(most)
+            .collect();
+        (sim, folders)
+    }
+
+    /// What scans of `sim`'s `folders` read with, each named by its place,
+    /// once `before` has let it.
+    fn setup(
+        sim: &Arc<Tree>,
+        folders: &[EntryId],
+        before: impl Fn(usize) -> io::Result<()> + Send + Sync + 'static,
+    ) -> ScanSetup<MemFs> {
+        let (fs, folders) = (MemFs::new(Arc::clone(sim)), folders.to_vec());
+        ScanSetup {
+            options: ScanOptions::default(),
+            threads: 2,
+            stall: Duration::from_secs(10),
+            backends: Arc::new(move |path: &Path| {
+                let i: usize = path.to_str().and_then(|p| p.parse().ok()).expect("its place");
+                before(i)?;
+                Ok(fs.clone().rooted_at(folders[i]))
+            }),
+            path: PathBuf::from("home"),
+            root: b"home".to_vec(),
+            limit: None,
+        }
+    }
+
+    /// How each of `roots` was closed, in their order, once all are.
+    fn closes(receive: &queue::Receiver, roots: &[DirId]) -> Vec<DirStatus> {
+        let mut closed = std::collections::HashMap::new();
+        let mut some = Vec::new();
+        let began = Instant::now();
+        while !roots.iter().all(|r| closed.contains_key(r)) {
+            assert!(began.elapsed() < Duration::from_secs(20), "a folder was never closed");
+            let _ = receive.take(&mut some, Duration::from_millis(10));
+            for m in some.drain(..) {
+                if let Message::Close { dir, status } = m {
+                    assert!(closed.insert(dir, status).is_none(), "{dir:?} closed twice");
+                }
+            }
+        }
+        roots.iter().map(|r| closed[r]).collect()
+    }
+
+    #[test]
+    fn many_folders_started_one_after_another_are_read_by_one_scan_however_soon_each_is_done() {
+        // Arrange
+        let (sim, folders) = folders(20);
+        let (send, receive) = queue::bounded(1 << 20);
+        let rescanner = ScanRescanner::loaded(DirId(1_000_000), send, setup(&sim, &folders, |_| Ok(())));
+        let mut starter = Starter::new(Arc::clone(&rescanner.shared));
+
+        // Act: each started once the one before has long been read.
+        let mut used: Vec<Arc<Scan<MemFs>>> = Vec::new();
+        let mut roots = Vec::new();
+        for i in 0..folders.len() {
+            let root = rescanner.fresh();
+            starter.start(Asked {
+                path: PathBuf::from(i.to_string()),
+                root,
+                ids: rescanner.ids(),
+            });
+            roots.push(root);
+            let scan = starter.scan.clone().expect("a scan");
+            if !used.iter().any(|s| Arc::ptr_eq(s, &scan)) {
+                used.push(scan);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let done_before = used[0].is_done();
+        starter.held = None;
+        let status = closes(&receive, &roots);
+        let began = Instant::now();
+        while !used[0].is_done() && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Assert: one scan, which ended once let go, each folder read.
+        assert_eq!(used.len(), 1, "scans started");
+        assert!(!done_before, "the scan ended with more to come");
+        assert!(used[0].is_done(), "the scan never ended");
+        assert_eq!(status, vec![DirStatus::Listed; folders.len()]);
+    }
+
+    #[test]
+    fn asking_for_folders_waits_for_nothing_however_long_starting_them_takes() {
+        // Arrange: a machine on which the first scan starts only once it is
+        // let, or 10 s have passed.
+        let (sim, folders) = folders(20);
+        let (let_go, held) = crossbeam_channel::bounded::<()>(0);
+        let wait = move |i| {
+            if i == 0 {
+                let _ = held.recv_timeout(Duration::from_secs(10));
+            }
+            Ok(())
+        };
+        let (send, receive) = queue::bounded(1 << 20);
+        let rescanner = ScanRescanner::loaded(DirId(1_000_000), send, setup(&sim, &folders, wait));
+
+        // Act
+        let began = Instant::now();
+        let roots: Vec<DirId> = (0..folders.len())
+            .map(|i| {
+                let root = rescanner.fresh();
+                rescanner.start(PathBuf::from(i.to_string()), root).expect("asked");
+                root
+            })
+            .collect();
+        let took = began.elapsed();
+        drop(let_go);
+
+        // Assert: asked for before any was started, and all read once let.
+        assert!(took < Duration::from_secs(5), "asking took {took:?}");
+        assert_eq!(closes(&receive, &roots), vec![DirStatus::Listed; folders.len()]);
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_scanned_is_closed_with_why_and_those_after_it_are_read() {
+        // Arrange: of four folders, one isn't let in, and one has gone.
+        let (sim, folders) = folders(4);
+        let (send, receive) = queue::bounded(1 << 20);
+        let refuse = |i| match i {
+            1 => Err(io::Error::from_raw_os_error(tss_os::errno::ACCESS)),
+            2 => Err(io::ErrorKind::NotFound.into()),
+            _ => Ok(()),
+        };
+        let rescanner = ScanRescanner::loaded(DirId(1_000_000), send, setup(&sim, &folders, refuse));
+
+        // Act
+        let roots: Vec<DirId> = (0..folders.len())
+            .map(|i| {
+                let root = rescanner.fresh();
+                rescanner.start(PathBuf::from(i.to_string()), root).expect("asked");
+                root
+            })
+            .collect();
+
+        // Assert
+        let unreadable = |error| DirStatus::Unreadable {
+            error,
+            operation: Operation::Open,
+        };
+        assert_eq!(
+            closes(&receive, &roots),
+            [
+                DirStatus::Listed,
+                unreadable(tss_os::errno::ACCESS),
+                unreadable(tss_os::errno::NOT_FOUND),
+                DirStatus::Listed,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_folder_numbered_as_a_fresh_scan_does_never_joins_a_scan_from_before_it() {
+        // Arrange: a scan under way, kept going, that numbers as before.
+        let (sim, folders) = folders(2);
+        let (send, receive) = queue::bounded(1 << 20);
+        let rescanner = ScanRescanner::loaded(DirId(1_000_000), send, setup(&sim, &folders, |_| Ok(())));
+        let mut starter = Starter::new(Arc::clone(&rescanner.shared));
+        let (before, after) = (rescanner.ids(), Arc::new(DirIds::starting_at(DirId(5_000_000))));
+        let ask = |i: usize, ids: &Arc<DirIds>| Asked {
+            path: PathBuf::from(i.to_string()),
+            root: ids.next(),
+            ids: Arc::clone(ids),
+        };
+        let (first, second) = (ask(0, &before), ask(1, &after));
+        let roots = [first.root, second.root];
+
+        // Act
+        starter.start(first);
+        let old = starter.scan.clone().expect("a scan");
+        starter.start(second);
+        let new = starter.scan.clone().expect("a scan");
+        let status = closes(&receive, &roots);
+
+        // Assert: a scan of its own, by its own numbers; the old one let go.
+        assert!(!Arc::ptr_eq(&old, &new), "it joined the scan from before");
+        assert!(Arc::ptr_eq(&new.ids(), &after));
+        assert_eq!(status, [DirStatus::Listed; 2]);
     }
 }

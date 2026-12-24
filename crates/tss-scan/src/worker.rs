@@ -451,11 +451,8 @@ impl<B: Backend> Scan<B> {
         if self.stuck.load(Ordering::Acquire) > 0 {
             return false;
         }
-        if self
-            .outstanding
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then_some(n + 1))
-            .is_err()
-        {
+        // The folder's own task, finished once it is read.
+        if !self.one_more() {
             return false;
         }
         self.openers
@@ -464,6 +461,22 @@ impl<B: Backend> Scan<B> {
             .insert(root, opener);
         self.shared.push(Task::Open(self.waiting(root, 0, From::Root(path), 0)));
         true
+    }
+
+    /// Keeps the scan going, its workers waiting, though all it was given
+    /// is read, until what this gives is dropped: folders added one after
+    /// another each find it under way, however soon the one before is
+    /// read. None once it is done.
+    pub fn hold(self: &Arc<Self>) -> Option<Held<B>> {
+        self.one_more().then(|| Held(Arc::clone(self)))
+    }
+
+    /// Counts one more task to finish; false, and none counted, once the
+    /// scan is done.
+    fn one_more(&self) -> bool {
+        self.outstanding
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then_some(n + 1))
+            .is_ok()
     }
 
     /// Counts the calls stuck now from what the watchdog says, `m`.
@@ -556,6 +569,12 @@ impl<B: Backend> Scan<B> {
             self.outstanding.fetch_sub(dec, Ordering::AcqRel);
         }
         true
+    }
+
+    /// A worker made ([`Scan::worker`]) got no thread to run on: those that
+    /// wait for a folder to be closed must not wait for it.
+    pub(crate) fn worker_never_ran(&self) {
+        self.live_workers.fetch_sub(1, Ordering::AcqRel);
     }
 
     fn worker_resumed(&self) {
@@ -661,6 +680,15 @@ impl<B: Backend> Scan<B> {
     pub fn slots(&self) -> Vec<Arc<Slot>> {
         let workers = self.workers.read().expect("no worker panics holding the list");
         workers.iter().map(|m| Arc::clone(&m.slot)).collect()
+    }
+}
+
+/// Keeps a scan going until dropped ([`Scan::hold`]).
+pub struct Held<B: Backend>(Arc<Scan<B>>);
+
+impl<B: Backend> Drop for Held<B> {
+    fn drop(&mut self) {
+        self.0.outstanding.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

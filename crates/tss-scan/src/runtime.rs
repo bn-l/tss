@@ -58,9 +58,14 @@ fn threads_for(cores: usize, macos: bool) -> usize {
     if macos { 16 } else { (3 * cores).clamp(4, 48) }
 }
 
-/// Starts `threads` workers on `scan`, and a watchdog that reports calls
-/// lasting `stall_timeout` or longer. Every message goes to `send`. The
-/// threads end once the scan is done, or once `send`'s receiver is gone.
+/// Starts `threads` workers on `scan`, or as many as the machine gives, and
+/// a watchdog that reports calls lasting `stall_timeout` or longer. Every
+/// message goes to `send`. The threads end once the scan is done, or once
+/// `send`'s receiver is gone.
+///
+/// # Errors
+///
+/// If not one worker can start: nothing was read, and nothing sent.
 pub fn start<B>(scan: Arc<Scan<B>>, threads: usize, stall_timeout: Duration, send: Sender) -> io::Result<()>
 where
     B: Backend + 'static,
@@ -68,15 +73,30 @@ where
     B::Listing: 'static,
 {
     let start = Instant::now();
-    let threads = threads.max(1);
-    for i in 0..threads {
-        spawn(&scan, &send, format!("tss-scan-{i}"), i as u64 + 1)?;
-    }
+    let threads = as_many(threads, |i| spawn(&scan, &send, format!("tss-scan-{i}"), i as u64 + 1))?;
     let dog = Watchdog::new(stall_timeout);
-    thread::Builder::new()
+    let watched = thread::Builder::new()
         .name("tss-watchdog".into())
-        .spawn(move || watch(&scan, dog, &send, start, threads, stall_timeout))?;
+        .spawn(move || watch(&scan, dog, &send, start, threads, stall_timeout));
+    if let Err(e) = watched {
+        // Its workers are reading: it goes on without.
+        warn!("can't start the scan's watchdog, so a stuck folder won't be noticed: {e}");
+    }
     Ok(())
+}
+
+/// Starts `wanted` threads with `start`, at least one, or as many as can
+/// be: how many. An error only if the first can't, as once one has started
+/// the scan is under way.
+fn as_many(wanted: usize, mut start: impl FnMut(usize) -> io::Result<()>) -> io::Result<usize> {
+    start(0)?;
+    for i in 1..wanted {
+        if let Err(e) = start(i) {
+            warn!(wanted, started = i, "can't start every scan thread: {e}");
+            return Ok(i);
+        }
+    }
+    Ok(wanted.max(1))
 }
 
 /// Starts a worker on `scan` on a thread called `name`.
@@ -87,11 +107,14 @@ where
     B::Listing: 'static,
 {
     let worker = scan.worker(seed);
-    let (scan, send) = (Arc::clone(scan), send.clone());
-    thread::Builder::new()
+    let (reads, send) = (Arc::clone(scan), send.clone());
+    let started = thread::Builder::new()
         .name(name)
-        .spawn(move || work(&scan, worker, &send))?;
-    Ok(())
+        .spawn(move || work(&reads, worker, &send));
+    if started.is_err() {
+        scan.worker_never_ran();
+    }
+    started.map(drop)
 }
 
 fn work<B: Backend>(scan: &Scan<B>, mut worker: Worker<B>, send: &Sender) {
@@ -184,7 +207,7 @@ fn watch<B>(
 
 #[cfg(test)]
 mod tests {
-    use super::threads_for;
+    use super::{as_many, threads_for};
 
     #[test]
     fn a_mac_scans_with_sixteen_threads_elsewhere_three_a_core_from_four_to_forty_eight() {
@@ -195,5 +218,26 @@ mod tests {
         assert_eq!(threads_for(1, false), 4);
         assert_eq!(threads_for(4, false), 12);
         assert_eq!(threads_for(64, false), 48);
+    }
+
+    #[test]
+    fn a_scan_goes_on_with_the_threads_it_got_and_fails_only_with_none() {
+        // Arrange: a machine that gives so many threads and no more.
+        let gives = |most: usize| {
+            move |i: usize| {
+                if i < most {
+                    Ok(())
+                } else {
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                }
+            }
+        };
+
+        // Act and assert: all, some, none; and one where none were asked for.
+        assert_eq!(as_many(4, gives(9)).expect("started"), 4);
+        assert_eq!(as_many(4, gives(3)).expect("started"), 3);
+        assert_eq!(as_many(4, gives(1)).expect("started"), 1);
+        assert!(as_many(4, gives(0)).is_err());
+        assert_eq!(as_many(0, gives(9)).expect("started"), 1);
     }
 }

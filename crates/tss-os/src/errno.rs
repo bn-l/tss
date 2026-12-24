@@ -19,6 +19,19 @@ pub const ACCESS: i32 = libc::EACCES;
 #[cfg(not(unix))]
 pub const ACCESS: i32 = 5;
 
+/// Nothing there: `ENOENT`, and `ERROR_FILE_NOT_FOUND`, alike.
+pub const NOT_FOUND: i32 = 2;
+
+/// The OS's code for `e`. One tss made itself has none: that of nothing
+/// there, if it says so, else -1.
+pub fn code(e: &std::io::Error) -> i32 {
+    match (e.raw_os_error(), e.kind()) {
+        (Some(code), _) => code,
+        (None, std::io::ErrorKind::NotFound) => NOT_FOUND,
+        (None, _) => -1,
+    }
+}
+
 /// Whether `e` says the file system can't do what was asked at all. macOS
 /// says so by a code of its own, `ENOTSUP`, which Rust gives no kind.
 pub fn unsupported(e: &std::io::Error) -> bool {
