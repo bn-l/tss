@@ -115,7 +115,7 @@ pub fn open_up(dir: impl std::os::fd::AsFd) -> io::Result<Option<WasMode>> {
     if wanted == was || st.st_uid != rustix::process::geteuid().as_raw() {
         return Ok(None);
     }
-    rustix::fs::fchmod(&dir, wanted)?;
+    set_mode(&dir, wanted)?;
     Ok(Some(WasMode(was)))
 }
 
@@ -126,7 +126,22 @@ pub fn open_up(dir: impl std::os::fd::AsFd) -> io::Result<Option<WasMode>> {
 /// If it can't be set.
 #[cfg(unix)]
 pub fn close_up(dir: impl std::os::fd::AsFd, was: WasMode) -> io::Result<()> {
-    Ok(rustix::fs::fchmod(dir, was.0)?)
+    Ok(set_mode(dir, was.0)?)
+}
+
+/// Sets the mode of the open folder `dir`. Linux doesn't by a handle opened
+/// only to name it (`O_PATH`), as `cap-std` opens folders there: it does by
+/// that handle's entry in `/proc`, which leads to the very folder open.
+#[cfg(unix)]
+fn set_mode(dir: impl std::os::fd::AsFd, mode: rustix::fs::Mode) -> rustix::io::Result<()> {
+    let set = rustix::fs::fchmod(&dir, mode);
+    #[cfg(target_os = "linux")]
+    if set == Err(rustix::io::Errno::BADF) {
+        use std::os::fd::AsRawFd;
+        let entry = format!("/proc/self/fd/{}", dir.as_fd().as_raw_fd());
+        return rustix::fs::chmod(entry, mode);
+    }
+    set
 }
 
 /// Opens `path` for appending, and reading what it holds, creating it with
