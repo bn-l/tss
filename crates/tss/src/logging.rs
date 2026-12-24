@@ -46,7 +46,7 @@ pub fn start(path: &Path, level: LevelFilter) -> Option<WorkerGuard> {
         }
         Err(e) => {
             let said = fill(STRINGS.cli.log_failed, &[("path", &path.display()), ("error", &e)]);
-            eprintln!("{said}");
+            complain(&said);
             None
         }
     }
@@ -85,6 +85,13 @@ impl<W: Write> Write for OneLine<W> {
     }
 }
 
+/// Says `what` on standard error, if anybody is there to be told: once the
+/// terminal has gone, its window closed or its connection dropped,
+/// `eprintln!` panics.
+pub fn complain(what: &str) {
+    let _ = writeln!(std::io::stderr(), "{what}");
+}
+
 /// Logs every panic. A panic on the main thread is a crash: it also writes
 /// a report with a backtrace into `dir` and says where on stderr. A panic
 /// on a scan thread is caught, and the folder it was reading is reported as
@@ -105,14 +112,11 @@ pub fn panic_hook(dir: PathBuf) {
             .and_then(|()| tss_os::fs::create_new_private(&report))
             .and_then(|mut f| f.write_all(text.as_bytes()));
         match written {
-            Ok(()) => eprintln!(
-                "{}",
-                fill(
-                    STRINGS.cli.crashed_report,
-                    &[("info", info), ("path", &report.display())]
-                )
-            ),
-            Err(_) => eprintln!("{}", fill(STRINGS.cli.crashed, &[("info", info)])),
+            Ok(()) => complain(&fill(
+                STRINGS.cli.crashed_report,
+                &[("info", info), ("path", &report.display())],
+            )),
+            Err(_) => complain(&fill(STRINGS.cli.crashed, &[("info", info)])),
         }
     }));
 }

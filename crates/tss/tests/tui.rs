@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,8 @@ struct Session {
     screen: Arc<Mutex<vt100::Parser>>,
     raw: Arc<Mutex<Vec<u8>>>,
     keys: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// The terminal is to close at the next thing tss draws.
+    closing: Arc<AtomicBool>,
     child: Box<dyn Child + Send + Sync>,
     _dir: tempfile::TempDir,
 }
@@ -102,14 +105,6 @@ impl Session {
         colours: Option<&'static [u8]>,
         answers: bool,
     ) -> Session {
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: ROWS,
-                cols: COLS,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .expect("a pseudo-terminal");
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_tss"));
         cmd.args(args);
         let state = |name: &str| dir.path().join(name);
@@ -127,6 +122,25 @@ impl Session {
         for (k, v) in env {
             cmd.env(k, v);
         }
+        Session::in_terminal(cmd, dir, colours, answers)
+    }
+
+    /// `cmd` in a pseudo-terminal that answers as [`Session::run_answering`]
+    /// says, keeping `dir` for as long as it is looked at.
+    fn in_terminal(
+        cmd: CommandBuilder,
+        dir: tempfile::TempDir,
+        colours: Option<&'static [u8]>,
+        answers: bool,
+    ) -> Session {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: ROWS,
+                cols: COLS,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("a pseudo-terminal");
         let child = pair.slave.spawn_command(cmd).expect("tss starts");
         drop(pair.slave);
         let screen = Arc::new(Mutex::new(vt100::Parser::new(
@@ -138,12 +152,14 @@ impl Session {
         let keys = Arc::new(Mutex::new(pair.master.take_writer().expect("the keyboard")));
         let mut reader = pair.master.try_clone_reader().expect("the screen");
         let (screen2, raw2, keys2) = (Arc::clone(&screen), Arc::clone(&raw), Arc::clone(&keys));
+        let closing = Arc::new(AtomicBool::new(false));
+        let closed = Arc::clone(&closing);
         std::thread::spawn(move || {
             let _master = pair.master;
             let mut buf = [0u8; 65_536];
             let (mut answered, mut said_colours) = (0, false);
             while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 {
+                if n == 0 || closed.load(Ordering::Relaxed) {
                     break;
                 }
                 screen2.lock().expect("the screen").process(&buf[..n]);
@@ -171,6 +187,7 @@ impl Session {
             screen,
             raw,
             keys,
+            closing,
             child,
             _dir: dir,
         }
@@ -217,8 +234,13 @@ impl Session {
 
     /// Waits up to 10 s for the screen to show `what`.
     fn wait_for(&self, what: &str) {
+        self.wait_up_to(Duration::from_secs(10), what);
+    }
+
+    /// Waits up to `limit` for the screen to show `what`.
+    fn wait_up_to(&self, limit: Duration, what: &str) {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(10) {
+        while start.elapsed() < limit {
             if self.text().contains(what) {
                 return;
             }
@@ -230,6 +252,16 @@ impl Session {
     fn press(&self, keys: &[u8]) {
         self.keys.lock().expect("the keyboard").write_all(keys).expect("a key");
         std::thread::sleep(Duration::from_millis(120));
+    }
+
+    /// Closes the terminal, as closing its window does, or a connection
+    /// that drops.
+    fn hang_up(&self) {
+        self.closing.store(true, Ordering::Relaxed);
+        // Drawn again for it, tss shows the thread reading it the way out,
+        // the terminal closing behind it.
+        self.press(b"?");
+        *self.keys.lock().expect("the keyboard") = Box::new(std::io::sink());
     }
 
     /// Waits up to 5 s for tss to end; its exit code.
@@ -1726,4 +1758,52 @@ fn the_terminals_colours_said_too_late_are_never_taken_as_keys() {
     }
     assert!(!log.contains("shell"), "a shell was opened:\n{log}");
     assert_eq!(code, 0);
+}
+
+#[test]
+fn a_terminal_that_closes_ends_tss_without_a_crash_and_what_it_saves_as_it_ends_is_whole() {
+    // Arrange: a folder moved to the Trash since the scan was saved, so it
+    // is saved again as tss ends.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let tree = fs::canonicalize(dir.path()).expect("its real path").join("tree");
+    for d in 0..40 {
+        fs::create_dir_all(tree.join(format!("d{d:02}"))).expect("a folder");
+        fs::write(tree.join(format!("d{d:02}/f.bin")), vec![1u8; 10_000 * (40 - d)]).expect("a file");
+    }
+    let state = tempfile::tempdir().expect("state");
+    let state_path = state.path().to_owned();
+    let path = tree.to_string_lossy().into_owned();
+    let mut s = Session::run(state, &["--tab", "ncdu", &path], &[]);
+    wait_logged(&s, "the scan finished");
+    s.wait_for("d00");
+    s.press(b"d");
+    s.wait_for("y  move");
+    s.press(b"y");
+    s.wait_for("moved 1 item");
+
+    // Act
+    s.hang_up();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = s.child.try_wait().expect("its status") {
+            break status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "still running:\n{}", s.log());
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    // Assert
+    assert_eq!(status.signal(), None, "tss crashed as it ended:\n{}", s.log());
+    assert!(s.log().contains("the interface closed"), "{}", s.log());
+    assert!(!s.log().contains("panic"), "{}", s.log());
+    assert!(!tree.join("d00").exists(), "d00 wasn't moved");
+    #[cfg(target_os = "macos")]
+    {
+        let saved = snapshots(&state_path.join("cache"));
+        let saved = saved.first().expect("the scan was saved");
+        let reopened = every_folder(&[std::ffi::OsStr::new("-f"), saved.as_os_str()]);
+        assert_eq!(reopened, every_folder(&[tree.as_os_str()]), "the saved scan");
+    }
+    #[cfg(not(target_os = "macos"))]
+    drop(state_path);
 }

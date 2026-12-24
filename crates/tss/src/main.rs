@@ -5,6 +5,9 @@
 //! results instead. Exit codes follow `du`: 0 when everything was read, 1
 //! when some folders couldn't be, 2 for errors such as an unreadable root.
 
+// It panics once the terminal has gone: `logging::complain` doesn't.
+#![deny(clippy::print_stderr)]
+
 mod cli;
 #[cfg(debug_assertions)]
 mod demo;
@@ -64,7 +67,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             error!("{e:#}");
-            eprintln!("{}", fill(STRINGS.cli.error, &[("error", &format!("{e:#}"))]));
+            logging::complain(&fill(STRINGS.cli.error, &[("error", &format!("{e:#}"))]));
             ExitCode::from(2)
         }
     }
@@ -98,7 +101,7 @@ fn run(
     }
     for w in &problems.warnings {
         warn!("{w}");
-        eprintln!("{}", fill(STRINGS.cli.error, &[("error", w)]));
+        logging::complain(&fill(STRINGS.cli.error, &[("error", w)]));
     }
     eyre::ensure!(problems.errors.is_empty(), problems.errors.join("\n"));
     logging::started(matches, &settings);
@@ -192,7 +195,7 @@ fn run(
                         for (path, why) in &report.failed {
                             code = code.max(1);
                             let path = names::escape(&names::to_bytes(path.as_os_str())).into_owned();
-                            eprintln!("{}", fill(STRINGS.cli.couldnt_read, &[("path", &path), ("why", why)]));
+                            logging::complain(&fill(STRINGS.cli.couldnt_read, &[("path", &path), ("why", why)]));
                         }
                         printer
                             .as_mut()
@@ -210,7 +213,7 @@ fn run(
             }
             Err(e) => {
                 error!("{e}");
-                eprintln!("{}", fill(STRINGS.cli.error, &[("error", &e)]));
+                logging::complain(&fill(STRINGS.cli.error, &[("error", &e)]));
                 code = 2;
             }
         }
@@ -293,14 +296,15 @@ fn interact(
             },
         )
     }));
-    tss_tui::run(app, receive).wrap_err(STRINGS.cli.running)?;
-    // A snapshot cut off by exiting would be lost: the one before stays.
+    let ran = tss_tui::run(app, receive).wrap_err(STRINGS.cli.running);
+    // However it ended. A snapshot cut off by exiting would be lost: the
+    // one before stays.
     for save in std::mem::take(&mut *saves.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
         let _ = save.join();
     }
     // So would the hashes a search was saving as it stopped.
     hashes.settle(Duration::from_secs(10));
-    Ok(ExitCode::SUCCESS)
+    ran.map(|()| ExitCode::SUCCESS)
 }
 
 /// What the interface opens on, worked out once it is on screen: the saved
@@ -540,7 +544,7 @@ pub(crate) fn say_folded(tree: &tss_tree::Tree) {
     if count > 0 {
         let said = fill(STRINGS.cli.export_folded, &[("count", &count)]);
         warn!("{said}");
-        eprintln!("{}", fill(STRINGS.cli.error, &[("error", &said)]));
+        logging::complain(&fill(STRINGS.cli.error, &[("error", &said)]));
     }
 }
 
@@ -650,7 +654,7 @@ fn say_unreadable(unreadable: &[tss_ingest::Unreadable]) {
                 ("why", &error_text(u.error)),
             ],
         );
-        eprintln!("{said}");
+        logging::complain(&said);
     }
 }
 

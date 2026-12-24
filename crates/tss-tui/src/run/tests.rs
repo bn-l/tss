@@ -317,48 +317,138 @@ fn until(done: impl Fn() -> bool) {
     }
 }
 
+/// Six folders, `junk0` to `junk5`, being moved to a stand-in Trash, one at
+/// a time as a permit lets each through.
+struct Going {
+    dir: tempfile::TempDir,
+    root: PathBuf,
+    journal: PathBuf,
+    permit: std::sync::mpsc::Sender<()>,
+    app: App,
+}
+
+impl Going {
+    fn six() -> Going {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("home");
+        for i in 0..6 {
+            std::fs::create_dir_all(root.join(format!("junk{i}"))).expect("a folder");
+            std::fs::write(root.join(format!("junk{i}/f")), vec![i; 9_000]).expect("a file");
+        }
+        let journal = dir.path().join("journal.jsonl");
+        let (permit, permits) = std::sync::mpsc::channel::<()>();
+        let permits = Mutex::new(permits);
+        let (engine, _) = crate::testing::on_disk(&root);
+        let mut app = App::new(engine, Options::default()).with_changes(crate::delete::Changes {
+            deleter: Some(Arc::new(tss_delete::Deleter::new(
+                tss_delete::Mode::Folder(dir.path().join("trash")),
+                tss_delete::Protect::new(None, &root, &[]),
+                tss_delete::Journal::at(journal.clone()),
+            ))),
+            replacer: None,
+            between: Some(Arc::new(move || {
+                let _ = permits.lock().expect("the permits").recv();
+            })),
+        });
+        let items: Vec<crate::model::Item> = {
+            let tree = app.tree().expect("a tree");
+            (0..6)
+                .filter_map(|i| crate::model::dir_at(tree, &root.join(format!("junk{i}"))))
+                .map(crate::model::Item::Dir)
+                .collect()
+        };
+        crate::delete::ask_for(&mut app, items, Vec::new(), crate::delete::Asking::Trash);
+        let mut buf = Buffer::empty(AREA);
+        let start = Instant::now();
+        while app.deleting.is_none() && start.elapsed() < Duration::from_secs(5) {
+            app.tick();
+            crate::frame::render(&mut app, &mut buf, AREA);
+            app.handle(&Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.deleting.is_some(), "the delete never started");
+        Going {
+            dir,
+            root,
+            journal,
+            permit,
+            app,
+        }
+    }
+}
+
+/// A surface in memory until it goes, as a terminal does when its window
+/// is closed or the connection to it drops: nothing can be drawn then.
+struct Closing {
+    surface: Headless,
+    gone: Arc<AtomicBool>,
+}
+
+impl Surface for Closing {
+    fn draw(&mut self, app: &mut App) -> io::Result<()> {
+        if self.gone.load(Ordering::Relaxed) {
+            return Err(io::Error::other("the terminal is gone"));
+        }
+        self.surface.draw(app)
+    }
+
+    fn carry_out(&mut self, app: &mut App) -> io::Result<()> {
+        self.surface.carry_out(app)
+    }
+}
+
+#[test]
+fn a_terminal_gone_during_a_delete_stops_it_after_the_item_in_hand_and_leaves_nothing_to_recover() {
+    // Arrange
+    let going = Going::six();
+    let (root, permit) = (going.root.clone(), going.permit);
+    let gone = Arc::new(AtomicBool::new(false));
+    let mut surface = Closing {
+        surface: Headless::new(AREA),
+        gone: Arc::clone(&gone),
+    };
+    let (send, receive) = queue::bounded(64);
+    let (keys, events) = crossbeam_channel::unbounded();
+    let waker = receive.waker();
+
+    // Act: two folders go; then the terminal does, found out at the next
+    // frame, a key's; then the delete is let on.
+    let beside = std::thread::spawn(move || {
+        permit.send(()).expect("a permit");
+        permit.send(()).expect("a permit");
+        until(|| junk_left(&root) == 4);
+        gone.store(true, Ordering::Relaxed);
+        let down = Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        keys.send((Instant::now(), down)).expect("the loop listens");
+        waker.wake();
+        std::thread::sleep(Duration::from_millis(300));
+        for _ in 0..4 {
+            let _ = permit.send(());
+        }
+        keys
+    });
+    let ran = run_on(going.app, receive, &events, &mut surface);
+    let at_the_end = junk_left(&going.root);
+    let left_open = std::fs::read_to_string(&going.journal).unwrap_or_default();
+    drop(beside.join().expect("the script ran"));
+    std::thread::sleep(Duration::from_millis(300));
+    drop(send);
+
+    // Assert: the loop says why it ended, the delete ended before it did,
+    // and nothing went on without it.
+    assert!(ran.is_err(), "the loop went on without a terminal");
+    assert_eq!(at_the_end, 4, "folders left as tss ended");
+    assert_eq!(junk_left(&going.root), 4, "folders left after tss ended");
+    assert_eq!(left_open, "", "left for --recover");
+}
+
 #[test]
 fn q_during_a_delete_asks_first_then_stops_after_the_item_in_hand_and_leaves_the_rest_alone_for_good() {
     // Arrange: six folders being moved to a stand-in Trash, one at a time
     // as a gate lets each through; the dialog confirmed before the loop.
-    let dir = tempfile::tempdir().expect("a temporary folder");
-    let root = dir.path().join("home");
-    for i in 0..6 {
-        std::fs::create_dir_all(root.join(format!("junk{i}"))).expect("a folder");
-        std::fs::write(root.join(format!("junk{i}/f")), vec![i; 9_000]).expect("a file");
-    }
-    let journal = dir.path().join("journal.jsonl");
-    let (permit, permits) = std::sync::mpsc::channel::<()>();
-    let permits = Mutex::new(permits);
-    let (engine, _) = crate::testing::on_disk(&root);
-    let mut app = App::new(engine, Options::default()).with_changes(crate::delete::Changes {
-        deleter: Some(Arc::new(tss_delete::Deleter::new(
-            tss_delete::Mode::Folder(dir.path().join("trash")),
-            tss_delete::Protect::new(None, &root, &[]),
-            tss_delete::Journal::at(journal.clone()),
-        ))),
-        replacer: None,
-        between: Some(Arc::new(move || {
-            let _ = permits.lock().expect("the permits").recv();
-        })),
-    });
-    let items: Vec<crate::model::Item> = {
-        let tree = app.tree().expect("a tree");
-        (0..6)
-            .filter_map(|i| crate::model::dir_at(tree, &root.join(format!("junk{i}"))))
-            .map(crate::model::Item::Dir)
-            .collect()
-    };
-    crate::delete::ask_for(&mut app, items, Vec::new(), crate::delete::Asking::Trash);
-    let mut buf = Buffer::empty(AREA);
-    let start = Instant::now();
-    while app.deleting.is_none() && start.elapsed() < Duration::from_secs(5) {
-        app.tick();
-        crate::frame::render(&mut app, &mut buf, AREA);
-        app.handle(&Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)));
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(app.deleting.is_some(), "the delete never started");
+    let going = Going::six();
+    let (dir, root, journal, permit) = (going.dir, going.root, going.journal, going.permit);
+    let app = going.app;
     let (send, receive) = queue::bounded(64);
     let (keys, events) = crossbeam_channel::unbounded();
     let waker = receive.waker();

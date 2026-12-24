@@ -12,6 +12,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Stdout, Write, stdout};
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -224,7 +225,9 @@ pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// If `surface` fails.
+/// If `surface` fails, as a terminal does once its window is closed or the
+/// connection to it drops: what was under way is wound down first, as when
+/// the user quits.
 pub fn run_on(
     mut app: App,
     messages: queue::Receiver,
@@ -232,6 +235,27 @@ pub fn run_on(
     surface: &mut impl Surface,
 ) -> io::Result<App> {
     let start = Instant::now();
+    let ran = go_round(&mut app, start, messages, events, surface);
+    if let Err(e) = &ran {
+        warn!("the terminal can't be drawn to any more; closing: {e}");
+    }
+    app.quitting();
+    info!(seconds = start.elapsed().as_secs_f64(), "the interface closed");
+    // The peak of the whole run, which the OS keeps.
+    if let Some(usage) = tss_os::usage::now() {
+        crate::telemetry::log("memory as the interface closed", &usage, None);
+    }
+    ran.map(|()| app)
+}
+
+/// Goes round the loop until it is to end.
+fn go_round(
+    app: &mut App,
+    start: Instant,
+    messages: queue::Receiver,
+    events: &Receiver<(Instant, Event)>,
+    surface: &mut impl Surface,
+) -> io::Result<()> {
     let mut pending: VecDeque<Message> = VecDeque::new();
     let mut taken = Vec::new();
     let mut scan_open = true;
@@ -256,7 +280,7 @@ pub fn run_on(
             summarised = app.now;
             summarise();
         }
-        window.tick(&mut app, &pending, messages.load());
+        window.tick(app, &pending, messages.load());
         // Whether this pass did anything: read input, applied the scan's
         // messages, or changed the tree.
         let mut did = false;
@@ -282,16 +306,15 @@ pub fn run_on(
             app.quit = true;
         }
         if app.quit {
-            app.quitting();
-            break;
+            return Ok(());
         }
-        surface.carry_out(&mut app)?;
+        surface.carry_out(app)?;
         // A shell, or the file manager, held the loop up for as long as it
         // ran: what follows goes by the clock as it is now.
         app.now = start.elapsed().as_secs_f64();
-        jobs::timed("deleting", || crate::delete::poll(&mut app));
-        jobs::timed("replacing", || crate::duplicates::replacing::poll(&mut app));
-        crate::quitting::poll(&mut app);
+        jobs::timed("deleting", || crate::delete::poll(app));
+        jobs::timed("replacing", || crate::duplicates::replacing::poll(app));
+        crate::quitting::poll(app);
         // A big folder sorted aside, put in, may be the one on screen.
         if app.scanning_engine().take_aside() {
             shown = Shown::Screen;
@@ -321,7 +344,7 @@ pub fn run_on(
         let slice = Instant::now();
         while slice.elapsed() < SLICE {
             if let Some(m) = pending.pop_front() {
-                shown = shown.max(shown_by(&app, &m));
+                shown = shown.max(shown_by(app, &m));
                 jobs::timed(kind(&m), || app.scanning_engine().apply(m));
                 did = true;
                 continue;
@@ -348,7 +371,7 @@ pub fn run_on(
             Shown::Nothing => None,
         };
         if frame_in.is_some_and(|d| d <= 0.0) {
-            jobs::timed("frame", || surface.draw(&mut app))?;
+            jobs::timed("frame", || surface.draw(app))?;
             timings.frame();
             last_frame = app.now;
             shown = Shown::Nothing;
@@ -359,7 +382,7 @@ pub fn run_on(
         }
         let due_in = [frame_in, app.wake_in()].into_iter().flatten().reduce(f64::min);
         let wait = due_in.map_or(Duration::from_secs(3600), |d| Duration::from_secs_f64(d.max(0.0)));
-        spin.pass(&mut app, !did && wait < NO_WAIT);
+        spin.pass(app, !did && wait < NO_WAIT);
         let waiting = Instant::now();
         if scan_open {
             let took = messages.take(&mut taken, wait);
@@ -378,16 +401,10 @@ pub fn run_on(
                     timings.input(read, app.dirty);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
         }
     }
-    info!(seconds = start.elapsed().as_secs_f64(), "the interface closed");
-    // The peak of the whole run, which the OS keeps.
-    if let Some(usage) = tss_os::usage::now() {
-        crate::telemetry::log("memory as the interface closed", &usage, None);
-    }
-    Ok(app)
 }
 
 /// A surface in memory, of a set size, that carries nothing out: the
@@ -804,7 +821,9 @@ fn terminal_colours(over_ssh: bool) -> (Option<Colours>, bool) {
 /// screen, pastes marked, with the mouse reported. It is given back as it was when this is
 /// dropped, and on a panic.
 struct Screen {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+    /// Never dropped: it would show the cursor again, as [`Screen`]'s own
+    /// drop does, and panic if the terminal has gone.
+    terminal: ManuallyDrop<Terminal<CrosstermBackend<Stdout>>>,
     kitty_keys: bool,
     mouse: bool,
 }
@@ -849,7 +868,7 @@ impl Screen {
         std::panic::set_hook(Box::new(move |info| {
             if std::thread::current().name() == Some("main") {
                 give_back(kitty_keys, mouse);
-                ratatui::restore();
+                restore();
             }
             earlier(info);
         }));
@@ -861,7 +880,7 @@ impl Screen {
             "the interface opened"
         );
         Ok(Screen {
-            terminal,
+            terminal: ManuallyDrop::new(terminal),
             kitty_keys,
             mouse,
         })
@@ -870,7 +889,7 @@ impl Screen {
     /// Gives the terminal back for a while, as it was.
     fn suspend(&mut self) {
         give_back(self.kitty_keys, self.mouse);
-        ratatui::restore();
+        restore();
     }
 
     /// Takes the terminal again after `suspend`, and redraws all of it.
@@ -915,15 +934,26 @@ impl Drop for Taken {
     fn drop(&mut self) {
         if self.armed {
             give_back(self.kitty_keys, self.mouse);
-            ratatui::restore();
+            restore();
         }
     }
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        let _ = self.terminal.show_cursor();
         give_back(self.kitty_keys, self.mouse);
-        ratatui::restore();
+        restore();
+    }
+}
+
+/// Gives the terminal back as raw mode and the alternate screen found it.
+/// One that has gone, its window closed or its connection dropped, can't
+/// be, nor told so: `ratatui::restore` prints why, which panics then, and
+/// again in the panic's own hook, which ends tss there and then.
+fn restore() {
+    if let Err(e) = ratatui::try_restore() {
+        info!("the terminal couldn't be given back: {e}");
     }
 }
 
