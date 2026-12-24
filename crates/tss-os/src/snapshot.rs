@@ -88,7 +88,8 @@ pub enum Compared<'a> {
 }
 
 /// Compares the bytes of the files at `a` and `b`, opened without following
-/// a link, each checked against its snapshot before and after it is read.
+/// a link, their resource forks' too, each checked against its snapshot
+/// before and after it is read.
 ///
 /// # Errors
 ///
@@ -133,7 +134,44 @@ pub fn same_bytes<'a>(
         }
         left -= n as u64;
     }
+    if !same_forks(a, b)? {
+        return Ok(Compared::Differ);
+    }
     Ok(unchanged(&fa, &fb)?.unwrap_or(Compared::Same))
+}
+
+/// Whether the file at `path`, as `now`, holds any bytes, its resource
+/// fork's too: an old font holds no others.
+///
+/// # Errors
+///
+/// If it can't be asked.
+pub fn holds_bytes(path: &Path, now: &Snapshot) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    if now.len == 0 {
+        return Ok(crate::mac_attributes::fork_len(path)? > 0);
+    }
+    let _ = path;
+    Ok(now.len > 0)
+}
+
+/// Whether the files at `a` and `b` have the same resource fork, or none: a
+/// Mac file's second run of bytes, which its length doesn't count.
+fn same_forks(a: &Path, b: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::mac_attributes::{fork_len, fork_of};
+        let len = fork_len(a)?;
+        if len != fork_len(b)? {
+            return Ok(false);
+        }
+        if len > 0 {
+            return Ok(std::fs::read(fork_of(a))? == std::fs::read(fork_of(b))?);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (a, b);
+    Ok(true)
 }
 
 #[cfg(test)]

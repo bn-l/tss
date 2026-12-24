@@ -1877,3 +1877,74 @@ fn trashing_from_a_disk_with_no_trash_the_user_may_use_refuses_rather_than_copy_
     assert!(s.path(&format!("vol/.Trash-{A_USER}/files/kept/inner/x")).exists());
     assert!(!home_trash("kept"));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_copy_whose_resource_fork_its_original_lacks_is_never_deleted_for_good() {
+    // Arrange: files alike but for a fork, one kind with no other bytes, as
+    // old fonts have none: each alone, and in a folder.
+    for (bytes, in_folder) in [(&b"alike"[..], false), (b"alike", true), (b"", true)] {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (original, copy) = (dir.path().join("original"), dir.path().join("copy"));
+        for at in [&original, &copy] {
+            let file = if in_folder { at.join("font") } else { at.clone() };
+            fs::create_dir_all(file.parent().expect("a folder")).expect("a folder");
+            fs::write(&file, bytes).expect("a file");
+            fs::write(
+                file.with_file_name(format!("other {}", at.display()).replace('/', ":")),
+                b"",
+            )
+            .expect("a file");
+        }
+        let forked = if in_folder { copy.join("font") } else { copy.clone() };
+        fs::write(forked.join("..namedfork/rsrc"), b"only here").expect("a fork");
+        let seen = |p: &Path| {
+            let m = fs::symlink_metadata(p).expect("there");
+            let expect = if m.is_dir() {
+                Expect::Dir { inode: 0 }
+            } else {
+                Expect::File {
+                    kind: Kind::File,
+                    size: m.len(),
+                    mtime: tss_os::time::unix_seconds(m.modified().expect("a time")),
+                }
+            };
+            Target::new(p.to_owned(), expect)
+        };
+        let place = if in_folder { "font" } else { "" };
+        let held_by = if in_folder {
+            original.join("font")
+        } else {
+            original.clone()
+        };
+        let target = Target {
+            backing: Some(Backing {
+                files: vec![(place.into(), seen(&held_by))],
+            }),
+            ..seen(&copy)
+        };
+        let deleter = Deleter::new(
+            Mode::Permanent,
+            Protect::new(None, &dir.path().join("root"), &[]),
+            Journal::at(dir.path().join("journal.jsonl")),
+        );
+
+        // Act
+        let mut results = Vec::new();
+        deleter.delete_all(
+            &[(target, Way::ForGood)],
+            &Progress::default(),
+            || {},
+            |_, r| results.push(r),
+        );
+
+        // Assert
+        let case = format!("{} bytes, in a folder {in_folder}: {results:?}", bytes.len());
+        assert!(matches!(&results[..], [Err(Refused::Unbacked(_))]), "{case}");
+        assert_eq!(
+            fs::read(forked.join("..namedfork/rsrc")).expect("the fork"),
+            b"only here",
+            "{case}"
+        );
+    }
+}

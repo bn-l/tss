@@ -1,7 +1,8 @@
 //! What a Mac keeps of a file besides its bytes, owner, permissions, times
-//! and extended attributes: its flags (`chflags`), its access control list
-//! and its creation date. A clone made to stand in for a copy carries its
-//! original's, and is given its copy's instead (tss-duplicates' replace).
+//! and extended attributes: its flags (`chflags`), its access control list,
+//! its creation date and its resource fork, a second run of bytes. A clone
+//! made to stand in for a copy carries its original's, and is given its
+//! copy's instead (tss-duplicates' replace).
 
 use std::ffi::CString;
 use std::io;
@@ -32,6 +33,97 @@ fn set_flags(path: &Path, flags: u32) -> io::Result<()> {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
     }
+}
+
+/// The flags and locks a user set on the file at `path`.
+///
+/// # Errors
+///
+/// If they can't be read.
+pub fn user_flags(path: &Path) -> io::Result<u32> {
+    Ok(flags_of(path)? & (KEPT | LOCKS))
+}
+
+/// The access control list of the file at `path`, as the system writes it
+/// out; empty if it has none.
+///
+/// # Errors
+///
+/// If it can't be read.
+pub fn access_list(path: &Path) -> io::Result<Vec<u8>> {
+    // From `<sys/acl.h>`, which libc leaves out.
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+    unsafe extern "C" {
+        fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> *mut libc::c_void;
+        fn acl_to_text(acl: *mut libc::c_void, len: *mut libc::ssize_t) -> *mut libc::c_char;
+        fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+    }
+    let p = c_path(path)?;
+    // SAFETY: `p` is a NUL-terminated path, valid for the call.
+    let acl = unsafe { acl_get_link_np(p.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        // It has none, the file being there.
+        let e = io::Error::last_os_error();
+        return if e.kind() == io::ErrorKind::NotFound {
+            flags_of(path).map(|_| Vec::new())
+        } else {
+            Err(e)
+        };
+    }
+    // SAFETY: `acl` is a list the call above gave; a null length isn't
+    // written to.
+    let text = unsafe { acl_to_text(acl, std::ptr::null_mut()) };
+    let out = if text.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: `text` is a NUL-terminated string, freed after.
+        Ok(unsafe { std::ffi::CStr::from_ptr(text) }.to_bytes().to_vec())
+    };
+    // SAFETY: both were given by the calls above, or null, and are freed
+    // once.
+    unsafe {
+        if !text.is_null() {
+            acl_free(text.cast());
+        }
+        acl_free(acl);
+    }
+    out
+}
+
+/// How long the resource fork of the file at `path` is; 0 if it has none.
+/// A compressed file keeps its bytes there, which the system hides: none.
+///
+/// # Errors
+///
+/// If it can't be asked.
+pub fn fork_len(path: &Path) -> io::Result<u64> {
+    let p = c_path(path)?;
+    // SAFETY: both strings are NUL-terminated; a null buffer asks only how
+    // long the attribute is.
+    let len = unsafe {
+        libc::getxattr(
+            p.as_ptr(),
+            c"com.apple.ResourceFork".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    match u64::try_from(len) {
+        Ok(len) => Ok(len),
+        Err(_) => match io::Error::last_os_error() {
+            e if matches!(e.raw_os_error(), Some(libc::ENOATTR | libc::ENOTSUP | libc::EPERM)) => Ok(0),
+            e => Err(e),
+        },
+    }
+}
+
+/// The path of the resource fork of the file at `path`, to read and write
+/// it by, whole: asked for as an attribute, a buffer too small for it is
+/// filled and nothing said.
+pub fn fork_of(path: &Path) -> std::path::PathBuf {
+    path.join("..namedfork/rsrc")
 }
 
 /// Takes `uchg` and `uappnd` off the file at `path`: a clone has them of a

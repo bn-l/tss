@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tracing::{info, warn};
-use tss_os::snapshot::{Compared, Snapshot, same_bytes};
+use tss_os::snapshot::{Compared, Snapshot, holds_bytes, same_bytes};
 use tss_strings::{STRINGS, fill};
 
 pub use journal::{Journal, Recovered, hex, unhex};
@@ -602,9 +602,12 @@ fn compare(t: &Target, mode: &Mode, held: &[(PathBuf, Snapshot)], stop: &AtomicB
             continue;
         }
         // A link, or a special file, holds no bytes of its own.
-        let Some(now) = Snapshot::of(&at, &meta).map_err(failed)?.filter(|s| s.len > 0) else {
+        let Some(now) = Snapshot::of(&at, &meta).map_err(failed)? else {
             continue;
         };
+        if !holds_bytes(&at, &now).map_err(failed)? {
+            continue;
+        }
         let place = at.strip_prefix(copy).expect("listed below the copy");
         let Some((original, then)) = by_place.get(place) else {
             return Err(Refused::Unbacked(STRINGS.refused.original_lacks));
