@@ -114,9 +114,11 @@ fn raw(meta: &Metadata) -> RawEntry {
 
 /// Windows' standard library gives no allocated size, file id or link count
 /// on stable Rust, so until the native backend (phase 8) the allocated size
-/// is the length rounded up to 4 KiB, and every file is its only link.
+/// is the length rounded up to 4 KiB, and every file is its only link. A
+/// folder is none of its own, as the native backend has it.
 #[cfg(windows)]
 fn raw(meta: &Metadata) -> RawEntry {
+    let len = if meta.is_dir() { 0 } else { meta.len() };
     // Before 1970 too, as the other backends give it.
     let mtime = meta.modified().map_or(0, |t| tss_os::time::unix_seconds(t.into_std()));
     RawEntry {
@@ -124,8 +126,8 @@ fn raw(meta: &Metadata) -> RawEntry {
         flags: EntryFlags::STATTED,
         links: 1,
         mtime,
-        allocated: meta.len().div_ceil(4096) * 4096,
-        apparent: meta.len(),
+        allocated: len.div_ceil(4096) * 4096,
+        apparent: len,
         ..RawEntry::default()
     }
 }

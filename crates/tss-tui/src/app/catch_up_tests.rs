@@ -103,21 +103,39 @@ impl Saved {
 /// Each folder at and below `rel` in `tree`, by its path below the top,
 /// with its totals.
 fn below(tree: &tss_tree::Tree, rel: &str) -> std::collections::BTreeMap<Vec<u8>, tss_tree::Totals> {
-    let rel = rel.as_bytes();
+    // As the tree's own paths are, whichever separator the OS has.
+    let parts: Vec<Vec<u8>> = Path::new(rel)
+        .components()
+        .map(|c| tss_scan::names::to_bytes(c.as_os_str()).into_owned())
+        .collect();
+    let rel = tss_scan::names::join(parts.iter().map(Vec::as_slice));
+    let inside = [rel.as_slice(), tss_scan::names::SEPARATOR].concat();
     folders_of(tree)
         .into_iter()
-        .filter(|(path, _)| rel.is_empty() || path == rel || path.starts_with(&[rel, b"/"].concat()))
+        .filter(|(path, _)| rel.is_empty() || *path == rel || path.starts_with(&inside))
         .collect()
 }
 
 /// Whether the tree shows the folder at `rel` as a scan of the disk now
-/// does, everything below it too: and holds it at all.
+/// does, everything below it too: and holds it at all. If not, how it
+/// differs is printed, for a test that fails of it to show.
 fn right(s: &Saved, rel: &str) -> bool {
     let (fresh, _) = on_disk(&s.root);
     let (shown, disk) = (
         below(s.app.tree().expect("a tree"), rel),
         below(fresh.tree().expect("a tree"), rel),
     );
+    let mut paths: Vec<_> = shown.keys().chain(disk.keys()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    for path in paths.into_iter().filter(|p| shown.get(*p) != disk.get(*p)).take(5) {
+        let name = String::from_utf8_lossy(path);
+        eprintln!(
+            "/{name}: tss shows {:?}, the disk has {:?}",
+            shown.get(path),
+            disk.get(path)
+        );
+    }
     !disk.is_empty() && shown == disk
 }
 
@@ -324,7 +342,9 @@ fn a_replay_cut_short_for_a_scan_of_everything_leaves_nothing_due_below_the_fold
     s.caught_up();
 }
 
-/// The folders of the tree on screen, but the top, by path below it.
+/// The folders of the tree on screen, but the top, in the order of their
+/// paths: the same on every OS, whatever order it lists a folder in, so a
+/// walk that fails on one can be walked again on another.
 fn folders(s: &Saved) -> Vec<DirId> {
     let tree = s.app.tree().expect("a tree");
     let mut out = Vec::new();
@@ -333,6 +353,8 @@ fn folders(s: &Saved) -> Vec<DirId> {
         out.push(d);
         stack.extend(tree.children(d));
     }
+    // By part, not by byte: `/` and `\\` sort apart.
+    out.sort_by_cached_key(|&d| PathBuf::from(tss_scan::names::to_os(&tree.path(d))));
     out
 }
 
@@ -377,14 +399,14 @@ fn churn(root: &Path, rng: &mut tss_fakefs::Rng) -> Option<PathBuf> {
             Some(pick.clone())
         }
         _ => {
-            let file = std::fs::read_dir(pick).ok()?.flatten().find(|e| e.path().is_file())?;
-            std::fs::remove_file(file.path()).ok()?;
+            let files = std::fs::read_dir(pick).ok()?.flatten().map(|e| e.path());
+            std::fs::remove_file(files.filter(|p| p.is_file()).min()?).ok()?;
             Some(pick.clone())
         }
     }
 }
 
-/// Every folder at and below `root`.
+/// Every folder at and below `root`, in the order of their paths.
 fn walkdir(root: &Path) -> Vec<PathBuf> {
     let mut out = vec![root.to_owned()];
     let mut i = 0;
@@ -398,6 +420,7 @@ fn walkdir(root: &Path) -> Vec<PathBuf> {
         }
         i += 1;
     }
+    out.sort_unstable();
     out
 }
 
@@ -432,116 +455,134 @@ fn here(s: &Saved) -> PathBuf {
     PathBuf::from(tss_scan::names::to_os(&tree.path(s.app.cwd)))
 }
 
-#[test]
-fn going_fast_from_folder_to_folder_while_catching_up_leaves_the_tree_as_the_disk_is_and_each_folder_waited_on_right() {
-    for seed in 1..=12 {
-        // Arrange: a home, scanned, then changed all over before it opens:
-        // the history the OS replays.
-        let mut rng = tss_fakefs::Rng::new(seed);
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let root = dir.path().join("home");
-        home(&root, 12, &mut rng);
-        let mut history = Vec::new();
-        let mut churner = tss_fakefs::Rng::new(seed * 31);
-        let mut s = saved(&root, || {
-            for _ in 0..25 {
-                history.extend(churn(&root, &mut churner));
-            }
-        });
-        let rel = |p: &Path| p.strip_prefix(&root).expect("below the top").to_path_buf();
-        let mut history: Vec<PathBuf> = history.iter().map(|p| rel(p)).collect();
-        // Changed while tss runs: the OS says so only once its replay ends.
-        let mut live: Vec<PathBuf> = Vec::new();
-        let mut waited_wrong = Vec::new();
-        let mut checked = 0;
+/// One walk through a home changing underneath, `seed`'s: how many times a
+/// folder waited on while the replay ran was looked at, each found right.
+fn walk(seed: u64) -> usize {
+    // Arrange: a home, scanned, then changed all over before it opens:
+    // the history the OS replays.
+    let mut rng = tss_fakefs::Rng::new(seed);
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    home(&root, 12, &mut rng);
+    let mut history = Vec::new();
+    let mut churner = tss_fakefs::Rng::new(seed * 31);
+    let mut s = saved(&root, || {
+        for _ in 0..25 {
+            history.extend(churn(&root, &mut churner));
+        }
+    });
+    let rel = |p: &Path| p.strip_prefix(&root).expect("below the top").to_path_buf();
+    let mut history: Vec<PathBuf> = history.iter().map(|p| rel(p)).collect();
+    // Changed while tss runs: the OS says so only once its replay ends.
+    let mut live: Vec<PathBuf> = Vec::new();
+    let mut waited_wrong = Vec::new();
+    let mut checked = 0;
 
-        // Act: hundreds of jumps, most with no pass of the loop between;
-        // now and then the replay names some of the history, or the disk
-        // changes again, or a while passes and the folder on screen is
-        // looked at.
-        for step in 0..600 {
-            match rng.range(0, 12) {
-                0..=5 => jump(&mut s, &mut rng),
-                6 if !history.is_empty() => {
-                    let n = rng.range(1, history.len() as u64 + 1) as usize;
-                    let some: Vec<PathBuf> = history.drain(..n).collect();
+    // Act: hundreds of jumps, most with no pass of the loop between;
+    // now and then the replay names some of the history, or the disk
+    // changes again, or a while passes and the folder on screen is
+    // looked at.
+    for step in 0..600 {
+        match rng.range(0, 12) {
+            0..=5 => jump(&mut s, &mut rng),
+            6 if !history.is_empty() => {
+                let n = rng.range(1, history.len() as u64 + 1) as usize;
+                let some: Vec<PathBuf> = history.drain(..n).collect();
+                s.feed.send(tss_watch::Changes {
+                    dirs: some.iter().map(|r| root.join(r)).collect(),
+                    ..tss_watch::Changes::default()
+                });
+            }
+            7 => live.extend(churn(&root, &mut rng)),
+            8 => {
+                // Waited on, and nothing below it changed since tss
+                // opened: whatever the replay has yet to name, the
+                // folder on screen is as the disk has it.
+                for _ in 0..12 {
+                    s.pass();
+                }
+                let here = here(&s);
+                let since = live.iter().any(|p| p.starts_with(&here) || here.starts_with(p));
+                let settled = s.app.reading.is_empty() && !s.app.scanning() && s.app.verify.1.is_empty();
+                if s.app.catch_up().is_some() && settled && !since && here.exists() {
+                    checked += 1;
+                    let rel = rel(&here);
+                    if !right(&s, &rel.to_string_lossy()) {
+                        waited_wrong.push(format!("replaying, step {step}: {}", rel.display()));
+                    }
+                }
+            }
+            _ => s.pass(),
+        }
+        let tree = s.app.tree().expect("a tree");
+        assert!(tree.is_live(s.app.cwd), "seed {seed} step {step}: on a folder gone");
+    }
+    // The replay ends: the rest of the history, then what changed since.
+    s.replayed(&history.iter().map(|p| p.to_str().expect("a name")).collect::<Vec<_>>());
+    s.caught_up();
+    s.feed.send(tss_watch::Changes {
+        dirs: live.iter().cloned().collect(),
+        ..tss_watch::Changes::default()
+    });
+    // Caught up, as fast again, each change now said as it happens.
+    for step in 0..300 {
+        match rng.range(0, 10) {
+            0..=5 => jump(&mut s, &mut rng),
+            6 => {
+                if let Some(p) = churn(&root, &mut rng) {
                     s.feed.send(tss_watch::Changes {
-                        dirs: some.iter().map(|r| root.join(r)).collect(),
+                        dirs: [p].into(),
                         ..tss_watch::Changes::default()
                     });
                 }
-                7 => live.extend(churn(&root, &mut rng)),
-                8 => {
-                    // Waited on, and nothing below it changed since tss
-                    // opened: whatever the replay has yet to name, the
-                    // folder on screen is as the disk has it.
-                    for _ in 0..12 {
-                        s.pass();
-                    }
-                    let here = here(&s);
-                    let since = live.iter().any(|p| p.starts_with(&here) || here.starts_with(p));
-                    let settled = s.app.reading.is_empty() && !s.app.scanning() && s.app.verify.1.is_empty();
-                    if s.app.catch_up().is_some() && settled && !since && here.exists() {
-                        checked += 1;
-                        let rel = rel(&here);
-                        if !right(&s, &rel.to_string_lossy()) {
-                            waited_wrong.push(format!("replaying, step {step}: {}", rel.display()));
-                        }
-                    }
-                }
-                _ => s.pass(),
             }
-            let tree = s.app.tree().expect("a tree");
-            assert!(tree.is_live(s.app.cwd), "seed {seed} step {step}: on a folder gone");
-        }
-        // The replay ends: the rest of the history, then what changed since.
-        s.replayed(&history.iter().map(|p| p.to_str().expect("a name")).collect::<Vec<_>>());
-        s.caught_up();
-        s.feed.send(tss_watch::Changes {
-            dirs: live.iter().cloned().collect(),
-            ..tss_watch::Changes::default()
-        });
-        // Caught up, as fast again, each change now said as it happens.
-        for step in 0..300 {
-            match rng.range(0, 10) {
-                0..=5 => jump(&mut s, &mut rng),
-                6 => {
-                    if let Some(p) = churn(&root, &mut rng) {
-                        s.feed.send(tss_watch::Changes {
-                            dirs: [p].into(),
-                            ..tss_watch::Changes::default()
-                        });
+            7 => {
+                for _ in 0..12 {
+                    s.pass();
+                }
+                let here = here(&s);
+                if s.app.reading.is_empty() && !s.app.scanning() && here.exists() {
+                    let rel = rel(&here);
+                    if !right(&s, &rel.to_string_lossy()) {
+                        waited_wrong.push(format!("live, step {step}: {}", rel.display()));
                     }
                 }
-                7 => {
-                    for _ in 0..12 {
-                        s.pass();
-                    }
-                    let here = here(&s);
-                    if s.app.reading.is_empty() && !s.app.scanning() && here.exists() {
-                        let rel = rel(&here);
-                        if !right(&s, &rel.to_string_lossy()) {
-                            waited_wrong.push(format!("live, step {step}: {}", rel.display()));
-                        }
-                    }
-                }
-                _ => s.pass(),
             }
-            let tree = s.app.tree().expect("a tree");
-            assert!(
-                tree.is_live(s.app.cwd),
-                "seed {seed} live step {step}: on a folder gone"
-            );
+            _ => s.pass(),
         }
-        for _ in 0..30 {
-            s.pass();
-        }
-
-        // Assert: the tree as the disk is, every folder waited on right,
-        // and nothing left to do.
-        assert!(right(&s, ""), "seed {seed}: the tree once caught up isn't the disk's");
-        s.idle();
-        assert!(waited_wrong.is_empty(), "seed {seed}: {waited_wrong:?}");
-        assert!(checked > 0, "seed {seed}: no folder was waited on while replaying");
+        let tree = s.app.tree().expect("a tree");
+        assert!(
+            tree.is_live(s.app.cwd),
+            "seed {seed} live step {step}: on a folder gone"
+        );
     }
+    for _ in 0..30 {
+        s.pass();
+    }
+
+    // Assert: the tree as the disk is, every folder waited on right,
+    // and nothing left to do.
+    assert!(right(&s, ""), "seed {seed}: the tree once caught up isn't the disk's");
+    s.idle();
+    assert!(waited_wrong.is_empty(), "seed {seed}: {waited_wrong:?}");
+    checked
+}
+
+#[test]
+fn going_fast_from_folder_to_folder_while_catching_up_leaves_the_tree_as_the_disk_is_and_each_folder_waited_on_right() {
+    // Arrange, act, assert: each walk its own home and interface, four at
+    // a time.
+    let checked: Vec<usize> = std::thread::scope(|on| {
+        let walks: Vec<_> = (1..=4)
+            .map(|first| on.spawn(move || (first..=12).step_by(4).map(walk).collect::<Vec<_>>()))
+            .collect();
+        walks
+            .into_iter()
+            .flat_map(|w| w.join().expect("a walk that ends right"))
+            .collect()
+    });
+
+    // A change near the top can leave a walk nothing to look at: not most.
+    let looked = checked.iter().filter(|&&n| n > 0).count();
+    assert!(looked > 6, "folders waited on while replaying, by walk: {checked:?}");
 }

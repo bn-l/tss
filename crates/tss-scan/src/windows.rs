@@ -136,14 +136,15 @@ fn raw(e: &Entry<'_>, device: u64) -> RawEntry {
     } else {
         EntryKind::File
     };
+    let (allocated, apparent) = sizes(e.attributes, e.allocated, e.size);
     RawEntry {
         kind,
         flags: EntryFlags::STATTED | flags(e.attributes),
         error: 0,
         links: 1,
         mtime: e.modified,
-        allocated: e.allocated,
-        apparent: e.size,
+        allocated,
+        apparent,
         // NTFS's ids fit in 64 bits; ReFS's 128 are folded to fit.
         inode: (e.file_id as u64) ^ ((e.file_id >> 64) as u64),
         device,
@@ -153,6 +154,7 @@ fn raw(e: &Entry<'_>, device: u64) -> RawEntry {
 /// What an open file says of itself: the scan's root, or what a followed
 /// link leads to.
 fn from_own(own: &Own) -> RawEntry {
+    let (allocated, apparent) = sizes(own.attributes, own.allocated, own.size);
     RawEntry {
         kind: if own.attributes & windir::DIRECTORY != 0 {
             EntryKind::Dir
@@ -163,10 +165,22 @@ fn from_own(own: &Own) -> RawEntry {
         error: 0,
         links: own.links,
         mtime: own.modified,
-        allocated: own.allocated,
-        apparent: own.size,
+        allocated,
+        apparent,
         inode: (own.file_id as u64) ^ ((own.file_id >> 64) as u64),
         device: own.volume,
+    }
+}
+
+/// What an entry counts, allocated and apparent: a folder, nothing of its
+/// own. Its parent's listing gives it no size, while asked itself it gives
+/// the room its entries' index takes, so one read again after a change
+/// would count more than the scan had it.
+fn sizes(attributes: u32, allocated: u64, size: u64) -> (u64, u64) {
+    if attributes & windir::DIRECTORY != 0 {
+        (0, 0)
+    } else {
+        (allocated, size)
     }
 }
 

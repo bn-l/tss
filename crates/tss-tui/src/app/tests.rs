@@ -1626,7 +1626,10 @@ fn hard_link_grown(grown: usize, said: &[&str]) -> Result<(), String> {
 #[test]
 fn a_hard_linked_file_grown_is_counted_anew_in_every_folder_holding_a_name_whichever_is_read_again() {
     // Act: grown, then shrunk, said changed where it was written, where
-    // its other name is, and both.
+    // its other name is, and both. Not where its other name is alone on
+    // Windows: a listing there doesn't say a file has other names, so tss
+    // counts each as a file of its own, and Windows itself lists the old
+    // size at the name not written through.
     let cases = [
         (17_875, &[""][..]),
         (17_875, &["docs"][..]),
@@ -1636,6 +1639,7 @@ fn a_hard_linked_file_grown_is_counted_anew_in_every_folder_holding_a_name_which
     ];
     let wrong: Vec<String> = cases
         .iter()
+        .filter(|(_, said)| cfg!(not(windows)) || said.contains(&""))
         .filter_map(|&(grown, said)| {
             hard_link_grown(grown, said)
                 .err()
@@ -2035,6 +2039,35 @@ fn deleting_in_a_folder_the_tree_is_behind_on_leaves_it_as_a_scan_finds_it_once_
 
     // Assert
     assert!(asked.is_some(), "no dialog");
+    let (fresh, _) = crate::testing::on_disk(&dir.path().join("home"));
+    assert_eq!(
+        folders_of(app.tree().expect("a tree")),
+        folders_of(fresh.tree().expect("a tree"))
+    );
+}
+
+#[test]
+fn a_file_deleted_from_a_full_folder_leaves_every_folder_as_a_scan_finds_it_with_nothing_read_again() {
+    // Arrange: a/b/c with sixty files beside f.bin, so its entries take
+    // room of their own on most file systems; f.bin chosen.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let deep = dir.path().join("home/a/b/c");
+    std::fs::create_dir_all(&deep).expect("folders");
+    for i in 0..60 {
+        std::fs::write(deep.join(format!("beside-with-a-long-name-{i:02}.bin")), [1u8; 10]).expect("a file");
+    }
+    let (app, _feed, file, _) = watched_on_disk(dir.path());
+    let mut app = into_trash(app, dir.path());
+    frame(&mut app);
+    let c = crate::model::dir_at(app.tree().expect("a tree"), &deep).expect("c in the tree");
+    app.selected = Some(Item::file(c, b"f.bin"));
+
+    // Act: f.bin deleted; the watch says nothing.
+    let asked = delete_chosen(&mut app);
+
+    // Assert
+    assert!(asked.is_some(), "no dialog");
+    assert!(!file.exists(), "f.bin is still there");
     let (fresh, _) = crate::testing::on_disk(&dir.path().join("home"));
     assert_eq!(
         folders_of(app.tree().expect("a tree")),

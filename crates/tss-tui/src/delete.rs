@@ -694,14 +694,16 @@ fn name_of(app: &App, item: Item) -> String {
 pub(crate) fn own_sizes(path: &std::path::Path) -> Option<((u64, u64), i64)> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     #[cfg(unix)]
-    let allocated = {
+    let own = {
         use std::os::unix::fs::MetadataExt;
-        meta.blocks() * 512
+        (meta.blocks() * 512, meta.len())
     };
+    // The scan counts nothing for a folder itself on Windows, where a
+    // listing gives it no size.
     #[cfg(not(unix))]
-    let allocated = meta.len();
+    let own = (0, 0);
     let modified = meta.modified().map_or(0, tss_os::time::unix_seconds);
-    Some(((allocated, meta.len()), modified))
+    Some((own, modified))
 }
 
 /// Where the file named by `name` is among `dir`'s files.
