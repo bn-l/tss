@@ -66,6 +66,9 @@ pub struct Candidate {
     /// the device, and the data's id on it (APFS's clone id). Files with
     /// the same share their bytes on disk, as clones, so they count once.
     pub data: Option<(u64, u64)>,
+    /// A file with other names (hard links), which go on holding its bytes:
+    /// removing this one frees nothing.
+    pub other_names: bool,
 }
 
 /// Copies of one file: the same length and contents.
@@ -91,7 +94,8 @@ impl Group {
 
 /// What removing every copy but one of `copies` frees: each stored copy of
 /// their bytes on disk once, clones sharing one, less the largest, which
-/// stays.
+/// stays. One with other names frees nothing, so where there is such a one
+/// it is what stays ([`original`]), and all the rest is freed.
 pub fn waste(copies: &[Candidate]) -> u64 {
     waste_held(copies, |_| None)
 }
@@ -145,17 +149,24 @@ pub fn waste_held(copies: &[Candidate], held: impl Fn(&Candidate) -> Option<(usi
         Own(usize),
     }
     let mut stored: HashMap<Stored, u64> = HashMap::new();
+    // Held by other names, whatever is removed here.
+    let mut held_on: HashSet<Stored> = HashSet::new();
     for i in kept_indices {
         let c = &copies[i];
-        let key = match c.data {
+        let key = || match c.data {
             Some(d) => Stored::Data(d),
             None => Stored::Own(i),
         };
-        let size = stored.entry(key).or_default();
+        if c.other_names {
+            held_on.insert(key());
+        }
+        let size = stored.entry(key()).or_default();
         *size = (*size).max(c.allocated);
     }
-    let total = stored.values().fold(0u64, |acc, &v| acc.saturating_add(v));
-    let max = stored.values().copied().max().unwrap_or(0);
+    let one_stays = held_on.is_empty();
+    let freeable = || stored.iter().filter(|(k, _)| !held_on.contains(k)).map(|(_, &v)| v);
+    let total = freeable().fold(0u64, u64::saturating_add);
+    let max = freeable().max().filter(|_| one_stays).unwrap_or(0);
     total.saturating_sub(max)
 }
 
@@ -275,6 +286,7 @@ pub fn size_groups(tree: &Tree, top: DirId, min_size: u64) -> SizeGroups {
             allocated: f.allocated,
             mtime: f.mtime,
             data: None,
+            other_names: f.flags.contains(FileFlags::HARD_LINKED),
         });
     }
     let mut out = SizeGroups {

@@ -19,6 +19,16 @@ pub const ACCESS: i32 = libc::EACCES;
 #[cfg(not(unix))]
 pub const ACCESS: i32 = 5;
 
+/// Whether `e` says the file system can't do what was asked at all. macOS
+/// says so by a code of its own, `ENOTSUP`, which Rust gives no kind.
+pub fn unsupported(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::ENOTSUP) {
+        return true;
+    }
+    e.kind() == std::io::ErrorKind::Unsupported
+}
+
 /// The identifier of error code `code`, if it is one tss knows.
 #[cfg(unix)]
 pub fn name(code: i32) -> Option<&'static str> {

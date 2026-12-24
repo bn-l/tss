@@ -57,7 +57,7 @@ The three tabs share the same marks. You can mark files in one tab and review th
 
 - **ncdu** lists files and folders by size. Sort the list, open a folder or mark items to move to the Trash or delete permanently.
 - **Smart** groups caches, build output, dependencies, old installers and large videos by how safe they are to remove. Each suggestion explains what you’d lose. Before deleting anything, tss checks again whether Git tracks it or the program that uses it is running.
-- **Duplicates** groups identical files and folders. It reads each file at most once and splits a group as soon as it finds a difference. You can move extra copies to the Trash or replace them with clones or hard links.
+- **Duplicates** groups identical files and folders. It reads each file at most once and splits a group as soon as it finds a difference. You can move extra copies to the Trash or replace them with clones or hard links. tss leaves a copy alone if another program has it open for writing.
 
 ## Scans and reports
 

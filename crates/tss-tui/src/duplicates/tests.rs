@@ -1208,6 +1208,7 @@ fn copy_in(tree: &Tree, dir: DirId) -> Candidate {
         allocated: 4_096,
         mtime: 0,
         data: None,
+        other_names: false,
     }
 }
 
@@ -1493,6 +1494,7 @@ fn found_in_half() -> (App, crate::testing::SimRescanner, Vec<DirId>, Vec<DirId>
                     // found.
                     mtime: f.mtime - i64::from(dir == holding[0]),
                     data: None,
+                    other_names: false,
                 })
                 .collect::<Vec<_>>()
         })

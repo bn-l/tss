@@ -1189,6 +1189,8 @@ enum Cannot {
     Original,
     /// The folders' files aren't all at the same paths.
     Layout,
+    /// Each has other names, which replacing it would part it from.
+    OtherNames,
 }
 
 /// What replacing copies `chosen` of group `l` takes: each file with the
@@ -1214,9 +1216,14 @@ fn plan(d: &Dupes, tree: &Tree, l: &Listed, chosen: &[usize], how: How) -> Resul
     } else {
         pairs.extend(todo.iter().map(|&c| (c.clone(), original.clone())));
     }
+    // Some with other names among others are refused in their turn, saying so.
+    let parts = |c: &Candidate| c.other_names && !how.keeps_other_names();
+    if !pairs.is_empty() && pairs.iter().all(|(c, _)| parts(c)) {
+        return Err(Cannot::OtherNames);
+    }
     Ok(replacing::Plan {
         how,
-        frees: pairs.iter().map(|(c, _)| c.allocated).sum(),
+        frees: pairs.iter().filter(|(c, _)| !parts(c)).map(|(c, _)| c.allocated).sum(),
         pairs,
         folders: if l.folder {
             todo.into_iter().map(|c| (c.clone(), original.clone())).collect()
@@ -1564,6 +1571,7 @@ pub fn act(app: &mut App, action: Action) {
                 }
                 Err(Cannot::Original) => app.say(app.words.duplicates.original),
                 Err(Cannot::Layout) => app.say(app.words.duplicates.layout),
+                Err(Cannot::OtherNames) => app.say(app.words.refused.other_names),
             }
         }
         Action::Delete | Action::DeleteForGood => {

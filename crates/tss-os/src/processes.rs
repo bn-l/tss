@@ -3,23 +3,27 @@
 
 use std::collections::HashSet;
 
+/// The ids of the processes running now; none if the system won't say.
+#[cfg(target_os = "macos")]
+pub(crate) fn pids() -> Vec<libc::c_int> {
+    // SAFETY: a null buffer asks only how many there are.
+    let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let mut pids = vec![0 as libc::c_int; usize::try_from(n).map_or(0, |n| n + 64)];
+    let bytes = libc::c_int::try_from(pids.len() * size_of::<libc::c_int>()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `pids` is valid for writes of `bytes` bytes.
+    let got = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(got).unwrap_or(0));
+    pids
+}
+
 /// The names of the programs running now, as the system lists them; none
 /// where it can't be asked.
 pub fn running() -> HashSet<String> {
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: a null buffer asks only how many there are.
-        let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-        let Ok(n) = usize::try_from(n) else {
-            return HashSet::new();
-        };
-        let mut pids = vec![0 as libc::c_int; n + 64];
-        let bytes = libc::c_int::try_from(pids.len() * size_of::<libc::c_int>()).unwrap_or(libc::c_int::MAX);
-        // SAFETY: `pids` is valid for writes of `bytes` bytes.
-        let got = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-        pids.truncate(usize::try_from(got).unwrap_or(0));
-        pids.iter()
-            .filter_map(|&pid| {
+        pids()
+            .into_iter()
+            .filter_map(|pid| {
                 let mut name = [0u8; 256];
                 // SAFETY: `name` is valid for writes of its length.
                 let len = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };

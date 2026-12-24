@@ -306,7 +306,7 @@ clone_copies = "Replace the selected copy or group of copies with clones of the 
 link_copies = "Replace the selected copy or group of copies with hard links to the original. All paths point to the same file, so edits through any path affect them all."
 delete_copies = "Move the selected copy or group of copies to the Trash."
 delete_copies_for_good = "Permanently delete the selected copy or group of copies. Press `D` twice more to confirm."
-rank = "Keep the oldest item, the one closest to the root or the one with the shortest name in each group. Reference folders take priority."
+rank = "Keep the oldest item, the one closest to the root or the one with the shortest name in each group. Reference folders take priority, then an item with other names (hard links), as removing it would free nothing."
 keep_copy = "Keep the selected copy as the original for this session. Reference folders still take priority."
 # The help itself.
 scroll_line = "Scroll a line."
@@ -750,8 +750,8 @@ question_link = "Replace {count} file{s} ({size}) with hard links to their origi
 # each file is checked first.
 frees = "This frees about {size}"
 about_clone = "A clone is a separate file that shares the original's data on disk: changing one leaves the other alone. Each keeps its own permissions and dates."
-about_link = "A hard link makes both paths one file: an edit through either path changes both."
-checked = "Each file is compared byte for byte with its original first; one that differs, or changed since it was read, is left alone."
+about_link = "A hard link makes both paths one file: an edit through either path changes both, and it has the original's dates."
+checked = "Each file is compared byte for byte with its original first; one that differs, changed since it was read, or is open in a program that may write to it, is left alone."
 # The keys along its bottom.
 keys = [
     "`y` replace",
@@ -840,9 +840,12 @@ mounted = "another file system begins at {name}, and was left as it is"
 # original.
 read_since = "{path} has changed since it was read"
 one_file = "they are one file already"
+other_names = "it has other names (hard links): replacing this one would free nothing and part it from them"
 no_clones = "this file system can't clone files"
-owner = "it belongs to another user, which a clone made by you can't keep"
-permissions = "the original has wider permissions than the copy, which a hard link would share"
+owner = "it belongs to another user, and the file in its place wouldn't"
+permissions = "its permissions aren't its original's, and a hard link has one set for both"
+attributes = "its tags, access list or other attributes aren't its original's, and a hard link has one set for both"
+in_use = "a program has it or its original open and may write to it"
 
 # Why a folder can't be deleted at all, said after "it is protected:", and
 # on the Smart tab after "protected:". drive_top and app_data are Windows'.
@@ -1059,6 +1062,7 @@ reading_replace_journal = "reading the journal of replaced duplicates"
 nothing_interrupted = "Nothing was interrupted."
 replace_undone = "left {path} as it was, and removed the unfinished replacement beside it"
 replace_done = "{path} was replaced, or left as it was"
+replace_kept = "{path} was replaced while a program was writing to it: what that program wrote is kept in {kept}"
 delete_finished = "finished deleting {path}"
 delete_gone = "{path} was deleted already"
 left = "left {path}: {why}"

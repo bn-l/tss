@@ -49,6 +49,7 @@ impl FolderGroup {
                     allocated: t.allocated.saturating_sub(tree.shared(dir)),
                     mtime: t.newest,
                     data: folder_data(tree, dir, stored),
+                    other_names: false,
                 }
             })
             .collect()
@@ -248,6 +249,7 @@ impl ToRead {
                     allocated: f.allocated,
                     mtime: f.mtime,
                     data: None,
+                    other_names: f.flags.contains(FileFlags::HARD_LINKED),
                 });
             }
         }
@@ -616,6 +618,7 @@ fn layout(tree: &Tree, dir: DirId) -> BTreeMap<Vec<u8>, Candidate> {
                     allocated: f.allocated,
                     mtime: f.mtime,
                     data: None,
+                    other_names: f.flags.contains(FileFlags::HARD_LINKED),
                 },
             );
         }

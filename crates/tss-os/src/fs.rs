@@ -254,6 +254,31 @@ pub fn create_new_private(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// Swaps the files at `a` and `b` in one step: whoever opens either path
+/// finds one file or the other, never none. False, with nothing changed,
+/// where the disk can't, as HFS+ can't.
+///
+/// # Errors
+///
+/// If either is gone, or may not be renamed.
+pub fn swap(a: &Path, b: &Path) -> io::Result<bool> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        match renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE).map_err(io::Error::from) {
+            Ok(()) => Ok(true),
+            // Linux's file systems say `EINVAL` to a flag they don't know.
+            Err(e) if crate::errno::unsupported(&e) || e.kind() == io::ErrorKind::InvalidInput => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (a, b);
+        Ok(false)
+    }
+}
+
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
 /// Creates a new sibling entry beside `path` using `make`, choosing a bounded,

@@ -55,7 +55,8 @@ fn whatever_is_pressed_pasted_clicked_or_changed_on_disk_tss_loses_nothing_it_wa
     // to bite: a quarter of them deleting something, some replacing, some
     // deleting while everything was scanned again, a burst a case on
     // average that could have deleted something, some opened on a saved
-    // scan catching up to the end, some confirming one while another ran.
+    // scan catching up to the end, some confirming one while another ran,
+    // some asking to replace a file that must stay the one it is.
     if let Err(e) = outcome {
         panic!("{e}");
     }
@@ -67,7 +68,8 @@ fn whatever_is_pressed_pasted_clicked_or_changed_on_disk_tss_loses_nothing_it_wa
             && r.deleted_behind > 0
             && r.guarded >= r.cases
             && r.caught_up > 0
-            && r.queued > 0,
+            && r.queued > 0
+            && r.spared > 0,
         "too few cases got far enough: {r:?}"
     );
 }
@@ -126,6 +128,54 @@ fn the_largest_files_listed_then_another_tab_shown_tss_settles() {
     assert!(played.is_ok(), "{played:?}");
 }
 
+/// In every group, all the copies replaced with `how` by the one tss keeps;
+/// then, over a fresh folder each time, by the first, the second and the
+/// third listed, kept instead.
+fn replace_all(how: char) -> Vec<Result<Reached, String>> {
+    use KeyCode::{Char, Down, Home, Left, Right};
+    let script = |kept: usize| {
+        let keep = [Right]
+            .into_iter()
+            .chain(std::iter::repeat_n(Down, kept))
+            .chain([Char('K'), Left]);
+        // From the last group up: one done moves down the list, or leaves it.
+        let group = |g: usize| {
+            [Home]
+                .into_iter()
+                .chain(std::iter::repeat_n(Down, g))
+                .chain(keep.clone().filter(|_| kept > 0))
+                .chain([Char(how), Char('y')])
+        };
+        typed(&(0..6).rev().flat_map(group).collect::<Vec<_>>())
+    };
+    std::thread::scope(|s| {
+        let plays: Vec<_> = (0..4)
+            .map(|kept| s.spawn(move || play(true, false, None, script(kept))))
+            .collect();
+        plays.into_iter().map(|p| p.join().expect("played")).collect()
+    })
+}
+
+#[test]
+fn every_copy_made_a_clone_one_a_program_writes_to_and_each_name_of_a_file_with_two_stay_the_files_they_were() {
+    // Arrange, act
+    let played = replace_all('c');
+
+    // Assert: no rule broken, and those were asked for.
+    assert!(played.iter().all(Result::is_ok), "{played:?}");
+    assert!(played.iter().flatten().any(|r| r.spared > 0), "{played:?}");
+}
+
+#[test]
+fn every_copy_made_a_hard_link_one_a_program_writes_to_and_each_name_of_a_file_with_two_stay_the_files_they_were() {
+    // Arrange, act
+    let played = replace_all('L');
+
+    // Assert: no rule broken, and those were asked for.
+    assert!(played.iter().all(Result::is_ok), "{played:?}");
+    assert!(played.iter().flatten().any(|r| r.spared > 0), "{played:?}");
+}
+
 fn config() -> Config {
     let from_env = Config::default();
     Config {
@@ -164,6 +214,9 @@ struct Reached {
     caught_up: usize,
     /// Cases that confirmed a delete or replace while another ran.
     queued: usize,
+    /// Cases that asked to replace the copy a program has open, or a file
+    /// with another name.
+    spared: usize,
 }
 
 impl Reached {
@@ -175,6 +228,7 @@ impl Reached {
         self.guarded += r.guarded;
         self.caught_up += r.caught_up;
         self.queued += r.queued;
+        self.spared += r.spared;
     }
 }
 
@@ -377,12 +431,19 @@ fn acts() -> impl Strategy<Value = Vec<Step>> {
         eager: false,
     };
     let c = |c: char| key(KeyCode::Char(c));
+    let keep_another = |how: char| {
+        use KeyCode::{Char, Down, Left, Right};
+        typed(&[Right, Down, Down, Char('K'), Left, Char(how), Char('y')])
+    };
     select(vec![
         vec![c('d'), c('y')],
         vec![c('d'), key(KeyCode::Enter)],
         vec![c('D'), c('D'), c('D')],
         vec![c('c'), c('y')],
         vec![c('L'), c('y')],
+        // Another copy kept, and the one tss would have kept replaced.
+        keep_another('c'),
+        keep_another('L'),
         vec![c(' '), key(KeyCode::Down), c(' '), c('d'), c('y')],
     ])
 }
@@ -509,6 +570,15 @@ struct World {
     outside_then: BTreeMap<PathBuf, Node>,
     /// The test has changed the disk.
     changed: bool,
+    /// A copy another program has open for writing all along, and where:
+    /// what it writes next must be found there.
+    open: (PathBuf, std::fs::File),
+}
+
+/// The file at `path`, by its number on its disk.
+fn file_at(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).ok().map(|m| m.ino())
 }
 
 impl World {
@@ -527,6 +597,8 @@ impl World {
             ("photos backup/p2.jpg", d),
             ("unique.dat", bytes(5, 12_000)),
             ("linked.bin", bytes(6, 7_000)),
+            ("linked's copy.bin", bytes(6, 7_000)),
+            ("docs/linked's other copy.bin", bytes(6, 7_000)),
             ("package.json", bytes(7, 100)),
             ("node_modules/pkg/index.js", bytes(8, 2_000)),
             (".cache/thing.bin", a),
@@ -578,7 +650,13 @@ impl World {
         }
         set_modified(&root, hour_ago);
         let ever = held.values().cloned().collect();
+        let in_use = PathBuf::from("docs/a copy.bin");
+        let open = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(&in_use))
+            .expect("open");
         World {
+            open: (in_use, open),
             trash: dir.join("trash"),
             outside_then: nodes(&outside),
             root,
@@ -684,6 +762,19 @@ impl World {
                 Node::Link(_) | Node::Dir => {}
             }
         }
+        let (rel, open) = &self.open;
+        let opened = std::os::unix::fs::MetadataExt::ino(&open.metadata().expect("open"));
+        if file_at(&self.root.join(rel)).is_some_and(|now| now != opened) {
+            return Err(format!(
+                "{rel:?} is another file than the program that has it open writes to"
+            ));
+        }
+        let names = ["linked.bin", "docs/linked twin.bin"].map(|n| file_at(&self.root.join(n)));
+        if let [Some(a), Some(b)] = names
+            && a != b
+        {
+            return Err("two names of one file are two files now".into());
+        }
         for (rel, node) in nodes(&self.trash) {
             if let Node::File(content) = node
                 && !self.ever.contains(&content)
@@ -692,6 +783,14 @@ impl World {
             }
         }
         Ok(())
+    }
+
+    /// Whether the file at `path` must stay the file it is: a program has
+    /// it open, or it has another name.
+    fn must_stay(&self, path: &Path) -> bool {
+        [&self.open.0, Path::new("linked.bin"), Path::new("docs/linked twin.bin")]
+            .into_iter()
+            .any(|rel| self.root.join(rel) == path)
     }
 
     /// The contents of the files in the folder, and with them, those of
@@ -925,8 +1024,11 @@ impl Surface for Script {
         if app.deleting.is_some() {
             self.reached.deleted = 1;
         }
-        if app.replacing.is_some() {
+        if let Some(r) = &app.replacing {
             self.reached.replaced = 1;
+            if r.copies().any(|c| self.world.must_stay(c)) {
+                self.reached.spared = 1;
+            }
         }
         if app.deleting.is_some() && app.incoming.is_some() {
             self.reached.deleted_behind = 1;

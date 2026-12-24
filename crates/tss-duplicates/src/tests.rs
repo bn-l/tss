@@ -308,6 +308,7 @@ fn candidate(name: &str, size: u64) -> Candidate {
         allocated: size,
         mtime: 0,
         data: None,
+        other_names: false,
     }
 }
 
@@ -437,16 +438,19 @@ fn the_original_is_in_a_reference_folder_then_as_the_leading_criterion_says() {
     assert_eq!(First::Oldest.next().next().next(), First::Oldest);
 }
 
+#[cfg(unix)]
+mod safely;
+
 mod replacing {
     use std::fs;
 
     use tss_delete::{Journal, Protect};
 
     use super::*;
-    use crate::replace::{self, How, Recovered, Refused, Replacer};
+    use crate::replace::{self, Ended, How, Recovered, Refused, Replacer};
 
     /// Two copies on disk, `original` and `copy`, as the finder saw them.
-    fn pair(dir: &Path) -> (Candidate, Candidate) {
+    pub(super) fn pair(dir: &Path) -> (Candidate, Candidate) {
         let bytes: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
         let at = |name: &str| {
             let path = dir.join(name);
@@ -457,7 +461,7 @@ mod replacing {
     }
 
     /// The file at `path` as the finder sees it now.
-    fn seen(path: &Path) -> Candidate {
+    pub(super) fn seen(path: &Path) -> Candidate {
         let meta = fs::metadata(path).expect("its attributes");
         Candidate {
             dir: tss_tree::DirId::ROOT,
@@ -472,11 +476,12 @@ mod replacing {
                 .as_secs() as i64,
             path: path.to_owned(),
             data: None,
+            other_names: false,
         }
     }
 
     /// A replacer for files in `dir`, its journal beside them.
-    fn replacer(dir: &Path) -> Replacer {
+    pub(super) fn replacer(dir: &Path) -> Replacer {
         Replacer::new(
             Protect::new(None, &dir.join("scan-root"), &[dir.join("kept")]),
             Journal::at(dir.join("journal.jsonl")),
@@ -490,7 +495,7 @@ mod replacing {
     }
 
     /// Every name in `dir` but the journal's.
-    fn left(dir: &Path) -> Vec<std::ffi::OsString> {
+    pub(super) fn left(dir: &Path) -> Vec<std::ffi::OsString> {
         let mut names: Vec<_> = fs::read_dir(dir)
             .expect("the folder")
             .map(|e| e.expect("an entry").file_name())
@@ -644,7 +649,12 @@ mod replacing {
 
     #[test]
     fn a_replacement_cut_off_at_each_step_is_recovered_once_leaving_the_copy_whole() {
-        for step in ["intent written", "new file made", "renamed over the copy"] {
+        for step in [
+            "intent written",
+            "new file made",
+            "swapped with the copy",
+            "the old copy removed",
+        ] {
             // Arrange: a crash after `step`, as the journal and the folder
             // are left.
             let dir = tempfile::tempdir().expect("a temporary folder");
@@ -658,8 +668,13 @@ mod replacing {
             if step != "intent written" {
                 fs::hard_link(&original.path, &temp).expect("the new file");
             }
-            if step == "renamed over the copy" {
+            if step == "the old copy removed" {
                 fs::rename(&temp, &copy.path).expect("renamed");
+            } else if step == "swapped with the copy" {
+                assert!(
+                    tss_os::fs::swap(&temp, &copy.path).expect("swapped") || cfg!(windows),
+                    "this disk swaps"
+                );
             }
 
             // Act
@@ -667,12 +682,16 @@ mod replacing {
             let second = replace::recover(&journal).expect("recovered");
 
             // Assert: no temporary file; the copy whole, replaced or not.
-            let removed = step == "new file made";
+            let ended = if step == "new file made" || (cfg!(windows) && step == "swapped with the copy") {
+                Ended::Undone
+            } else {
+                Ended::Done
+            };
             assert_eq!(
                 first,
                 [Recovered {
                     copy: copy.path.clone(),
-                    removed
+                    ended
                 }],
                 "{step}"
             );
@@ -763,6 +782,7 @@ mod caching {
                 .as_secs() as i64,
             path: path.to_owned(),
             data: None,
+            other_names: false,
         }
     }
 
@@ -2174,6 +2194,7 @@ fn folders_running_excludes_excluded_other_fs_firmlink_folded_and_dataless() {
                 allocated: 2 << 20,
                 mtime: 100,
                 data: None,
+                other_names: false,
             })
             .collect(),
     }];
@@ -2289,6 +2310,7 @@ fn replace_never_deletes_pre_existing_file_at_beside_path() {
             mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
             path: p.to_owned(),
             data: None,
+            other_names: false,
         }
     };
     let replacer = replace::Replacer::new(
@@ -2381,6 +2403,7 @@ fn a_clone_of_a_locked_original_takes_the_copys_own_lock_list_flags_and_creation
             mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
             path: p.to_owned(),
             data: None,
+            other_names: false,
         }
     };
     let made = std::fs::metadata(&copy_path)
@@ -2450,6 +2473,7 @@ fn a_copy_is_never_hard_linked_to_an_original_that_runs_as_its_owner() {
             mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
             path: p.to_owned(),
             data: None,
+            other_names: false,
         }
     };
     let replacer = replace::Replacer::new(
@@ -2492,6 +2516,7 @@ fn replace_hard_link_refuses_wider_permissions_on_original() {
             mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
             path: p.to_owned(),
             data: None,
+            other_names: false,
         }
     };
     let replacer = replace::Replacer::new(
@@ -2538,6 +2563,7 @@ fn a_batch_of_replacements_stopped_part_way_leaves_the_rest_as_they_were_and_not
             mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
             path: p.to_owned(),
             data: None,
+            other_names: false,
         }
     };
     let pairs: Vec<(Candidate, Candidate)> = copies.iter().map(|c| (seen(c), seen(&original))).collect();
@@ -2550,17 +2576,19 @@ fn a_batch_of_replacements_stopped_part_way_leaves_the_rest_as_they_were_and_not
     );
     let stop = AtomicBool::new(false);
     let mut results = Vec::new();
+    let mut turns = 0;
 
-    // Act: stopped once the first is done; then a recovery, as `--recover`.
+    // Act: stopped as the second's turn comes; then a recovery, as
+    // `--recover`.
     replacer.replace_all(
         &pairs,
         replace::How::Link,
         &stop,
-        || {},
-        |i, r| {
-            results.push((i, r.is_ok()));
-            stop.store(true, Ordering::Relaxed);
+        || {
+            turns += 1;
+            stop.store(turns == 2, Ordering::Relaxed);
         },
+        |i, r| results.push((i, r.is_ok())),
     );
     let journal_size = std::fs::metadata(&journal).expect("the journal").len();
     let recovered = replace::recover(&journal).expect("recover");
@@ -2627,6 +2655,7 @@ fn an_original_edited_in_place_after_it_was_compared_its_length_and_time_kept_is
                 mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
                 path: p.to_owned(),
                 data: None,
+                other_names: false,
             }
         };
         let pairs = [(seen(&copy_path), seen(&orig_path))];
@@ -2679,6 +2708,7 @@ fn replace_refuses_when_original_mutates_between_compare_and_rename() {
             mtime: tss_os::time::unix_seconds(m.modified().expect("time")),
             path: p.to_owned(),
             data: None,
+            other_names: false,
         }
     };
     let replacer = replace::Replacer::new(
@@ -2703,7 +2733,7 @@ fn replace_refuses_when_original_mutates_between_compare_and_rename() {
 }
 
 #[test]
-fn replace_recover_refuses_relative_temp_path() {
+fn recovery_never_acts_on_a_path_that_isnt_whole_and_says_so() {
     use tss_delete::hex;
 
     // Arrange
@@ -2719,10 +2749,19 @@ fn replace_recover_refuses_relative_temp_path() {
     std::fs::write(&journal, format!("{raw}\n")).expect("journal");
 
     // Act
-    let err = replace::recover(&journal).expect_err("relative temp must be refused");
+    let recovered = replace::recover(&journal).expect("the journal is read");
 
     // Assert
-    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        matches!(
+            &recovered[..],
+            [replace::Recovered {
+                ended: replace::Ended::Failed(_),
+                ..
+            }]
+        ),
+        "{recovered:?}"
+    );
 }
 
 #[test]
@@ -2742,6 +2781,7 @@ fn lockstep_handles_500_identical_files_without_hitting_fd_limit() {
             allocated: payload.len() as u64,
             mtime: 0,
             data: None,
+            other_names: false,
         });
     }
 
@@ -3645,13 +3685,16 @@ fn a_group_of_folders_whose_files_are_clones_frees_nothing_and_says_clones_and_a
 #[ignore = "a measurement: cargo test --release -p tss-duplicates replacing_speed -- --ignored --nocapture"]
 fn replacing_speed() {
     use crate::replace::{How, Replacer};
-    const PAIRS: usize = 2_000;
+    // One alone waits for its own look at who has it open; together, they
+    // share them.
+    const ALONE: usize = 20;
+    const PAIRS: usize = 4_000;
     let dir = tempfile::tempdir().expect("a temporary folder");
-    let make = |round: &str| -> Vec<(Candidate, Candidate)> {
+    let make = |round: &str, count: usize| -> Vec<(Candidate, Candidate)> {
         let (orig, copies) = (dir.path().join(round).join("orig"), dir.path().join(round).join("copy"));
         std::fs::create_dir_all(&orig).expect("a folder");
         std::fs::create_dir_all(&copies).expect("a folder");
-        (0..PAIRS)
+        (0..count)
             .map(|i| {
                 let bytes = format!("file {i} ").repeat(400).into_bytes();
                 let at = |d: &Path| {
@@ -3676,7 +3719,7 @@ fn replacing_speed() {
         )
     };
 
-    let pairs = make("alone");
+    let pairs = make("alone", ALONE);
     let r = replacer("alone");
     let began = std::time::Instant::now();
     for (copy, original) in &pairs {
@@ -3684,7 +3727,7 @@ fn replacing_speed() {
     }
     let alone = began.elapsed();
 
-    let pairs = make("together");
+    let pairs = make("together", PAIRS);
     let r = replacer("together");
     let began = std::time::Instant::now();
     std::thread::scope(|s| {
@@ -3700,11 +3743,11 @@ fn replacing_speed() {
     });
     let together = began.elapsed();
 
-    let each = |d: std::time::Duration| d.as_secs_f64() * 1e3 / PAIRS as f64;
+    let each = |d: std::time::Duration, count: usize| d.as_secs_f64() * 1e3 / count as f64;
     println!(
-        "{PAIRS} pairs: one at a time {:.2} ms a pair ({alone:.2?}); batched on eight threads {:.3} ms a pair ({together:.2?})",
-        each(alone),
-        each(together)
+        "{ALONE} one at a time {:.2} ms each ({alone:.2?}); {PAIRS} batched on eight threads {:.3} ms each ({together:.2?})",
+        each(alone, ALONE),
+        each(together, PAIRS)
     );
 }
 

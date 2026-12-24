@@ -93,6 +93,12 @@ impl Replacing {
         self.plan.items()
     }
 
+    /// The copies it replaces.
+    #[cfg(test)]
+    pub fn copies(&self) -> impl Iterator<Item = &std::path::Path> {
+        self.plan.pairs.iter().map(|(copy, _)| &*copy.path)
+    }
+
     /// Begins nothing more: the pairs in hand are finished, the rest left
     /// as they are.
     pub fn stop(&self) {

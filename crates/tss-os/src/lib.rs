@@ -16,7 +16,8 @@
 //! everywhere, its calls on Windows alone. [`snapshot`]: what a file is at
 //! a moment, and comparing two files byte for byte. On Windows, [`changed`]:
 //! when an open file last changed, and [`moving`]: moving a file by one
-//! mover only, never over another.
+//! mover only, never over another. [`writers`]: who may still write to a
+//! file.
 
 pub mod alloc;
 #[cfg(target_os = "macos")]
@@ -43,3 +44,4 @@ pub mod time;
 pub mod usage;
 pub mod user;
 pub mod windir;
+pub mod writers;

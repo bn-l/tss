@@ -1,7 +1,9 @@
 //! Which copy of a group is the original, the one to keep (plan, section
 //! 9.6): one inside a reference folder, such as a photo library, comes
-//! first; then the oldest, the shallowest and the one with the shortest
-//! name, in the order the user chose which leads.
+//! first; then one with other names (hard links), which go on holding its
+//! bytes, so only removing the rest frees anything; then the oldest, the
+//! shallowest and the one with the shortest name, in the order the user
+//! chose which leads.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -158,6 +160,7 @@ pub fn original(members: &[Candidate], references: &[PathBuf], first: First) -> 
         };
         (
             !referenced,
+            !c.other_names,
             order.iter().map(|&i| all[i]).collect::<Vec<_>>(),
             c.path.clone(),
         )

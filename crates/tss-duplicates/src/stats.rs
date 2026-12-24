@@ -381,6 +381,7 @@ mod tests {
             allocated: size,
             mtime: 0,
             data: None,
+            other_names: false,
         };
         let files = [
             file(0),

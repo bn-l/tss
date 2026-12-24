@@ -692,16 +692,23 @@ fn recover(cli: &Cli, settings: &Settings, locations: &Locations) -> eyre::Resul
     if found.is_empty() && replaced.is_empty() {
         lines.push(STRINGS.cli.nothing_interrupted.to_owned());
     }
-    for r in replaced {
-        let path = shown(&r.copy);
-        let said = if r.removed {
-            STRINGS.cli.replace_undone
-        } else {
-            STRINGS.cli.replace_done
-        };
-        lines.push(fill(said, &[("path", &path)]));
-    }
     let mut code = 0;
+    for r in replaced {
+        use tss_duplicates::replace::Ended;
+        let path = shown(&r.copy);
+        lines.push(match &r.ended {
+            Ended::Undone => fill(STRINGS.cli.replace_undone, &[("path", &path)]),
+            Ended::Done => fill(STRINGS.cli.replace_done, &[("path", &path)]),
+            Ended::Kept(kept) => {
+                code = 1;
+                fill(STRINGS.cli.replace_kept, &[("path", &path), ("kept", &shown(kept))])
+            }
+            Ended::Failed(why) => {
+                code = 1;
+                fill(STRINGS.cli.left, &[("path", &path), ("why", why)])
+            }
+        });
+    }
     for r in &found {
         let path = shown(&r.target.path);
         lines.push(match &r.result {

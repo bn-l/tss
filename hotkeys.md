@@ -91,7 +91,7 @@ Marks carry over to every tab. You can't mark protected items or items that requ
 | `←`, `h` | Collapse the group from its heading or any of its copies. |
 | `p` | Pause or resume reading files. |
 | `R` | Set the selected copy's parent folder as a reference folder. tss treats its files as originals and never suggests removing them. |
-| `O` | Keep the oldest item, the one closest to the root or the one with the shortest name in each group. Reference folders take priority. |
+| `O` | Keep the oldest item, the one closest to the root or the one with the shortest name in each group. Reference folders take priority, then an item with other names (hard links), as removing it would free nothing. |
 | `K` | Keep the selected copy as the original for this session. Reference folders still take priority. |
 | `c` | Replace the selected copy or group of copies with clones of the original. Clones share disk space, but you can edit each file independently. If the file system doesn't support clones, tss warns you and leaves the files alone. |
 | `L` | Replace the selected copy or group of copies with hard links to the original. All paths point to the same file, so edits through any path affect them all. |
