@@ -50,6 +50,10 @@ jobs:
           tool: cargo-nextest
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo nextest run --workspace --locked --no-fail-fast
+      # Over a real connection, as a user who isn't logged in at the screen.
+      - name: tss over SSH
+        if: runner.os != 'Windows'
+        run: scripts/ssh-test.sh
 
   sim:
     name: Simulator, 5,000 seeds

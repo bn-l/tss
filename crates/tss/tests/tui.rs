@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
 
+#[path = "tui/ssh.rs"]
+mod ssh;
+
 const ROWS: u16 = 40;
 const COLS: u16 = 140;
 
