@@ -309,6 +309,10 @@ fn go_round(
             return Ok(());
         }
         surface.carry_out(app)?;
+        // Told to end while a shell ran: seen to before anything is drawn.
+        if app.signalled.load(Ordering::Relaxed) {
+            continue;
+        }
         // A shell, or the file manager, held the loop up for as long as it
         // ran: what follows goes by the clock as it is now.
         app.now = start.elapsed().as_secs_f64();
@@ -736,6 +740,41 @@ fn clipboard(text: String, app: &App) {
     aside(app, "tss-copy", what, app.words.message.copy_failed, copy);
 }
 
+/// How waiting for a shell ended.
+enum Shell {
+    Ended,
+    /// tss is to end itself, the shell told to.
+    ToldToEnd,
+}
+
+/// How long a shell told to end has to, before tss ends without it.
+const SHELL_ENDS_IN: Duration = Duration::from_secs(3);
+
+/// Runs the user's shell in `dir` until it ends, or tss is `told` to. The
+/// shell is told then too, as its terminal closing tells it, so whatever
+/// runs in it is, another tss perhaps, and the terminal is tss's to give
+/// back.
+fn shell_in(dir: &std::path::Path, told: &AtomicBool) -> io::Result<Shell> {
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+    info!(shell = %shell.to_string_lossy(), "a shell opened");
+    let mut child = std::process::Command::new(&shell).current_dir(dir).spawn()?;
+    while !told.load(Ordering::Relaxed) {
+        if child.try_wait()?.is_some() {
+            return Ok(Shell::Ended);
+        }
+        std::thread::sleep(POLL);
+    }
+    info!("told to end while a shell runs: it is told too");
+    if let Err(e) = tss_os::processes::hang_up(&child) {
+        info!("the shell can't be told to end: {e}");
+    }
+    let asked = Instant::now();
+    while child.try_wait()?.is_none() && asked.elapsed() < SHELL_ENDS_IN {
+        std::thread::sleep(POLL);
+    }
+    Ok(Shell::ToldToEnd)
+}
+
 /// Carries out what the app asked for that needs the terminal.
 fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()> {
     for request in std::mem::take(&mut app.requests) {
@@ -768,14 +807,16 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
             Request::Shell(dir) => {
                 input.pause();
                 screen.suspend();
-                let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-                let ran = std::process::Command::new(&shell).current_dir(&dir).status();
+                let ran = shell_in(&dir, &app.signalled);
+                if matches!(ran, Ok(Shell::ToldToEnd)) {
+                    return Ok(());
+                }
                 screen.resume()?;
                 input.resume();
                 match ran {
                     Ok(_) => app.say(app.words.message.shell),
                     Err(e) => {
-                        warn!(shell = %shell.to_string_lossy(), "can't start a shell: {e}");
+                        warn!("can't run a shell: {e}");
                         let said = tss_strings::fill(app.words.message.shell_failed, &[("error", &e)]);
                         app.say(said);
                     }
@@ -826,6 +867,8 @@ struct Screen {
     terminal: ManuallyDrop<Terminal<CrosstermBackend<Stdout>>>,
     kitty_keys: bool,
     mouse: bool,
+    /// Given back for a while, to a shell: not to be given back again.
+    suspended: bool,
 }
 
 impl Screen {
@@ -883,17 +926,23 @@ impl Screen {
             terminal: ManuallyDrop::new(terminal),
             kitty_keys,
             mouse,
+            suspended: false,
         })
     }
 
     /// Gives the terminal back for a while, as it was.
     fn suspend(&mut self) {
+        self.suspended = true;
+        // Hidden with each frame drawn; nothing else shows it again, and a
+        // shell would be typed in without one.
+        let _ = self.terminal.show_cursor();
         give_back(self.kitty_keys, self.mouse);
         restore();
     }
 
     /// Takes the terminal again after `suspend`, and redraws all of it.
     fn resume(&mut self) -> io::Result<()> {
+        self.suspended = false;
         terminal::enable_raw_mode()?;
         execute!(stdout(), terminal::EnterAlternateScreen, EnableBracketedPaste)?;
         if self.mouse {
@@ -941,6 +990,9 @@ impl Drop for Taken {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        if self.suspended {
+            return;
+        }
         let _ = self.terminal.show_cursor();
         give_back(self.kitty_keys, self.mouse);
         restore();

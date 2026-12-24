@@ -2,6 +2,22 @@
 //! in use is suggested (PLAN_responsive-interface.md, 8.6).
 
 use std::collections::HashSet;
+use std::io;
+use std::process::Child;
+
+/// Tells `child` its terminal is closing (SIGHUP): a shell passes that on to
+/// what runs in it, and ends. Only Unix has it; elsewhere, nothing is told.
+///
+/// # Errors
+///
+/// If it can't be told, as when it has ended.
+pub fn hang_up(child: &Child) -> io::Result<()> {
+    #[cfg(unix)]
+    rustix::process::kill_process(rustix::process::Pid::from_child(child), rustix::process::Signal::HUP)?;
+    #[cfg(not(unix))]
+    let _ = child;
+    Ok(())
+}
 
 /// The ids of the processes running now; none if the system won't say.
 #[cfg(target_os = "macos")]

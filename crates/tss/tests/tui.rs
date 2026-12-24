@@ -1810,3 +1810,45 @@ fn a_terminal_that_closes_ends_tss_without_a_crash_and_what_it_saves_as_it_ends_
     #[cfg(not(target_os = "macos"))]
     drop(state_path);
 }
+
+#[test]
+fn told_to_end_while_a_shell_it_opened_runs_tss_has_the_shell_end_and_ends_itself() {
+    use std::os::unix::fs::PermissionsExt;
+    // Arrange: a shell that says it is up, runs for up to half a minute, and
+    // ends when its terminal is said to close, saying so.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let shell = dir.path().join("shell");
+    let said = |what: &str| dir.path().join(format!("shell.{what}")).exists();
+    fs::write(
+        &shell,
+        "#!/bin/sh\ntrap 'echo told > \"$0.told\"; exit 0' HUP\necho up > \"$0.up\"\ni=0\nwhile [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done\n",
+    )
+    .expect("a shell");
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).expect("made to run");
+    let mut s = Session::start(&[("SHELL", &shell.to_string_lossy())]);
+    s.wait_for("music");
+    s.press(b"b");
+    let start = Instant::now();
+    while !said("up") && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(said("up"), "the shell never started:\n{}", s.text());
+
+    // Act
+    let pid = s.child.process_id().expect("its id");
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(sent.success(), "no signal sent");
+    let code = s.end();
+
+    // Assert: both ended, and the terminal, the shell's when tss was told,
+    // was never taken back from it.
+    assert_eq!(code, 0, "{}", s.log());
+    assert!(said("told"), "the shell wasn't told:\n{}", s.log());
+    let raw = s.raw();
+    let (left, entered) = (raw.rfind("\x1b[?1049l"), raw.rfind("\x1b[?1049h"));
+    assert!(left > entered, "tss took the screen again");
+    s.assert_given_back();
+}
