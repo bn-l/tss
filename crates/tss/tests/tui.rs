@@ -120,6 +120,10 @@ impl Session {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env_remove("NO_COLOR");
+        // Whatever terminal the tests themselves run in.
+        for name in ["TMUX", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
+            cmd.env_remove(name);
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -1537,4 +1541,161 @@ fn smart_never_suggests_what_git_tracks_in_a_repository_above_the_folder_tss_was
     s.wait_for("nothing is suggested");
     s.press(b"q");
     assert_eq!(s.end(), 0, "{}", s.text());
+}
+
+/// What sshd sets for whoever logs in: where from, and to (addresses kept
+/// for documentation).
+const SSH: (&str, &str) = ("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22");
+
+/// Programs standing in for the system's, in a folder of their own that
+/// goes first in `PATH`: each keeps what it was run with, and, but for
+/// `open`, what it was given, for the test to read.
+struct StandIns(tempfile::TempDir);
+
+impl StandIns {
+    /// `programs`, each with what it ends with.
+    fn new(programs: &[(&str, i32)]) -> StandIns {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        for (name, code) in programs {
+            let at = dir.path().join(name);
+            let given = if *name == "open" { "" } else { "cat;" };
+            let kept = dir.path().join(format!("{name}.ran"));
+            let script = format!(
+                "#!/bin/sh\n{{ echo \"$@\"; {given} }} > '{0}.part'\n/bin/mv '{0}.part' '{0}'\nexit {code}\n",
+                kept.display()
+            );
+            fs::write(&at, script).expect("a program");
+            fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).expect("made to run");
+        }
+        StandIns(dir)
+    }
+
+    fn path(&self) -> String {
+        let path = std::env::var("PATH").unwrap_or_default();
+        format!("{}:{path}", self.0.path().display())
+    }
+
+    /// What `name` was run with and given, once it has been; none if it
+    /// hasn't within a moment.
+    fn ran(&self, name: &str) -> Option<String> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if let Ok(said) = fs::read_to_string(self.0.path().join(format!("{name}.ran"))) {
+                return Some(said);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+}
+
+/// Over SSH, going by the environment or `--ssh`, what is copied goes to
+/// the terminal, on the user's own machine, and nothing goes to the far
+/// machine's clipboard or screen.
+fn copied_and_shown(setting: &str, ssh: bool, far: bool) {
+    // Arrange
+    let programs = StandIns::new(&[("pbcopy", 0), ("open", 0)]);
+    let path = programs.path();
+    let mut env = vec![("PATH", path.as_str())];
+    env.extend(ssh.then_some(SSH));
+    let mut s = Session::start_with(&["--ssh", setting], &env, None);
+    s.wait_for("music");
+
+    // Act: y, then Ctrl-r.
+    s.press(b"y");
+    s.wait_for("copied 1 path");
+    s.press(b"\x12");
+    s.wait_for(if far { "over SSH" } else { "shown in the file manager" });
+    let (copied, shown) = (programs.ran("pbcopy"), programs.ran("open"));
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert
+    let case = format!("--ssh {setting}, {}", if ssh { "over ssh" } else { "not over ssh" });
+    assert!(s.raw().contains("\x1b]52;c;"), "{case}: the terminal wasn't given it");
+    assert_eq!(copied.is_some(), !far, "{case}: pbcopy given {copied:?}");
+    assert_eq!(shown.is_some(), !far, "{case}: open run with {shown:?}");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn over_ssh_copying_goes_through_the_terminal_alone_and_nothing_opens_on_the_far_screen() {
+    std::thread::scope(|on| {
+        on.spawn(|| copied_and_shown("auto", true, true));
+        on.spawn(|| copied_and_shown("yes", false, true));
+        // Here `open` and `pbcopy` are the system's own.
+        if cfg!(target_os = "macos") {
+            on.spawn(|| copied_and_shown("auto", false, false));
+            on.spawn(|| copied_and_shown("no", true, false));
+        }
+    });
+}
+
+#[test]
+fn in_tmux_what_is_copied_is_handed_to_tmux_which_passes_no_programs_own_on() {
+    for (code, said) in [(0, "copied 1 path"), (1, "can't put the paths on the clipboard")] {
+        // Arrange: over SSH, in a tmux that takes it, then in one that
+        // doesn't.
+        let programs = StandIns::new(&[("tmux", code), ("pbcopy", 0)]);
+        let path = programs.path();
+        let env = [("PATH", path.as_str()), ("TMUX", "/tmp/tmux-501/default,1,0"), SSH];
+        let mut s = Session::start(&env);
+        s.wait_for("music");
+
+        // Act
+        s.press(b"y");
+        let given = programs.ran("tmux");
+        s.wait_for(said);
+        s.press(b"q");
+        let ended = s.end();
+
+        // Assert: tmux told to set the clipboard too, and given the path.
+        let tree = s._dir.path().join("tree");
+        let given = given.unwrap_or_else(|| panic!("tmux ending with {code} wasn't run"));
+        let (with, text) = given.split_once('\n').expect("what it was run with");
+        assert_eq!(with, "load-buffer -w -");
+        assert!(std::path::Path::new(text).starts_with(&tree), "given {text:?}");
+        assert_eq!(ended, 0);
+    }
+}
+
+#[test]
+fn the_terminals_colours_said_too_late_are_never_taken_as_keys() {
+    // Arrange: a terminal that says nothing until tss has stopped waiting,
+    // as one far away does; `b` in what it says would open a shell, `f`
+    // the filter, `r` scan again, and `1` to `3` change tabs.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let tree = dir.path().join("tree");
+    fs::create_dir_all(tree.join("docs")).expect("a folder");
+    fs::write(tree.join("docs/a.pdf"), [1u8; 4_000]).expect("a file");
+    let tree = tree.to_string_lossy().into_owned();
+    let mut s = Session::run_answering(dir, &[tree.as_str()], &[("SHELL", "/usr/bin/true")], None, false);
+    s.wait_for("docs");
+    s.wait_for("items");
+
+    // Act: both said at once, ended each way there is; then one that
+    // comes in two parts.
+    s.press(OWN_COLOURS);
+    s.press(b"\x1b]10;rgb:ffff/ffff/ffff\x07\x1b]11;rgb:1b1b/2f2f/3d3d\x07\x1b[?62;22c");
+    s.press(b"\x1b]11;rgb:1b1b/2f");
+    s.press(b"2f/3d3d\x1b\\");
+    std::thread::sleep(Duration::from_millis(400));
+    let after = s.text();
+    let log = s.log();
+    let running = s.child.try_wait().expect("its status").is_none();
+    // The keys after it are keys again.
+    s.press(b"f");
+    s.wait_for("Include");
+    s.press(b"\x1b");
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert
+    assert!(running, "tss ended:\n{after}");
+    for sign in ["back from the shell", "Include", "scanning", "not in", "Cleanup"] {
+        assert!(!after.contains(sign), "{sign:?} shows:\n{after}");
+    }
+    assert!(!log.contains("shell"), "a shell was opened:\n{log}");
+    assert_eq!(code, 0);
 }

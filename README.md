@@ -82,3 +82,5 @@ tss [PATH]...
 ```
 
 Run `tss` on its own to scan the current folder. Use `tss --help` for command-line options or press `?` while browsing to see the [keyboard shortcuts](hotkeys.md).
+
+Over SSH, tss copies paths through your own terminal and opens nothing on the other machine’s screen. If it can’t tell you’re connected over SSH, as under `sudo`, use `--ssh yes`.

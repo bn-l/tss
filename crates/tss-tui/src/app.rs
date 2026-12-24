@@ -142,7 +142,8 @@ const FOCUS_MOST: usize = 10_000;
 pub enum Request {
     /// Leave the interface for a shell in this folder, and come back.
     Shell(PathBuf),
-    /// Put this text on the clipboard, through the terminal (OSC 52).
+    /// Put this text on the clipboard, through the terminal (OSC 52) and
+    /// what else reaches it from here.
     Copy(String),
     /// Show this item in the file manager.
     Reveal(PathBuf),
@@ -202,6 +203,9 @@ pub struct Options {
     pub look: Look,
     /// What the terminal can show.
     pub terminal: Terminal,
+    /// The terminal is on another machine (`--ssh`): this one's clipboard
+    /// and screen are nobody's here.
+    pub over_ssh: bool,
     pub tab: Tab,
     pub list: ListOptions,
     /// Report the mouse.
@@ -500,6 +504,8 @@ pub struct App {
     config: Option<PathBuf>,
     /// Report the mouse.
     pub mouse: bool,
+    /// The terminal is on another machine.
+    pub over_ssh: bool,
     /// Items marked to act on together (plan, section 8.5).
     pub marks: BTreeSet<Item>,
     /// How many items the marks come to and their size, for the marks and
@@ -614,6 +620,7 @@ impl App {
             shown: None,
             config: options.config,
             mouse: options.mouse,
+            over_ssh: options.over_ssh,
             marks: BTreeSet::new(),
             marked_sum: Cell::new(None),
             requests: Vec::new(),
@@ -2565,6 +2572,8 @@ impl App {
                     self.say(self.words.message.view_only);
                 } else if self.demo {
                     self.say(self.words.message.reveal);
+                } else if self.over_ssh {
+                    self.say(self.words.message.reveal_over_ssh);
                 } else if let Some(path) = self.os_path(item) {
                     // Said now; the loop says otherwise if it can't.
                     self.requests.push(Request::Reveal(path));

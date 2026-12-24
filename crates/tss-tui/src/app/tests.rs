@@ -2883,6 +2883,69 @@ fn r_in_the_errors_scans_the_chosen_folder_again() {
     assert!(matches!(app.overlay, Some(Overlay::Errors { .. })));
 }
 
+#[cfg(unix)]
+#[test]
+fn what_to_do_about_folders_macos_guards_is_about_this_terminal_or_over_ssh_the_far_macs_remote_login() {
+    // Arrange: a folder whose opening is refused as macOS refuses one it
+    // guards (EPERM, 1), at this machine and over SSH.
+    use tss_scan::{EntryBatch, EntryFlags, EntryKind, RawEntry};
+    let folder = RawEntry {
+        kind: EntryKind::Dir,
+        flags: EntryFlags::STATTED,
+        ..RawEntry::default()
+    };
+    let shown = |over_ssh: bool| {
+        let mut engine = tss_ingest::Engine::new(b"/Users/me", tss_ingest::Keep::Tree);
+        let mut batch = EntryBatch::default();
+        batch.push(b"Library", folder);
+        let ids = tss_scan::DirIds::default();
+        let (root, guarded) = (DirId::ROOT, ids.next());
+        for m in [
+            tss_scan::Message::Root {
+                dir: root,
+                entry: folder,
+            },
+            tss_scan::Message::Chunk {
+                dir: root,
+                batch,
+                subdirs: vec![guarded],
+            },
+            tss_scan::Message::Close {
+                dir: root,
+                status: tss_scan::DirStatus::Listed,
+            },
+            tss_scan::Message::Close {
+                dir: guarded,
+                status: tss_scan::DirStatus::Unreadable {
+                    error: 1,
+                    operation: tss_scan::Operation::Open,
+                },
+            },
+        ] {
+            engine.apply(m);
+        }
+        let mut app = App::new(
+            engine,
+            Options {
+                over_ssh,
+                ..Options::default()
+            },
+        );
+        frame(&mut app);
+
+        // Act
+        press(&mut app, KeyCode::Char('!'));
+        text(&frame(&mut app)).split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let (here, far) = (shown(false), shown(true));
+
+    // Assert
+    assert!(here.contains("EPERM") && here.contains("Privacy & Security"), "{here}");
+    assert!(!here.contains("Remote Login"), "{here}");
+    assert!(far.contains("EPERM") && far.contains("Remote Login"), "{far}");
+    assert!(!far.contains("Privacy & Security"), "{far}");
+}
+
 #[test]
 fn a_folder_the_scan_gave_up_on_is_listed_as_timed_out_and_the_count_opens_the_errors() {
     // Arrange: a real threaded scan of a generated tree with a folder whose

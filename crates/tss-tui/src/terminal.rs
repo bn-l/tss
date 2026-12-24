@@ -2,7 +2,7 @@
 //! its colours from `COLORTERM`, `TERM` and `NO_COLOR`, and whether it has
 //! more than ASCII.
 
-use tss_config::{Colour, ColourMode, Glyphs};
+use tss_config::{Colour, ColourMode, Glyphs, OverSsh};
 
 use crate::theme::{Palette, Terminal};
 
@@ -37,6 +37,23 @@ pub fn choose(vars: impl Fn(&str) -> Option<String>, colour: Colour, mode: Colou
     }
 }
 
+/// Terminals that show every colour and name themselves in `TERM`, alone
+/// or after `xterm-`: `ssh` passes `TERM` on but not `COLORTERM`.
+const EVERY_COLOUR: &[&str] = &["alacritty", "contour", "foot", "ghostty", "kitty", "rio", "wezterm"];
+
+/// Whether the terminal is on another machine: as `set` says, or as `sshd`
+/// does, in the environment of whoever logs in. `sudo` drops what it says,
+/// and tmux keeps it from when a pane was opened, hence the setting.
+pub fn over_ssh(vars: impl Fn(&str) -> Option<String>, set: OverSsh) -> bool {
+    match set {
+        OverSsh::Yes => true,
+        OverSsh::No => false,
+        OverSsh::Auto => ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+            .iter()
+            .any(|name| vars(name).is_some_and(|v| !v.is_empty())),
+    }
+}
+
 /// What the environment says the terminal can show.
 pub fn detect(vars: impl Fn(&str) -> Option<String>) -> Terminal {
     let set = |name: &str| vars(name).filter(|v| !v.is_empty());
@@ -47,7 +64,7 @@ pub fn detect(vars: impl Fn(&str) -> Option<String>) -> Terminal {
         Palette::Rgb
     } else if term.contains("256color") {
         Palette::Fixed256
-    } else if term.contains("direct") {
+    } else if term.contains("direct") || term.split('-').any(|part| EVERY_COLOUR.contains(&part)) {
         Palette::Rgb
     } else {
         Palette::Ansi16
@@ -89,6 +106,43 @@ mod tests {
         assert_eq!(sixteen.palette, Palette::Ansi16);
         assert_eq!(none.palette, Palette::None);
         assert!(console.ascii && !sixteen.ascii);
+    }
+
+    #[test]
+    fn terminals_known_for_every_colour_have_them_by_name_as_ssh_passes_on_no_colorterm() {
+        // Arrange: each as its own documentation has it set TERM.
+        let every_colour = [
+            "xterm-ghostty",
+            "xterm-kitty",
+            "wezterm",
+            "alacritty",
+            "alacritty-direct",
+            "foot",
+            "foot-extra",
+            "contour",
+            "rio",
+        ];
+        // Not ones only named alike, nor the plain ones.
+        let others = [
+            ("xterm", Palette::Ansi16),
+            ("footpath", Palette::Ansi16),
+            ("tmux-256color", Palette::Fixed256),
+        ];
+
+        // Act
+        let wrong: Vec<(&str, Palette)> = every_colour
+            .iter()
+            .map(|&term| (term, Palette::Rgb))
+            .chain(others)
+            .filter(|&(term, palette)| with(&[("TERM", term)]).palette != palette)
+            .collect();
+
+        // Assert
+        assert!(wrong.is_empty(), "not found out: {wrong:?}");
+        assert_eq!(
+            with(&[("TERM", "xterm-kitty"), ("NO_COLOR", "1")]).palette,
+            Palette::None
+        );
     }
 
     #[test]

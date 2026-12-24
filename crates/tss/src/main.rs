@@ -26,7 +26,8 @@ use tss_config::settings::{
     BACKGROUND, COLOR, COLOR_MODE, DUPLICATES_MIN_SIZE, DUPLICATES_ORIGINAL, DUPLICATES_PARANOID, DUPLICATES_REFERENCE,
     DUPLICATES_SAME_LAYOUT, EXCLUSIVE_SIZE, FOLLOW_SYMLINKS, GLYPHS, MEMORY_LIMIT, MOUSE, NCDU_BARS,
     NCDU_FOLDERS_FIRST, NCDU_HIDDEN, NCDU_REVERSE, NCDU_SHOW_ITEMS, NCDU_SHOW_MODIFIED, NCDU_SORT, ONE_FILE_SYSTEM,
-    PROTECT, READ_ONLY, SCAN_EXCLUDE_FIRMLINKS, SCAN_EXCLUDE_KERNFS, SHOW_ONLY, STALL_TIMEOUT, TAB, THEME, THREADS,
+    PROTECT, READ_ONLY, SCAN_EXCLUDE_FIRMLINKS, SCAN_EXCLUDE_KERNFS, SHOW_ONLY, SSH, STALL_TIMEOUT, TAB, THEME,
+    THREADS,
 };
 use tss_config::{ConfigFile, Hidden, Locations, Settings, ShowOnly, StartTab, Threads};
 use tss_ingest::{Engine, Finished, Keep, ScanError};
@@ -398,19 +399,21 @@ fn interface_options(
         settings.get(&COLOR_MODE),
         settings.get(&GLYPHS),
     );
-    info!(?terminal, "the terminal");
     let show_only = match settings.get(&SHOW_ONLY) {
         ShowOnly::All => None,
         ShowOnly::Ncdu => Some(tss_tui::Tab::Ncdu),
         ShowOnly::Smart => Some(tss_tui::Tab::Smart),
         ShowOnly::Duplicates => Some(tss_tui::Tab::Duplicates),
     };
+    let over_ssh = tss_tui::terminal::over_ssh(|name| std::env::var(name).ok(), settings.get(&SSH));
+    info!(over_ssh, ?terminal, "the terminal");
     Ok(tss_tui::Options {
         look: tss_tui::theme::Look {
             ncdu: settings.get(&NCDU_BARS),
             scheme: settings.get(&THEME),
         },
         terminal,
+        over_ssh,
         tab: match settings.get(&TAB) {
             StartTab::Ncdu => tss_tui::Tab::Ncdu,
             StartTab::Smart => tss_tui::Tab::Smart,

@@ -203,7 +203,7 @@ pub fn run(mut app: App, messages: queue::Receiver) -> io::Result<()> {
     // asked, rather than waited on too.
     let mut silent = false;
     if app.wants_colours() {
-        let (colours, timed_out) = terminal_colours();
+        let (colours, timed_out) = terminal_colours(app.over_ssh);
         app.colours_answered(colours);
         silent = timed_out;
     }
@@ -538,6 +538,7 @@ fn read_input(waker: queue::Waker) -> io::Result<Input> {
         // However the thread ends, it is idle from then on, so pausing
         // never waits for it.
         let _idle_at_end = SetOnDrop(Arc::clone(&i));
+        let mut replies = crate::replies::Replies::default();
         loop {
             // Paused, it leaves the keyboard alone, to a shell.
             if p.load(Ordering::Acquire) {
@@ -547,23 +548,30 @@ fn read_input(waker: queue::Waker) -> io::Result<Input> {
             }
             i.store(false, Ordering::Release);
             let read = event::poll(POLL).and_then(|ready| ready.then(event::read).transpose());
-            match read {
-                Ok(Some(e)) => {
-                    if send.send((Instant::now(), e)).is_err() {
-                        return;
-                    }
-                    waker.wake();
-                }
-                Ok(None) => {}
+            let typed = match read {
+                Ok(Some(e)) => replies.pass(Instant::now(), e),
+                Ok(None) => replies.quiet(),
                 Err(e) => {
                     warn!("can't read the terminal: {e}");
                     return;
                 }
+            };
+            if typed.is_empty() {
+                continue;
             }
+            for e in typed {
+                if send.send(e).is_err() {
+                    return;
+                }
+            }
+            waker.wake();
         }
     })?;
     Ok(Input { events, paused, idle })
 }
+
+/// How long a terminal on another machine has to say its colours.
+const COLOURS_OVER_SSH: Duration = Duration::from_secs(3);
 
 /// How long the thread reading the keyboard waits at a time, so it notices
 /// when it is paused.
@@ -648,31 +656,67 @@ fn aside<E: std::fmt::Display>(
     }
 }
 
-/// Puts `text` on the pasteboard with `pbcopy`: whatever the terminal does
-/// with OSC 52, the paths are there to paste.
-#[cfg(target_os = "macos")]
-fn pasteboard(text: String, app: &App) {
-    let copy = move || -> io::Result<()> {
-        let mut child = std::process::Command::new("pbcopy")
-            // Its input's encoding comes from the locale: UTF-8, whatever
-            // tss was started with.
-            .env("LC_ALL", "en_US.UTF-8")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
-        if let Some(mut input) = child.stdin.take() {
-            input.write_all(text.as_bytes())?;
+/// The programs that put what they are given on the clipboard, besides the
+/// terminal, and what to run them with. tmux keeps to itself what a program
+/// in it sends the terminal (OSC 52), unless set not to, but passes on what
+/// it is handed. macOS's pasteboard is the user's only at this machine.
+fn copiers(in_tmux: bool, over_ssh: bool) -> Vec<(&'static str, &'static [&'static str])> {
+    let mut out: Vec<(&str, &[&str])> = Vec::new();
+    if in_tmux {
+        out.push(("tmux", &["load-buffer", "-w", "-"]));
+    }
+    if cfg!(target_os = "macos") && !over_ssh {
+        out.push(("pbcopy", &[]));
+    }
+    out
+}
+
+/// Runs `program` with `args`, `text` its input, to its end.
+fn give(program: &str, args: &[&str], text: &str) -> io::Result<()> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        // Its input's encoding comes from the locale: UTF-8, whatever tss
+        // was started with.
+        .env("LC_ALL", "en_US.UTF-8")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let given = child.stdin.take().map_or(Ok(()), |mut i| i.write_all(text.as_bytes()));
+    // One that ends without reading it all says more by how it ended.
+    let status = child.wait()?;
+    if status.success() {
+        given
+    } else {
+        Err(io::Error::other(format!("{program} ended with {status}")))
+    }
+}
+
+/// Puts `text` on the clipboard with each of [`copiers`]: whatever the
+/// terminal does with OSC 52, the paths are there to paste. It is said to
+/// have failed only if none took it.
+fn clipboard(text: String, app: &App) {
+    let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    let copiers = copiers(in_tmux, app.over_ssh);
+    if copiers.is_empty() {
+        return;
+    }
+    let copy = move || {
+        let mut failed = None;
+        let mut taken = false;
+        for (program, args) in copiers {
+            match give(program, args, &text) {
+                Ok(()) => taken = true,
+                Err(e) => {
+                    info!(program, "it didn't take what was copied: {e}");
+                    failed = Some(e);
+                }
+            }
         }
-        let status = child.wait()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!("pbcopy ended with {status}")))
-        }
+        failed.filter(|_| !taken).map_or(Ok(()), Err)
     };
-    let what = "put the paths on the pasteboard with pbcopy";
-    aside(app, "tss-pbcopy", what, app.words.message.copy_failed, copy);
+    let what = "put the paths on the clipboard";
+    aside(app, "tss-copy", what, app.words.message.copy_failed, copy);
 }
 
 /// Carries out what the app asked for that needs the terminal.
@@ -686,8 +730,7 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
                 write!(out, "\x1b]52;c;{encoded}\x07")?;
                 out.flush()?;
                 // Not every terminal does, or allows it.
-                #[cfg(target_os = "macos")]
-                pasteboard(text, app);
+                clipboard(text, app);
             }
             Request::Reveal(path) => {
                 // `open -R` returns once Finder has the request, which a
@@ -701,7 +744,7 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
                 // The answer comes back on the keyboard, so its thread
                 // must not read it first.
                 input.pause();
-                let (colours, _) = terminal_colours();
+                let (colours, _) = terminal_colours(app.over_ssh);
                 input.resume();
                 app.colours_answered(colours);
             }
@@ -728,9 +771,14 @@ fn carry_out(app: &mut App, screen: &mut Screen, input: &Input) -> io::Result<()
 
 /// The terminal's own text and background colours, asked for with OSC 10
 /// and 11 (plan, section 6.4); none if it doesn't answer. And whether it
-/// said nothing at all in the wait.
-fn terminal_colours() -> (Option<Colours>, bool) {
-    match terminal_colorsaurus::color_palette(terminal_colorsaurus::QueryOptions::default()) {
+/// said nothing at all in the wait, longer for one on another machine: only
+/// a terminal that answers nothing it is asked is ever waited on that long.
+fn terminal_colours(over_ssh: bool) -> (Option<Colours>, bool) {
+    let mut asked = terminal_colorsaurus::QueryOptions::default();
+    if over_ssh {
+        asked.timeout = COLOURS_OVER_SSH;
+    }
+    match terminal_colorsaurus::color_palette(asked) {
         Ok(palette) => {
             let rgb = |c: terminal_colorsaurus::Color| {
                 let (r, g, b) = c.scale_to_8bit();

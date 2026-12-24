@@ -24,6 +24,7 @@ pub mod options;
 pub mod panes;
 pub mod queued;
 pub mod quitting;
+pub mod replies;
 pub mod rescan;
 pub mod run;
 pub mod saving;

@@ -138,10 +138,12 @@ shell = "back from the shell"
 shell_failed = "can't start a shell: {error}"
 # `Ctrl-r`: why the file manager couldn't show the item.
 reveal_failed = "can't show it in the file manager: {error}"
+# `Ctrl-r` over SSH, where the file manager is on the far machine's screen.
+reveal_over_ssh = "over SSH the file manager would open on that machine's screen: y copies the path"
 # `Ctrl-r`: the item shown.
 revealed = "shown in the file manager"
 # `y` and `Y` with nothing to copy, and why the clipboard didn't take the
-# paths (on macOS; elsewhere the terminal can't say).
+# paths (on macOS, and in tmux; elsewhere the terminal can't say).
 nothing_to_copy = "nothing to copy"
 copy_failed = "can't put the paths on the clipboard: {error}"
 # `r`: what is scanned again, a folder or the folders of a group's items.
@@ -552,6 +554,8 @@ keys = "↑↓ choose  r retry  esc close"
 # A group is headed by the code's name, such as EPERM.
 eperm_meaning = "operation not permitted"
 eperm_advice = "macOS lets only apps with Full Disk Access read these, whatever their permissions say. Give your terminal Full Disk Access in System Settings › Privacy & Security, then press r."
+# The same over SSH, where the terminal's own access counts for nothing.
+eperm_advice_ssh = "macOS lets only programs with Full Disk Access read these, whatever their permissions say. On that Mac, open System Settings › General › Sharing, click ⓘ beside Remote Login and turn on “Allow full disk access for remote users”. Then connect again."
 eacces_meaning = "permission denied"
 eacces_advice = "Their permissions don't let you in, so their sizes are missing from the totals."
 # Any other code's group.
@@ -981,6 +985,7 @@ show_only = "Show this tab and no other"
 color = "always: colour even when NO_COLOR is set; never: no colour [default: auto]"
 color_mode = "How many colours the terminal shows [default: auto]"
 glyphs = "ascii: no braille, box lines or symbols [default: auto]"
+ssh = "Whether you use tss over SSH: copying then goes through your own terminal alone, and nothing opens on this machine's screen [default: auto]"
 theme = "light: the terminal's own background and text, with colours that read on them; auto: light on a light terminal, else dark [default: auto]"
 mouse = "Report the mouse: clicks on the tabs, the path and the list"
 ncdu_bars = "[default: purple]"

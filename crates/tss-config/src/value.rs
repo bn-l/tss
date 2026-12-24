@@ -239,6 +239,12 @@ choices! {
 }
 
 choices! {
+    /// Whether the terminal is on another machine, reached over SSH: found
+    /// out, or as given, for where the environment doesn't say.
+    OverSsh("auto|yes|no") { Auto = "auto", Yes = "yes", No = "no" } default Auto
+}
+
+choices! {
     /// The interface's theme (plan, section 7.4): tss's own dark
     /// background, or the terminal's own light one; `auto`, whichever the
     /// terminal's background is.

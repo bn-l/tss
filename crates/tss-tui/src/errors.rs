@@ -81,6 +81,7 @@ impl Group {
         let w = &app.words.errors;
         match self {
             Group::Error(code) => match tss_os::errno::name(code) {
+                Some("EPERM") if app.over_ssh => w.eperm_advice_ssh,
                 Some("EPERM") => w.eperm_advice,
                 Some("EACCES") => w.eacces_advice,
                 _ => w.other_advice,

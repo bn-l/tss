@@ -16,8 +16,8 @@ use tss_strings::{STRINGS, fill};
 
 use crate::file::ConfigFile;
 use crate::value::{
-    Colour, ColourMode, ColourScheme, Glyphs, Hidden, MemoryLimit, NcduBars, NcduSort, Original, Paths, ShowOnly, Size,
-    StartTab, Threads, Value,
+    Colour, ColourMode, ColourScheme, Glyphs, Hidden, MemoryLimit, NcduBars, NcduSort, Original, OverSsh, Paths,
+    ShowOnly, Size, StartTab, Threads, Value,
 };
 
 /// The groups settings come in: a heading in `--help`, and an object in the
@@ -205,6 +205,15 @@ pub static GLYPHS: Setting<Glyphs> = Setting {
     short: None,
     help: STRINGS.flags.glyphs,
     default: Glyphs::Auto,
+};
+
+pub static SSH: Setting<OverSsh> = Setting {
+    group: Group::Ui,
+    key: "ssh",
+    long: "ssh",
+    short: None,
+    help: STRINGS.flags.ssh,
+    default: OverSsh::Auto,
 };
 
 pub static THEME: Setting<ColourScheme> = Setting {
@@ -409,6 +418,7 @@ pub static ALL: &[&dyn Defined] = &[
     &COLOR,
     &COLOR_MODE,
     &GLYPHS,
+    &SSH,
     &THEME,
     &MOUSE,
     &NCDU_BARS,
