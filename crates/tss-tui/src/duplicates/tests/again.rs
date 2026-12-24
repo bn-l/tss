@@ -12,8 +12,13 @@ use tss_duplicates::{HashStore, Identity, Looked, Opened, Source};
 
 use super::*;
 
+/// Where a file held is stopped: from here its blocks are read on a thread
+/// of their own. Earlier, a hashing thread would wait at the gate, perhaps
+/// one in the middle of another group, whose work they share.
+const HELD_FROM: u64 = 960 << 10;
+
 /// The disk, counting the bytes read of each file, one of them held at a
-/// gate once some of it is read: a big file still being read.
+/// gate from [`HELD_FROM`] on: a big file still being read.
 #[derive(Default)]
 struct Gated {
     read: Mutex<HashMap<PathBuf, u64>>,
@@ -63,7 +68,7 @@ impl Source for Gated {
 
     fn read_at(&self, (path, file): &mut Self::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let mut held = self.held.lock().expect("the gate");
-        while offset > 0 && held.0.is_some_and(|name| path.ends_with(name)) {
+        while offset >= HELD_FROM && held.0.is_some_and(|name| path.ends_with(name)) {
             held.1 = true;
             held = self.changed.wait(held).expect("the gate");
         }

@@ -30,11 +30,12 @@ fn put(root: &Path, rel: &str, bytes: &[u8]) {
 const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n";
 
 /// The system's folder of caches below a home folder, as [`rules`] has
-/// it: one safe to empty on every system.
+/// it: one safe to empty on every system. On Windows not where it is there,
+/// in `AppData`, all of which tss refuses to delete.
 const CACHES: &str = if cfg!(target_os = "macos") {
     "Library/Caches"
 } else if cfg!(windows) {
-    "AppData/Local/Temp"
+    "Temp"
 } else {
     ".cache"
 };

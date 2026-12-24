@@ -8,8 +8,13 @@ use std::sync::{Condvar, Mutex};
 use super::*;
 use crate::cache::HashCache;
 
-/// The disk, counting the bytes read, a file named `held` stopped past its
-/// first block until let go; then, if told to, the read panics, once.
+/// Where a file held is stopped: from here its blocks are read on a thread
+/// of their own. Earlier, a hashing thread would wait at the gate, perhaps
+/// one in the middle of another group, whose work they share.
+const HELD_FROM: u64 = 960 << 10;
+
+/// The disk, counting the bytes read, a file named `held` stopped at
+/// [`HELD_FROM`] until let go; then, if told to, the read panics, once.
 #[derive(Default)]
 struct Gate {
     held: Mutex<(Option<&'static str>, bool)>,
@@ -68,7 +73,7 @@ impl Source for Gate {
 
     fn read_at(&self, (path, file): &mut Self::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let mut held = self.held.lock().expect("the gate");
-        let waits = offset > 0 && held.0.is_some_and(|name| path.ends_with(name));
+        let waits = offset >= HELD_FROM && held.0.is_some_and(|name| path.ends_with(name));
         while waits && held.0.is_some() {
             held.1 = true;
             self.changed.notify_all();
@@ -154,10 +159,9 @@ fn a_search_begun_again_waits_only_for_the_size_in_hand_and_no_byte_is_read_twic
     let source = Gate::holding(BIG_TWO);
     let _let_go = LetGo(Arc::clone(&source));
     let mut finder = readers(&source, 2, &dir.path().join("hashes.bin"));
-    for g in groups.clone() {
-        finder.give(Job::Group(g));
-    }
+    finder.give(Job::Group(groups[0].clone()));
     source.wait_until_reached();
+    finder.give(Job::Group(groups[1].clone()));
     let before = next(&mut finder);
 
     // Act: the same asked again; the small files come while the big ones
