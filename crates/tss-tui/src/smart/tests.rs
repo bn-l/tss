@@ -91,9 +91,18 @@ fn walk(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The built-in rules, any size worth suggesting, for a home at `home`.
+/// The built-in rules, any size worth suggesting, for a home at `home`. On
+/// Windows, those not yet checked there too, which are off in tss: these
+/// tests are of the tab, not of which rules are on.
 fn rules(home: &Path) -> Arc<Rules> {
-    let any_size: Vec<Rule> = RULES.iter().map(|r| Rule { min_size: 0, ..*r }).collect();
+    let any_size: Vec<Rule> = RULES
+        .iter()
+        .map(|r| Rule {
+            min_size: 0,
+            verified: if cfg!(windows) { r.platforms } else { r.verified },
+            ..*r
+        })
+        .collect();
     let rules: &'static [Rule] = Box::leak(any_size.into_boxed_slice());
     let home = home.to_string_lossy().into_owned();
     // Windows has its caches where TEMP says; the others, below home.

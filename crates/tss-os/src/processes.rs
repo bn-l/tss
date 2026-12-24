@@ -65,12 +65,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_program_of_a_name_longer_than_linux_keeps_is_found_by_its_whole_name() {
-        // Arrange: `sleep` started under a name of 26 bytes, as
-        // qemu-system-x86_64 has 18.
+        // Arrange: a shell, which runs under any name, started under one of
+        // 26 bytes, as qemu-system-x86_64 has 18, waiting to be told more.
         let dir = tempfile::tempdir().expect("a temporary folder");
         let long = dir.path().join("a-program-with-a-long-name");
-        std::os::unix::fs::symlink("/bin/sleep", &long).expect("a link");
-        let mut child = std::process::Command::new(&long).arg("30").spawn().expect("it starts");
+        std::os::unix::fs::symlink("/bin/sh", &long).expect("a link");
+        let mut child = std::process::Command::new(&long)
+            .args(["-c", "read more"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("it starts");
 
         // Act: once it has started as itself.
         let start = std::time::Instant::now();

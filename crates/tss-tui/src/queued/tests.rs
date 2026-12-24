@@ -29,8 +29,14 @@ struct Held {
     _dir: tempfile::TempDir,
 }
 
-/// A folder named with a newline and a terminal's colour code in it.
-const ODD: &str = "odd\nname\u{1b}[31m";
+/// A folder named with a newline and a terminal's colour code in it; on
+/// Windows, which has no such names, with what turns text around and the
+/// colour code's other form.
+const ODD: &str = if cfg!(windows) {
+    "odd\u{202e}name\u{9b}31m"
+} else {
+    "odd\nname\u{1b}[31m"
+};
 
 fn held() -> Held {
     let dir = tempfile::tempdir().expect("a temporary folder");

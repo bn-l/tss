@@ -768,6 +768,8 @@ fn sparse(root: &Path, rel: &str, len: u64, days: u64) {
     file.set_modified(then).expect("its time");
 }
 
+// On Windows the rules for big files are off until checked there.
+#[cfg(not(windows))]
 #[test]
 fn a_big_file_inside_a_repository_a_library_or_an_app_s_bundle_is_never_offered_alone() {
     // Arrange: big old files and a big video, each a working part of what
@@ -787,14 +789,8 @@ fn a_big_file_inside_a_repository_a_library_or_an_app_s_bundle_is_never_offered_
     sparse(&root, "Applications/Game.app/Contents/Resources/data.pak", big, 400);
     sparse(&root, "Movies/holiday.mov", big, 1);
     sparse(&root, "old.dmg", big, 400);
-    // Windows' rules match only Windows' paths.
-    let systems = if cfg!(windows) {
-        vec![Os::Windows]
-    } else {
-        vec![Os::MacOs, Os::Linux]
-    };
 
-    for os in systems {
+    for os in [Os::MacOs, Os::Linux] {
         // Act
         let found = matches(&root, os);
 
