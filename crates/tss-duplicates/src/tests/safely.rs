@@ -170,7 +170,7 @@ fn an_edit_through_a_map_at_any_moment_never_costs_the_copy_its_own_bytes() {
                     &pairs,
                     how,
                     &AtomicBool::new(false),
-                    || program.saves(),
+                    Some(&mut || program.saves()),
                     |_, r| results.push(r),
                 );
             }
@@ -209,7 +209,7 @@ fn a_copy_with_another_name_stays_one_file_with_it_alone_and_in_a_batch_with_bot
 
         // Act
         let mut results = Vec::new();
-        replacer(dir.path()).replace_all(&pairs, how, &AtomicBool::new(false), || {}, |_, r| results.push(r));
+        replacer(dir.path()).replace_all(&pairs, how, &AtomicBool::new(false), None, |_, r| results.push(r));
         if results.iter().any(no_clones) {
             continue;
         }
@@ -227,6 +227,74 @@ fn a_copy_with_another_name_stays_one_file_with_it_alone_and_in_a_batch_with_bot
             );
         }
     }
+}
+
+/// `n` files of `len` bytes and a copy of each, `o0` and `c0` on, each with
+/// bytes of its own at its start and holes after.
+fn pairs_of(dir: &Path, n: usize, len: u64) -> Vec<(Candidate, Candidate)> {
+    (0..n)
+        .map(|i| {
+            let [copy, original] = ["c", "o"].map(|kind| {
+                let path = dir.join(format!("{kind}{len}-{i}"));
+                let mut file = File::create(&path).expect("a file");
+                file.write_all(format!("file {i} of {len}").as_bytes())
+                    .expect("written");
+                file.set_len(len).expect("grown");
+                seen(&path)
+            });
+            (copy, original)
+        })
+        .collect()
+}
+
+#[test]
+fn whoever_waits_before_a_pair_is_told_first_what_came_of_every_one_before() {
+    for how in [How::Clone, How::Link] {
+        // Arrange
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let pairs = pairs_of(dir.path(), 4, 100_000);
+        let told = std::cell::Cell::new(0);
+        let mut told_at_each = Vec::new();
+
+        // Act
+        let mut results = Vec::new();
+        replacer(dir.path()).replace_all(
+            &pairs,
+            how,
+            &AtomicBool::new(false),
+            Some(&mut || told_at_each.push(told.get())),
+            |_, r| {
+                told.set(told.get() + 1);
+                results.push(r);
+            },
+        );
+
+        // Assert: Linux clones in place, before anybody waits.
+        assert_eq!(results.len(), 4, "{how:?}");
+        if !in_place(how) && !results.iter().any(no_clones) {
+            assert!(results.iter().all(Result::is_ok), "{how:?}: {results:?}");
+            assert_eq!(told_at_each, [0, 1, 2, 3], "{how:?}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_replaced_is_looked_at_a_last_time_before_a_big_one_after_it_is_begun_not_once_that_is_done() {
+    // Arrange: a small copy, then one that takes a while to compare.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let mut pairs = pairs_of(dir.path(), 1, 100_000);
+    pairs.extend(pairs_of(dir.path(), 1, 200 << 20));
+    let big = pairs[1].0.path.clone();
+    let was = inode(&big);
+
+    // Act
+    let mut told = Vec::new();
+    replacer(dir.path()).replace_all(&pairs, How::Link, &AtomicBool::new(false), None, |i, r| {
+        told.push((i, r.is_ok(), inode(&big) == was));
+    });
+
+    // Assert: told of the small one while the big one was still untouched.
+    assert_eq!(told, [(0, true, true), (1, true, false)]);
 }
 
 /// What a file is besides its bytes, as the system's own tools show it.

@@ -198,11 +198,7 @@ pub(crate) fn start(app: &mut App, plan: Plan) {
                 let worker = std::thread::Builder::new()
                     .name("tss-replace-pair".into())
                     .spawn_scoped(scope, move || {
-                        let pause = || {
-                            if let Some(between) = &between {
-                                between();
-                            }
-                        };
+                        let mut pause = between.as_ref().map(|between| || between());
                         for chunk in share.chunks(BATCH) {
                             if stopped.load(Ordering::Relaxed) {
                                 return;
@@ -210,7 +206,9 @@ pub(crate) fn start(app: &mut App, plan: Plan) {
                             let Some(replacer) = &replacer else {
                                 // Demo mode: nothing on disk is touched.
                                 for &i in chunk {
-                                    pause();
+                                    if let Some(pause) = &mut pause {
+                                        pause();
+                                    }
                                     if stopped.load(Ordering::Relaxed) || send.send(Replaced::Pair(i, Ok(()))).is_err()
                                     {
                                         return;
@@ -220,6 +218,7 @@ pub(crate) fn start(app: &mut App, plan: Plan) {
                             };
                             let batch: Vec<(Candidate, Candidate)> = chunk.iter().map(|&i| pairs[i].clone()).collect();
                             let mut gone = false;
+                            let pause = pause.as_mut().map(|p| p as &mut dyn FnMut());
                             replacer.replace_all(&batch, how, stopped, pause, |j, result| {
                                 gone |= send.send(Replaced::Pair(chunk[j], result)).is_err();
                             });

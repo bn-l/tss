@@ -2586,10 +2586,10 @@ fn a_batch_of_replacements_stopped_part_way_leaves_the_rest_as_they_were_and_not
         &pairs,
         replace::How::Link,
         &stop,
-        || {
+        Some(&mut || {
             turns += 1;
             stop.store(turns == 2, Ordering::Relaxed);
-        },
+        }),
         |i, r| results.push((i, r.is_ok())),
     );
     let journal_size = std::fs::metadata(&journal).expect("the journal").len();
@@ -2665,7 +2665,7 @@ fn an_original_edited_in_place_after_it_was_compared_its_length_and_time_kept_is
             Protect::new(None, &dir.path().join("root"), &[]),
             Journal::at(dir.path().join("journal.jsonl")),
         );
-        let edit = || {
+        let mut edit = || {
             let then = std::fs::metadata(&orig_path).expect("meta").modified().expect("time");
             let file = std::fs::OpenOptions::new().write(true).open(&orig_path).expect("open");
             std::os::unix::fs::FileExt::write_at(&file, &[245], 10).expect("edit in place");
@@ -2674,7 +2674,9 @@ fn an_original_edited_in_place_after_it_was_compared_its_length_and_time_kept_is
 
         // Act
         let mut results = Vec::new();
-        replacer.replace_all(&pairs, how, &AtomicBool::new(false), edit, |_, r| results.push(r));
+        replacer.replace_all(&pairs, how, &AtomicBool::new(false), Some(&mut edit), |_, r| {
+            results.push(r)
+        });
 
         // Assert: the copy keeps its own bytes, whatever came of it; a link
         // is refused. (On Linux a clone is made as it is compared, by the
@@ -3738,7 +3740,7 @@ fn replacing_speed() {
             s.spawn(move || {
                 for batch in share.chunks(64) {
                     let go_on = std::sync::atomic::AtomicBool::new(false);
-                    r.replace_all(batch, How::Clone, &go_on, || {}, |_, res| res.expect("replaced"));
+                    r.replace_all(batch, How::Clone, &go_on, None, |_, res| res.expect("replaced"));
                 }
             });
         }

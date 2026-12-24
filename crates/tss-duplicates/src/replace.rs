@@ -147,7 +147,7 @@ impl Replacer {
             &[(copy.clone(), original.clone())],
             how,
             &AtomicBool::new(false),
-            &mut || {},
+            None,
             &mut || {
                 if let Some(f) = before_swap.take() {
                     f();
@@ -160,9 +160,10 @@ impl Replacer {
 
     /// Replaces each copy of `pairs` with a clone or hard link of its
     /// original, as [`Replacer::replace`] does one, with one wait for the
-    /// journal to reach the disk for the lot. `before_each` is called before
-    /// each pair is acted on, and `each` with each pair's place in `pairs`
-    /// and what came of it, as it comes.
+    /// journal to reach the disk for the lot. `before_each`, if there is
+    /// one, is called before each pair is acted on, what came of those
+    /// before told already, however long it takes; and `each` with each
+    /// pair's place in `pairs` and what came of it, as it comes.
     ///
     /// Once `stop` is set, nothing more is begun: the pair in hand is
     /// finished, the rest are left as they are, and `each` is never called
@@ -172,10 +173,10 @@ impl Replacer {
         pairs: &[(Candidate, Candidate)],
         how: How,
         stop: &AtomicBool,
-        mut before_each: impl FnMut(),
+        before_each: Option<&mut dyn FnMut()>,
         mut each: impl FnMut(usize, Result<(), Refused>),
     ) {
-        self.replace_each(pairs, how, stop, &mut before_each, &mut || {}, &mut each);
+        self.replace_each(pairs, how, stop, before_each, &mut || {}, &mut each);
     }
 
     /// How many replacements its journal holds unfinished: cut off by a
@@ -193,7 +194,7 @@ impl Replacer {
         pairs: &[(Candidate, Candidate)],
         how: How,
         stop: &AtomicBool,
-        before_each: &mut impl FnMut(),
+        before_each: Option<&mut dyn FnMut()>,
         before_swap: &mut impl FnMut(),
         each: &mut impl FnMut(usize, Result<(), Refused>),
     ) {
@@ -209,7 +210,7 @@ impl Replacer {
         pairs: &[(Candidate, Candidate)],
         how: How,
         stop: &AtomicBool,
-        before_each: &mut impl FnMut(),
+        mut before_each: Option<&mut dyn FnMut()>,
         before_swap: &mut impl FnMut(),
         each: &mut impl FnMut(usize, Result<(), Refused>),
     ) {
@@ -267,7 +268,14 @@ impl Replacer {
         let mut pending = ready.into_iter().zip(ids);
         let mut swapped: Vec<(usize, Swapped)> = Vec::new();
         while let Some(((i, r), id)) = pending.next() {
-            before_each();
+            // Those before don't wait on what takes a while: until each is
+            // looked at a last time, a program may yet open its new file.
+            if before_each.is_some() || r.snap_c.len >= SETTLE_BEFORE {
+                self.settle(&mut swapped, each);
+            }
+            if let Some(wait) = before_each.as_mut() {
+                wait();
+            }
             if stop.load(Ordering::Relaxed) {
                 self.settle(&mut swapped, each);
                 let called_off: Vec<u64> = std::iter::once(id).chain(pending.map(|(_, id)| id)).collect();
@@ -446,6 +454,10 @@ impl Replacer {
 /// every process takes about a tenth of a second on macOS, and one answers
 /// for all of them.
 const SETTLE_EVERY: Duration = Duration::from_millis(500);
+
+/// A copy this big takes as long to compare as a look at every process does,
+/// or longer: those swapped before it are looked at first.
+const SETTLE_BEFORE: u64 = 64 << 20;
 
 /// A pair fit to act on.
 struct Ready {
