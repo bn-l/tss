@@ -25,7 +25,7 @@ pub const WHOLE_EVERY: f64 = 3_600.0;
 /// Why the matches are next worked out whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Whole {
-    /// None are worked out yet, or the tree they were of is gone.
+    /// None are worked out yet.
     First,
     /// The first scan of everything runs.
     Scanning,
@@ -35,6 +35,8 @@ enum Whole {
     Hourly,
     /// The last job gave up, and what it was to take in with it.
     GaveUp,
+    /// A fresh scan's tree took the place of the one they were of.
+    Replaced,
 }
 
 /// A job working the matches out.
@@ -115,6 +117,24 @@ impl Kept {
         paced.into_iter().chain(whole).reduce(f64::min)
     }
 
+    /// A fresh scan's tree, its feed at `now`, took the place of the one
+    /// they are of: `follow` has them name its folders, and they stay until
+    /// worked out whole again, at once. A job under way is of the old tree,
+    /// so it stops.
+    pub fn tree_replaced(&mut self, now: Cursor, follow: impl FnOnce(&mut Matches)) {
+        *self = match self.value.take() {
+            Some((mut m, _)) => {
+                follow(&mut m);
+                Kept {
+                    value: Some((m, now)),
+                    whole: Some(Whole::Replaced),
+                    ..Kept::default()
+                }
+            }
+            None => Kept::default(),
+        };
+    }
+
     /// Brings them up to date with the tree, if `wanted`; else drops them.
     /// A job `work` makes works them out: whole, given nothing, or else
     /// from the matches before and what changed since. `mend` puts right
@@ -174,7 +194,7 @@ impl Kept {
                     self.whole.get_or_insert(Whole::LostTrack);
                     *cursor = engine.feed_now();
                 }
-                // Another engine's tree took its place.
+                // The tree tss opened on took the place of the empty one.
                 None => {
                     self.value = None;
                     changed = true;
@@ -215,7 +235,7 @@ impl Kept {
                 self.partial = pass.scanning;
                 // Expected at first and while everything is scanned; else
                 // it says why a change didn't cost only what it touched.
-                if matches!(why, Whole::LostTrack | Whole::Hourly | Whole::GaveUp) {
+                if matches!(why, Whole::LostTrack | Whole::Hourly | Whole::GaveUp | Whole::Replaced) {
                     info!(?why, "the Smart tab's matches worked out whole again");
                 }
             }

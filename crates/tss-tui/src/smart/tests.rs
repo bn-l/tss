@@ -1464,6 +1464,65 @@ fn d_as_a_fresh_scan_takes_the_trees_place_deletes_what_was_ticked_and_nothing_e
     }
 }
 
+#[test]
+fn as_a_fresh_scan_takes_the_trees_place_the_list_stays_where_it_was_until_it_is_matched_again() {
+    // Arrange: a category open, one of its items chosen and marked; then,
+    // unseen by the OS, a match deleted and an installer beside another.
+    let home = home();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 86_400);
+    for name in ["one.dmg", "two.dmg"] {
+        put(&home.root, &format!("Downloads/{name}"), &[5; 40_000]);
+        tss_os::fs::set_modified(&home.root.join("Downloads").join(name), old).expect("two months back");
+    }
+    let mut w = watched(&home);
+    choose_item(&mut w.app, &home, "Downloads/two.dmg");
+    choose_item(&mut w.app, &home, "cache");
+    press(&mut w.app, KeyCode::Char(' '));
+    choose_item(&mut w.app, &home, "cache");
+    let before = listed(&w.app, &home);
+    std::fs::remove_dir_all(home.root.join("loose")).expect("deleted");
+    std::fs::remove_file(home.root.join("Downloads/two.dmg")).expect("deleted");
+    let left: std::collections::HashMap<String, Level> = before
+        .iter()
+        .filter(|(rel, _)| rel != "loose/node_modules" && rel != "Downloads/two.dmg")
+        .cloned()
+        .collect();
+
+    // Act: everything is scanned again and takes the tree's place; each
+    // frame drawn from then until the matches are in.
+    scanned_again(&mut w, &home);
+    let app = &mut w.app;
+    app.scan_finished();
+    until(app, |a| a.incoming.is_none());
+    let start = std::time::Instant::now();
+    let mut frames = Vec::new();
+    while frames.is_empty() || !app.smart.found.settled() {
+        assert!(start.elapsed().as_secs() < 30, "matched again");
+        let screen = screen_rows(&frame(app));
+        let drawn = screen.iter().any(|row| row.contains("  cache "));
+        let chosen = under_cursor(app).first().and_then(|&i| app.os_path(i));
+        let listed = listed(app, &home)
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>();
+        frames.push((listed, drawn, chosen, app.smart.found.done()));
+    }
+
+    // Assert: never blank, nor offering what is gone; the same line chosen
+    // and marked; a spinner until the whole tree's matches were in.
+    assert!(left.len() + 2 == before.len(), "{before:?}");
+    let last = frames.len() - 1;
+    let cache = home.root.join("cache");
+    for (i, (listed, drawn, chosen, done)) in frames.into_iter().enumerate() {
+        assert_eq!(listed, left, "frame {i} of {last}");
+        assert!(drawn, "frame {i} of {last} doesn't show the line chosen");
+        assert_eq!(chosen.as_ref(), Some(&cache), "frame {i} of {last}");
+        assert_eq!(done, i == last, "frame {i} of {last}");
+    }
+    assert!(app.marks.contains(&item(app, &home, "cache")));
+    let (kept, fresh) = kept_and_fresh(app, &home);
+    assert_eq!(kept, fresh);
+}
+
 #[cfg(unix)]
 #[test]
 fn passes_of_the_loop_while_the_first_match_runs_queue_no_second_one_behind_it() {

@@ -1498,6 +1498,7 @@ impl App {
         // remembered hashes make that quick.
         self.dupes = None;
         self.filter.tree_replaced();
+        self.smart.tree_replaced(&self.engine, to);
         // What it found is folders by the old tree's ids; the fresh scan
         // met every name itself.
         self.other_names = other_names::OtherNames::default();

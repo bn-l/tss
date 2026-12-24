@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tss_delete::Deleter;
-use tss_ingest::Change;
-use tss_scan::names;
+use tss_ingest::{Change, Engine};
+use tss_scan::{DirId, names};
 use tss_smart::{At, Changed, Checks, Found, Refound, Rules, Safety, Why};
 use tss_tree::Tree;
 
@@ -262,6 +262,33 @@ impl Matches {
             self.stamp = stamp();
         }
     }
+
+    /// Has them name the folders of `tree`, which took the place of the one
+    /// they are of, as `to` matches the two. Those it lacks go.
+    fn follow(&mut self, tree: &Tree, to: &HashMap<DirId, DirId>) {
+        // Each folder with files among them is looked through once.
+        let mut files: HashMap<DirId, HashSet<u64>> = HashMap::new();
+        for m in &self.items {
+            if let Item::File { dir, .. } = m.item()
+                && let Some(&d) = to.get(&dir)
+            {
+                files.entry(d).or_insert_with(|| {
+                    let all = tree.files_at(d, 0..tree.file_count(d) as u32);
+                    all.map(|f| model::name_hash(&f.name)).collect()
+                });
+            }
+        }
+        self.drop_where(|m| match m.item() {
+            Item::Dir(d) => !to.contains_key(&d),
+            Item::File { dir, name } => to.get(&dir).is_none_or(|d| !files[d].contains(&name)),
+        });
+        for m in &mut self.items {
+            let (At::Dir(d) | At::File { dir: d, .. }) = &mut m.found.at;
+            *d = to[d];
+        }
+        // Worked out whole next, so the matcher needs none of them.
+        self.found = Arc::default();
+    }
 }
 
 /// Puts right, at once, what `change` takes away: matches in folders gone,
@@ -415,6 +442,15 @@ impl Smart {
     /// asks about them: its dialog is still to open.
     pub fn rechecking(&self) -> bool {
         self.rechecking.is_some()
+    }
+
+    /// `engine`'s tree, a fresh scan's, took the place of the one the
+    /// matches are of, `to` matching their folders: the list stays as it is
+    /// until they are worked out again.
+    pub fn tree_replaced(&mut self, engine: &Engine, to: &HashMap<DirId, DirId>) {
+        if let Some(tree) = engine.tree() {
+            self.found.tree_replaced(engine.feed_now(), |m| m.follow(tree, to));
+        }
     }
 
     /// The matches, once worked out.
