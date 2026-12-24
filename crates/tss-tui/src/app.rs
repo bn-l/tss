@@ -356,6 +356,14 @@ pub struct CatchUp {
 /// Two clicks this close together are a double click.
 const DOUBLE_CLICK_SECS: f64 = 0.4;
 
+/// A fresh scan's folders matched to the tree's: each of the tree's that it
+/// has too, with its id there; and what the Duplicates tab lists, there.
+#[derive(Default)]
+struct Matched {
+    to: HashMap<DirId, DirId>,
+    copies: Option<crate::duplicates::Carried>,
+}
+
 pub struct App {
     pub engine: Engine,
     /// A fresh scan of everything behind the tree on screen, until it
@@ -370,7 +378,7 @@ pub struct App {
     pub(crate) incoming_done: bool,
     /// The fresh scan of everything, finished, has its folders matched to
     /// the tree's on a worker before it takes the tree's place.
-    adopting: Option<Running<HashMap<DirId, DirId>>>,
+    adopting: Option<Running<Matched>>,
     /// Catching up with the changes since the snapshot on screen was saved.
     catch_up: Option<CatchUp>,
     /// The OS's change cursor the tree is up to date to.
@@ -1430,12 +1438,10 @@ impl App {
         self.followed = Some(self.cwd);
     }
 
-    /// The fresh scan of everything takes the tree's place: the view, the
-    /// marks and the tabs follow each folder there by name. The tree is up to date to where the OS's
-    /// changes were as the scan started; those since are read in after.
     /// Matches the fresh scan of everything's folders to the tree's, on a
     /// worker given both (PLAN_responsive-interface.md, 3.7): what is on
-    /// screen, chosen and marked follows onto it as it takes their place.
+    /// screen, chosen and marked follows onto it as it takes their place,
+    /// and so does what the Duplicates tab lists.
     fn match_folders(&mut self) {
         if self.adopting.is_some() {
             return;
@@ -1444,16 +1450,21 @@ impl App {
             return;
         };
         let (Some(was), Some(now)) = (self.engine.share_tree(), fresh.share_tree()) else {
-            self.adopt(&HashMap::new());
+            self.adopt(Matched::default());
             return;
         };
         let cursor = fresh.feed_now();
+        let copies = self.dupes.as_ref().map(|d| d.carry(self.filter.in_force().1));
         self.adopting = Some(crate::background::start(
             "matching a fresh scan's folders",
             now,
             cursor,
             self.waker.clone(),
-            move |now, _| Some(model::same_folders(&was, now)),
+            move |now, cancel| {
+                let to = model::same_folders(&was, now);
+                let copies = copies.and_then(|c| c.onto(&was, now, &to, cancel));
+                Some(Matched { to, copies })
+            },
         ));
     }
 
@@ -1463,19 +1474,27 @@ impl App {
         let Some(job) = self.adopting.as_ref().filter(|_| !self.acting()) else {
             return;
         };
-        let to = match job.poll() {
-            Polled::Done(to) => to,
-            Polled::GaveUp => HashMap::new(),
+        let matched = match job.poll() {
+            Polled::Done(matched) => matched,
+            Polled::GaveUp => Matched::default(),
             Polled::Running => return,
         };
         self.adopting = None;
-        self.adopt(&to);
+        // Something listed was deleted, or replaced, while they were
+        // matched: matched again, without it.
+        if let (Some(d), Some(copies)) = (&self.dupes, &matched.copies)
+            && !d.stands(copies)
+        {
+            self.match_folders();
+            return;
+        }
+        self.adopt(matched);
         self.scan_finished();
     }
 
     /// The fresh scan of everything takes the tree's place, what was on
-    /// screen, chosen and marked following its folders as `to` matches them.
-    fn adopt(&mut self, to: &HashMap<DirId, DirId>) {
+    /// screen, chosen and marked following its folders as they are matched.
+    fn adopt(&mut self, Matched { to, copies }: Matched) {
         let Some(fresh) = self.incoming.take() else {
             return;
         };
@@ -1486,21 +1505,19 @@ impl App {
         self.reading.clear();
         // The fresh scan's folders are matched to the view's below.
         self.returning = None;
-        // Freeing a whole tree takes a while: not on this thread.
-        let freeing = std::thread::Builder::new()
-            .name("tss-free".into())
-            .spawn(move || drop(old));
-        if let Err(e) = freeing {
-            warn!("can't free the old tree on a thread of its own, so it was freed here: {e}");
-        }
+        crate::background::free(old);
         self.cursor = self.incoming_cursor.take().or(self.cursor);
         self.untold = true;
         self.dirty = true;
-        // Duplicates found in the old tree are found again in the fresh one;
-        // remembered hashes make that quick.
-        self.dupes = None;
+        // Both tabs' lists stay on screen, worked out again behind them.
+        let seen = self.engine.feed_now();
+        if let Some(d) = &mut self.dupes
+            && !d.tree_replaced(&to, seen, copies)
+        {
+            self.dupes = None;
+        }
         self.filter.tree_replaced();
-        self.smart.tree_replaced(&self.engine, to);
+        self.smart.tree_replaced(&self.engine, &to);
         // What it found is folders by the old tree's ids; the fresh scan
         // met every name itself.
         self.other_names = other_names::OtherNames::default();
@@ -1691,12 +1708,8 @@ impl App {
                 if let Some(c) = &mut self.catch_up {
                     c.folders += 1;
                 }
-                // Only once it is sure to be scanned again do the duplicates
-                // found in it go.
-                if let (Some(d), Some(tree)) = (self.dupes.as_mut(), self.engine.tree())
-                    && !d.before_rescan(tree, dir)
-                {
-                    self.dupes = None;
+                if let (Some(d), Some(tree), Some(above)) = (self.dupes.as_mut(), self.engine.tree(), above) {
+                    d.before_rescan(tree, above, dir);
                 }
                 for (mark, carried) in carried {
                     self.marks.remove(&mark);

@@ -161,7 +161,7 @@ fn run(
                     }
                     (tss_ingest::Kept::Tree(tree), true, None) => {
                         let cache = Arc::new(tss_duplicates::HashCache::at(hashes_file(&locations)));
-                        let finder = tss_duplicates::Finder::start(
+                        let mut finder = tss_duplicates::Finder::start(
                             Arc::new(tss_duplicates::Disk),
                             tss_duplicates::order::readers(),
                             tss_duplicates::Reading {
@@ -177,7 +177,7 @@ fn run(
                             DirId::ROOT,
                             settings.get(&DUPLICATES_MIN_SIZE).0,
                             settings.get(&DUPLICATES_SAME_LAYOUT),
-                            &finder,
+                            &mut finder,
                         );
                         if let Err(e) = cache.save() {
                             warn!("can't save the hash cache: {e}");

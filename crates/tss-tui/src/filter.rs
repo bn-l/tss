@@ -77,9 +77,11 @@ pub struct FilterState {
     /// How often it is worked out whole while a scan runs.
     pace: Pace,
     stamp: u64,
-    /// Changes whenever the matcher in force does: a result worked out
-    /// taking the last one's place, or the filter cleared.
-    in_force: u64,
+    /// The matcher whose result was last kept, with the conditions it is
+    /// of: still in force while a fresh scan's tree is filtered by it again.
+    /// And how often those conditions have changed.
+    in_force: Option<(Filter, Matcher)>,
+    in_force_changed: u64,
     /// Folders whose sums were worked out, by views no longer held.
     worked_out: u64,
 }
@@ -108,7 +110,8 @@ impl FilterState {
             seen: None,
             pace: Pace::default(),
             stamp: 0,
-            in_force: 0,
+            in_force: None,
+            in_force_changed: 0,
             worked_out: 0,
         }
     }
@@ -157,10 +160,10 @@ impl FilterState {
     }
 
     /// The matcher whose result shows, if a filter is in force, and a
-    /// number that changes whenever it does, for what keeps its own copy:
+    /// number that changes whenever its conditions do, for what keeps its own copy:
     /// the Duplicates tab's list (plan, section 8.4).
     pub fn in_force(&self) -> (u64, Option<&Matcher>) {
-        (self.in_force, self.filtered().map(Filtered::matcher))
+        (self.in_force_changed, self.in_force.as_ref().map(|(_, m)| m))
     }
 
     /// A worker is working the filter out.
@@ -172,7 +175,7 @@ impl FilterState {
     /// old one names other folders.
     pub fn tree_replaced(&mut self) {
         self.running = None;
-        self.keep(None);
+        self.replace(None);
         self.seen = None;
     }
 
@@ -278,13 +281,21 @@ impl FilterState {
         false
     }
 
-    /// Keeps `filtered` as what the filter keeps, counting what the view it
-    /// replaces worked out.
+    /// Keeps `filtered`, worked out by the conditions as they are, as what
+    /// the filter keeps.
     fn keep(&mut self, filtered: Option<(Filtered, Cursor)>) {
-        if self.filtered.is_none() && filtered.is_none() {
-            return;
-        }
-        self.in_force += 1;
+        let now = filtered
+            .as_ref()
+            .map(|(f, _)| (self.conditions.clone(), f.matcher().clone()));
+        let of = |force: &Option<(Filter, Matcher)>| force.as_ref().map(|(c, _)| c.clone());
+        self.in_force_changed += u64::from(of(&now) != of(&self.in_force));
+        self.in_force = now;
+        self.replace(filtered);
+    }
+
+    /// Puts `filtered` in the last view's place, counting what that worked
+    /// out.
+    fn replace(&mut self, filtered: Option<(Filtered, Cursor)>) {
         if let Some((old, _)) = std::mem::replace(&mut self.filtered, filtered) {
             self.worked_out += old.worked_out();
         }

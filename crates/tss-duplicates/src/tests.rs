@@ -441,6 +441,8 @@ fn the_original_is_in_a_reference_folder_then_as_the_leading_criterion_says() {
 #[cfg(unix)]
 mod safely;
 
+mod again;
+
 mod replacing {
     use std::fs;
 
@@ -1063,7 +1065,7 @@ mod caching {
         };
         let mut finder = Finder::start(Arc::clone(&source), 2, reading).expect("readers");
         finder.give(Job::Group(paths.iter().map(|p| seen(p)).collect()));
-        let Some(Found::Group { result, .. }) = finder.next() else {
+        let Some(Found::Group { result, .. }) = finder.wait_found() else {
             panic!("the size group hashed");
         };
         assert!(result.failed.is_empty(), "{:?}", result.failed);
@@ -1170,7 +1172,7 @@ mod caching {
         let jobs = finder.give_whole(paths.iter().map(|p| seen(p)).collect());
         let mut hashes = HashMap::new();
         for _ in 0..jobs {
-            let Some(Found::Hashed { hashed, failed }) = finder.next() else {
+            let Some(Found::Hashed { hashed, failed }) = finder.wait_found() else {
                 panic!("small files hashed");
             };
             assert!(failed.is_empty(), "{failed:?}");
@@ -1987,10 +1989,10 @@ fn a_copy_inside_a_copied_folder_counts_once_with_its_folder_and_a_group_held_by
     tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
     let tree = engine.tree().expect("a tree");
-    let finder = Finder::start(Arc::new(Disk), 2, Reading::default()).expect("readers");
+    let mut finder = Finder::start(Arc::new(Disk), 2, Reading::default()).expect("readers");
 
     // Act
-    let report = crate::find(tree, tss_tree::DirId::ROOT, MIN_SIZE, false, &finder);
+    let report = crate::find(tree, tss_tree::DirId::ROOT, MIN_SIZE, false, &mut finder);
 
     // Assert: one folder group, x and y; big.dat's group listed, freeing
     // one copy, not two, as y's goes with y; inner's group not listed.
@@ -2270,10 +2272,10 @@ fn intra_folder_duplicates_inside_kept_folder_are_still_reported() {
     tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
     engine.wait_sorted();
     let tree = engine.tree().expect("a tree");
-    let finder = Finder::start(Arc::new(Disk), 2, Reading::default()).expect("finder");
+    let mut finder = Finder::start(Arc::new(Disk), 2, Reading::default()).expect("finder");
 
     // Act
-    let report = crate::find(tree, tss_tree::DirId::ROOT, MIN_SIZE, false, &finder);
+    let report = crate::find(tree, tss_tree::DirId::ROOT, MIN_SIZE, false, &mut finder);
 
     // Assert
     assert_eq!(report.folders.len(), 1);
@@ -2617,15 +2619,15 @@ fn finder_handles_empty_group_and_worker_panic_without_deadlock() {
     }
 
     // Arrange
-    let finder = Finder::start(Arc::new(PanickingSource), 1, Reading::default()).expect("finder");
+    let mut finder = Finder::start(Arc::new(PanickingSource), 1, Reading::default()).expect("finder");
 
     // Act: empty group + panicking group
     finder.give(Job::Group(Vec::new()));
     finder.give(Job::Group(vec![candidate("a", 10), candidate("b", 10)]));
 
     // Assert: both return cleanly without hanging or crashing the receiver.
-    let first = finder.next();
-    let second = finder.next();
+    let first = finder.wait_found();
+    let second = finder.wait_found();
     assert!(first.is_some());
     assert!(second.is_some());
 }
@@ -2894,10 +2896,10 @@ fn find_surfaces_unreadable_candidates_in_report_failed() {
 
     std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
     let unreadable = std::fs::File::open(&locked_path).is_err();
-    let finder = Finder::start(Arc::new(Disk), 1, Reading::default()).expect("finder");
+    let mut finder = Finder::start(Arc::new(Disk), 1, Reading::default()).expect("finder");
 
     // Act
-    let report = crate::find(tree, tss_tree::DirId::ROOT, MIN_SIZE, false, &finder);
+    let report = crate::find(tree, tss_tree::DirId::ROOT, MIN_SIZE, false, &mut finder);
 
     // Restore permissions for cleanup.
     std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o600)).expect("restore");
@@ -2992,9 +2994,9 @@ fn the_readers_run_at_the_priority_they_are_given() {
         };
 
         // Act
-        let finder = Finder::start(Arc::clone(&source), 2, reading).expect("readers");
+        let mut finder = Finder::start(Arc::clone(&source), 2, reading).expect("readers");
         finder.give(Job::Group(vec![candidate("a", 100), candidate("b", 100)]));
-        let found = finder.next();
+        let found = finder.wait_found();
         drop(finder);
 
         // Assert: Linux has no class between normal and background.
@@ -3200,14 +3202,14 @@ fn no_more_files_are_opened_nor_looked_at_at_once_than_the_source_allows_each() 
         cache: Some(Arc::new(crate::HashCache::at(dir.path().join("hashes.bin")))),
         ..Reading::default()
     };
-    let finder = Finder::start(Arc::clone(&source), 8, reading).expect("readers");
+    let mut finder = Finder::start(Arc::clone(&source), 8, reading).expect("readers");
 
     // Act
     for n in &names {
         finder.give(Job::Whole(vec![candidate(n, n.len() as u64)]));
     }
     let hashed: usize = (0..names.len())
-        .filter_map(|_| finder.next())
+        .filter_map(|_| finder.wait_found())
         .map(|f| match f {
             Found::Hashed { hashed, .. } => hashed.len(),
             Found::Group { .. } => 0,
@@ -3271,12 +3273,12 @@ fn the_finder_counts_every_open_read_and_job_its_readers_did_for_the_log() {
         (PathBuf::from("s1"), b"small".to_vec()),
         (PathBuf::from("s2"), b"small".to_vec()),
     ]));
-    let finder = Finder::start(Arc::new(source), 3, Reading::default()).expect("readers");
+    let mut finder = Finder::start(Arc::new(source), 3, Reading::default()).expect("readers");
 
     // Act
     finder.give(Job::Group(["a", "b", "c"].map(|n| candidate(n, size as u64)).to_vec()));
     let jobs = 1 + finder.give_whole(vec![candidate("s1", 5), candidate("s2", 5)]);
-    let found: Vec<Found> = (0..jobs).filter_map(|_| finder.next()).collect();
+    let found: Vec<Found> = (0..jobs).filter_map(|_| finder.wait_found()).collect();
     let stats = finder.stats();
 
     // Assert: a, b and c opened, and the small files; c read for its first

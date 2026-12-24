@@ -28,30 +28,41 @@
 //! `d` deletes them as the other tabs do. A folder the tab holds may be
 //! scanned again meanwhile, which gives it a new id: the tab notes where
 //! each such folder was, and finds it again once the scan is done.
+//!
+//! As a fresh scan of everything takes the tree's place, or a folder is
+//! scanned again part way through the search, the search is run again
+//! ([`Dupes::search_again`]) behind the list on screen, which stays, named
+//! by the new tree's folders ([`carry`]), until the new search has found all
+//! of it again. Its readers finish what they have in hand, and what was read
+//! is remembered, so nothing is read twice.
 
+mod carry;
 mod progress;
 pub mod replacing;
 mod results;
+mod search;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tracing::{info, warn};
+use tracing::info;
 use tss_config::settings::{DUPLICATES_ORIGINAL, DUPLICATES_REFERENCE};
 use tss_config::{Original, Paths};
-use tss_duplicates::folders::{self, Running as InRunning, ToRead};
+use tss_duplicates::folders;
 use tss_duplicates::replace::How;
-use tss_duplicates::{Candidate, Finder, First, FolderGroup, Found, Group, Held, Job, MIN_SIZE, Mix, SizeGroups};
+use tss_duplicates::{Candidate, Finder, First, FolderGroup, Held, MIN_SIZE};
 
-use results::{Edit, Matched, Results, Taken};
+use carry::{Carry, Last};
+use results::{Edit, Results, Taken};
+use search::{Search, Stage, Unread};
+
+pub use carry::Carried;
 use tss_filter::Matcher;
-use tss_ingest::{Change, Cursor, Engine};
-use tss_scan::queue::Waker;
+use tss_ingest::{Change, Cursor};
 use tss_scan::{DirId, names};
-use tss_tree::{DirFlags, Tree};
+use tss_tree::Tree;
 
 use crate::app::App;
 use crate::background::{self, Polled, Running};
@@ -86,44 +97,21 @@ impl Default for Settings {
     }
 }
 
-/// How far the tab has got.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
-    /// The folder is still being scanned.
-    Waiting,
-    /// Its files are being grouped by size, on a worker.
-    Sizing,
-    /// Size groups are with the readers.
-    Hashing,
-    /// Folders that could be copies are being found, on a worker.
-    Finding,
-    /// The small files of folders that may have a copy are with the readers.
-    Folders,
-    /// Folders are being matched, on a worker.
-    Matching,
-    Done,
-}
-
-impl Stage {
-    /// Its name, for the log.
-    fn name(self) -> &'static str {
-        match self {
-            Stage::Waiting => "Waiting",
-            Stage::Sizing => "Sizing",
-            Stage::Hashing => "Hashing",
-            Stage::Finding => "Finding",
-            Stage::Folders => "Folders",
-            Stage::Matching => "Matching",
-            Stage::Done => "Done",
-        }
-    }
-}
-
 /// A group of copies, as listed: the folder or file that names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Key {
     Folders(DirId),
     Files(blake3::Hash),
+}
+
+impl Key {
+    /// The same group, its folder known by another id now; none if gone.
+    fn moved(self, to: impl Fn(DirId) -> Option<DirId>) -> Option<Key> {
+        match self {
+            Key::Folders(d) => to(d).map(Key::Folders),
+            files => Some(files),
+        }
+    }
 }
 
 /// One line of the list.
@@ -132,6 +120,15 @@ enum Row {
     Group(usize),
     /// A copy: its group, and its place among the group's copies.
     Copy(usize, usize),
+}
+
+impl Row {
+    /// The group it is of, or is.
+    fn group(self) -> usize {
+        match self {
+            Row::Group(g) | Row::Copy(g, _) => g,
+        }
+    }
 }
 
 /// A group as listed: its copies, the original's place among them, and
@@ -193,37 +190,16 @@ pub struct Dupes {
     pub top: DirId,
     /// The folder shown: the one searched, or one below it.
     view: DirId,
-    stage: Stage,
-    finder: Option<Finder>,
     min_size: u64,
     same_layout: bool,
-    bound: u64,
-    to_read: u64,
-    candidates: usize,
-    /// Folders folded by the memory limit, left out.
-    folded: usize,
-    /// Files that couldn't be read, or changed length meanwhile.
-    failed: usize,
-    /// Jobs with the readers, and the most their size groups could waste.
-    out: usize,
-    unsettled: u64,
-    /// The groups of copies found, and every file's hash read.
-    results: Results,
-    /// The folders that could be copies, while their small files are read;
-    /// those files not yet given to the readers; and how many in all have
-    /// been read, of how many.
-    possible: Vec<DirId>,
-    small: ToRead,
-    small_read: usize,
-    small_total: usize,
+    search: Search,
+    /// The search is run again: what the last one found, listed until then.
+    last: Option<Last>,
     /// The tab says the search is done: from when it first settled, while
     /// its list is built again as the tree changes, since what a change
-    /// takes off comes off the list at once; until the list is cleared.
+    /// takes off comes off the list at once; until the list is cleared or
+    /// the search run again.
     done: bool,
-    /// Bytes read, kept once the readers have gone.
-    read: u64,
-    /// Files the hash cache answered for, kept so too.
-    remembered: u64,
     pub cursor: usize,
     pub scroll: usize,
     /// The rows it showed as last drawn: a page.
@@ -257,37 +233,36 @@ pub struct Dupes {
     stale: bool,
     urgent: bool,
     built_at: f64,
-    /// What has been taken off since the list being built was started.
+    /// What has been taken off since the list being built was started, and
+    /// how often anything has been.
     edits: Vec<Taken>,
-    /// The changes made while folders are matched: made again to what the
-    /// matching finds.
-    while_matching: Vec<Edit>,
-    sizing: Option<Running<(SizeGroups, Mix)>>,
-    finding: Option<Running<InRunning>>,
-    matching: Option<Running<Matched>>,
+    taken: u64,
     listing: Option<Running<(Vec<Listed>, Lines)>>,
     /// Lists built so far: what a change has cost.
     builds: u64,
-    /// What the search logs as it goes.
-    progress: progress::Progress,
-    /// When the search began, once its folder's scan was over.
-    began: Option<std::time::Instant>,
     /// The filter in force when the list was last asked for, by the
     /// number that changes with it ([`crate::filter::FilterState::in_force`]).
     filter_seen: u64,
-    /// Why no file could be read, if none could: then sizes alone tell
-    /// what may be copies, and the tab says so, not that there are none.
-    unread: Option<Unread>,
 }
 
-/// Why the search read no file.
-#[derive(Debug)]
-enum Unread {
-    /// The scan was opened from a file (`-f`): its files may be on
-    /// another machine.
-    OpenedFromFile,
-    /// The readers couldn't start.
-    CantStart(String),
+/// The line chosen, to find it again once the list is built anew: its
+/// group, and its copy by folder and name.
+struct Chosen {
+    group: Key,
+    copy: Option<(DirId, Vec<u8>)>,
+}
+
+impl Chosen {
+    /// The same, its folders known by other ids now; none if they are gone.
+    fn moved(self, to: impl Fn(DirId) -> Option<DirId>) -> Option<Chosen> {
+        Some(Chosen {
+            group: self.group.moved(&to)?,
+            copy: match self.copy {
+                Some((dir, name)) => Some((to(dir)?, name)),
+                None => None,
+            },
+        })
+    }
 }
 
 /// While results come in, the list is built at most this often.
@@ -298,25 +273,11 @@ impl Dupes {
         Dupes {
             top,
             view: top,
-            stage: Stage::Waiting,
-            finder: None,
             min_size: settings.min_size.max(1),
             same_layout: settings.same_layout,
-            bound: 0,
-            to_read: 0,
-            candidates: 0,
-            folded: 0,
-            failed: 0,
-            out: 0,
-            unsettled: 0,
-            results: Results::default(),
-            possible: Vec::new(),
-            small: ToRead::default(),
-            small_read: 0,
-            small_total: 0,
+            search: Search::default(),
+            last: None,
             done: false,
-            read: 0,
-            remembered: 0,
             cursor: 0,
             scroll: 0,
             page: 0,
@@ -337,16 +298,10 @@ impl Dupes {
             urgent: false,
             built_at: f64::NEG_INFINITY,
             edits: Vec::new(),
-            while_matching: Vec::new(),
-            sizing: None,
-            finding: None,
-            matching: None,
+            taken: 0,
             listing: None,
             builds: 0,
-            progress: progress::Progress::default(),
-            began: None,
             filter_seen: 0,
-            unread: None,
         }
     }
 
@@ -354,35 +309,36 @@ impl Dupes {
     /// found and lists, the folders of small files still to read, and what
     /// its readers' hash cache takes.
     pub fn summary(&self) -> String {
-        let (files, folders) = self.results.counts();
-        let cache = match self.finder.as_ref().and_then(Finder::cache_in_memory) {
+        let (files, folders) = self.search.results.counts();
+        let cache = match self.search.finder.as_ref().and_then(Finder::cache_in_memory) {
             Some((entries, bytes)) => format!("{entries} remembered in {} MiB", bytes >> 20),
             None => "none read".to_owned(),
         };
         format!(
             "{}: {files} file groups, {folders} folder groups, {} hashes, {} listed, {} jobs out, \
              {} folders of small files to go, hash cache {cache}",
-            self.stage.name(),
-            self.results.hashes.len(),
+            self.search.stage.name(),
+            self.search.results.hashes.len(),
             self.shown,
-            self.out,
-            self.small.folders_left(),
+            self.search.out,
+            self.search.small.folders_left(),
         )
     }
 
     /// True while files are being read, or grouped.
     pub fn busy(&self) -> bool {
-        self.stage != Stage::Done
+        self.search.stage != Stage::Done
     }
 
     /// What the readers found waits to be taken in, or jobs to be handed
-    /// out: the loop comes straight back to them.
+    /// out: the loop comes straight back to them. What they finish of a
+    /// search since run again waits until the new one reads.
     pub fn behind(&self) -> bool {
-        self.finder.as_ref().is_some_and(|f| {
-            f.has_found()
-                || (self.stage == Stage::Folders
-                    && self.out < tss_duplicates::AHEAD * f.readers()
-                    && !self.small.is_empty())
+        self.search.finder.as_ref().is_some_and(|f| {
+            (f.has_found() && matches!(self.search.stage, Stage::Hashing | Stage::Folders))
+                || (self.search.stage == Stage::Folders
+                    && self.search.out < tss_duplicates::AHEAD * f.readers()
+                    && !self.search.small.is_empty())
         })
     }
 
@@ -397,26 +353,68 @@ impl Dupes {
         self.done
     }
 
-    /// Before folder `dir` is scanned again: notes where each folder the
-    /// tab holds at or below it is, to find it again (see [`poll`]). False
-    /// if the tab must start over instead: it is still reading files there.
-    pub fn before_rescan(&mut self, tree: &Tree, dir: DirId) -> bool {
-        if self.busy() && (tree.is_within(dir, self.top) || tree.is_within(self.top, dir)) {
-            return false;
+    /// Whether a group of folders is among `picked` while the search is run
+    /// again: their files' hashes, which say what is a copy of what, are
+    /// read anew.
+    fn waits_for_folders(&self, picked: &[(usize, Vec<usize>)]) -> bool {
+        self.last.is_some() && picked.iter().any(|&(g, _)| self.list[g].folder)
+    }
+
+    /// What the list is built from.
+    fn found(&self) -> &Results {
+        self.last.as_ref().map_or(&self.search.results, |l| &l.results)
+    }
+
+    /// Runs the search again. What is listed, of this tree, stays until it
+    /// has all been looked at again; or `instead`, if given.
+    fn search_again(&mut self, instead: Option<Results>) {
+        let stage = self.search.stage.name();
+        let found = self.search.start_over();
+        // Begun again already, and not caught up: what that listed.
+        let listed = match self.last.take() {
+            Some(last) => {
+                background::free(found);
+                last.results
+            }
+            None => found,
+        };
+        let listed = match instead {
+            Some(instead) => {
+                background::free(listed);
+                instead
+            }
+            None => listed,
+        };
+        let (groups, folders) = listed.counts();
+        info!(stage, groups, folders, "duplicates: searching again behind the list");
+        self.last = Last::of(listed);
+        self.done = false;
+    }
+
+    /// Before folder `dir`, just taken out of its `parent` in the tree, is
+    /// scanned again: notes where each folder the tab holds at or below it
+    /// is, to find it again (see [`poll`]). A search still under way that
+    /// takes in files there is run again after.
+    pub fn before_rescan(&mut self, tree: &Tree, parent: DirId, dir: DirId) {
+        if self.busy() && (tree.is_within(parent, self.top) || tree.is_within(self.top, dir)) {
+            self.search_again(None);
         }
-        let mut moving = self.results.dirs_within(tree, dir);
+        let mut moving = self.search.results.dirs_within(tree, dir);
+        if let Some(last) = &mut self.last {
+            moving.extend(last.results.dirs_within(tree, dir));
+        }
         moving.extend([self.top, self.view].into_iter().filter(|&x| tree.is_within(x, dir)));
         // Holding nothing the tab knows, its new id changes nothing here.
         if moving.is_empty() {
-            return true;
+            return;
         }
+        // Taken out, its folders' paths start from it.
+        let above = tree.path(parent);
+        let was = |x: DirId| names::join([above.as_slice(), tree.path(x).as_slice()]);
         let before = self.before.get_or_insert_with(HashMap::new);
         for x in moving {
-            before
-                .entry(x)
-                .or_insert_with(|| PathBuf::from(names::to_os(&tree.path(x))));
+            before.entry(x).or_insert_with(|| PathBuf::from(names::to_os(&was(x))));
         }
-        true
     }
 
     /// Once the folders are scanned again: each found anew where it was,
@@ -437,17 +435,93 @@ impl Dupes {
         self.top = top;
         self.view = fix(self.view).unwrap_or(top);
         let moved: Vec<(DirId, Option<DirId>)> = before.keys().map(|&d| (d, fix(d))).collect();
-        self.results.rekey(&moved);
+        self.search.results.rekey(&moved);
+        if let Some(last) = &mut self.last {
+            last.results.rekey(&moved);
+        }
         let moved: HashMap<DirId, Option<DirId>> = moved.into_iter().collect();
-        self.open = std::mem::take(&mut self.open)
-            .into_iter()
-            .filter_map(|k| match k {
-                Key::Folders(x) => moved.get(&x).copied().unwrap_or(Some(x)).map(Key::Folders),
-                files => Some(files),
-            })
-            .collect();
-        // Every id the list holds may have changed: it is built afresh.
-        self.clear_list();
+        self.rename(|d| moved.get(&d).copied().unwrap_or(Some(d)));
+        // Each was read again: what changed in it is no longer a copy.
+        for (_, new) in moved.into_iter().filter(|(old, new)| Some(*old) != *new) {
+            if let Some(dir) = new {
+                self.take(tree, Edit::Changed(dir));
+            }
+        }
+        true
+    }
+
+    /// Has the list name folders by their ids now, as `to` gives them:
+    /// copies in those gone leave it. It is built again at once.
+    fn rename(&mut self, to: impl Fn(DirId) -> Option<DirId>) {
+        let chosen = self.chosen().and_then(|c| c.moved(&to));
+        self.open = self.open.drain().filter_map(|k| k.moved(&to)).collect();
+        // One being built names them as they were.
+        self.listing = None;
+        self.edits.clear();
+        let mut list = std::mem::take(&mut self.list);
+        for l in &mut list {
+            let before = l.copies.len();
+            l.copies.retain_mut(|c| match to(c.dir) {
+                Some(d) => {
+                    c.dir = d;
+                    true
+                }
+                None => false,
+            });
+            if let Some(first) = l.copies.first()
+                && l.folder
+            {
+                l.key = l.key.moved(&to).unwrap_or(Key::Folders(first.dir));
+            }
+            if (2..before).contains(&l.copies.len()) {
+                (l.original, l.removable) = chosen_of(&l.copies, (&self.references, self.first, &self.kept));
+                l.waste = tss_duplicates::waste(&l.copies);
+            }
+        }
+        let lines = Lines::of(&list);
+        self.put_list((list, lines), chosen);
+        self.relist();
+    }
+
+    /// The list, to be carried onto a fresh scan's tree: `filter`, the one
+    /// in force.
+    pub fn carry(&self, filter: Option<&Matcher>) -> Carry {
+        Carry {
+            input: self.list_input(filter),
+            top: self.top,
+            taken: self.taken,
+        }
+    }
+
+    /// Whether `carried` is still what was found, less nothing since.
+    pub fn stands(&self, carried: &Carried) -> bool {
+        self.taken == carried.taken
+    }
+
+    /// A fresh scan's tree, its feed at `seen`, took the place of the one
+    /// searched, `to` matching its folders to the new one's: the search is
+    /// run again there, behind the list as `carried` there. False if the
+    /// tab's own folder isn't in it.
+    pub fn tree_replaced(&mut self, to: &HashMap<DirId, DirId>, seen: Cursor, carried: Option<Carried>) -> bool {
+        let Some(&top) = to.get(&self.top) else {
+            return false;
+        };
+        let to = |d: DirId| to.get(&d).copied();
+        let chosen = self.chosen().and_then(|c| c.moved(to));
+        self.open = self.open.drain().filter_map(|k| k.moved(to)).collect();
+        (self.top, self.view) = (top, to(self.view).unwrap_or(top));
+        self.seen = seen;
+        self.before = None;
+        self.listing = None;
+        self.edits.clear();
+        let view = self.view;
+        let (found, list) = match carried.filter(|c| c.view == view) {
+            Some(c) => (c.results, c.list),
+            None => Default::default(),
+        };
+        self.search_again(Some(found));
+        self.put_list(list, chosen);
+        self.relist();
         true
     }
 
@@ -473,18 +547,22 @@ impl Dupes {
         {
             return None;
         }
-        if self.matching.is_some() {
-            self.while_matching.push(edit.clone());
+        if self.search.matching.is_some() {
+            self.search.while_matching.push(edit.clone());
         }
         // A folder whose small files are being handed out is handed out
         // again, so what is forgotten of it below is read again.
         if let Edit::Changed(dir) = edit {
-            self.small.again(dir);
+            self.search.small.again(dir);
         }
-        let taken = self.results.apply(tree, &edit);
+        let mut taken = self.search.results.apply(tree, &edit);
+        if let Some(last) = &mut self.last {
+            taken = last.results.apply(tree, &edit);
+        }
         if taken.is_empty() {
             return Some(false);
         }
+        self.taken += 1;
         self.take_off(&taken);
         if self.listing.is_some() {
             self.edits.push(taken);
@@ -497,7 +575,7 @@ impl Dupes {
     /// Takes what `taken` says off the list's lines: each group touched
     /// weighed as it stands, one left with a copy alone no longer shown.
     fn take_off(&mut self, taken: &Taken) {
-        self.results.examined += (taken.files.len() + taken.folders.len()) as u64;
+        self.search.results.examined += (taken.files.len() + taken.folders.len()) as u64;
         let choosing = (&self.references[..], self.first, &self.kept);
         for (i, was, shown) in take_off(&mut self.list, &self.lines, taken, choosing) {
             let l = &self.list[i];
@@ -505,11 +583,8 @@ impl Dupes {
             if shown && l.copies.len() < 2 {
                 self.shown -= 1;
             }
-            let group = |r: &Row| match *r {
-                Row::Group(g) | Row::Copy(g, _) => g,
-            };
-            let start = self.rows.partition_point(|r| group(r) < i);
-            let end = self.rows.partition_point(|r| group(r) <= i);
+            let start = self.rows.partition_point(|r| r.group() < i);
+            let end = self.rows.partition_point(|r| r.group() <= i);
             self.rows.splice(start..end, lines_of(&self.open, l, i));
         }
     }
@@ -558,6 +633,21 @@ impl Dupes {
         self.take(tree, edit);
     }
 
+    /// What the list is built from as it stands: `filter`, the one in force.
+    fn list_input(&self, filter: Option<&Matcher>) -> ListInput {
+        ListInput {
+            files: self.found().files(),
+            folders: self.found().folders(),
+            references: self.references.clone(),
+            first: self.first,
+            kept: self.kept.clone(),
+            data: self.data.clone(),
+            view: self.view,
+            filter: filter.cloned(),
+            order: self.order,
+        }
+    }
+
     /// Puts the groups in `order`, the list built again at once.
     pub fn set_order(&mut self, order: model::Order) {
         if self.order != order {
@@ -584,9 +674,24 @@ impl Dupes {
         self.relist();
     }
 
-    /// Puts in `list`, just built, with where its copies are, after taking
-    /// off it what has been taken off since it was started.
-    fn put_list(&mut self, mut list: Vec<Listed>, lines: Lines) {
+    /// The line chosen; none at the top of the list, unless its group is
+    /// open: there the list is seen from its top, whatever comes there.
+    fn chosen(&self) -> Option<Chosen> {
+        let row = *self.rows.get(self.cursor)?;
+        let l = &self.list[row.group()];
+        (self.cursor > 0 || self.open.contains(&l.key)).then(|| Chosen {
+            group: l.key,
+            copy: match row {
+                Row::Copy(_, c) => Some((l.copies[c].dir, l.copies[c].name.clone())),
+                Row::Group(_) => None,
+            },
+        })
+    }
+
+    /// Puts in a list, just built, with where its copies are, after taking
+    /// off it what has been taken off since it was started. The cursor goes
+    /// to the line of `chosen`, if it shows, as far down the screen as it was.
+    fn put_list(&mut self, (mut list, lines): (Vec<Listed>, Lines), chosen: Option<Chosen>) {
         for taken in std::mem::take(&mut self.edits) {
             take_off(&mut list, &lines, &taken, (&self.references, self.first, &self.kept));
         }
@@ -595,6 +700,29 @@ impl Dupes {
         self.shown = list.iter().filter(|l| l.copies.len() >= 2).count();
         self.list = list;
         self.lines = lines;
+        if let Some(at) = chosen.and_then(|c| self.line_of(&c)) {
+            self.scroll = (self.scroll + at).saturating_sub(self.cursor);
+            self.cursor = at;
+        }
+    }
+
+    /// Where `chosen` is in the list: its group's line, if its copy isn't.
+    fn line_of(&self, chosen: &Chosen) -> Option<usize> {
+        let group = match chosen.group {
+            Key::Files(hash) => *self.lines.files.get(&hash)?,
+            Key::Folders(dir) => *self.lines.folders.get(&dir)?,
+        };
+        let at = self.rows.partition_point(|r| r.group() < group);
+        let is_copy = |r: &Row| match (r, &chosen.copy) {
+            (&Row::Copy(g, c), Some((dir, name))) => {
+                let copy = &self.list[g].copies[c];
+                copy.dir == *dir && copy.name == *name
+            }
+            _ => false,
+        };
+        let lines = self.rows[at..].iter().take_while(|r| r.group() == group);
+        let copy = lines.clone().position(is_copy);
+        lines.clone().next().map(|_| at + copy.unwrap_or(0))
     }
 
     /// Shows the folder `view`, at or below the one searched.
@@ -638,7 +766,7 @@ fn take_off(list: &mut [Listed], lines: &Lines, taken: &Taken, choosing: Choosin
     for &i in touched.keys() {
         let l = &mut list[i];
         if l.copies.len() >= 2 {
-            (l.original, l.removable) = chosen(&l.copies, choosing);
+            (l.original, l.removable) = chosen_of(&l.copies, choosing);
             l.waste = tss_duplicates::waste(&l.copies);
         }
     }
@@ -688,7 +816,15 @@ pub fn poll(app: &mut App) -> bool {
         }
         return true;
     }
-    changed |= advance(app);
+    changed |= search::advance(app);
+    if let Some(d) = app.dupes.as_mut()
+        && d.last
+            .as_ref()
+            .is_some_and(|l| d.search.stage == Stage::Done || l.caught_up())
+    {
+        background::free(d.last.take());
+        d.relist();
+    }
     changed |= list(app);
     if let Some(d) = app.dupes.as_mut()
         && !d.done
@@ -705,21 +841,28 @@ pub fn poll(app: &mut App) -> bool {
 /// folder scanned again is noted before it goes ([`Dupes::before_rescan`]),
 /// and found again after; deleted files are taken out as they go
 /// ([`Dupes::forget`]). If the changes are no longer all known, the search
-/// starts over.
+/// is run again.
 fn follow(app: &mut App) -> bool {
     let now = app.engine.feed_now();
     let Some(d) = app.dupes.as_mut() else {
         return false;
     };
     let changes: Option<Vec<Change>> = app.engine.changes_since(d.seen).map(Iterator::collect);
+    let same_tree = app.engine.same_tree(d.seen);
     d.seen = now;
-    let Some(changes) = changes else {
-        // A fresh scan took the tree's place, or too much changed.
-        app.dupes = None;
-        return true;
-    };
     let Some(tree) = app.engine.tree() else {
         return false;
+    };
+    let Some(changes) = changes else {
+        // More changed than is kept: what was found may be of anything. Or
+        // the tree tss opened on took the place of the empty one.
+        if same_tree && tree.is_live(d.top) {
+            d.search_again(Some(Results::default()));
+            d.clear_list();
+        } else {
+            app.dupes = None;
+        }
+        return true;
     };
     let mut any = false;
     for c in changes {
@@ -755,255 +898,6 @@ fn follow(app: &mut App) -> bool {
     any
 }
 
-/// Moves the search on: starts what can start, and takes in what is done.
-fn advance(app: &mut App) -> bool {
-    let waker = app.waker();
-    // A saved scan opened names files as they were when it was saved: it is
-    // searched once caught up with what changed since, as a scan once done.
-    let catching_up = app.catch_up().is_some();
-    let (Some(d), engine) = (app.dupes.as_mut(), &mut app.engine) else {
-        return false;
-    };
-    match d.stage {
-        Stage::Waiting => {
-            if catching_up
-                || engine
-                    .tree()
-                    .is_none_or(|t| t.flags(d.top).contains(DirFlags::SCANNING))
-            {
-                return false;
-            }
-            let (top, min) = (d.top, d.min_size);
-            d.sizing = background::start_on("duplicates: grouping by size", engine, waker, move |t, _| {
-                let sizes = tss_duplicates::size_groups(t, top, min);
-                let mix = Mix::of(sizes.groups.iter().flatten());
-                Some((sizes, mix))
-            });
-            d.progress = progress::Progress::default();
-            d.stage = Stage::Sizing;
-            d.began.get_or_insert_with(std::time::Instant::now);
-            false
-        }
-        Stage::Sizing => match d.sizing.as_ref().map(Running::poll) {
-            Some(Polled::Done((sizes, mix))) => {
-                d.sizing = None;
-                (d.bound, d.to_read, d.candidates, d.folded) =
-                    (sizes.bound, sizes.to_read, sizes.candidates, sizes.folded);
-                let (seconds, groups) = (d.progress.ended("Sizing"), sizes.groups.len());
-                start(d, sizes.groups, app.start_finder.as_ref());
-                info!(
-                    seconds,
-                    candidates = d.candidates,
-                    size_groups = groups,
-                    bound_mb = d.bound / 1_000_000,
-                    to_read_mb = d.to_read / 1_000_000,
-                    folded = d.folded,
-                    readers = d.finder.as_ref().map(|f| f.stats().readers),
-                    spinning = d.finder.as_ref().is_some_and(Finder::spinning),
-                    sizes = %mix,
-                    footprint_mib = progress::footprint_mib(),
-                    "duplicates: files grouped by size, reading them"
-                );
-                true
-            }
-            Some(Polled::Running) => false,
-            Some(Polled::GaveUp) | None => {
-                d.sizing = None;
-                d.stage = Stage::Waiting;
-                false
-            }
-        },
-        Stage::Hashing | Stage::Folders => take_in(d, engine, waker),
-        Stage::Finding => match d.finding.as_ref().map(Running::poll) {
-            Some(Polled::Done(running)) => {
-                d.finding = None;
-                info!(
-                    seconds = d.progress.ended("Finding"),
-                    folders = running.folders.len(),
-                    small_files = running.small,
-                    read_folders = running.read.len(),
-                    sizes = %running.mix,
-                    footprint_mib = progress::footprint_mib(),
-                    "duplicates: folders that may be copies found, reading their small files"
-                );
-                d.small = running.to_read(d.min_size);
-                (d.small_read, d.small_total) = (0, running.small);
-                d.possible = running.folders;
-                d.stage = Stage::Folders;
-                take_in(d, engine, waker);
-                true
-            }
-            Some(Polled::Running) => false,
-            Some(Polled::GaveUp) | None => {
-                d.finding = None;
-                d.stage = Stage::Hashing;
-                false
-            }
-        },
-        Stage::Matching => match d.matching.as_ref().map(Running::poll) {
-            Some(Polled::Done(matched)) => {
-                d.matching = None;
-                d.results.put_matched(matched);
-                // What changed while the folders were matched is taken off
-                // what they matched as.
-                if let Some(tree) = engine.tree() {
-                    for edit in std::mem::take(&mut d.while_matching) {
-                        let taken = d.results.apply(tree, &edit);
-                        d.take_off(&taken);
-                    }
-                }
-                d.stage = Stage::Done;
-                d.relist();
-                d.progress.ended("Matching");
-                let (groups, folders) = d.results.counts();
-                let seconds = d.began.map_or(0.0, |b| b.elapsed().as_secs_f64());
-                info!(
-                    seconds,
-                    groups,
-                    folders,
-                    hashes = d.results.hashes.len(),
-                    read = d.read,
-                    mb_s = d.read as f64 / 1e6 / seconds.max(1e-3),
-                    unreadable = d.failed,
-                    stages = d.progress.stages(),
-                    footprint_mib = progress::footprint_mib(),
-                    "the duplicates search finished"
-                );
-                true
-            }
-            Some(Polled::Running) => false,
-            Some(Polled::GaveUp) | None => {
-                d.matching = None;
-                d.while_matching.clear();
-                d.stage = Stage::Folders;
-                false
-            }
-        },
-        Stage::Done => false,
-    }
-}
-
-/// Hands the size groups to the readers, largest first.
-fn start(d: &mut Dupes, groups: Vec<Vec<Candidate>>, start: Option<&StartFinder>) {
-    let finder = match start.map(|s| s()) {
-        Some(Ok(f)) => f,
-        Some(Err(e)) => {
-            warn!("can't start reading files for duplicates: {e}");
-            d.unread = Some(Unread::CantStart(e.to_string()));
-            d.stage = Stage::Done;
-            return;
-        }
-        None => {
-            d.unread = Some(Unread::OpenedFromFile);
-            d.stage = Stage::Done;
-            return;
-        }
-    };
-    let mut groups = groups;
-    if finder.spinning() {
-        tss_duplicates::order::by_place(&mut groups);
-    }
-    d.out = groups.len();
-    d.unsettled = d.bound;
-    for g in groups {
-        finder.give(Job::Group(g));
-    }
-    d.finder = Some(finder);
-    d.stage = Stage::Hashing;
-}
-
-/// What the readers found since last asked; on to the folders once every
-/// size group is in, and to matching them once their small files are.
-///
-/// What they found, and the next jobs, are each taken in or handed out for
-/// at most half a slice of the interface's time: at 100,000 small files a
-/// second the rest waits for the next pass, which comes at once
-/// ([`Dupes::behind`]).
-fn take_in(d: &mut Dupes, engine: &mut Engine, waker: Option<Waker>) -> bool {
-    let Some(finder) = &d.finder else {
-        return false;
-    };
-    d.progress.reading(d.stage.name(), finder.stats(), d.to_read);
-    let slice = crate::jobs::BUDGET / 2;
-    let began = std::time::Instant::now();
-    let mut changed = false;
-    while began.elapsed() < slice
-        && let Some(f) = finder.try_found()
-    {
-        changed = true;
-        match f {
-            Found::Group { bound, result } => {
-                d.out -= 1;
-                d.unsettled = d.unsettled.saturating_sub(bound);
-                d.failed += result.failed.len();
-                d.results.add_groups(result.groups);
-                d.stale = true;
-            }
-            Found::Hashed { hashed, failed } => {
-                d.out -= 1;
-                d.small_read += hashed.len() + failed.len();
-                d.failed += failed.len();
-                d.results.add_hashes(hashed);
-            }
-        }
-    }
-    // Small files are listed a few jobs ahead of the readers, from the tree
-    // as it is now.
-    if d.stage == Stage::Folders
-        && let (Some(finder), Some(tree)) = (&d.finder, engine.tree())
-    {
-        let began = std::time::Instant::now();
-        while d.out < tss_duplicates::AHEAD * finder.readers()
-            && began.elapsed() < slice
-            && let Some(job) = d.small.next_job(tree)
-        {
-            finder.give(Job::Whole(job));
-            d.out += 1;
-        }
-    }
-    if d.out == 0 && d.stage == Stage::Hashing {
-        let read = d.finder.as_ref().map_or(0, Finder::read);
-        info!(
-            seconds = d.progress.ended("Hashing"),
-            read_mb = read / 1_000_000,
-            groups = d.results.counts().0,
-            unreadable = d.failed,
-            footprint_mib = progress::footprint_mib(),
-            "duplicates: files of a size read"
-        );
-        let (top, min, files) = (d.top, d.min_size, d.results.files());
-        d.finding = background::start_on("duplicates: finding folders", engine, waker, move |t, _| {
-            let groups: Vec<Arc<Group>> = files.values().cloned().collect();
-            Some(folders::running(t, top, &groups, min))
-        });
-        d.stage = Stage::Finding;
-        return true;
-    }
-    if d.out == 0 && d.stage == Stage::Folders && d.small.is_empty() {
-        if let Some(f) = d.finder.take() {
-            (d.read, d.remembered) = (f.read(), f.stats().cache_hits);
-        }
-        info!(
-            seconds = d.progress.ended("Folders"),
-            read_mb = d.read / 1_000_000,
-            hashes = d.results.hashes.len(),
-            unreadable = d.failed,
-            footprint_mib = progress::footprint_mib(),
-            "duplicates: small files read, matching folders"
-        );
-        let (possible, hashes, same_layout) = (std::mem::take(&mut d.possible), d.results.take_hashes(), d.same_layout);
-        let files = d.results.files();
-        d.matching = background::start_on("duplicates: matching folders", engine, waker, move |t, _| {
-            let stored = tss_duplicates::StoredAs::of(files.values().map(|g| &**g));
-            let groups = folders::folder_groups(t, &possible, &hashes, same_layout, &stored);
-            Some(Matched::new(groups, hashes))
-        });
-        d.stage = Stage::Matching;
-        changed = true;
-    }
-    changed
-}
-
 /// Builds the list again on a worker when it must: at once for what the
 /// user asked, else at most every [`LIST_EVERY`]; and puts a list built
 /// in, with what was taken off since it started.
@@ -1024,7 +918,8 @@ fn list(app: &mut App) -> bool {
     if let Some(job) = &d.listing {
         match job.poll() {
             Polled::Done((list, lines)) => {
-                d.put_list(list, lines);
+                let chosen = d.chosen();
+                d.put_list((list, lines), chosen);
                 d.listing = None;
                 changed = true;
             }
@@ -1042,17 +937,7 @@ fn list(app: &mut App) -> bool {
     (d.stale, d.urgent) = (false, false);
     d.built_at = now;
     d.builds += 1;
-    let input = ListInput {
-        files: d.results.files(),
-        folders: d.results.folders(),
-        references: d.references.clone(),
-        first: d.first,
-        kept: d.kept.clone(),
-        data: d.data.clone(),
-        view: d.view,
-        filter: matcher.cloned(),
-        order: d.order,
-    };
+    let input = d.list_input(matcher);
     d.listing = background::start_on("duplicates: the list", engine, waker, move |t, cancel| {
         build(t, &input, cancel)
     });
@@ -1060,7 +945,7 @@ fn list(app: &mut App) -> bool {
 }
 
 /// What a list is built from.
-struct ListInput {
+pub struct ListInput {
     files: results::Files,
     folders: results::Folders,
     references: Vec<PathBuf>,
@@ -1156,7 +1041,7 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
         }
     }
     for l in out.iter_mut().chain(&mut files) {
-        (l.original, l.removable) = chosen(&l.copies, (&input.references, input.first, &input.kept));
+        (l.original, l.removable) = chosen_of(&l.copies, (&input.references, input.first, &input.kept));
     }
     // Folders, then files, each in the list's order; ties in a steady one,
     // so the list doesn't shuffle.
@@ -1210,7 +1095,8 @@ fn plan(d: &Dupes, tree: &Tree, l: &Listed, chosen: &[usize], how: How) -> Resul
     if l.folder {
         for c in &todo {
             pairs.extend(
-                tss_duplicates::folders::pairs(tree, c.dir, original.dir, &d.results.hashes).ok_or(Cannot::Layout)?,
+                tss_duplicates::folders::pairs(tree, c.dir, original.dir, &d.search.results.hashes)
+                    .ok_or(Cannot::Layout)?,
             );
         }
     } else {
@@ -1263,7 +1149,7 @@ type Choosing<'a> = (&'a [PathBuf], First, &'a HashSet<PathBuf>);
 /// The original of `copies`, and the copies that may go: as the reference
 /// folders and the rule choose, unless one of them was kept with `K` and
 /// no reference folder holds the one they choose.
-fn chosen(copies: &[Candidate], (references, first, kept): Choosing<'_>) -> (usize, Vec<usize>) {
+fn chosen_of(copies: &[Candidate], (references, first, kept): Choosing<'_>) -> (usize, Vec<usize>) {
     let ranked = tss_duplicates::original(copies, references, first);
     let by_hand = copies
         .iter()
@@ -1385,18 +1271,19 @@ fn lines_of<'a>(open: &HashSet<Key>, l: &'a Listed, i: usize) -> impl Iterator<I
 /// it is, and a tick once it is.
 pub fn tab_figure(app: &App) -> Option<String> {
     let d = app.dupes.as_ref()?;
-    if d.unread.is_some() {
-        return Some(format!("≤ {}", text::size(d.bound)));
+    if d.search.unread.is_some() {
+        return Some(format!("≤ {}", text::size(d.search.bound)));
     }
     if d.done() {
         return Some(format!("{} {}", app.words.status.done_mark, text::size(d.low)));
     }
-    let figure = match d.stage {
-        Stage::Waiting | Stage::Sizing => format!("≤ {}", text::size(d.bound)),
+    let figure = match d.search.stage {
+        _ if d.last.is_some() => text::size(d.low),
+        Stage::Waiting | Stage::Sizing => format!("≤ {}", text::size(d.search.bound)),
         _ => format!(
             "{}–{}",
             text::size(d.low),
-            text::size(d.low.saturating_add(d.unsettled))
+            text::size(d.low.saturating_add(d.search.unsettled))
         ),
     };
     Some(format!("{} {figure}", ui::spinner(app.now, app.theme.ascii)))
@@ -1410,7 +1297,13 @@ pub fn act(app: &mut App, action: Action) {
     let Some(d) = app.dupes.as_mut() else {
         return;
     };
-    if d.before.is_some() {
+    let acts = matches!(
+        action,
+        Action::Mark | Action::Replace(_) | Action::Delete | Action::DeleteForGood
+    );
+    // A folder among them is being scanned again: its copies have no ids.
+    if acts && d.before.is_some() {
+        app.say(app.words.duplicates.updating);
         return;
     }
     let on_copies = matches!(
@@ -1457,7 +1350,7 @@ pub fn act(app: &mut App, action: Action) {
         Action::Sort(by) => app.sort_by(by),
         Action::Pause => {
             let w = &app.words.duplicates;
-            let said = match &d.finder {
+            let said = match &d.search.finder {
                 Some(f) if !d.done() => {
                     f.set_paused(!f.paused());
                     if f.paused() {
@@ -1557,6 +1450,10 @@ pub fn act(app: &mut App, action: Action) {
                 app.say(app.words.duplicates.original);
                 return;
             }
+            if d.waits_for_folders(&picked) {
+                app.say(app.words.duplicates.folders_again);
+                return;
+            }
             match plan_all(d, tree, &picked, how) {
                 Ok(plan) => {
                     replacing::ask(app, Some(plan));
@@ -1585,6 +1482,10 @@ pub fn act(app: &mut App, action: Action) {
                 app.say(app.words.duplicates.original);
                 return;
             }
+            if d.waits_for_folders(&picked) {
+                app.say(app.words.duplicates.folders_again);
+                return;
+            }
             let mut notes = Vec::new();
             // Each copy with the files of its original holding its bytes,
             // which must still hold them as it goes.
@@ -1605,7 +1506,7 @@ pub fn act(app: &mut App, action: Action) {
                 }
                 // Not every file shown to have its bytes below the original:
                 // not a copy as far as can be told.
-                let Some(files) = folders::backing(tree, copy.dir, original.dir, &d.results.hashes) else {
+                let Some(files) = folders::backing(tree, copy.dir, original.dir, &d.search.results.hashes) else {
                     unpaired += 1;
                     continue;
                 };
@@ -1677,28 +1578,26 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     if r.height < 5 || r.width < ui::MIN_WIDTH {
         return;
     }
-    if d.before.is_some() {
-        ui::put(
-            buf,
-            r.x + 4,
-            r.y + 1,
-            w.updating,
-            r.width.saturating_sub(8),
-            Ink::new(th.dim, th.bg),
-        );
-        return;
-    }
-    let (low, high) = (d.low, d.low.saturating_add(d.unsettled));
-    let read = d.finder.as_ref().map_or(d.read, Finder::read);
-    let remembered = d.finder.as_ref().map_or(d.remembered, |f| f.stats().cache_hits);
+    let (low, high) = (d.low, d.low.saturating_add(d.search.unsettled));
+    let read = d.search.read();
+    let remembered = d
+        .search
+        .finder
+        .as_ref()
+        .map_or(d.search.remembered, |f| f.stats().cache_hits);
     ui::fill(buf, Rect::new(r.x, r.y, r.width, 2), th.panel);
-    let (head, ink) = match d.stage {
-        _ if d.unread.is_some() => (
-            tss_strings::fill(w.sizes_only, &[("size", &text::size(d.bound))]),
+    let (head, ink) = match d.search.stage {
+        _ if d.search.unread.is_some() => (
+            tss_strings::fill(w.sizes_only, &[("size", &text::size(d.search.bound))]),
             Ink::new(th.warn, th.panel).bold(),
         ),
+        // The last search's finds are listed while it is run again.
+        _ if d.last.is_some() => (
+            tss_strings::fill(w.again, &[("size", &text::size(low)), ("read", &text::size(read))]),
+            Ink::new(th.text, th.panel).bold(),
+        ),
         Stage::Waiting | Stage::Sizing => (
-            tss_strings::fill(w.estimate, &[("size", &text::size(d.bound))]),
+            tss_strings::fill(w.estimate, &[("size", &text::size(d.search.bound))]),
             Ink::new(th.warn, th.panel).bold(),
         ),
         Stage::Hashing => (
@@ -1707,7 +1606,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 &[
                     ("low", &text::size(low)),
                     ("high", &text::size(high)),
-                    ("candidates", &text::count(d.candidates as u64)),
+                    ("candidates", &text::count(d.search.candidates as u64)),
                     ("read", &text::size(read)),
                 ],
             ),
@@ -1736,7 +1635,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             Ink::new(th.text, th.panel).bold(),
         ),
     };
-    let head = match d.folded {
+    let head = match d.search.folded {
         0 => head,
         n => format!("{head} · {}", tss_strings::fill(w.folded, &[("count", &n)])),
     };
@@ -1749,39 +1648,40 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             tss_strings::fill(w.remembered, &[("count", &text::count(n))])
         ),
     };
-    let head = match d.failed {
+    let head = match d.search.failed {
         0 => head,
         n => format!("{head} · {}", tss_strings::fill(w.failed, &[("count", &n)])),
     };
     ui::put(buf, r.x + 2, r.y, &head, r.width.saturating_sub(4), ink);
     // While the search runs: a spinner, how far a stage reading files has
     // got, and what it is doing; once it is done, the keys.
-    let paused = d.finder.as_ref().is_some_and(Finder::paused);
+    let paused = d.search.finder.as_ref().is_some_and(Finder::paused);
     let reading = |note: String| if paused { w.paused.to_owned() } else { note };
-    let (done, note) = match d.stage {
+    let (done, note) = match d.search.stage {
+        _ if d.before.is_some() => (None, w.updating.to_owned()),
         Stage::Waiting if catching_up => (None, w.caught_up_first.to_owned()),
         Stage::Waiting => (None, w.scan_first.to_owned()),
         Stage::Sizing => (None, w.sizing.to_owned()),
         // As groups are settled, by reading or by what was remembered: bytes
         // read alone never reach the most there is to read.
         Stage::Hashing => (
-            Some(1.0 - d.unsettled as f64 / d.bound.max(1) as f64),
+            Some(1.0 - d.search.unsettled as f64 / d.search.bound.max(1) as f64),
             reading(w.lockstep.to_owned()),
         ),
         Stage::Finding => (None, w.finding.to_owned()),
         Stage::Folders => (
-            Some(d.small_read as f64 / d.small_total.max(1) as f64),
+            Some(d.search.small_read as f64 / d.search.small_total.max(1) as f64),
             reading(tss_strings::fill(
                 w.checking,
                 &[
-                    ("folders", &text::count(d.possible.len() as u64)),
-                    ("read", &text::count(d.small_read as u64)),
-                    ("total", &text::count(d.small_total as u64)),
+                    ("folders", &text::count(d.search.possible.len() as u64)),
+                    ("read", &text::count(d.search.small_read as u64)),
+                    ("total", &text::count(d.search.small_total as u64)),
                 ],
             )),
         ),
         Stage::Matching => (None, w.matching.to_owned()),
-        Stage::Done if d.unread.is_some() => (None, String::new()),
+        Stage::Done if d.search.unread.is_some() => (None, String::new()),
         Stage::Done => (None, w.keys.to_owned()),
     };
     let mut x = r.x + 2;
@@ -1812,10 +1712,10 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         d.scroll = d.cursor + 1 - h;
     }
     if d.rows.is_empty() {
-        let msg = match &d.unread {
+        let msg = match &d.search.unread {
             Some(Unread::OpenedFromFile) => w.opened_from_file.to_owned(),
             Some(Unread::CantStart(e)) => tss_strings::fill(w.cant_read, &[("error", e)]),
-            None if d.stage == Stage::Done => w.none.to_owned(),
+            None if d.search.stage == Stage::Done => w.none.to_owned(),
             None => w.waiting.to_owned(),
         };
         let room = r.width.saturating_sub(8);

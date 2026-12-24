@@ -3,6 +3,11 @@
 //! have a copy, and send back what they find. Hashing pauses (`p`) between
 //! blocks, and stops when the finder is dropped.
 //!
+//! A search begun again, as when a fresh scan takes the tree's place, goes
+//! on with the same readers ([`Finder::start_over`]): what they have in hand
+//! is finished, so what was read of it is remembered, and the new search's
+//! group of that size waits for it, to be answered from that.
+//!
 //! A size group is hashed in a pool of threads, one a core, all at the
 //! readers' priority: a large block is hashed across them, so a group of
 //! big files isn't held to one core while the other readers have nothing.
@@ -13,6 +18,7 @@
 //! all of them read at once. Every open and read is timed, for the log
 //! ([`Finder::stats`]).
 
+use std::collections::HashSet;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -37,12 +43,23 @@ pub enum Job {
     Whole(Vec<Candidate>),
 }
 
+impl Job {
+    /// The size of a size group's files: a search gives every file of a
+    /// size in one group.
+    fn size(&self) -> Option<u64> {
+        match self {
+            Job::Group(files) => files.first().map(|c| c.size),
+            Job::Whole(_) => None,
+        }
+    }
+}
+
 /// What a reader found.
 #[derive(Debug)]
 pub enum Found {
-    /// A size group hashed: its copies, and the most it could have
-    /// wasted, from its sizes.
-    Group { bound: u64, result: Lockstep },
+    /// A size group hashed: its files' size, the most it could have
+    /// wasted, from its sizes, and its copies.
+    Group { size: u64, bound: u64, result: Lockstep },
     /// Small files' hashes, plus those that couldn't be read.
     Hashed {
         hashed: Vec<(Candidate, blake3::Hash)>,
@@ -94,8 +111,19 @@ pub struct Reading {
 /// Readers hashing files on threads of their own.
 #[derive(Debug)]
 pub struct Finder {
-    jobs: Sender<Job>,
-    found: Receiver<Found>,
+    /// Jobs and what comes of them, each with the round it was given in.
+    jobs: Sender<(u64, Job)>,
+    /// The readers' end: the jobs none has taken yet.
+    queue: Receiver<(u64, Job)>,
+    found: Receiver<(u64, Found)>,
+    /// One more each time a search is begun again.
+    round: u64,
+    /// The sizes of the groups given this round and not come back.
+    asked: HashSet<u64>,
+    /// Those of earlier rounds' groups still in a reader's hands, and this
+    /// round's groups of those sizes, given once they are done.
+    finishing: HashSet<u64>,
+    held_back: Vec<Job>,
     control: Arc<Control>,
     /// Saved when the finder is done with.
     cache: Option<Arc<HashCache>>,
@@ -115,7 +143,7 @@ impl Finder {
     where
         S: Source + Send + 'static,
     {
-        let (jobs, take) = crossbeam_channel::unbounded::<Job>();
+        let (jobs, queue) = crossbeam_channel::unbounded::<(u64, Job)>();
         let (give, found) = crossbeam_channel::unbounded();
         let control = Arc::new(Control::default());
         let readers = if reading.spinning { 1 } else { readers.max(1) };
@@ -131,7 +159,7 @@ impl Finder {
         for i in 0..readers {
             let (source, take, give, control, calls) = (
                 Arc::clone(&source),
-                take.clone(),
+                queue.clone(),
                 give.clone(),
                 Arc::clone(&control),
                 Arc::clone(&calls),
@@ -149,20 +177,17 @@ impl Finder {
                 .spawn(move || {
                     tss_os::priority::set_this_thread(priority);
                     let mut buf = Vec::new();
-                    for job in take {
+                    for (round, job) in take {
                         if !control.go() {
                             return;
                         }
-                        let is_group = matches!(&job, Job::Group(_));
+                        let size = job.size().unwrap_or(0);
+                        let bound = match &job {
+                            Job::Group(group) => Some((group.len() as u64).saturating_sub(1).saturating_mul(size)),
+                            Job::Whole(_) => None,
+                        };
                         let run = catch_unwind(AssertUnwindSafe(|| match job {
                             Job::Group(group) => {
-                                let Some(first) = group.first() else {
-                                    return Found::Group {
-                                        bound: 0,
-                                        result: Lockstep::default(),
-                                    };
-                                };
-                                let bound = (group.len() as u64).saturating_sub(1).saturating_mul(first.size);
                                 // Busy from when the pool takes it up.
                                 let result = pool.install(|| {
                                     let _busy = calls.busy(i);
@@ -176,7 +201,11 @@ impl Finder {
                                         Compare { paranoid, spinning },
                                     )
                                 });
-                                Found::Group { bound, result }
+                                Found::Group {
+                                    size,
+                                    bound: bound.unwrap_or(0),
+                                    result,
+                                }
                             }
                             Job::Whole(files) => {
                                 let busy = calls.busy(i);
@@ -217,19 +246,20 @@ impl Finder {
                             Err(_) => {
                                 warn!("a duplicate reader panicked; continuing without that job");
                                 let err = (PathBuf::from("<worker>"), io::Error::other("duplicate reader panicked"));
-                                if is_group {
-                                    let mut result = Lockstep::default();
-                                    result.failed.push(err);
-                                    Found::Group { bound: 0, result }
-                                } else {
-                                    Found::Hashed {
+                                match bound {
+                                    Some(bound) => {
+                                        let mut result = Lockstep::default();
+                                        result.failed.push(err);
+                                        Found::Group { size, bound, result }
+                                    }
+                                    None => Found::Hashed {
                                         hashed: Vec::new(),
                                         failed: vec![err],
-                                    }
+                                    },
                                 }
                             }
                         };
-                        if give.send(found).is_err() {
+                        if give.send((round, found)).is_err() {
                             return;
                         }
                     }
@@ -237,7 +267,12 @@ impl Finder {
         }
         Ok(Finder {
             jobs,
+            queue,
             found,
+            round: 0,
+            asked: HashSet::new(),
+            finishing: HashSet::new(),
+            held_back: Vec::new(),
             control,
             cache: reading.cache,
             spinning: reading.spinning,
@@ -251,14 +286,23 @@ impl Finder {
         self.readers
     }
 
-    pub fn give(&self, job: Job) {
+    /// Hands `job` to the readers. A group of a size they still have in hand
+    /// from before the search was begun again waits for it.
+    pub fn give(&mut self, job: Job) {
+        if let Some(size) = job.size() {
+            if self.finishing.contains(&size) {
+                self.held_back.push(job);
+                return;
+            }
+            self.asked.insert(size);
+        }
         // The readers stop only with the finder.
-        let _ = self.jobs.send(job);
+        let _ = self.jobs.send((self.round, job));
     }
 
     /// Gives `files` to hash whole, in jobs of [`WHOLE_JOB`] so every
     /// reader takes some; how many jobs that made.
-    pub fn give_whole(&self, files: Vec<Candidate>) -> usize {
+    pub fn give_whole(&mut self, files: Vec<Candidate>) -> usize {
         let mut jobs = 0;
         let mut files = files.into_iter().peekable();
         while files.peek().is_some() {
@@ -268,10 +312,53 @@ impl Finder {
         jobs
     }
 
+    /// The search is begun again: jobs no reader has taken yet are dropped.
+    /// Those in hand are finished, so the cache remembers what was read of
+    /// them, but nothing comes of them: jobs given from here on are answered
+    /// as if to new readers.
+    pub fn start_over(&mut self) {
+        while let Ok((_, job)) = self.queue.try_recv() {
+            if let Some(size) = job.size() {
+                self.asked.remove(&size);
+            }
+        }
+        self.finishing.extend(self.asked.drain());
+        self.held_back.clear();
+        self.round += 1;
+    }
+
+    /// What has come, if it answers this round; if it is an earlier one's,
+    /// the groups that waited for it are given.
+    fn take(&mut self, (round, found): (u64, Found)) -> Option<Found> {
+        let size = match &found {
+            Found::Group { size, .. } => Some(*size),
+            Found::Hashed { .. } => None,
+        };
+        if round == self.round {
+            if let Some(size) = size {
+                self.asked.remove(&size);
+            }
+            return Some(found);
+        }
+        if let Some(size) = size
+            && self.finishing.remove(&size)
+        {
+            for job in std::mem::take(&mut self.held_back) {
+                self.give(job);
+            }
+        }
+        None
+    }
+
     /// The next thing the readers have found, if one waits: taken one at a
     /// time, as many as there is time for, the rest left for later.
-    pub fn try_found(&self) -> Option<Found> {
-        self.found.try_recv().ok()
+    pub fn try_found(&mut self) -> Option<Found> {
+        while let Ok(come) = self.found.try_recv() {
+            if let Some(found) = self.take(come) {
+                return Some(found);
+            }
+        }
+        None
     }
 
     /// Whether something the readers found waits to be taken.
@@ -280,8 +367,13 @@ impl Finder {
     }
 
     /// The next thing the readers find, waiting for it.
-    pub fn next(&self) -> Option<Found> {
-        self.found.recv().ok()
+    pub fn wait_found(&mut self) -> Option<Found> {
+        loop {
+            let come = self.found.recv().ok()?;
+            if let Some(found) = self.take(come) {
+                return Some(found);
+            }
+        }
     }
 
     /// The files are on a spinning disk, so jobs are best given in on-disk

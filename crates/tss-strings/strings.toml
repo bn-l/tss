@@ -624,8 +624,14 @@ shallowest = "the fewest folders deep"
 shortest_name = "the shortest name"
 # The line along the top while it looks for copies of whole folders.
 folders = "{low}–{high} in duplicates · looking for copies of folders · {read} read · each file read once"
-# In place of the list while it is worked out again after a change.
-updating = "Updating after the change…"
+# The line along the top while the search is run again behind the last
+# one's list, as after everything was scanned again.
+again = "{size} in duplicates · searching again after the scan · {read} read"
+# In the status bar, on a folder of that list: `d`, `D`, `c` or `L`.
+folders_again = "folders are still being searched again: they can be deleted or replaced once that is done"
+# The line under the top one while a folder holding copies is scanned
+# again; and in the status bar, a key acting on a copy meanwhile.
+updating = "a folder holding copies is being scanned again"
 # In the status bar: `Space`, `d`, `D`, `c` or `L` on the original, which
 # stays.
 original = "★ is the original, which stays: choose a copy, or change the original with R or O"

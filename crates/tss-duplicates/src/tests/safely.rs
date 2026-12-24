@@ -561,13 +561,13 @@ fn what_removing_the_copies_is_said_to_free_is_what_it_frees_whichever_of_them_h
         let mut engine = tss_ingest::Engine::new(&tss_scan::names::to_bytes(root.as_os_str()), tss_ingest::Keep::Tree);
         tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
         engine.wait_sorted();
-        let finder =
+        let mut finder =
             crate::Finder::start(std::sync::Arc::new(crate::Disk), 2, crate::Reading::default()).expect("readers");
         let tree = engine.tree().expect("a tree");
         let before = du(&root);
 
         // Act: found, and every copy that may go removed.
-        let report = crate::find(tree, tss_tree::DirId::ROOT, 1 << 20, false, &finder);
+        let report = crate::find(tree, tss_tree::DirId::ROOT, 1 << 20, false, &mut finder);
         let mut said = 0;
         for g in &report.files {
             said += g.waste();

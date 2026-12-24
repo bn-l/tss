@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use tracing::info;
+use tracing::{info, warn};
 
 use crossbeam_channel::{Receiver, TryRecvError};
 use tss_ingest::{Cursor, Engine};
@@ -175,6 +175,17 @@ pub fn start<T: Send + 'static>(
         }
     });
     Running { result, cancel, cursor }
+}
+
+/// Frees `what`, too big to free on the interface's thread, on one of its
+/// own.
+pub fn free(what: impl Send + 'static) {
+    let freeing = std::thread::Builder::new()
+        .name("tss-free".into())
+        .spawn(move || drop(what));
+    if let Err(e) = freeing {
+        warn!("can't free memory on a thread of its own, so it was freed here: {e}");
+    }
 }
 
 /// What a figure worked out from the tree is brought up to date with, on

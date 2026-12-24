@@ -3,12 +3,16 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
-use tss_duplicates::{Disk, Reading};
+use tss_duplicates::folders::ToRead;
+use tss_duplicates::{Disk, Group, Reading};
 
+use super::results::Matched;
 use super::*;
 use crate::app::{Options, Tab};
 use crate::testing::{screen_rows, spinning};
 use tss_strings::STRINGS;
+
+mod again;
 
 const AREA: Rect = Rect {
     x: 0,
@@ -1122,7 +1126,7 @@ fn the_tab_follows_the_filter_listing_only_the_copies_it_keeps_without_searching
     );
     assert_eq!(cleared, unfiltered);
     let d = app.dupes.as_ref().expect("the tab");
-    assert_eq!((d.top, d.stage), (DirId::ROOT, Stage::Done), "searched again");
+    assert_eq!((d.top, d.search.stage), (DirId::ROOT, Stage::Done), "searched again");
 }
 
 #[test]
@@ -1511,7 +1515,7 @@ fn found_in_half() -> (App, crate::testing::SimRescanner, Vec<DirId>, Vec<DirId>
             members: pair.to_vec(),
         })
         .collect();
-    d.results.add_groups(groups);
+    d.search.results.add_groups(groups);
     let folders = holding
         .as_chunks::<2>()
         .0
@@ -1522,9 +1526,9 @@ fn found_in_half() -> (App, crate::testing::SimRescanner, Vec<DirId>, Vec<DirId>
             files: 1,
         })
         .collect();
-    let hashes = d.results.take_hashes();
-    d.results.put_matched(Matched::new(folders, hashes));
-    d.stage = Stage::Done;
+    let hashes = d.search.results.take_hashes();
+    d.search.results.put_matched(Matched::new(folders, hashes));
+    d.search.stage = Stage::Done;
     d.relist();
     app.dupes = Some(d);
     crate::testing::until(&mut app, |a| a.dupes.as_ref().is_some_and(Dupes::settled));
@@ -1561,9 +1565,9 @@ fn a_folder_read_again_costs_the_tab_only_what_it_holds_however_much_was_found()
     // held the interface up for 400 s in all).
     let (mut app, rescanner, holding, free) = found_in_half();
     let d = app.dupes.as_ref().expect("the tab");
-    let (files, folders) = d.results.counts();
+    let (files, folders) = d.search.results.counts();
     assert!(files + folders > 2_000, "{} groups found", files + folders);
-    let (examined, builds) = (d.results.examined, d.builds);
+    let (examined, builds) = (d.search.results.examined, d.builds);
 
     // Act: the twenty read again, a pass of the loop after each.
     for &dir in free.iter().take(20) {
@@ -1571,7 +1575,7 @@ fn a_folder_read_again_costs_the_tab_only_what_it_holds_however_much_was_found()
         app.tick();
     }
     let d = app.dupes.as_ref().expect("the tab");
-    let (looked, built) = (d.results.examined - examined, d.builds - builds);
+    let (looked, built) = (d.search.results.examined - examined, d.builds - builds);
     read_again(&mut app, &rescanner, holding[0]);
     app.tick();
 
@@ -1672,16 +1676,16 @@ fn the_folder_stage_takes_in_and_hands_out_a_slice_at_a_time_the_loop_coming_str
     };
     let mut d = Dupes::new(DirId::ROOT, &settings, app.engine.feed_now());
     let source = tss_duplicates::fakefs::FakeSource::new(sim, b"home");
-    d.finder = Some(Finder::start(Arc::new(source), 32, Reading::default()).expect("readers"));
-    d.small = ToRead::of(dirs, small);
-    d.small_total = files;
-    d.stage = Stage::Folders;
+    d.search.finder = Some(Finder::start(Arc::new(source), 32, Reading::default()).expect("readers"));
+    d.search.small = ToRead::of(dirs, small);
+    d.search.small_total = files;
+    d.search.stage = Stage::Folders;
     app.dupes = Some(d);
 
     // Act: passes of the tab, the readers given time between to catch up
     // as when the loop is idle, each pass timed, until every file is read.
     let mut passes = Vec::new();
-    while app.dupes.as_ref().is_some_and(|d| d.stage == Stage::Folders) && passes.len() < 10_000 {
+    while app.dupes.as_ref().is_some_and(|d| d.search.stage == Stage::Folders) && passes.len() < 10_000 {
         std::thread::sleep(Duration::from_millis(20));
         let began = Instant::now();
         poll(&mut app);
@@ -1694,7 +1698,7 @@ fn the_folder_stage_takes_in_and_hands_out_a_slice_at_a_time_the_loop_coming_str
     // was behind, the loop came straight back.
     let d = app.dupes.as_ref().expect("the tab");
     assert!(files > 20_000, "{files} files");
-    assert_eq!(d.small_read, files);
+    assert_eq!(d.search.small_read, files);
     let mut took: Vec<Duration> = passes.iter().map(|p| p.0).collect();
     took.sort_unstable();
     let middle = took[took.len() / 2];
@@ -1821,9 +1825,9 @@ fn while_the_search_runs_the_tab_and_its_name_say_so_with_a_spinner_and_how_far_
     loop {
         pass(&mut app, &mut buf);
         let d = app.dupes.as_ref().expect("the tab");
-        let stage = d.stage;
+        let stage = d.search.stage;
         if stage == Stage::Folders {
-            most_out = most_out.max(d.out);
+            most_out = most_out.max(d.search.out);
         }
         let shown = screen_rows(&buf);
         let head = shown
@@ -2120,7 +2124,7 @@ mod replay {
         );
         check(&app, "the delete");
         // The OS loses track, and everything is scanned again.
-        let first = app.dupes.as_ref().and_then(|d| d.began);
+        let first = app.dupes.as_ref().and_then(|d| d.search.began);
         feed.send(tss_watch::Changes {
             rescan_all: true,
             ..tss_watch::Changes::default()
@@ -2128,7 +2132,7 @@ mod replay {
         take_changes(&mut app, &sent);
         // A second search, of the fresh tree.
         searched(&mut app);
-        let second = app.dupes.as_ref().and_then(|d| d.began);
+        let second = app.dupes.as_ref().and_then(|d| d.search.began);
         assert!(second.is_some() && second != first, "a second search ran");
         check(&app, "the second search");
         // The photos cloned, and the watch sees their folder change.
@@ -2642,7 +2646,7 @@ mod original_checked {
         let tree = app.tree().expect("a tree");
         let y = tree.children(DirId::ROOT).find(|&c| tree.name(c) == b"y").expect("y");
         let y_sub = tree.children(y).next().expect("y/sub");
-        app.dupes.as_mut().expect("the tab").results.hashes.forget(y_sub);
+        app.dupes.as_mut().expect("the tab").search.results.hashes.forget(y_sub);
 
         // Act: d on y alone; then on the group, y and z.
         press(&mut app, KeyCode::Enter);
@@ -3055,7 +3059,7 @@ fn a_second_search_answers_from_what_the_first_remembered_reading_nothing_and_sa
 
     // Assert: the same found; the first read the files, the second read
     // nothing and said how many it knew.
-    let read = |app: &App| app.dupes.as_ref().expect("the tab").read;
+    let read = |app: &App| app.dupes.as_ref().expect("the tab").search.read;
     assert_eq!(copies_shown(&second), copies_shown(&first));
     assert!(read(&first) > 0);
     assert_eq!(read(&second), 0);

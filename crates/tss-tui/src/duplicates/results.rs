@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tss_duplicates::folders::Hashes;
 use tss_duplicates::{Candidate, FolderGroup, Group};
 use tss_scan::DirId;
-use tss_tree::Tree;
+use tss_tree::{FileKind, Tree};
 
 use crate::model;
 
@@ -88,6 +88,43 @@ impl Matched {
     }
 }
 
+/// What a file is, how long, and when last modified: the same, it is taken
+/// to be as it was. What acts on a copy checks it again first.
+type AsIs = (FileKind, u64, i64);
+
+fn as_is(c: &Candidate) -> AsIs {
+    (FileKind::File, c.size, c.mtime)
+}
+
+/// Each file in folder `dir`, by name.
+fn files_in(tree: &Tree, dir: DirId) -> HashMap<Vec<u8>, AsIs> {
+    tree.files_at(dir, 0..tree.file_count(dir) as u32)
+        .map(|f| (f.name.to_vec(), (f.kind, f.apparent, f.mtime)))
+        .collect()
+}
+
+/// Whether folder `a` of the tree `was` and `b` of `now` hold the same
+/// files, by name, length and time, and folders that do, all the way down.
+fn alike(was: &Tree, a: DirId, now: &Tree, b: DirId) -> bool {
+    let mut left = vec![(a, b)];
+    while let Some((a, b)) = left.pop() {
+        if files_in(was, a) != files_in(now, b) {
+            return false;
+        }
+        let mut theirs: HashMap<&[u8], DirId> = now.children(b).map(|c| (now.name(c), c)).collect();
+        for c in was.children(a) {
+            let Some(d) = theirs.remove(was.name(c)) else {
+                return false;
+            };
+            left.push((c, d));
+        }
+        if !theirs.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Groups of copies found, of files and of folders, each found from the
 /// folders it lies in.
 #[derive(Clone, Debug, Default)]
@@ -126,17 +163,67 @@ impl Results {
     /// Takes in file groups the readers found, and their hashes.
     pub fn add_groups(&mut self, groups: Vec<Group>) {
         for g in groups {
-            let mut dirs: Vec<DirId> = g.members.iter().map(|m| m.dir).collect();
             for m in &g.members {
                 self.hashes.insert(m.dir, m.name.clone(), g.hash);
             }
-            dirs.sort_unstable();
-            dirs.dedup();
-            for d in dirs {
-                self.file_at.entry(d).or_default().push(g.hash);
-            }
-            self.files.insert(g.hash, Arc::new(g));
+            self.add_group(g);
         }
+    }
+
+    /// Takes in one file group, found from each folder with a copy in it.
+    fn add_group(&mut self, g: Group) {
+        let mut dirs: Vec<DirId> = g.members.iter().map(|m| m.dir).collect();
+        dirs.sort_unstable();
+        dirs.dedup();
+        for d in dirs {
+            self.file_at.entry(d).or_default().push(g.hash);
+        }
+        self.files.insert(g.hash, Arc::new(g));
+    }
+
+    /// `files` and `folders`, found in the tree `was`, as `now` has them, a
+    /// fresh scan of the same folder whose folders are `was`'s as `to`
+    /// matches them: less each file gone, or of another length or time, and
+    /// each folder with anything below it unlike, as those are no longer
+    /// known to be copies. Without the files' hashes.
+    pub fn onto(files: &Files, folders: &Folders, was: &Tree, now: &Tree, to: &HashMap<DirId, DirId>) -> Results {
+        let mut out = Results::default();
+        let mut there: HashMap<DirId, HashMap<Vec<u8>, AsIs>> = HashMap::new();
+        for g in files.values() {
+            let members: Vec<Candidate> = g
+                .members
+                .iter()
+                .filter_map(|m| {
+                    let dir = *to.get(&m.dir)?;
+                    let files = there.entry(dir).or_insert_with(|| files_in(now, dir));
+                    (files.get(&m.name) == Some(&as_is(m))).then(|| Candidate { dir, ..m.clone() })
+                })
+                .collect();
+            if members.len() >= 2 {
+                out.add_group(Group {
+                    size: g.size,
+                    hash: g.hash,
+                    members,
+                });
+            }
+        }
+        let folders = folders
+            .values()
+            .map(|g| {
+                let dirs = g.dirs.iter().filter_map(|&d| {
+                    let n = *to.get(&d)?;
+                    alike(was, d, now, n).then_some(n)
+                });
+                FolderGroup {
+                    dirs: dirs.collect(),
+                    allocated: g.allocated,
+                    files: g.files,
+                }
+            })
+            .filter(|g| g.dirs.len() >= 2)
+            .collect();
+        out.put_matched(Matched::new(folders, Hashes::default()));
+        out
     }
 
     /// Takes in small files' hashes, of folders that may be copies.
@@ -180,16 +267,12 @@ impl Results {
                 // still a copy: a file beside it came or went, or it was
                 // cloned in place, which keeps them. What acts on a copy
                 // checks it again first.
-                let as_was: HashMap<Vec<u8>, (u64, i64)> = if self.file_at.contains_key(dir) {
-                    tree.files(*dir)
-                        .into_iter()
-                        .filter(|f| f.kind == tss_tree::FileKind::File)
-                        .map(|f| (f.name.to_vec(), (f.apparent, f.mtime)))
-                        .collect()
+                let as_was = if self.file_at.contains_key(dir) {
+                    files_in(tree, *dir)
                 } else {
                     HashMap::new()
                 };
-                self.take_files(*dir, |c| as_was.get(&c.name) == Some(&(c.size, c.mtime)), &mut taken);
+                self.take_files(*dir, |c| as_was.get(&c.name) == Some(&as_is(c)), &mut taken);
                 self.take_folders_from(tree, Some(*dir), &mut taken);
                 self.examined += self.hashes.forget(*dir) as u64;
             }

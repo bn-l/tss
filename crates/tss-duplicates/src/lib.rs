@@ -326,7 +326,7 @@ pub struct Report {
 /// Finds every copy at or below `top`, waiting for `finder`'s readers:
 /// files of at least `min_size` bytes, then folders, laid out alike if
 /// `same_layout` (plan, section 9.2).
-pub fn find(tree: &Tree, top: DirId, min_size: u64, same_layout: bool, finder: &Finder) -> Report {
+pub fn find(tree: &Tree, top: DirId, min_size: u64, same_layout: bool, finder: &mut Finder) -> Report {
     let mut sizes = size_groups(tree, top, min_size);
     let folded = sizes.folded;
     if finder.spinning() {
@@ -339,7 +339,7 @@ pub fn find(tree: &Tree, top: DirId, min_size: u64, same_layout: bool, finder: &
     let mut groups = Vec::new();
     let mut failed = Vec::new();
     for _ in 0..jobs {
-        if let Some(Found::Group { result, .. }) = finder.next() {
+        if let Some(Found::Group { result, .. }) = finder.wait_found() {
             groups.extend(result.groups);
             failed.extend(result.failed.into_iter().map(|(p, e)| (p, e.to_string())));
         }
@@ -366,7 +366,7 @@ pub fn find(tree: &Tree, top: DirId, min_size: u64, same_layout: bool, finder: &
             break;
         }
         out -= 1;
-        if let Some(Found::Hashed { hashed, failed: f }) = finder.next() {
+        if let Some(Found::Hashed { hashed, failed: f }) = finder.wait_found() {
             for (c, h) in hashed {
                 hashes.insert(c.dir, c.name, h);
             }
