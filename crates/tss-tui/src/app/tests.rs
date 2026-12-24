@@ -1598,6 +1598,12 @@ fn hard_link_grown(grown: usize, said: &[&str]) -> Result<(), String> {
     std::fs::write(root.join("linked.bin"), vec![3u8; 7_000]).expect("a file");
     std::fs::create_dir_all(root.join("docs")).expect("a folder");
     std::fs::hard_link(root.join("linked.bin"), root.join("docs/twin.bin")).expect("a hard link");
+    // An hour old, so that writing it makes it newer, whatever second the
+    // test runs in.
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
+    for at in ["linked.bin", "docs"] {
+        tss_os::fs::set_modified(&root.join(at), hour_ago).expect("its time set");
+    }
     let told = |names: &[&str]| tss_watch::Changes {
         dirs: names.iter().map(|n| root.join(n)).collect(),
         ..tss_watch::Changes::default()

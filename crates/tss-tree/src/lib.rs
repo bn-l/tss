@@ -779,8 +779,8 @@ impl Tree {
 
     /// File `key` is now as `e`, one of its names read again, says: grown,
     /// shrunk, or with more or fewer names. Every folder at or above a name
-    /// it has counts it once, so each takes the difference, whichever name
-    /// it was written through.
+    /// it has counts it once, so each takes the difference, and when it was
+    /// written, whichever name it was written through.
     fn resize_link(&mut self, key: LinkKey, e: &RawEntry) {
         self.weigh_link(key, false);
         let link = &self.links[&key];
@@ -803,6 +803,7 @@ impl Tree {
             let rec = &mut self.dirs[a.index()];
             rec.allocated = moved(rec.allocated, allocated);
             rec.apparent = moved(rec.apparent, apparent);
+            rec.newest = rec.newest.max(clamp_time(e.mtime));
             rec.version = rec.version.wrapping_add(1);
         }
         let link = self.links.get_mut(&key).expect("a file with several names");
