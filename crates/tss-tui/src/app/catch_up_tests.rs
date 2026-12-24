@@ -92,6 +92,17 @@ impl Saved {
         self.idle();
     }
 
+    /// Every pass until a fresh scan of everything, begun already, has
+    /// taken the tree's place: it is matched to the old one on a worker,
+    /// for as many passes as that takes.
+    fn scanned_afresh(&mut self) {
+        let start = std::time::Instant::now();
+        while self.app.scanning() || self.app.incoming.is_some() {
+            assert!(start.elapsed().as_secs() < 30, "everything scanned again");
+            self.pass();
+        }
+    }
+
     /// Nothing is due at once: were it, the loop would go straight round
     /// again, and again, as nothing is left to see to it.
     fn idle(&self) {
@@ -282,6 +293,7 @@ fn a_replay_naming_more_folders_than_reading_each_is_worth_scans_everything_at_o
         s.replayed(&[&format!("a/more{i}")]);
         s.pass();
     }
+    s.scanned_afresh();
 
     // Assert: everything scanned again and in before the replay's end,
     // the rest of it, older than that scan, not read folder by folder.
@@ -317,11 +329,17 @@ fn the_replay_ending_before_all_below_the_folder_on_screen_is_read_again_leaves_
 #[test]
 fn a_replay_cut_short_for_a_scan_of_everything_leaves_nothing_due_below_the_folder_on_screen() {
     // Arrange: a, far more folders than are read again at once, on screen;
-    // a pass reads the first of them.
+    // a pass reads the first of them. A file changed in it, and one beside
+    // it, which only the scan of everything reads: that in a may be among
+    // the first, by the order the OS lists them in.
     let dir = tempfile::tempdir().expect("a temporary folder");
     let root = dir.path().join("home");
     wide(&root.join("a"), 20);
-    let mut s = saved(&root, || write(&root.join("a/x03/y07/late.bin"), 6_000));
+    write(&root.join("z/far.bin"), 1_000);
+    let mut s = saved(&root, || {
+        write(&root.join("a/x03/y07/late.bin"), 6_000);
+        write(&root.join("z/late.bin"), 6_000);
+    });
     let a = s.dir("a");
     s.app.open(a, None);
     s.pass();
@@ -334,6 +352,7 @@ fn a_replay_cut_short_for_a_scan_of_everything_leaves_nothing_due_below_the_fold
     for _ in 0..10 {
         s.pass();
     }
+    s.scanned_afresh();
 
     // Assert: everything scanned again, and nothing left due at once.
     assert!(left > 0, "a was read again whole in one pass");
@@ -559,6 +578,7 @@ fn walk(seed: u64) -> usize {
     for _ in 0..30 {
         s.pass();
     }
+    s.scanned_afresh();
 
     // Assert: the tree as the disk is, every folder waited on right,
     // and nothing left to do.
