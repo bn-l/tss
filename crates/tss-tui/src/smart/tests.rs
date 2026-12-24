@@ -64,8 +64,18 @@ fn home() -> Home {
     for e in walk(&root) {
         tss_os::fs::set_modified(&e, old).expect("two months back");
     }
-    let root = root.canonicalize().expect("its path");
+    let root = its_path(&root);
     Home { dir, root }
+}
+
+/// `root` with no link in it, as tss is given a home folder: on Windows,
+/// without the `\\?\` a path made canonical begins with there.
+fn its_path(root: &Path) -> PathBuf {
+    let path = root.canonicalize().expect("its path");
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(plain) => PathBuf::from(plain),
+        None => path,
+    }
 }
 
 /// Everything at and below `root`, deepest first.
@@ -376,10 +386,11 @@ fn a_category_whose_items_are_all_marked_looks_as_they_do_once_they_are() {
 fn s_n_capital_c_and_capital_m_sort_each_categorys_items_as_on_the_ncdu_tab_and_again_reverse_them() {
     // Arrange: three projects' node_modules, each beside its lockfile: `a`
     // the largest and oldest, with the fewest items; `b` the newest, with
-    // the most; `c` between.
+    // the most; `c` between: by enough that a folder's own size, 4 KiB on
+    // Linux, doesn't change which is larger.
     let dir = tempfile::tempdir().expect("a temporary folder");
     let root = dir.path().join("home");
-    for (project, files, size, days) in [("a", 1, 30_000, 90), ("b", 5, 2_000, 10), ("c", 2, 9_000, 50)] {
+    for (project, files, size, days) in [("a", 1, 90_000, 90), ("b", 5, 2_000, 10), ("c", 2, 30_000, 50)] {
         put(&root, &format!("{project}/package.json"), b"{}");
         put(&root, &format!("{project}/package-lock.json"), b"{}");
         for f in 0..files {
@@ -391,7 +402,7 @@ fn s_n_capital_c_and_capital_m_sort_each_categorys_items_as_on_the_ncdu_tab_and_
         }
     }
     let home = Home {
-        root: root.canonicalize().expect("its path"),
+        root: its_path(&root),
         dir,
     };
     let mut app = app(&home, Options::default());
@@ -814,7 +825,7 @@ fn busy_home(seed: u64) -> Home {
     for e in walk(&root) {
         tss_os::fs::set_modified(&e, old).expect("two months back");
     }
-    let root = root.canonicalize().expect("its path");
+    let root = its_path(&root);
     Home { dir, root }
 }
 
@@ -1540,7 +1551,7 @@ fn passes_of_the_loop_while_the_first_match_runs_queue_no_second_one_behind_it()
         .status()
         .expect("mkfifo runs");
     assert!(made.success(), "a pipe");
-    let root = root.canonicalize().expect("its path");
+    let root = its_path(&root);
     let (engine, _) = on_disk(&root);
     let mut app = App::new(
         engine,
