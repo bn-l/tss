@@ -395,17 +395,26 @@ fn a_terminal_that_answers_nothing_it_is_asked_still_gets_the_interface_within_m
     fs::create_dir_all(tree.join("docs")).expect("a folder");
     fs::write(tree.join("docs/a.pdf"), [1u8; 4_000]).expect("a file");
     let tree = tree.to_string_lossy().into_owned();
-    let started = Instant::now();
 
     // Act
     let mut s = Session::run_answering(dir, &[tree.as_str()], &[], None, false);
     s.wait_for("docs");
-    let took = started.elapsed();
     s.press(b"q");
     let code = s.end();
 
-    // Assert
-    assert!(took < Duration::from_millis(2_500), "the interface took {took:?}");
+    // Assert: it waited on the terminal once, for the second it gives one
+    // here, and asked it nothing more, which would take two again. Timed
+    // by the log, as a busy machine takes its time to start tss at all.
+    let log = s.log();
+    let [asked, given_up, opened] = [
+        "over_ssh=",
+        "the terminal didn't say its colours",
+        "the interface opened",
+    ]
+    .map(|what| logged_at(&log, what));
+    let (waited, then) = ((given_up - asked).rem_euclid(DAY), (opened - given_up).rem_euclid(DAY));
+    assert!(waited < 2.0, "waited {waited} s for its colours:\n{log}");
+    assert!(then < 1.0, "the interface took {then} s more to open:\n{log}");
     assert_eq!(code, 0);
     s.assert_given_back();
 }
@@ -421,6 +430,18 @@ fn after_a_panic_the_terminal_is_given_back_too() {
     // Assert
     assert_ne!(code, 0);
     s.assert_given_back();
+}
+
+/// The seconds in a day, as the times of a log just past midnight go by.
+const DAY: f64 = 86_400.0;
+
+/// When the first line holding `what` was logged, in seconds since
+/// midnight.
+fn logged_at(log: &str, what: &str) -> f64 {
+    let line = log.lines().find(|l| l.contains(what));
+    let time = line.and_then(|l| l.split(['T', 'Z']).nth(1)).map(|t| t.split(':'));
+    time.unwrap_or_else(|| panic!("never logged {what:?}:\n{log}"))
+        .fold(0.0, |sum, part| sum * 60.0 + part.parse::<f64>().expect("a time"))
 }
 
 /// The figure logged as `name=VALUE` on the line holding `what`.
@@ -638,7 +659,7 @@ fn keys_arriving_in_one_burst_as_an_unmarked_paste_does_never_confirm_a_delete()
     s.press(b"\x1b");
     s.press(b"d");
     s.wait_for("Move to Trash");
-    std::thread::sleep(Duration::from_millis(300));
+    s.wait_for("y  move");
     s.press(b"y");
     std::thread::sleep(Duration::from_millis(600));
     let typed = trashed(&trash);
@@ -705,12 +726,14 @@ fn on_the_duplicates_tab_shift_l_and_c_replace_copies_on_disk_through_the_dialog
     // a.bin's.
     s.press(b"L");
     s.wait_for("Replace with hard links");
+    s.wait_for("y  replace");
     s.press(b"y");
     s.wait_for("with hard links ·");
     let read_again = |s: &Session| s.log().matches("a folder listed again").count();
     let before = read_again(&s);
     s.press(b"c");
     s.wait_for("Replace with clones");
+    s.wait_for("y  replace");
     s.press(b"y");
     let start = Instant::now();
     while !(s.text().contains("with clones ·") || s.text().contains("can't clone"))
@@ -817,6 +840,9 @@ fn a_folder_opened_again_catches_up_reading_only_what_changed_and_ends_as_a_fres
     second.wait_for("big.bin");
     second.press(b"d");
     second.wait_for("Move 1 item");
+    // Offered once the item has been checked on disk; until then `y` does
+    // nothing.
+    second.wait_for("y  move");
     second.press(b"y");
     second.wait_for("moved 1 item");
     second.press(b"q");
