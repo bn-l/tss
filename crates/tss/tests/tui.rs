@@ -433,8 +433,10 @@ fn logged(log: &str, what: &str, name: &str) -> Option<f64> {
 #[test]
 fn keys_are_answered_at_once_while_a_folder_too_big_to_sort_in_a_frame_closes() {
     // Arrange: a demo tree with a folder of 200,000 files, read slowly
-    // enough to press keys all through it.
-    let mut s = Session::demo(&["--entries", "5000", "--wide", "200000", "--rate", "200000"]);
+    // enough to press keys all through it: over some seconds, as the status
+    // bar says a scan runs only once it has for one. Read in little more
+    // than one, it was often over first on a busy machine.
+    let mut s = Session::demo(&["--entries", "5000", "--wide", "200000", "--rate", "60000"]);
     s.wait_for("scanning");
 
     // Act: keys while it is read, closes and is sorted, until it is done.
