@@ -468,6 +468,20 @@ fn a_folder_scanned_again_part_way_through_the_search_or_after_it_leaves_the_lis
                 screen.join("\n")
             );
         }
+        // Meanwhile a copy elsewhere can be marked; one being scanned, once
+        // it has been.
+        let mark = |home: &mut Home, name: &str| {
+            home.choose_copy(name);
+            let said = home.said(KeyCode::Char(' '));
+            (home.app.marks.len(), said)
+        };
+        let elsewhere = mark(&mut home, "a again.bin");
+        let scanned = (!part_way).then(|| mark(&mut home, "big two.iso"));
+        home.app.marks.clear();
+        assert_eq!(elsewhere.0, 1, "part way {part_way}: {}", elsewhere.1);
+        if let Some((marked, said)) = scanned {
+            assert!(marked == 1 && said.contains("being scanned again"), "{marked}: {said}");
+        }
         for m in home.sent.lock().expect("the messages").drain(..) {
             home.app.scanning_engine().apply(m);
         }

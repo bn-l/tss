@@ -353,11 +353,26 @@ impl Dupes {
         self.done
     }
 
-    /// Whether a group of folders is among `picked` while the search is run
+    /// Whether group `g` has a copy in a folder being scanned again, which
+    /// has no id until it has been; or may have, for folders of copies.
+    fn scanned_again(&self, g: usize) -> bool {
+        let l = &self.list[g];
+        self.before
+            .as_ref()
+            .is_some_and(|b| l.folder || l.copies.iter().any(|c| b.contains_key(&c.dir)))
+    }
+
+    /// Why `groups` can't be deleted or replaced yet, if they can't: one is
+    /// being scanned again, or one is of folders while the search is run
     /// again: their files' hashes, which say what is a copy of what, are
     /// read anew.
-    fn waits_for_folders(&self, picked: &[(usize, Vec<usize>)]) -> bool {
-        self.last.is_some() && picked.iter().any(|&(g, _)| self.list[g].folder)
+    fn waits(&self, w: &'static tss_strings::Duplicates, groups: impl Iterator<Item = usize>) -> Option<&'static str> {
+        groups.into_iter().find_map(|g| {
+            if self.scanned_again(g) {
+                return Some(w.updating);
+            }
+            (self.last.is_some() && self.list[g].folder).then_some(w.folders_again)
+        })
     }
 
     /// What the list is built from.
@@ -1297,15 +1312,6 @@ pub fn act(app: &mut App, action: Action) {
     let Some(d) = app.dupes.as_mut() else {
         return;
     };
-    let acts = matches!(
-        action,
-        Action::Mark | Action::Replace(_) | Action::Delete | Action::DeleteForGood
-    );
-    // A folder among them is being scanned again: its copies have no ids.
-    if acts && d.before.is_some() {
-        app.say(app.words.duplicates.updating);
-        return;
-    }
     let on_copies = matches!(
         action,
         Action::Mark
@@ -1401,6 +1407,10 @@ pub fn act(app: &mut App, action: Action) {
         // Space marks a copy, or every copy of a group that may go; marked
         // already, they are unmarked.
         Action::Mark => {
+            if d.rows.get(d.cursor).is_some_and(|r| d.scanned_again(r.group())) {
+                app.say(app.words.duplicates.updating);
+                return;
+            }
             let items: Vec<Item> = match d.rows.get(d.cursor) {
                 Some(Row::Copy(g, c)) if d.list[*g].removable.contains(c) => vec![copy_item(&d.list[*g], *c)],
                 Some(Row::Copy(..)) => {
@@ -1450,8 +1460,8 @@ pub fn act(app: &mut App, action: Action) {
                 app.say(app.words.duplicates.original);
                 return;
             }
-            if d.waits_for_folders(&picked) {
-                app.say(app.words.duplicates.folders_again);
+            if let Some(why) = d.waits(&app.words.duplicates, picked.iter().map(|&(g, _)| g)) {
+                app.say(why);
                 return;
             }
             match plan_all(d, tree, &picked, how) {
@@ -1482,8 +1492,8 @@ pub fn act(app: &mut App, action: Action) {
                 app.say(app.words.duplicates.original);
                 return;
             }
-            if d.waits_for_folders(&picked) {
-                app.say(app.words.duplicates.folders_again);
+            if let Some(why) = d.waits(&app.words.duplicates, picked.iter().map(|&(g, _)| g)) {
+                app.say(why);
                 return;
             }
             let mut notes = Vec::new();

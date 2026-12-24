@@ -666,7 +666,7 @@ fn on_the_duplicates_tab_shift_l_and_c_replace_copies_on_disk_through_the_dialog
     // Arrange: sub/c.bin and its copy sub/d.bin, the largest group; a.bin
     // and its copy b.bin. The older of each is the original. Written twice,
     // not copied: on APFS a copy is a clone. Linking in sub/ has it scanned
-    // again, so the tab must find its folders anew before c.
+    // again, which c on the others doesn't wait for.
     let dir = tempfile::tempdir().expect("a temporary folder");
     let tree = dir.path().join("tree");
     fs::create_dir_all(tree.join("sub")).expect("the tree");
@@ -701,7 +701,6 @@ fn on_the_duplicates_tab_shift_l_and_c_replace_copies_on_disk_through_the_dialog
     s.wait_for("Replace with hard links");
     s.press(b"y");
     s.wait_for("with hard links ·");
-    s.wait_gone("Updating after the change");
     let read_again = |s: &Session| s.log().matches("a folder listed again").count();
     let before = read_again(&s);
     s.press(b"c");
