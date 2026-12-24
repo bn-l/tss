@@ -1383,6 +1383,87 @@ fn shift_d_deletes_the_ticked_items_for_good_once_checked_again_on_its_third_pre
     assert!(!trash.exists() || std::fs::read_dir(&trash).expect("the Trash").next().is_none());
 }
 
+/// The OS lost track of changes, so everything is scanned again behind the
+/// tree, folders made since numbering the rest anew: that scan done, its
+/// folders matched to the tree's, for the loop to take in next.
+fn scanned_again(w: &mut Watched, home: &Home) {
+    for new in ["0", "1/2/3", "cache/0", "proj/0"] {
+        put(&home.root, &format!("{new}/new.txt"), b"new");
+    }
+    w.feed.send(tss_watch::Changes {
+        rescan_all: true,
+        ..tss_watch::Changes::default()
+    });
+    w.app.watch_tick();
+    w.app.now += 1.0;
+    w.app.watch_tick();
+    assert!(w.app.incoming.is_some(), "everything is scanned again");
+}
+
+#[test]
+fn d_as_a_fresh_scan_takes_the_trees_place_deletes_what_was_ticked_and_nothing_else() {
+    // Whether d comes before the fresh scan ends or after, while its
+    // folders are matched to the tree's.
+    for before in [false, true] {
+        // Arrange: the suggestions ticked, everything scanned again.
+        let home = home();
+        let mut w = watched(&home);
+        w.app = crate::testing::into_trash(w.app, home.dir.path());
+        press(&mut w.app, KeyCode::Char('S'));
+        scanned_again(&mut w, &home);
+        let app = &mut w.app;
+        let d = |app: &mut App| {
+            app.handle(&crossterm::event::Event::Key(KeyCode::Char('d').into()));
+        };
+
+        // Act: d; what was ticked asked about; y; and on until the fresh
+        // tree is in.
+        if before {
+            d(app);
+            app.scan_finished();
+        } else {
+            app.scan_finished();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            d(app);
+        }
+        until(app, |a| !a.smart.rechecking());
+        let asked: Vec<PathBuf> = match &app.overlay {
+            Some(crate::app::Overlay::Delete { summary, .. }) => {
+                summary.items.iter().filter_map(|&i| app.os_path(i)).collect()
+            }
+            _ => Vec::new(),
+        };
+        let ticked = ["proj/node_modules", CACHES].map(|rel| home.root.join(rel));
+        assert!(
+            asked.len() == 2 && ticked.iter().all(|t| asked.contains(t)),
+            "d first {before}: asked of {asked:?}, saying {:?}",
+            app.message()
+        );
+        until_asking(app);
+        press(app, KeyCode::Char('y'));
+        let start = std::time::Instant::now();
+        while crate::delete::poll(app) && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        until(app, |a| a.incoming.is_none());
+
+        // Assert: they alone are gone.
+        let gone = ["proj/node_modules", CACHES].map(|rel| !home.root.join(rel).exists());
+        assert_eq!(gone, [true, true], "d first {before}");
+        for rel in [
+            "proj/package.json",
+            "proj/0",
+            "cache/blob",
+            "cache/0",
+            "0",
+            "1/2/3",
+            "loose/node_modules",
+        ] {
+            assert!(home.root.join(rel).exists(), "d first {before}: {rel} is gone");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn passes_of_the_loop_while_the_first_match_runs_queue_no_second_one_behind_it() {

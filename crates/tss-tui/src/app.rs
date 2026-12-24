@@ -1456,9 +1456,9 @@ impl App {
     }
 
     /// Takes in the fresh scan of everything once its folders are matched
-    /// to the tree's.
+    /// to the tree's, and nothing that began meanwhile acts on the tree's.
     fn take_matched(&mut self) {
-        let Some(job) = &self.adopting else {
+        let Some(job) = self.adopting.as_ref().filter(|_| !self.acting()) else {
             return;
         };
         let to = match job.poll() {
@@ -1498,6 +1498,9 @@ impl App {
         // remembered hashes make that quick.
         self.dupes = None;
         self.filter.tree_replaced();
+        // What it found is folders by the old tree's ids; the fresh scan
+        // met every name itself.
+        self.other_names = other_names::OtherNames::default();
         info!("the fresh scan of everything took the tree's place");
         let Some(now) = self.engine.tree() else {
             return;
@@ -1606,16 +1609,16 @@ impl App {
 
     /// True while what `items` are may still change: one of them, or one
     /// they hold or are inside, being deleted or replaced, or waiting to
-    /// be; a fresh scan of everything taking the tree's place, its ids with
-    /// it; or one of them, or something inside it, being scanned or read
+    /// be; or one of them, or something inside it, being scanned or read
     /// again. A delete or replace of something else only has them wait
     /// their turn ([`crate::queued`]). A scan elsewhere, as of a folder new anywhere
     /// on a disk that never stops changing, holds them up no longer
     /// (PLAN_responsive-interface.md, 5.7); nor does catching up with a
-    /// saved scan, or a fresh scan of everything behind the tree: a file
-    /// changed since the tree saw it isn't deleted.
+    /// saved scan, or a fresh scan of everything behind the tree, which
+    /// waits to take its place: a file changed since the tree saw it isn't
+    /// deleted.
     pub fn mutating_at(&self, items: &[Item]) -> bool {
-        if self.adopting.is_some() || self.taken(items) {
+        if self.taken(items) {
             return true;
         }
         let Some(tree) = self.tree() else {
@@ -2102,10 +2105,12 @@ impl App {
             .any(|&a| acted_on.iter().any(|&b| crate::queued::overlap(tree, a, b)))
     }
 
-    /// A dialog asks about items by the tree's ids, or a delete or replace
-    /// acts on them: nothing changes the tree's folders under them.
+    /// A dialog asks about items by the tree's ids, or is about to, once
+    /// they are checked again; or a delete or replace acts on them: nothing
+    /// changes the tree's folders under them.
     fn acting(&self) -> bool {
         matches!(self.overlay, Some(Overlay::Delete { .. } | Overlay::Replace(_)))
+            || self.smart.rechecking()
             || self.job_running()
             || !self.queued.is_empty()
     }
