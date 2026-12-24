@@ -31,6 +31,11 @@ use tracing::{info, warn};
 /// by one at most). It bounds the memory a burst of changes takes.
 const MOST_FOLDERS: usize = 65_536;
 
+/// The same loss said again within this long of the last time is of the
+/// same burst: FSEvents has said one 11 times in 80 ms.
+#[cfg(target_os = "macos")]
+const ONE_BURST: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What the OS can watch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
@@ -215,6 +220,8 @@ impl Watch {
         let gathered = Gathered::default();
         let wake: Wake = Arc::default();
         let (waking, gathering) = (Arc::clone(&wake), gathered.clone());
+        // What was last lost, and when: a burst of the same is logged once.
+        let said = std::cell::Cell::new(None);
 
         let stream = tss_os::fsevents::Stream::start(
             &canonical_root,
@@ -230,9 +237,16 @@ impl Watch {
                         bump_cursor(&mut c.cursor, id);
                         c.subtrees.insert(path);
                     }
-                    Event::RescanAll { id } => {
+                    Event::RescanAll { id, lost } => {
                         bump_cursor(&mut c.cursor, id);
-                        warn!("FSEvents reported lost/wrapped/root-changed events; the whole tree will be read again");
+                        let now = std::time::Instant::now();
+                        let before = said.replace(Some((lost, now)));
+                        if before.is_none_or(|(l, at)| l != lost || now - at > ONE_BURST) {
+                            warn!(
+                                ?lost,
+                                "FSEvents can't say what changed; the whole tree will be read again"
+                            );
+                        }
                         c.rescan_all = true;
                     }
                     Event::HistoryDone { id } => {

@@ -35,6 +35,33 @@ pub fn volume_uuid(path: &Path) -> Option<String> {
     Some(s.to_string())
 }
 
+/// Why FSEvents can't say what changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lost {
+    /// The kernel dropped events before the system's service took them.
+    KernelDropped,
+    /// The service dropped events before this program took them.
+    UserDropped,
+    /// The events' numbers started over.
+    IdsWrapped,
+    /// The watched folder was moved, deleted or put in place.
+    RootChanged,
+}
+
+impl Lost {
+    /// What an event's flags say was lost, if anything was.
+    fn of(flags: fs::FSEventStreamEventFlags) -> Option<Lost> {
+        [
+            (fs::kFSEventStreamEventFlagKernelDropped, Lost::KernelDropped),
+            (fs::kFSEventStreamEventFlagUserDropped, Lost::UserDropped),
+            (fs::kFSEventStreamEventFlagEventIdsWrapped, Lost::IdsWrapped),
+            (fs::kFSEventStreamEventFlagRootChanged, Lost::RootChanged),
+        ]
+        .into_iter()
+        .find_map(|(flag, lost)| (flags & flag != 0).then_some(lost))
+    }
+}
+
 /// One notification delivered by an FSEvents stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -42,8 +69,8 @@ pub enum Event {
     Dir { path: PathBuf, id: u64 },
     /// A directory's entire subtree must be scanned again (`MustScanSubDirs`, `Mount`, `Unmount`).
     Subtree { path: PathBuf, id: u64 },
-    /// The watched root changed, ids wrapped, or kernel/user events were dropped.
-    RescanAll { id: u64 },
+    /// Changes went by unsaid, so everything is to be read again.
+    RescanAll { id: u64, lost: Lost },
     /// All historical events since the requested `since` cursor have been delivered.
     HistoryDone { id: u64 },
 }
@@ -266,13 +293,8 @@ unsafe extern "C-unwind" fn callback(
                 (state.on_event)(Event::HistoryDone { id });
                 continue;
             }
-            if f & (fs::kFSEventStreamEventFlagEventIdsWrapped
-                | fs::kFSEventStreamEventFlagRootChanged
-                | fs::kFSEventStreamEventFlagUserDropped
-                | fs::kFSEventStreamEventFlagKernelDropped)
-                != 0
-            {
-                (state.on_event)(Event::RescanAll { id });
+            if let Some(lost) = Lost::of(f) {
+                (state.on_event)(Event::RescanAll { id, lost });
                 continue;
             }
             let raw_path = paths[i];
@@ -308,6 +330,28 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn dropped_events_come_flagged_to_scan_everything_below_too_and_are_told_apart() {
+        // Arrange: as CoreServices documents them, a drop names who dropped
+        // beside the flag that says to read all below again.
+        let below = fs::kFSEventStreamEventFlagMustScanSubDirs;
+
+        // Act, assert
+        assert_eq!(
+            Lost::of(below | fs::kFSEventStreamEventFlagKernelDropped),
+            Some(Lost::KernelDropped)
+        );
+        assert_eq!(
+            Lost::of(below | fs::kFSEventStreamEventFlagUserDropped),
+            Some(Lost::UserDropped)
+        );
+        assert_eq!(
+            Lost::of(below | fs::kFSEventStreamEventFlagRootChanged),
+            Some(Lost::RootChanged)
+        );
+        assert_eq!(Lost::of(below), None, "a folder to read again, nothing lost");
+    }
 
     #[test]
     fn replays_history_and_reports_file_growth_against_folder() {

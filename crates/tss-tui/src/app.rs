@@ -1000,7 +1000,9 @@ impl App {
             self.subtrees.entry(folder).or_insert(self.now);
         }
         if changes.rescan_all {
-            warn!("the OS lost track of changes; everything is scanned again");
+            if !self.rescan_all {
+                warn!("the OS lost track of changes; everything is scanned again");
+            }
             self.rescan_all = true;
         }
         if let Some(c) = &mut self.catch_up {
