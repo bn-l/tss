@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -108,6 +109,20 @@ impl Session {
         colours: Option<&'static [u8]>,
         answers: bool,
     ) -> Session {
+        let cmd = Session::command(&dir, args, env);
+        Session::in_terminal(cmd, dir, colours, answers)
+    }
+
+    /// Starts tss in folder `from`, as [`Session::run`] does.
+    fn run_in(from: &Path, args: &[&str], env: &[(&str, &str)]) -> Session {
+        let dir = tempfile::tempdir().expect("state");
+        let mut cmd = Session::command(&dir, args, env);
+        cmd.cwd(from);
+        Session::in_terminal(cmd, dir, None, true)
+    }
+
+    /// tss with `args` and `env`, its own files in `dir`.
+    fn command(dir: &tempfile::TempDir, args: &[&str], env: &[(&str, &str)]) -> CommandBuilder {
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_tss"));
         cmd.args(args);
         let state = |name: &str| dir.path().join(name);
@@ -125,7 +140,7 @@ impl Session {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        Session::in_terminal(cmd, dir, colours, answers)
+        cmd
     }
 
     /// `cmd` in a pseudo-terminal that answers as [`Session::run_answering`]
@@ -1545,6 +1560,22 @@ fn smart_finds_what_lies_in_known_places_of_the_home_folder_when_the_scan_is_giv
     std::os::unix::fs::symlink(home.join("gone"), home.join("old-link")).expect("a broken link");
     let home_s = home.to_string_lossy().into_owned();
 
+    // Act and assert: the home folder, each way it can be given.
+    for (said, from, path) in ways_to(&home) {
+        println!("tss given {said}");
+        let args: Vec<&str> = NO_CACHE
+            .iter()
+            .copied()
+            .chain(["--tab", "smart"])
+            .chain(path.iter().map(String::as_str))
+            .collect();
+        let mut s = Session::run_in(&from, &args, &[("HOME", &home_s)]);
+        smart_done(&s);
+        s.wait_for("Archives already extracted");
+        s.press(b"q");
+        assert_eq!(s.end(), 0, "{}", s.text());
+    }
+
     // Act and assert: tss started in the home folder with no path, which
     // is `.`, and with a path below it given relatively. tss starts in the
     // folder HOME names.
@@ -1617,6 +1648,141 @@ fn smart_never_suggests_what_git_tracks_in_a_repository_above_the_folder_tss_was
     s.wait_for("nothing is suggested");
     s.press(b"q");
     assert_eq!(s.end(), 0, "{}", s.text());
+}
+
+/// Every way to have tss scan folder `home`: what to call it, the folder
+/// tss is started in, and the path it is given, if any. What tss decides by
+/// where something lies, it must decide alike for all of them: it is mostly
+/// started with no path at all, and scans `.`.
+fn ways_to(home: &Path) -> Vec<(&'static str, PathBuf, Vec<String>)> {
+    let beside = home.parent().expect("the folder above it");
+    let link = beside.join("link");
+    if !link.is_symlink() {
+        std::os::unix::fs::symlink(home, &link).expect("a link");
+    }
+    let given = |said, from: &Path, path: &str| (said, from.to_owned(), vec![path.to_owned()]);
+    let mut ways = vec![
+        ("no path, started in it", home.to_owned(), Vec::new()),
+        given("`.`", home, "."),
+        given("`..`", &home.join("Downloads"), ".."),
+        given("its name", beside, "home"),
+        given("its whole path", beside, &home.to_string_lossy()),
+        given("a link to it", beside, "link"),
+    ];
+    if cfg!(target_os = "macos") {
+        ways.push(given("its name in capitals", beside, "HOME"));
+    }
+    ways
+}
+
+/// Where the system's Trash keeps what is moved there, in a home folder.
+const HOME_TRASH: &str = if cfg!(target_os = "macos") {
+    ".Trash"
+} else {
+    ".local/share/Trash/files"
+};
+
+/// tss, on the ncdu tab, with home folder `home` and the system's own Trash
+/// there, not the stand-in the tests have elsewhere: what these tests delete
+/// is in that Trash already, so nothing reaches the user's.
+fn in_home(home: &Path, from: &Path, path: &[String]) -> Session {
+    let args: Vec<&str> = NO_CACHE
+        .iter()
+        .copied()
+        .chain(["--tab", "ncdu", "--no-watch"])
+        .chain(path.iter().map(String::as_str))
+        .collect();
+    let env = [
+        ("HOME", home.to_str().expect("a plain path")),
+        ("TSS_TRASH_DIR", ""),
+        ("XDG_DATA_HOME", ""),
+    ];
+    Session::run_in(from, &args, &env)
+}
+
+#[test]
+fn d_on_what_is_in_the_trash_deletes_it_for_good_whichever_way_tss_is_given_the_folder() {
+    for way in 0.. {
+        // Arrange: a home folder with a folder in its Trash, the largest
+        // there is, and tss on it one way of all there are.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let home = fs::canonicalize(dir.path()).expect("its real path").join("home");
+        let old = home.join(HOME_TRASH).join("old");
+        fs::create_dir_all(&old).expect("a folder in the Trash");
+        fs::write(old.join("big.bin"), vec![7u8; 400_000]).expect("a file in it");
+        fs::create_dir_all(home.join("Downloads")).expect("a folder");
+        fs::write(home.join("Downloads/new.bin"), vec![7u8; 9_000]).expect("a file");
+        let Some((said, from, path)) = ways_to(&home).into_iter().nth(way) else {
+            break;
+        };
+        println!("tss given {said}");
+        let mut s = in_home(&home, &from, &path);
+        s.wait_for("Downloads");
+
+        // Act: down into the Trash, and `d` on what is there; then `y`.
+        for _ in HOME_TRASH.split('/') {
+            s.press(b"\r");
+        }
+        s.wait_for("old");
+        s.press(b"d");
+        s.wait_for("Delete 1 item");
+        s.wait_for("in the Trash already");
+        s.wait_for("y  delete");
+        s.press(b"y");
+        s.wait_for("deleted 1 item");
+        s.press(b"q");
+        let code = s.end();
+
+        // Assert: gone, for good, and nothing else with it.
+        assert_eq!(code, 0, "{said}");
+        assert!(!old.exists(), "{said}: still there");
+        let left = fs::read_dir(home.join(HOME_TRASH)).expect("the Trash").count();
+        assert_eq!(left, 0, "{said}: it was moved within the Trash");
+        assert!(home.join("Downloads/new.bin").exists(), "{said}");
+    }
+}
+
+#[test]
+fn d_on_the_trash_itself_empties_it_and_leaves_the_folder() {
+    // Arrange: a home folder whose Trash holds a folder and two files; as
+    // Linux keeps it, those in `files`, with `info` beside it.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let home = fs::canonicalize(dir.path()).expect("its real path").join("home");
+    let kept = home.join(HOME_TRASH);
+    fs::create_dir_all(kept.join("old")).expect("a folder in the Trash");
+    fs::write(kept.join("old/big.bin"), vec![7u8; 400_000]).expect("a file in it");
+    fs::write(kept.join("note.txt"), b"a note").expect("a file");
+    fs::write(kept.join(".hidden"), b"hidden").expect("a file");
+    fs::create_dir_all(home.join("Downloads")).expect("a folder");
+    fs::write(home.join("Downloads/new.bin"), vec![7u8; 9_000]).expect("a file");
+    let (trash, above, holds) = if cfg!(target_os = "macos") {
+        (kept, 0, 3)
+    } else {
+        let trash = home.join(".local/share/Trash");
+        fs::create_dir_all(trash.join("info")).expect("a folder");
+        (trash, 2, 2)
+    };
+    let mut s = in_home(&home, &home, &[]);
+    s.wait_for("Downloads");
+
+    // Act: `d` on the Trash folder; then `y`.
+    for _ in 0..above {
+        s.press(b"\r");
+    }
+    s.wait_for("Trash");
+    s.press(b"d");
+    s.wait_for(&format!("Delete {holds} items"));
+    s.wait_for("in the Trash already");
+    s.wait_for("y  delete");
+    s.press(b"y");
+    s.wait_for(&format!("deleted {holds} items"));
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert
+    assert_eq!(code, 0);
+    assert_eq!(fs::read_dir(&trash).expect("the Trash, still there").count(), 0);
+    assert!(home.join("Downloads/new.bin").exists());
 }
 
 /// What sshd sets for whoever logs in: where from, and to (addresses kept

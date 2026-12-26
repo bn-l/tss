@@ -526,7 +526,7 @@ fn space_marks_items_y_copies_the_path_under_the_cursor_not_the_marks_esc_clears
         app.selected.is_some_and(|s| !marked.contains(&s)),
         "the cursor is past the marks"
     );
-    let under_cursor = under_cursor.expect("an item under the cursor");
+    let under_cursor = std::path::absolute(under_cursor.expect("an item under the cursor")).expect("its whole path");
     assert_eq!(copied, [Request::Copy(under_cursor.to_string_lossy().into_owned())]);
     assert!(app.marks.is_empty());
     assert_eq!(app.requests, [Request::Shell(PathBuf::from("home"))]);
@@ -585,6 +585,7 @@ fn capital_y_copies_the_open_folder_s_path_whatever_is_marked() {
     press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::Enter);
     let open = app.os_path(Item::Dir(app.cwd)).expect("the open folder's path");
+    let open = std::path::absolute(open).expect("its whole path");
 
     // Act
     press(&mut app, KeyCode::Char('Y'));
@@ -4050,6 +4051,107 @@ fn d_on_what_is_in_the_trash_deletes_it_for_good_and_moves_what_is_beside_it() {
         said.contains("moved 1 item") && said.contains("deleted 1 item"),
         "{said}"
     );
+}
+
+#[test]
+fn d_on_the_trash_itself_among_others_asks_about_what_is_in_it() {
+    // Arrange: the stand-in Trash inside the folder scanned, holding a
+    // folder and a file, marked with a file beside it.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    let trash = root.join("Trash");
+    let mut app = deleting_over(&root, &trash, &["Trash/old/in.bin", "Trash/old.bin", "new.bin"]);
+    let itself = app
+        .tree()
+        .and_then(|t| crate::model::dir_at(t, &trash))
+        .expect("the Trash folder");
+    app.marks.insert(Item::Dir(itself));
+    app.marks.insert(Item::file(DirId::ROOT, b"new.bin"));
+
+    // Act
+    press(&mut app, KeyCode::Char('d'));
+    until_asking(&mut app);
+    let dialog = text(&frame(&mut app));
+    press(&mut app, KeyCode::Char('y'));
+    deleted(&mut app);
+
+    // Assert: what was in it gone for good, the file beside it there now,
+    // and nothing left marked.
+    assert!(
+        dialog.contains("Move 3 items") && dialog.contains("2 of them, in the Trash"),
+        "{dialog}"
+    );
+    let left: Vec<String> = std::fs::read_dir(&trash)
+        .expect("the Trash, still there")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, ["new.bin"]);
+    assert!(app.marks.is_empty(), "{:?}", app.marks);
+}
+
+#[test]
+fn d_on_an_empty_trash_says_it_is_empty() {
+    // Arrange
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    let trash = root.join("Trash");
+    std::fs::create_dir_all(&trash).expect("the Trash");
+    let mut app = deleting_over(&root, &trash, &["new.bin"]);
+    let itself = app
+        .tree()
+        .and_then(|t| crate::model::dir_at(t, &trash))
+        .expect("the Trash folder");
+    app.selected = Some(Item::Dir(itself));
+
+    // Act
+    press(&mut app, KeyCode::Char('d'));
+    until(&mut app, |a| a.capturing.is_none());
+    let shown = text(&frame(&mut app));
+
+    // Assert
+    assert!(app.overlay.is_none(), "{shown}");
+    assert!(shown.contains("the Trash is empty"), "{shown}");
+    assert!(trash.exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_path_is_copied_whole_when_the_folder_was_given_from_where_tss_was_started() {
+    // Arrange: a folder given as it is reached from the one the tests run
+    // in, as `tss ../x` gives it.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = std::fs::canonicalize(dir.path()).expect("its real path").join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    std::fs::write(root.join("a.bin"), b"x").expect("a file");
+    let here = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .expect("where it runs");
+    let up: PathBuf = here.components().skip(1).map(|_| "..").collect();
+    let given = up.join(root.strip_prefix("/").expect("a whole path"));
+    let mut app = App::new(crate::testing::on_disk(&given).0, Options::default());
+    frame(&mut app);
+    app.selected = Some(Item::file(DirId::ROOT, b"a.bin"));
+
+    // Act: the file's path, and the folder's.
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Char('Y'));
+
+    // Assert: each the same place read from anywhere.
+    let copied: Vec<PathBuf> = app
+        .requests
+        .iter()
+        .map(|r| match r {
+            Request::Copy(text) => PathBuf::from(text),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(copied.iter().all(|p| p.is_absolute()), "{copied:?}");
+    let real: Vec<PathBuf> = copied
+        .iter()
+        .map(|p| std::fs::canonicalize(p).expect("there"))
+        .collect();
+    assert_eq!(real, [root.join("a.bin"), root]);
 }
 
 #[test]

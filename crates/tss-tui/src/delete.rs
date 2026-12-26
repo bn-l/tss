@@ -17,8 +17,10 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tracing::{info, warn};
-use tss_delete::{Backing, Deleter, Expect, Kind, Progress, Refused, Target, Way};
+use tss_delete::{Backing, Deleter, Expect, Kind, Place, Progress, Refused, Target, Way};
 use tss_scan::{DirId, names};
+use tss_strings::STRINGS;
+use tss_tree::{DirFlags, Tree};
 
 use crate::app::{App, Overlay};
 use crate::keys::{self, Action, Scope};
@@ -79,8 +81,12 @@ pub struct Summary {
     pub hidden: bool,
     /// What else to know, as the asker says it.
     pub notes: Vec<String>,
-    /// Those in the Trash already, which can only go for good.
+    /// Those in the Trash already, which can only go for good: known once
+    /// they are checked on disk.
     pub in_trash: BTreeSet<Item>,
+    /// The Trash folders it empties: what is in each is among `items` in
+    /// its place.
+    pub emptied: Vec<Item>,
     /// Each item's identity on disk, captured off the interface's thread as
     /// the dialog opened, so what is deleted is what was asked about: until
     /// it is in, nothing is.
@@ -206,14 +212,6 @@ fn open(app: &mut App, items: Vec<Item>, mut backed: BTreeMap<Item, Backing>, no
         return;
     };
     summary.notes = notes;
-    if let Some(deleter) = app.changes.as_ref().and_then(|c| c.deleter.clone()) {
-        summary.in_trash = summary
-            .items
-            .iter()
-            .copied()
-            .filter(|&i| app.os_path(i).is_some_and(|p| deleter.in_trash(&p)))
-            .collect();
-    }
     let targets: Vec<(Item, Target)> = summary
         .items
         .iter()
@@ -228,9 +226,8 @@ fn open(app: &mut App, items: Vec<Item>, mut backed: BTreeMap<Item, Backing>, no
             ))
         })
         .collect();
-    let on_disk = app.changes.as_ref().is_some_and(|c| c.deleter.is_some());
-    if on_disk {
-        match capture(targets, app.waker()) {
+    if let Some(deleter) = app.changes.as_ref().and_then(|c| c.deleter.clone()) {
+        match capture(targets, deleter, app.waker()) {
             Ok(capturing) => app.capturing = Some(capturing),
             Err(e) => {
                 warn!("can't check what to delete: {e}");
@@ -272,6 +269,7 @@ pub(crate) fn summarise(app: &App, items: Vec<Item>) -> Option<Summary> {
         hidden: false,
         notes: Vec::new(),
         in_trash: BTreeSet::new(),
+        emptied: Vec::new(),
         captured: None,
     };
     let filtered = app.filter.filtered().is_some();
@@ -338,6 +336,8 @@ pub(crate) fn start(app: &mut App, summary: Summary, asking: Asking) {
     let Some(changes) = app.changes.clone() else {
         return;
     };
+    // What was in each goes; the folder itself stays, marked for nothing.
+    app.marks.retain(|m| !summary.emptied.contains(m));
     let for_good: BTreeSet<Item> = match asking {
         Asking::ForGood(_) => summary.items.iter().copied().collect(),
         Asking::Trash => summary.in_trash.clone(),
@@ -472,31 +472,41 @@ pub fn progress(app: &App) -> Option<String> {
     ))
 }
 
-/// Captures each target's identity on disk on a thread of its own, waking
-/// `waker` once done.
+/// What was found on disk of the items a dialog asks about.
+#[derive(Debug)]
+pub struct Checked {
+    captured: Vec<Captured>,
+    /// Where each is, as to the Trash.
+    places: Vec<Place>,
+}
+
+/// Captures each target's identity on disk, and where it is as to the
+/// Trash, on a thread of its own, waking `waker` once done.
 fn capture(
     targets: Vec<(Item, Target)>,
+    deleter: Arc<Deleter>,
     waker: Option<tss_scan::queue::Waker>,
-) -> std::io::Result<Receiver<Vec<Captured>>> {
-    let (send, captured) = std::sync::mpsc::channel();
+) -> std::io::Result<Receiver<Checked>> {
+    let (send, checked) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("tss-capture".into()).spawn(move || {
-        let all = targets.into_iter().map(|(item, t)| (item, t.capture())).collect();
-        if send.send(all).is_ok()
+        let places = deleter.places(targets.iter().map(|(_, t)| t.path.as_path()));
+        let captured = targets.into_iter().map(|(item, t)| (item, t.capture())).collect();
+        if send.send(Checked { captured, places }).is_ok()
             && let Some(w) = waker
         {
             w.wake();
         }
     })?;
-    Ok(captured)
+    Ok(checked)
 }
 
-/// Puts the identities captured into the dialog they were captured for.
+/// Puts what was found on disk into the dialog it was looked up for.
 pub fn take_captured(app: &mut App) {
     let Some(capturing) = &app.capturing else {
         return;
     };
-    let captured = match capturing.try_recv() {
-        Ok(captured) => captured,
+    let Checked { mut captured, places } = match capturing.try_recv() {
+        Ok(checked) => checked,
         Err(TryRecvError::Empty) => return,
         Err(TryRecvError::Disconnected) => {
             app.capturing = None;
@@ -504,11 +514,69 @@ pub fn take_captured(app: &mut App) {
         }
     };
     app.capturing = None;
-    if let Some(Overlay::Delete { summary, .. }) = &mut app.overlay
-        && captured.iter().map(|(i, _)| *i).eq(summary.items.iter().copied())
-    {
-        summary.captured = Some(captured);
-        app.dirty = true;
+    let Some(Overlay::Delete { mut summary, asking }) = app.overlay.clone() else {
+        return;
+    };
+    if !captured.iter().map(|(i, _)| *i).eq(summary.items.iter().copied()) {
+        return;
+    }
+    let mut trashes = Vec::new();
+    for ((item, found), place) in captured.iter_mut().zip(&places) {
+        match (place, &found) {
+            (Place::Inside, _) => {
+                summary.in_trash.insert(*item);
+            }
+            (Place::Itself, Ok(t)) => {
+                if t.backing.is_none() && app.tree().is_some_and(|tree| known_whole(tree, *item)) {
+                    trashes.push(*item);
+                } else {
+                    *found = Err(Refused::Protected(STRINGS.protected.trash));
+                }
+            }
+            (Place::Itself, Err(_)) | (Place::Outside, _) => {}
+        }
+    }
+    app.dirty = true;
+    if !trashes.is_empty() {
+        ask_inside(app, summary, asking, trashes);
+        return;
+    }
+    // It asks something else than it did while they were being checked,
+    // which has to be seen before a key can answer it.
+    if !summary.in_trash.is_empty() {
+        app.dialog_seen.set(false);
+    }
+    summary.captured = Some(captured);
+    app.overlay = Some(Overlay::Delete { summary, asking });
+}
+
+/// Whether all that is in folder `item` is in the tree by name.
+fn known_whole(tree: &Tree, item: Item) -> bool {
+    let unknown = [DirFlags::FOLDED, DirFlags::UNREADABLE];
+    matches!(item, Item::Dir(d) if !unknown.iter().any(|&f| tree.flags(d).contains(f)))
+}
+
+/// Asks again, about what is in the Trash folders `trashes` in their place:
+/// the Trash can't go to the Trash, and emptying it leaves the folder.
+fn ask_inside(app: &mut App, summary: Summary, asking: Asking, trashes: Vec<Item>) {
+    app.overlay = None;
+    let Some(tree) = app.tree() else {
+        return;
+    };
+    let mut items: Vec<Item> = summary.items.into_iter().filter(|i| !trashes.contains(i)).collect();
+    for trash in &trashes {
+        let d = trash.folder();
+        items.extend(tree.children(d).map(Item::Dir));
+        let files = tree.files_at(d, 0..tree.file_count(d) as u32);
+        items.extend(files.map(|f| Item::file(d, &f.name)));
+    }
+    if items.is_empty() {
+        app.say(app.words.delete.trash_empty);
+        return;
+    }
+    ask_for(app, items, summary.notes, asking);
+    if let Some(Overlay::Delete { summary, .. }) = &mut app.overlay {
+        summary.emptied = trashes;
     }
 }
 

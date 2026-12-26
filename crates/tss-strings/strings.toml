@@ -373,6 +373,9 @@ title = "Move to Trash"
 question = "Move {count} item{s} ({size}) to the Trash?"
 question_mixed = "Move {count} item{s} ({size}) to the Trash? {good} of them, in the Trash already, will be deleted for good."
 question_in_trash = "Delete {count} item{s} ({size}) for good? They are in the Trash already."
+# `d` or `D` on the Trash folder itself asks about what is in it; with
+# nothing in it, the status bar says this.
+trash_empty = "the Trash is empty"
 demo = "Demo mode: this only changes memory."
 # The keys along its bottom: moving to the Trash, or deleting what is in
 # the Trash already.
@@ -864,6 +867,8 @@ in_use = "a program has it or its original open and may write to it"
 # scanned, your home folder, one the config file's "protect" names, and
 # one holding any of these.
 disk_top = "it is the top of the disk"
+# The Trash folder itself, where what is in it can't be listed to delete.
+trash = "it is the Trash itself"
 # A folder where a file system of its own begins: a disk mounted there, a
 # folder bound there, or a btrfs subvolume.
 own_file_system = "it is the top of a file system of its own"

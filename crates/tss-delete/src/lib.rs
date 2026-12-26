@@ -26,6 +26,7 @@ mod journal;
 mod protect;
 mod remove;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -136,6 +137,17 @@ pub enum Way {
     ForGood,
 }
 
+/// Where something is, as to the Trash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Not in it.
+    Outside,
+    /// In it: it can only go for good.
+    Inside,
+    /// The Trash itself: only what is in it can go.
+    Itself,
+}
+
 /// Why an item wasn't deleted.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
@@ -195,14 +207,39 @@ impl Deleter {
         self.delete_as(t, Way::Trash)
     }
 
-    /// Whether `path` is inside the Trash this deleter moves things to, or
-    /// one of the system's, not the Trash folder itself: there it can only
-    /// go for good.
-    pub fn in_trash(&self, path: &Path) -> bool {
-        match &self.mode {
-            Mode::Folder(folder) => path != folder && path.starts_with(folder),
-            _ => in_system_trash(path),
-        }
+    /// Where each of `paths` is, as to the Trash this deleter moves things
+    /// to, and each disk's own. The folders themselves are compared, not
+    /// how the paths are written: a scan of `.`, tss's default, names what
+    /// is in the Trash `./.Trash/x`. Reads the disk.
+    pub fn places<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) -> Vec<Place> {
+        let (folder, system) = match &self.mode {
+            Mode::Folder(folder) => (Some(folder.clone()), false),
+            Mode::Trash | Mode::Permanent => (home_trash(), true),
+        };
+        let trash = folder
+            .and_then(|f| fs::canonicalize(f).ok())
+            .and_then(|f| tss_os::identity::from_path_nofollow(&f).ok());
+        let is_trash = |p: &Path| {
+            let same = trash.is_some_and(|t| tss_os::identity::from_path_nofollow(p).is_ok_and(|id| id == t));
+            same || system && is_disk_trash(p)
+        };
+        // Many are often in one folder.
+        let mut within: HashMap<PathBuf, bool> = HashMap::new();
+        paths
+            .into_iter()
+            .map(|path| {
+                let whole = protect::resolve_path(path, false);
+                if is_trash(&whole) {
+                    return Place::Itself;
+                }
+                let inside = whole.parent().is_some_and(|above| {
+                    *within
+                        .entry(above.to_owned())
+                        .or_insert_with_key(|above| above.ancestors().any(is_trash))
+                });
+                if inside { Place::Inside } else { Place::Outside }
+            })
+            .collect()
     }
 
     /// Deletes `t` as [`Deleter::delete`] does, the `way` asked.
@@ -354,43 +391,40 @@ impl Deleter {
     }
 }
 
-/// Whether `path` is inside one of the system's Trash folders, not the
-/// folder itself:
-/// - macOS: `~/.Trash`, and each volume's `.Trashes/<uid>`;
-/// - Linux: `$XDG_DATA_HOME/Trash` (by default `~/.local/share/Trash`),
-///   and each mount's `.Trash/<uid>` and `.Trash-<uid>`.
-pub fn in_system_trash(path: &Path) -> bool {
+/// Where the system keeps what is moved to the Trash from the home folder's
+/// disk: `~/.Trash` on macOS; `$XDG_DATA_HOME/Trash` elsewhere on Unix. None
+/// on Windows, where each drive has its own.
+fn home_trash() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return std::env::home_dir().map(|h| h.join(".Trash"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return freedesktop::home_trash();
+    #[cfg(not(unix))]
+    None
+}
+
+/// Whether `folder` is a disk's own Trash, by the names those go by:
+/// - macOS: `.Trashes/<uid>`;
+/// - elsewhere on Unix: `.Trash/<uid>` and `.Trash-<uid>`;
+/// - Windows: `$Recycle.Bin\<the user's id>`.
+fn is_disk_trash(folder: &Path) -> bool {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    let (own, above) = (
+        name(folder).unwrap_or_default(),
+        folder.parent().and_then(name).unwrap_or_default(),
+    );
     #[cfg(unix)]
     {
         let uid = tss_os::user::uid().to_string();
-        let names: Vec<&std::ffi::OsStr> = path
-            .components()
-            .filter_map(|c| match c {
-                std::path::Component::Normal(n) => Some(n),
-                _ => None,
-            })
-            .collect();
-        // A folder's own Trash: something below `.Trashes/<uid>` on macOS,
-        // `.Trash/<uid>` or `.Trash-<uid>` on Linux.
-        let per_volume = |name: &str| -> bool { names.windows(3).any(|w| w[0] == name && w[1] == uid.as_str()) };
-        #[cfg(target_os = "macos")]
-        {
-            let home = std::env::home_dir().map(|h| h.join(".Trash"));
-            home.is_some_and(|t| path != t && path.starts_with(&t)) || per_volume(".Trashes")
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let home = freedesktop::home_trash();
-            let own = format!(".Trash-{uid}");
-            home.is_some_and(|t| path != t && path.starts_with(&t))
-                || per_volume(".Trash")
-                || names.windows(2).any(|w| w[0] == own.as_str())
+        if cfg!(target_os = "macos") {
+            above == ".Trashes" && own == uid
+        } else {
+            above == ".Trash" && own == uid || own == format!(".Trash-{uid}")
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
-        false
+        above.eq_ignore_ascii_case("$Recycle.Bin") && own.starts_with("S-")
     }
 }
 

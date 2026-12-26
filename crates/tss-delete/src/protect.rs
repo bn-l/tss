@@ -258,7 +258,7 @@ pub(crate) fn journal_path(path: &Path) -> PathBuf {
 /// Resolves every existing folder above `path` (and `path` itself when
 /// `follow_leaf` is true or `path` ends in `..`/`.`), falling back to lexical
 /// normalization when folders don't exist yet.
-fn resolve_path(path: &Path, follow_leaf: bool) -> PathBuf {
+pub(crate) fn resolve_path(path: &Path, follow_leaf: bool) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     let follow = follow_leaf || ends_with_dot_or_dotdot(&abs);
     if follow {

@@ -167,6 +167,8 @@ pub struct Matches {
     /// Every match as the matcher found it, mends aside: what the next job
     /// starts from, handed over without copying on the interface thread.
     found: Arc<Vec<Found>>,
+    /// The folder scanned, as the matches' paths begin.
+    root: PathBuf,
 }
 
 /// Each set of matches worked out or mended has a stamp of its own.
@@ -234,6 +236,7 @@ impl Matches {
             stamp: stamp(),
             decided: 0,
             found: Arc::default(),
+            root: PathBuf::new(),
         }
     }
 
@@ -374,6 +377,7 @@ fn work(
         Some(Matches {
             decided,
             found: shared,
+            root,
             ..Matches::new(items)
         })
     }
@@ -966,9 +970,10 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let scanning = app.scanning();
     let spin = ui::spinner(app.now, th.ascii);
     let marks = app.marks.clone();
-    let (Some(tree), s) = (app.engine.tree(), &mut app.smart) else {
+    if app.engine.tree().is_none() {
         return;
-    };
+    }
+    let s = &mut app.smart;
     let say = |buf: &mut Buffer, text: &str| {
         ui::put(
             buf,
@@ -1047,8 +1052,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let Some(m) = s.found.get() else {
         return;
     };
-    let top = scan_root(tree);
-    let top = names::to_bytes(top.as_os_str());
+    let top = names::to_bytes(m.root.as_os_str());
     let now = tss_os::time::unix_now();
     for (i, row) in s.rows.iter().enumerate().skip(s.scroll).take(h) {
         let y = body.y + (i - s.scroll) as u16;
@@ -1163,17 +1167,25 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     }
 }
 
-/// `path` below the folder at `top`, made safe to print.
-/// The folder the scan began at, as a whole path. The rules' places, such
+/// The folder the scan began at, by its real path. The rules' places, such
 /// as the home folder's caches, are whole paths, and git is asked about a
 /// path in the repository found above it, so a scan of `.`, tss's default,
 /// is matched from the folder it names: else no place matches, and no
-/// repository above the folder tss was started in is found.
+/// repository above the folder tss was started in is found. Nor for one
+/// given as `..`, or through a link. Reads the disk.
 fn scan_root(tree: &Tree) -> PathBuf {
     let root = PathBuf::from(names::to_os(&tree.path(tree.root())));
-    std::path::absolute(&root).unwrap_or(root)
+    // Windows' real paths are in a form of their own (`\\?\`), which no
+    // place is given in; its whole ones have no `..` left.
+    let real = if cfg!(windows) {
+        std::path::absolute(&root)
+    } else {
+        std::fs::canonicalize(&root)
+    };
+    real.or_else(|_| std::path::absolute(&root)).unwrap_or(root)
 }
 
+/// `path` below the folder at `top`, made safe to print.
 fn relative(top: &[u8], path: &Path) -> String {
     let bytes = names::to_bytes(path.as_os_str());
     let inside = bytes

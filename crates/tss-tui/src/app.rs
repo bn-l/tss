@@ -521,7 +521,7 @@ pub struct App {
     pub changes: Option<delete::Changes>,
     /// The items of the delete dialog open, their identity on disk being
     /// captured.
-    pub capturing: Option<std::sync::mpsc::Receiver<Vec<delete::Captured>>>,
+    pub capturing: Option<std::sync::mpsc::Receiver<delete::Checked>>,
     /// A deletion under way.
     pub deleting: Option<delete::Deleting>,
     /// Duplicates being replaced, while they are.
@@ -2741,6 +2741,12 @@ impl App {
         }
         let lines: Vec<String> = paths
             .iter()
+            // Whole, as where it is pasted `.` is another folder. Demo
+            // mode's lie nowhere.
+            .map(|p| match std::path::absolute(p) {
+                Ok(whole) if !self.demo => whole,
+                _ => p.clone(),
+            })
             .map(|p| match p.to_str() {
                 Some(text) if !text.chars().any(char::is_control) => text.to_owned(),
                 _ => tss_scan::names::to_bytes(p.as_os_str()).as_ref().quoted(Bash),

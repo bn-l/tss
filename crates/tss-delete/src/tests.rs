@@ -1006,35 +1006,108 @@ fn trash_speed() {
     println!("to the Trash, an item: Finder {finder:.1?} ms, NSFileManager {manager:.2} ms");
 }
 
+/// Every way to write the path of folder `name`, in `s`'s folder.
+fn written(s: &Setup, name: &str) -> Vec<PathBuf> {
+    #[allow(unused_mut, reason = "Windows has the first two alone")]
+    let mut ways = vec![s.path(name), s.path("scan").join("..").join(name)];
+    #[cfg(unix)]
+    {
+        // From the folder the tests run in, as `tss .` and `tss ../x` are.
+        let here = std::env::current_dir()
+            .and_then(fs::canonicalize)
+            .expect("where the tests run");
+        let whole = fs::canonicalize(s.dir.path()).expect("its real path");
+        let up: PathBuf = here.components().skip(1).map(|_| "..").collect();
+        ways.push(up.join(whole.strip_prefix("/").expect("a whole path")).join(name));
+        // Through a link to the folder it is in.
+        std::os::unix::fs::symlink(s.dir.path(), s.path("link")).expect("a link");
+        ways.push(s.path("link").join(name));
+    }
+    #[cfg(target_os = "macos")]
+    ways.push(s.path(&name.to_uppercase()));
+    ways
+}
+
 #[test]
-fn what_is_inside_a_trash_folder_is_told_from_the_folder_itself_and_from_what_is_beside_it() {
+fn what_is_in_the_trash_is_told_however_its_path_is_written() {
     // Arrange
     let s = Setup::new();
+    fs::create_dir_all(s.path("trash/a")).expect("a folder in the Trash");
+    fs::write(s.path("trash/a/b"), b"b").expect("a file");
+    fs::write(s.path("trash-not"), b"no").expect("a file beside it");
     let d = s.deleter();
+    let at = |p: PathBuf| d.places([p.as_path()])[0];
 
-    // Act / Assert: the deleter's own Trash folder, during development.
-    assert!(d.in_trash(&s.path("trash/old.txt")));
-    assert!(d.in_trash(&s.path("trash/a/b")));
-    assert!(!d.in_trash(&s.path("trash")));
-    assert!(!d.in_trash(&s.path("scan/doomed.txt")));
-    // The system's.
-    #[cfg(target_os = "macos")]
-    {
-        let (uid, home) = (tss_os::user::uid(), std::env::home_dir().expect("a home folder"));
-        assert!(in_system_trash(&home.join(".Trash/old.txt")));
-        assert!(!in_system_trash(&home.join(".Trash")));
-        assert!(!in_system_trash(&home.join("Documents/.Trash-ish")));
-        assert!(in_system_trash(Path::new(&format!("/Volumes/Disk/.Trashes/{uid}/x"))));
-        assert!(!in_system_trash(Path::new(&format!("/Volumes/Disk/.Trashes/{uid}"))));
-        assert!(!in_system_trash(Path::new("/Volumes/Disk/.Trashes/99999999/x")));
+    // Act and assert
+    for trash in written(&s, "trash") {
+        assert_eq!(at(trash.clone()), Place::Itself, "{trash:?}");
+        assert_eq!(at(trash.join("a")), Place::Inside, "{trash:?}");
+        assert_eq!(at(trash.join("a").join("b")), Place::Inside, "{trash:?}");
     }
-    #[cfg(target_os = "linux")]
-    {
-        let uid = tss_os::user::uid();
-        assert!(in_system_trash(Path::new(&format!("/mnt/d/.Trash-{uid}/files/x"))));
-        assert!(!in_system_trash(Path::new(&format!("/mnt/d/.Trash-{uid}"))));
-        assert!(in_system_trash(Path::new(&format!("/mnt/d/.Trash/{uid}/files/x"))));
-        assert!(!in_system_trash(Path::new("/mnt/d/data/x")));
+    for beside in ["scan/doomed.txt", "scan", "trash-not", "", "nowhere/x"] {
+        assert_eq!(at(s.path(beside)), Place::Outside, "{beside}");
+    }
+    let all = [s.path("trash/a"), s.path("scan"), s.path("trash")];
+    assert_eq!(
+        d.places(all.iter().map(PathBuf::as_path)),
+        [Place::Inside, Place::Outside, Place::Itself],
+        "each in its own place"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn a_link_to_the_trash_isn_t_in_it_and_what_is_reached_through_the_link_is() {
+    // Arrange
+    let s = Setup::new();
+    fs::create_dir_all(s.path("trash")).expect("the Trash");
+    fs::write(s.path("trash/old"), b"old").expect("a file in it");
+    std::os::unix::fs::symlink(s.path("trash"), s.path("scan/to-trash")).expect("a link");
+
+    // Act
+    let (link, through) = (s.path("scan/to-trash"), s.path("scan/to-trash/old"));
+    let places = s.deleter().places([link.as_path(), through.as_path()]);
+
+    // Assert: the link itself is only a link, which can go to the Trash.
+    assert_eq!(places, [Place::Outside, Place::Inside]);
+}
+
+#[test]
+fn each_disk_s_own_trash_is_known_by_its_name() {
+    // Arrange: a deleter that uses the system's Trash; it only looks.
+    let s = Setup::new();
+    let d = Deleter::new(
+        Mode::Trash,
+        Protect::new(None, &s.path("scan"), &[]),
+        Journal::at(s.path("journal.jsonl")),
+    );
+    #[cfg(unix)]
+    let uid = tss_os::user::uid();
+    #[cfg(target_os = "macos")]
+    let (trashes, not) = (
+        vec![format!("vol/.Trashes/{uid}")],
+        vec!["vol/.Trashes", "vol/.Trashes/99999999", "vol/.Trashes/99999999/x"],
+    );
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let (trashes, not) = (
+        vec![format!("vol/.Trash-{uid}"), format!("vol/.Trash/{uid}")],
+        vec!["vol/.Trash", "vol/.Trash/99999999/x", "vol/data/x"],
+    );
+    #[cfg(windows)]
+    let (trashes, not) = (
+        vec!["vol/$RECYCLE.BIN/S-1-5-21-1".to_owned()],
+        vec!["vol/$RECYCLE.BIN", "vol/data/S-1-5-21-1/x"],
+    );
+    let at = |p: &Path| d.places([p])[0];
+
+    // Act and assert
+    for trash in trashes {
+        let trash = s.path(&trash);
+        assert_eq!(at(&trash), Place::Itself, "{trash:?}");
+        assert_eq!(at(&trash.join("files").join("x")), Place::Inside, "{trash:?}");
+    }
+    for beside in not {
+        assert_eq!(at(&s.path(beside)), Place::Outside, "{beside}");
     }
 }
 
