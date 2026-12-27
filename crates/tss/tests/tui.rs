@@ -1717,7 +1717,10 @@ fn d_on_what_is_in_the_trash_deletes_it_for_good_whichever_way_tss_is_given_the_
         };
         println!("tss given {said}");
         let mut s = in_home(&home, &from, &path);
-        s.wait_for("Downloads");
+        // All read, so the largest is first; the cursor may have stayed on
+        // what was before.
+        s.wait_for(&format!("{} items", HOME_TRASH.split('/').count() + 4));
+        s.press(b"g");
 
         // Act: down into the Trash, and `d` on what is there; then `y`.
         for _ in HOME_TRASH.split('/') {
@@ -1755,15 +1758,16 @@ fn d_on_the_trash_itself_empties_it_and_leaves_the_folder() {
     fs::write(kept.join(".hidden"), b"hidden").expect("a file");
     fs::create_dir_all(home.join("Downloads")).expect("a folder");
     fs::write(home.join("Downloads/new.bin"), vec![7u8; 9_000]).expect("a file");
-    let (trash, above, holds) = if cfg!(target_os = "macos") {
-        (kept, 0, 3)
+    let (trash, above, holds, all) = if cfg!(target_os = "macos") {
+        (kept, 0, 3, 7)
     } else {
         let trash = home.join(".local/share/Trash");
         fs::create_dir_all(trash.join("info")).expect("a folder");
-        (trash, 2, 2)
+        (trash, 2, 2, 11)
     };
     let mut s = in_home(&home, &home, &[]);
-    s.wait_for("Downloads");
+    s.wait_for(&format!("{all} items"));
+    s.press(b"g");
 
     // Act: `d` on the Trash folder; then `y`.
     for _ in 0..above {
