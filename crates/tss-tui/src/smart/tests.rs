@@ -1375,6 +1375,28 @@ fn when_more_changes_than_are_kept_come_at_once_the_matches_stay_shown_while_wor
 }
 
 #[test]
+fn with_the_ticked_items_being_deleted_shift_d_on_another_line_asks_about_that_one() {
+    // Arrange: the suggestions ticked and being deleted, held at the first.
+    let home = home();
+    let mut app = app(&home, Options::default());
+    let hold = crate::testing::hold_jobs(&mut app);
+    press(&mut app, KeyCode::Char('S'));
+    crate::testing::delete_for_good(&mut app);
+    assert!(app.deleting.is_some(), "the delete never started");
+
+    // Act
+    choose_item(&mut app, &home, "loose/node_modules");
+    let other = item(&app, &home, "loose/node_modules");
+    press(&mut app, KeyCode::Char('D'));
+    let asked = crate::testing::asked_about(&mut app);
+    let shown = text(&frame(&mut app));
+    hold.store(false, std::sync::atomic::Ordering::Relaxed);
+
+    // Assert
+    assert_eq!(asked, Some(vec![other]), "{shown}");
+}
+
+#[test]
 fn shift_d_deletes_the_ticked_items_for_good_once_checked_again_on_its_third_press() {
     // Arrange: the suggestions ticked.
     let home = home();

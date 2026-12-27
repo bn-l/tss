@@ -2901,6 +2901,51 @@ mod marking {
     }
 
     #[test]
+    fn with_marked_copies_going_a_key_on_another_group_asks_about_that_group() {
+        for (going, then) in [('D', 'D'), ('c', 'c'), ('D', 'L'), ('c', 'd')] {
+            // Arrange: two groups' copies marked and being deleted or
+            // cloned, held at the first.
+            let dir = tempfile::tempdir().expect("a temporary folder");
+            let root = dir.path().join("home");
+            three_groups(&root);
+            let mut app = settled(&root, &dir.path().join("trash"));
+            let hold = crate::testing::hold_jobs(&mut app);
+            for name in ["a.bin", "c.bin"] {
+                choose(&mut app, group_of(name));
+                press(&mut app, KeyCode::Char(' '));
+            }
+            if going == 'D' {
+                crate::testing::delete_for_good(&mut app);
+            } else {
+                press(&mut app, KeyCode::Char('c'));
+                press(&mut app, KeyCode::Char('y'));
+            }
+            assert!(app.job_running(), "{going} never started");
+
+            // Act
+            choose(&mut app, group_of("e.bin"));
+            press(&mut app, KeyCode::Char(then));
+            let deletes = crate::testing::asked_about(&mut app);
+            let asked = match &app.overlay {
+                Some(crate::app::Overlay::Replace(plan)) => {
+                    let names = plan.pairs.iter().map(|(copy, _)| copy.name.to_vec());
+                    names.collect::<Vec<_>>()
+                }
+                _ => {
+                    let tree = app.tree().expect("a tree");
+                    let entry = |i: &Item| crate::model::entry(tree, *i).expect("there").name.to_vec();
+                    deletes.iter().flatten().map(entry).collect()
+                }
+            };
+            let shown = text(&crate::testing::frame(&mut app));
+            hold.store(false, std::sync::atomic::Ordering::Relaxed);
+
+            // Assert: the third group's copy, and only it.
+            assert_eq!(asked, [b"f.bin".to_vec()], "{going} then {then}: {shown}");
+        }
+    }
+
+    #[test]
     fn copies_marked_in_several_groups_are_cloned_in_one_go() {
         // Arrange
         let dir = tempfile::tempdir().expect("a temporary folder");

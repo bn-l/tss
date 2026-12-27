@@ -59,6 +59,42 @@ pub fn until_asking(app: &mut App) {
     });
 }
 
+/// What the delete dialog asks about, once what was pressed has been
+/// answered: none if no dialog opened.
+pub fn asked_about(app: &mut App) -> Option<Vec<crate::model::Item>> {
+    until(app, |a| !a.smart.rechecking() && a.capturing.is_none());
+    match &app.overlay {
+        Some(crate::app::Overlay::Delete { summary, .. }) => Some(summary.items.clone()),
+        _ => None,
+    }
+}
+
+/// `D` pressed three times, each once the dialog can take it: what is
+/// marked, or chosen, goes for good.
+pub fn delete_for_good(app: &mut App) {
+    press(app, KeyCode::Char('D'));
+    until_asking(app);
+    press(app, KeyCode::Char('D'));
+    until_asking(app);
+    press(app, KeyCode::Char('D'));
+}
+
+/// `app`, whose deletes and replaces each wait at their first item while
+/// what this gives is true.
+pub fn hold_jobs(app: &mut App) -> Arc<std::sync::atomic::AtomicBool> {
+    let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let held = Arc::clone(&hold);
+    app.changes = app.changes.take().map(|c| crate::delete::Changes {
+        between: Some(Arc::new(move || {
+            while held.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        })),
+        ..c
+    });
+    hold
+}
+
 /// `app`, deleting into a stand-in Trash in `dir`, beside the folder
 /// `home` it scanned there, as `d` and `y` do.
 pub fn into_trash(app: App, dir: &std::path::Path) -> App {

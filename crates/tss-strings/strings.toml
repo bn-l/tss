@@ -456,6 +456,14 @@ title = "Deletes and replaces"
 under_way = "under way"
 waiting = "waiting"
 all_done = "All done: nothing under way or waiting."
+# Above it, when `d`, `D`, `c` or `L` opened it: pressed on nothing but
+# what one of these acts on already, or a folder holding that.
+list_taken = "Already being deleted or replaced, or holding something that is:"
+# On an item's row on every tab, once a delete or replace of it is
+# confirmed: under way, or waiting its turn.
+row_deleting = "deleting"
+row_replacing = "replacing"
+row_waiting = "waiting"
 keys = "↑↓ choose  x call off  esc close"
 # Each waiting one: the first of its items by name, how many more, and
 # how big.
@@ -466,16 +474,18 @@ for_good = "delete {name} and {more} more ({size}) for good"
 clone = "replace {count} file{s} ({size}) with clones"
 link = "replace {count} file{s} ({size}) with hard links"
 # In the status bar: confirmed while another ran, with how many now wait;
-# one called off from the list; and `d`, `D`, `c` or `L` on what one under
-# way or waiting acts on already.
+# one called off from the list; and `d`, `D`, `c`, `L` or `Space` on what
+# one under way or waiting acts on already.
 queued = "queued: it starts once the one under way ends · {count} waiting (Q)"
 called_off = "called off: {job}"
 # Its turn come, one whose items left the tree while it waited, as a
 # folder folded away under the memory limit does.
 gone_meanwhile = "called off: {job} · what it acts on left the tree while it waited: choose it again"
 taken = "already being deleted or replaced, or waiting to be"
-# In the delete and replace dialogs while another runs.
+# In the delete and replace dialogs while another runs; and with some of
+# what was marked acted on already.
 after = "Another delete or replace is under way: this waits its turn, then starts."
+left_out = "{count} left out: already being deleted or replaced, or holding something that is."
 
 # The options (`o`): each setting's name, its choices, and a line about it.
 [options]

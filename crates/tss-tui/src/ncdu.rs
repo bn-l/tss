@@ -487,6 +487,7 @@ const BAR_W: u16 = 16;
 pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let th = app.theme.clone();
     let words = app.words;
+    let claims = crate::queued::Claims::of(app);
     ui::fill(buf, r, th.bg);
     let Some(tree) = app.engine.tree() else {
         return;
@@ -575,7 +576,8 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     for (i, e) in entries.iter().map(|(i, e)| (*i, e)) {
         let y = r.y + 1 + (i - scroll) as u16;
         let marked = app.marks.contains(&e.item);
-        let look = th.row(i == cur, marked);
+        let fate = claims.fate(tree, e.item);
+        let look = th.row(i == cur, marked).going(fate.is_some());
         let bg = look.bg;
         ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
         if marked && !th.inverts_marks() {
@@ -634,8 +636,25 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         } else {
             Ink::new(look.text, bg)
         };
-        let room = r.right().saturating_sub(x + 1);
-        ui::put(buf, x, y, &text::truncate_middle(&name, usize::from(room)), room, ink);
+        // What becomes of it, beside its name.
+        let word = fate.map_or("", |f| f.word(words));
+        let kept = if word.is_empty() {
+            0
+        } else {
+            text::width(word) as u16 + 2
+        };
+        let room = r.right().saturating_sub(x + 1 + kept);
+        let x = ui::put(buf, x, y, &text::truncate_middle(&name, usize::from(room)), room, ink);
+        if kept > 0 {
+            ui::put(
+                buf,
+                x + 2,
+                y,
+                word,
+                r.right().saturating_sub(x + 3),
+                Ink::new(th.warn, bg).bold(),
+            );
+        }
         if e.is_dir() && e.flags.contains(Flags::SCANNING) {
             let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(app.now * 12.0) as usize % 10];
             let ink = if look.inverted { look.text } else { th.warn };

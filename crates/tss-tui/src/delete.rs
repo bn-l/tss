@@ -186,7 +186,7 @@ pub fn ask_for_copies(app: &mut App, copies: Vec<(Item, Backing)>, notes: Vec<St
     open(app, items, copies.into_iter().collect(), notes, asking);
 }
 
-fn open(app: &mut App, items: Vec<Item>, mut backed: BTreeMap<Item, Backing>, notes: Vec<String>, asking: Asking) {
+fn open(app: &mut App, items: Vec<Item>, mut backed: BTreeMap<Item, Backing>, mut notes: Vec<String>, asking: Asking) {
     let words = &app.words.delete;
     if app.read_only {
         app.say(words.read_only);
@@ -200,11 +200,16 @@ fn open(app: &mut App, items: Vec<Item>, mut backed: BTreeMap<Item, Backing>, no
         app.say(app.words.message.nothing_chosen);
         return;
     }
-    if app.taken(&items) {
-        app.say(app.words.queue.taken);
+    let (items, taken) = app.untaken(items);
+    if items.is_empty() {
+        crate::queued::already(app);
         return;
     }
-    if app.mutating_at(&items) {
+    if taken > 0 {
+        notes.push(tss_strings::fill(app.words.queue.left_out, &[("count", &taken)]));
+    }
+    // One only being read again is asked about, the dialog waiting for it.
+    if app.scanning_at(&items) {
         app.say(words.scanning);
         return;
     }
@@ -336,8 +341,6 @@ pub(crate) fn start(app: &mut App, summary: Summary, asking: Asking) {
     let Some(changes) = app.changes.clone() else {
         return;
     };
-    // What was in each goes; the folder itself stays, marked for nothing.
-    app.marks.retain(|m| !summary.emptied.contains(m));
     let for_good: BTreeSet<Item> = match asking {
         Asking::ForGood(_) => summary.items.iter().copied().collect(),
         Asking::Trash => summary.in_trash.clone(),

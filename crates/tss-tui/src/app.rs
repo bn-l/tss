@@ -21,6 +21,7 @@ use crate::keys::{self, Action, Key, Scope};
 use crate::model::View;
 use crate::model::{self, Item};
 use crate::ncdu::{self, ListOptions, ListState};
+use crate::queued::Claims;
 use crate::theme::{Look, Terminal, Theme};
 use crate::{delete, errors, options};
 use tss_strings::Strings;
@@ -178,8 +179,9 @@ pub enum Overlay {
     /// Asking whether to quit while a delete or replace runs.
     Quit,
     /// The delete or replace under way and those waiting, the cursor on
-    /// this waiting one.
-    Queue { row: usize },
+    /// this waiting one; `taken`, opened by a key pressed on nothing but
+    /// what they act on.
+    Queue { row: usize, taken: bool },
 }
 
 /// Where things were on screen in the last frame, for the mouse.
@@ -1668,9 +1670,16 @@ impl App {
     /// waits to take its place: a file changed since the tree saw it isn't
     /// deleted.
     pub fn mutating_at(&self, items: &[Item]) -> bool {
-        if self.taken(items) {
+        let Some(tree) = self.tree() else {
             return true;
-        }
+        };
+        let read_again = |dir: DirId| tree.is_live(dir) && self.reading.keys().any(|&r| tree.is_within(r, dir));
+        self.taken(items) || self.scanning_at(items) || items.iter().any(|i| read_again(i.folder()))
+    }
+
+    /// True while one of `items`, or something inside it, is being scanned:
+    /// what it holds isn't all known.
+    pub fn scanning_at(&self, items: &[Item]) -> bool {
         let Some(tree) = self.tree() else {
             return true;
         };
@@ -1684,7 +1693,7 @@ impl App {
                 Item::Dir(_) => flags.contains(DirFlags::SCANNING),
                 Item::File { .. } => false,
             };
-            scanned || !flags.contains(DirFlags::LISTED) || self.reading.keys().any(|&r| tree.is_within(r, dir))
+            scanned || !flags.contains(DirFlags::LISTED)
         })
     }
 
@@ -2132,23 +2141,35 @@ impl App {
     /// Whether one of `items` is, or holds or is inside, what the delete or
     /// replace under way, or one waiting its turn, acts on.
     pub fn taken(&self, items: &[Item]) -> bool {
+        let claims = Claims::of(self);
+        self.tree()
+            .is_some_and(|tree| items.iter().any(|&i| claims.overlap(tree, i)))
+    }
+
+    /// Those of `items` nothing under way or waiting acts on, and how many
+    /// the rest are.
+    pub fn untaken(&self, items: Vec<Item>) -> (Vec<Item>, usize) {
         let Some(tree) = self.tree() else {
-            return false;
+            return (items, 0);
         };
-        let under_way = self.deleting.as_ref().map(crate::delete::Deleting::items);
-        let replacing = self
-            .replacing
-            .as_ref()
-            .map(crate::duplicates::replacing::Replacing::items);
-        let acted_on: Vec<Item> = under_way
-            .into_iter()
-            .chain(replacing)
-            .flatten()
-            .chain(self.queued.iter().flat_map(crate::queued::Queued::items))
-            .collect();
-        items
-            .iter()
-            .any(|&a| acted_on.iter().any(|&b| crate::queued::overlap(tree, a, b)))
+        let (claims, all) = (Claims::of(self), items.len());
+        let free: Vec<Item> = items.into_iter().filter(|&i| !claims.overlap(tree, i)).collect();
+        let taken = all - free.len();
+        (free, taken)
+    }
+
+    /// Marks `items`, but for any being deleted or replaced, or waiting to
+    /// be; with nothing else among them, says so.
+    pub(crate) fn mark(&mut self, items: impl IntoIterator<Item = Item>) {
+        let claims = Claims::of(self);
+        let (taken, free): (Vec<Item>, Vec<Item>) = match self.tree() {
+            Some(tree) => items.into_iter().partition(|&i| claims.fate(tree, i).is_some()),
+            None => return,
+        };
+        if free.is_empty() && !taken.is_empty() {
+            self.say(self.words.queue.taken);
+        }
+        self.marks.extend(free);
     }
 
     /// A dialog asks about items by the tree's ids, or is about to, once
@@ -2484,9 +2505,9 @@ impl App {
                 Some(Action::Tab(n)) => self.switch_tab(n),
                 action => errors::key(self, row, action),
             },
-            Some(Overlay::Queue { row }) => match keys::action(Scope::Queue, &k) {
+            Some(Overlay::Queue { row, taken }) => match keys::action(Scope::Queue, &k) {
                 Some(Action::Tab(n)) => self.switch_tab(n),
-                action => crate::queued::key(self, row, action),
+                action => crate::queued::key(self, row, taken, action),
             },
             Some(Overlay::Filter { row }) => filter::key(self, row, k),
             Some(Overlay::Delete { .. }) => delete::key(self, k),
@@ -2542,7 +2563,7 @@ impl App {
                 self.say(said);
             }
             Action::Errors => self.overlay = Some(Overlay::Errors { row: 0 }),
-            Action::Queue => self.overlay = Some(Overlay::Queue { row: 0 }),
+            Action::Queue => self.overlay = Some(Overlay::Queue { row: 0, taken: false }),
             Action::Filter => self.overlay = Some(Overlay::Filter { row: 0 }),
             // Without colour there's nothing to set.
             Action::Options if options::Choice::shown(self).is_empty() => {
@@ -2599,7 +2620,7 @@ impl App {
                 if let Some(item) = self.selected
                     && !self.marks.remove(&item)
                 {
-                    self.marks.insert(item);
+                    self.mark([item]);
                 }
                 crate::ncdu::act(self, Action::Down);
             }

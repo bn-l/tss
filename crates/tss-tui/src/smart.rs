@@ -786,7 +786,7 @@ fn tick(app: &mut App) {
             app.marks.remove(i);
         }
     } else {
-        app.marks.extend(items);
+        app.mark(items);
     }
 }
 
@@ -802,13 +802,17 @@ fn tick_suggested(app: &mut App) {
         return;
     };
     let items: Vec<Item> = m.items.iter().filter(|x| x.suggested()).map(Match::item).collect();
-    let size = m.suggested;
     if items.is_empty() {
         app.say(w.smart.nothing_suggested);
         return;
     }
+    let (items, _) = app.untaken(items);
+    let Some(size) = crate::delete::summarise(app, items.clone()).map(|s| s.size) else {
+        app.say(w.queue.taken);
+        return;
+    };
     let said = tss_strings::fill(w.smart.ticked, &[("count", &items.len()), ("size", &text::size(size))]);
-    app.marks.extend(items);
+    app.mark(items);
     app.say(said);
 }
 
@@ -970,10 +974,10 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let scanning = app.scanning();
     let spin = ui::spinner(app.now, th.ascii);
     let marks = app.marks.clone();
-    if app.engine.tree().is_none() {
+    let claims = crate::queued::Claims::of(app);
+    let (Some(tree), s) = (app.engine.tree(), &mut app.smart) else {
         return;
-    }
-    let s = &mut app.smart;
+    };
     let say = |buf: &mut Buffer, text: &str| {
         ui::put(
             buf,
@@ -1061,7 +1065,11 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             Row::Item(n) => marks.contains(&m.items[n].item()),
             Row::Group(g) => model::all_marked(markable(&m.items, g), &marks),
         };
-        let look = th.row(i == cursor, ticked);
+        let fate = match *row {
+            Row::Item(n) => claims.fate(tree, m.items[n].item()),
+            Row::Group(_) => None,
+        };
+        let look = th.row(i == cursor, ticked).going(fate.is_some());
         let bg = look.bg;
         ui::fill(buf, Rect::new(r.x, y, r.width, 1), bg);
         if ticked && !th.inverts_marks() && matches!(row, Row::Group(_)) {
@@ -1112,7 +1120,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                     9,
                     Ink::new(look.text, bg).bold(),
                 ) + 2;
-                let status = why_words(w, it);
+                let status = fate.map_or_else(|| why_words(w, it), |f| f.word(w).to_owned());
                 let days = now.saturating_sub(it.found.newest) / 86_400;
                 let modified = tss_strings::fill(w.smart.modified, &[("age", &text::age(days))]);
                 let right = format!("{modified}  {status}");
@@ -1121,6 +1129,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 let ink = Ink::new(if it.tickable() { look.text } else { look.dim }, bg);
                 ui::put(buf, x, y, &text::truncate_middle(&path, usize::from(room)), room, ink);
                 let status_ink = match () {
+                    _ if fate.is_some() => Ink::new(th.warn, bg).bold(),
                     _ if look.inverted => Ink::new(look.text, bg),
                     _ if it.suggested() => Ink::new(th.good, bg),
                     _ => Ink::new(look.faint, bg),

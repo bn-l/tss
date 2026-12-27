@@ -1043,6 +1043,19 @@ impl Surface for Script {
             self.fail(app, "a delete or replace waited with nothing under way".into());
             return Ok(());
         }
+        // What was confirmed is handed over: marked still, the next key
+        // would ask about it again, not about what is chosen.
+        let claims = crate::queued::Claims::of(app);
+        let still = app
+            .tree()
+            .is_some_and(|t| app.marks.iter().any(|&m| claims.fate(t, m).is_some()));
+        if still {
+            self.fail(
+                app,
+                "what is being deleted or replaced, or waits to be, is still marked".into(),
+            );
+            return Ok(());
+        }
         if self.broken.is_some() || self.done {
             app.quit = true;
             return Ok(());

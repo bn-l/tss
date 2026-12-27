@@ -1085,6 +1085,51 @@ fn let_come(held: &std::sync::Mutex<Vec<(std::path::PathBuf, Listed)>>) {
 }
 
 #[test]
+fn d_on_a_folder_just_then_being_read_again_opens_the_dialog_which_waits_for_it() {
+    // Arrange: a folder changes, and its listing is slow to come.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(root.join("a/b")).expect("folders");
+    std::fs::write(root.join("a/b/f.bin"), vec![1u8; 1_000]).expect("a file");
+    let (app, feed, held, _sent) = held_on_disk(&root);
+    let mut app = into_trash(app, dir.path());
+    std::fs::write(root.join("a/b/g.bin"), vec![2u8; 3_000]).expect("a new file");
+    told(
+        &mut app,
+        &feed,
+        tss_watch::Changes {
+            dirs: [root.join("a/b")].into_iter().collect(),
+            ..tss_watch::Changes::default()
+        },
+    );
+    assert_eq!(
+        held.lock().expect("the held listings").len(),
+        1,
+        "a/b's listing asked for"
+    );
+    let a = model::dir_at(app.tree().expect("a tree"), &root.join("a")).expect("a");
+    app.selected = Some(Item::Dir(a));
+
+    // Act: d; y before the listing comes, then once it has.
+    press(&mut app, KeyCode::Char('d'));
+    let asked = crate::testing::asked_about(&mut app);
+    let waiting = text(&frame(&mut app));
+    press(&mut app, KeyCode::Char('y'));
+    let too_soon = app.deleting.is_some();
+    let_come(&held);
+    app.watch_tick();
+    until_asking(&mut app);
+    press(&mut app, KeyCode::Char('y'));
+    deleted(&mut app);
+
+    // Assert
+    assert_eq!(asked, Some(vec![Item::Dir(a)]), "{waiting}");
+    assert!(waiting.contains(STRINGS.dialog.settling), "{waiting}");
+    assert!(!too_soon, "it began with the folder still being read");
+    assert!(!root.join("a").exists());
+}
+
+#[test]
 fn a_folder_read_again_coming_back_while_everything_is_scanned_again_is_dropped_not_grafted_into_the_new_tree() {
     // Arrange: a folder changes, gaining a folder, and its listing is slow
     // to come.

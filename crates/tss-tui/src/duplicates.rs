@@ -1304,8 +1304,36 @@ pub fn tab_figure(app: &App) -> Option<String> {
     Some(format!("{} {figure}", ui::spinner(app.now, app.theme.ascii)))
 }
 
+/// Those of `picked` that nothing under way or waiting acts on, nor on the
+/// group's original, and how many the rest are.
+fn untaken(
+    d: &Dupes,
+    tree: &Tree,
+    claims: &crate::queued::Claims,
+    picked: Vec<(usize, Vec<usize>)>,
+) -> (Vec<(usize, Vec<usize>)>, usize) {
+    let mut taken = 0;
+    let free = picked
+        .into_iter()
+        .map(|(g, chosen)| {
+            let l = &d.list[g];
+            let all = chosen.len();
+            let gone = claims.fate(tree, copy_item(l, l.original)).is_some();
+            let free: Vec<usize> = chosen
+                .into_iter()
+                .filter(|&c| !gone && !claims.overlap(tree, copy_item(l, c)))
+                .collect();
+            taken += all - free.len();
+            (g, free)
+        })
+        .filter(|(_, free)| !free.is_empty())
+        .collect();
+    (free, taken)
+}
+
 /// What a key does on the tab.
 pub fn act(app: &mut App, action: Action) {
+    let claims = crate::queued::Claims::of(app);
     let Some(tree) = app.engine.tree() else {
         return;
     };
@@ -1428,7 +1456,7 @@ pub fn act(app: &mut App, action: Action) {
                     app.marks.remove(i);
                 }
             } else {
-                app.marks.extend(items);
+                app.mark(items);
             }
         }
         // K makes the chosen copy its group's original.
@@ -1460,6 +1488,11 @@ pub fn act(app: &mut App, action: Action) {
                 app.say(app.words.duplicates.original);
                 return;
             }
+            let (picked, taken) = untaken(d, tree, &claims, picked);
+            if picked.is_empty() && taken > 0 {
+                crate::queued::already(app);
+                return;
+            }
             if let Some(why) = d.waits(&app.words.duplicates, picked.iter().map(|&(g, _)| g)) {
                 app.say(why);
                 return;
@@ -1469,11 +1502,14 @@ pub fn act(app: &mut App, action: Action) {
                     replacing::ask(app, Some(plan));
                     // Only beside the dialog: unopened, what it said stays.
                     let asking = matches!(app.overlay, Some(crate::app::Overlay::Replace(_)));
-                    if asking && left_out > 0 {
-                        app.say(tss_strings::fill(
-                            app.words.duplicates.not_copies,
-                            &[("count", &left_out)],
-                        ));
+                    let w = app.words;
+                    let left: Vec<String> = [(left_out, w.duplicates.not_copies), (taken, w.queue.left_out)]
+                        .into_iter()
+                        .filter(|&(count, _)| count > 0)
+                        .map(|(count, template)| tss_strings::fill(template, &[("count", &count)]))
+                        .collect();
+                    if asking && !left.is_empty() {
+                        app.say(left.join(" · "));
                     }
                 }
                 Err(Cannot::Original) => app.say(app.words.duplicates.original),
@@ -1490,6 +1526,11 @@ pub fn act(app: &mut App, action: Action) {
             let (picked, left_out) = picked(d, &app.marks);
             if picked.iter().all(|(_, chosen)| chosen.is_empty()) {
                 app.say(app.words.duplicates.original);
+                return;
+            }
+            let (picked, taken) = untaken(d, tree, &claims, picked);
+            if picked.is_empty() {
+                crate::queued::already(app);
                 return;
             }
             if let Some(why) = d.waits(&app.words.duplicates, picked.iter().map(|&(g, _)| g)) {
@@ -1541,7 +1582,8 @@ pub fn act(app: &mut App, action: Action) {
                 copies.push((Item::Dir(copy.dir), backing(files)));
             }
             let w = &app.words.duplicates;
-            let left: Vec<String> = [(left_out, w.not_copies), (unpaired, w.unpaired)]
+            let going = app.words.queue.left_out;
+            let left: Vec<String> = [(left_out, w.not_copies), (unpaired, w.unpaired), (taken, going)]
                 .into_iter()
                 .filter(|&(count, _)| count > 0)
                 .map(|(count, template)| tss_strings::fill(template, &[("count", &count)]))
@@ -1579,7 +1621,9 @@ pub fn first_of(original: Original) -> First {
 pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let th = app.theme.clone();
     let catching_up = app.catch_up().is_some();
-    let w = &app.words.duplicates;
+    let words = app.words;
+    let w = &words.duplicates;
+    let claims = crate::queued::Claims::of(app);
     ui::fill(buf, r, th.bg);
     let (Some(tree), Some(d)) = (app.engine.tree(), app.dupes.as_mut()) else {
         return;
@@ -1743,7 +1787,16 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             Row::Copy(g, c) => app.marks.contains(&copy_item(&d.list[g], c)),
             Row::Group(g) => model::all_marked(markable(&d.list[g]), &app.marks),
         };
-        let look = th.row(i == d.cursor, marked);
+        // A group's line says what becomes of its copies once something
+        // does of each that may go.
+        let fate = match *row {
+            Row::Copy(g, c) => claims.fate(tree, copy_item(&d.list[g], c)),
+            Row::Group(g) => {
+                let fates: Option<Vec<_>> = markable(&d.list[g]).map(|i| claims.fate(tree, i)).collect();
+                fates.and_then(|f| f.first().copied())
+            }
+        };
+        let look = th.row(i == d.cursor, marked).going(fate.is_some());
         let bg = look.bg;
         // Accent on a marked row, inverted, would vanish into it.
         let accent = if look.inverted { look.text } else { th.accent };
@@ -1794,7 +1847,11 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 } else {
                     tss_strings::fill(w.each, &[("size", &text::size(l.size))])
                 };
-                ui::put_right(buf, r.right() - 2, y, &each, Ink::new(look.faint, bg));
+                let (said, ink) = match fate {
+                    Some(f) => (f.word(words).to_owned(), Ink::new(th.warn, bg).bold()),
+                    None => (each, Ink::new(look.faint, bg)),
+                };
+                ui::put_right(buf, r.right() - 2, y, &said, ink);
             }
             Row::Copy(g, c) => {
                 let l = &d.list[g];
@@ -1816,7 +1873,11 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 ui::put(buf, x, y, &text::truncate_middle(&path, usize::from(room)), room, ink);
                 let days = now.saturating_sub(copy.mtime) / 86_400;
                 let modified = tss_strings::fill(w.modified, &[("age", &text::age(days))]);
-                ui::put_right(buf, r.right() - 2, y, &modified, Ink::new(look.faint, bg));
+                let (said, ink) = match fate {
+                    Some(f) => (f.word(words).to_owned(), Ink::new(th.warn, bg).bold()),
+                    None => (modified, Ink::new(look.faint, bg)),
+                };
+                ui::put_right(buf, r.right() - 2, y, &said, ink);
             }
         }
     }

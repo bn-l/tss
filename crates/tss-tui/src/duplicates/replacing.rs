@@ -56,6 +56,19 @@ impl Plan {
             .chain(self.folders.iter().map(|(f, _)| Item::Dir(f.dir)))
             .collect()
     }
+
+    /// What it replaces: every copy, and the folders of copies.
+    pub fn replaced(&self) -> Vec<Item> {
+        let file = |c: &Candidate| Item::File {
+            dir: c.dir,
+            name: model::name_hash(&c.name),
+        };
+        self.pairs
+            .iter()
+            .map(|(copy, _)| file(copy))
+            .chain(self.folders.iter().map(|(f, _)| Item::Dir(f.dir)))
+            .collect()
+    }
 }
 
 /// What the replacing thread says.
@@ -93,6 +106,11 @@ impl Replacing {
         self.plan.items()
     }
 
+    /// What it replaces.
+    pub fn replaced(&self) -> Vec<Item> {
+        self.plan.replaced()
+    }
+
     /// The copies it replaces.
     #[cfg(test)]
     pub fn copies(&self) -> impl Iterator<Item = &std::path::Path> {
@@ -124,10 +142,10 @@ pub fn ask(app: &mut App, plan: Option<Plan>) {
         return;
     }
     if plan.as_ref().is_some_and(|p| app.taken(&p.items())) {
-        app.say(app.words.queue.taken);
+        crate::queued::already(app);
         return;
     }
-    if plan.as_ref().is_some_and(|p| app.mutating_at(&p.items())) {
+    if plan.as_ref().is_some_and(|p| app.scanning_at(&p.items())) {
         app.say(w.scanning);
         return;
     }

@@ -142,6 +142,21 @@ pub struct RowLook {
     pub inverted: bool,
 }
 
+impl RowLook {
+    /// The same, a step fainter if the row's item is `going`: being
+    /// deleted or replaced, or waiting to be.
+    pub fn going(self, going: bool) -> RowLook {
+        match going {
+            true => RowLook {
+                text: self.dim,
+                dim: self.faint,
+                ..self
+            },
+            false => self,
+        }
+    }
+}
+
 /// How the ncdu bars are drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bars {

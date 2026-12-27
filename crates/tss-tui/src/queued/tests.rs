@@ -13,7 +13,9 @@ use tss_strings::STRINGS;
 
 use super::*;
 use crate::app::Options;
-use crate::testing::{folders_of, frame, on_disk, press, text, until_asking};
+use crate::testing::{
+    asked_about, delete_for_good, folders_of, frame, on_disk, press, screen_rows, text, until_asking,
+};
 
 /// A folder on disk holding junk0 to junk4, each a folder of one file, a
 /// folder with an odd name, and linked/, holding a.bin and b.bin, each a
@@ -105,6 +107,21 @@ impl Held {
         } else {
             press(&mut self.app, KeyCode::Char('y'));
         }
+    }
+
+    /// Each of `names` marked, as Space with the cursor on it does.
+    fn mark(&mut self, names: &[&str]) {
+        for name in names {
+            self.app.selected = Some(self.item(name));
+            press(&mut self.app, KeyCode::Char(' '));
+        }
+    }
+
+    /// The list's row showing `name`.
+    fn row(&mut self, name: &str) -> String {
+        let rows = screen_rows(&frame(&mut self.app));
+        let row = rows.iter().find(|r| r.contains(name));
+        row.unwrap_or_else(|| panic!("{name} shows")).clone()
     }
 
     /// One pass of the loop, as far as deleting and scanning go.
@@ -226,6 +243,131 @@ fn a_delete_confirmed_while_another_runs_waits_its_turn_and_the_list_shows_each_
     assert!(h.in_trash("junk0") && h.in_trash("junk1"));
     assert!(!h.there("junk2") && !h.in_trash("junk2") && h.there("junk3"));
     assert!(h.right(), "the tree isn't as the disk is");
+}
+
+#[test]
+fn with_marked_folders_being_deleted_shift_d_on_another_asks_about_that_one_which_goes_next() {
+    // Arrange: junk0 and junk1 marked and being deleted for good, held at
+    // the first.
+    let mut h = held();
+    h.mark(&["junk0", "junk1"]);
+    delete_for_good(&mut h.app);
+    assert!(h.app.deleting.is_some(), "the delete never started");
+
+    // Act: the cursor on junk2, which isn't marked, and D.
+    let junk2 = h.item("junk2");
+    h.app.selected = Some(junk2);
+    press(&mut h.app, KeyCode::Char('D'));
+    let asked = asked_about(&mut h.app);
+    let dialog = h.shown();
+
+    // Assert: a dialog, about junk2 alone, that says it will wait.
+    assert_eq!(asked, Some(vec![junk2]), "{dialog}");
+    assert!(dialog.contains("Delete 1 item"), "{dialog}");
+    assert!(dialog.contains("Another delete or replace"), "{dialog}");
+
+    // Act: D twice more; then all let through.
+    press(&mut h.app, KeyCode::Char('D'));
+    until_asking(&mut h.app);
+    press(&mut h.app, KeyCode::Char('D'));
+    let waiting: Vec<Vec<Item>> = h.app.queued.iter().map(Queued::items).collect();
+    h.until(|a| !a.job_running() && a.queued.is_empty());
+
+    // Assert: it waited its turn and went, and nothing else did.
+    assert_eq!(waiting, [vec![junk2]]);
+    assert!(!h.there("junk0") && !h.there("junk1") && !h.there("junk2"));
+    assert!(h.there("junk3") && h.there("junk4"));
+    assert!(h.right(), "the tree isn't as the disk is");
+}
+
+#[test]
+fn others_marked_while_marked_ones_are_deleted_are_asked_about_without_those() {
+    // Arrange: junk0 and junk1 marked and being deleted.
+    let mut h = held();
+    h.mark(&["junk0", "junk1"]);
+    delete_for_good(&mut h.app);
+
+    // Act: Space on junk1, being deleted, then on junk2 and junk3; then d.
+    h.mark(&["junk1"]);
+    let said = h.app.message().unwrap_or_default().to_owned();
+    h.mark(&["junk2", "junk3"]);
+    let marked = h.app.marks.clone();
+    press(&mut h.app, KeyCode::Char('d'));
+    let asked = asked_about(&mut h.app);
+
+    // Assert: what is being deleted can't be marked, and says so; the
+    // dialog is about the two new ones.
+    let new = std::collections::BTreeSet::from([h.item("junk2"), h.item("junk3")]);
+    assert_eq!(said, STRINGS.queue.taken);
+    assert_eq!(marked, new);
+    assert_eq!(asked.map(|a| a.into_iter().collect()), Some(new));
+}
+
+#[test]
+fn a_marked_folder_holding_what_is_being_deleted_is_left_out_and_the_rest_asked_about() {
+    // Arrange: linked/sib being deleted.
+    let mut h = held();
+    h.delete("linked/sib", true);
+    assert!(h.under_way("linked/sib"));
+
+    // Act: linked/, which holds it, and junk0 marked; then d.
+    h.mark(&["linked", "junk0"]);
+    press(&mut h.app, KeyCode::Char('d'));
+    let asked = asked_about(&mut h.app);
+    let dialog = h.shown();
+
+    // Assert: a dialog about junk0, saying one was left out, and why.
+    assert_eq!(asked, Some(vec![h.item("junk0")]), "{dialog}");
+    assert!(dialog.contains("1 left out"), "{dialog}");
+}
+
+#[test]
+fn shift_d_on_what_is_being_deleted_opens_the_list_that_shows_it_going_and_says_why() {
+    // Arrange: junk0 being deleted, junk1 waiting.
+    let mut h = held();
+    h.delete("junk0", true);
+    assert!(h.under_way("junk0"));
+    h.delete("junk1", true);
+
+    for name in ["junk0", "junk1"] {
+        // Act
+        h.app.selected = Some(h.item(name));
+        press(&mut h.app, KeyCode::Char('D'));
+        let opened = matches!(h.app.overlay, Some(Overlay::Queue { .. }));
+        let shown = h.shown();
+        press(&mut h.app, KeyCode::Esc);
+
+        // Assert: the list, never nothing; Esc closes it.
+        assert!(opened, "{name}: {shown}");
+        assert!(shown.contains(STRINGS.queue.title), "{name}: {shown}");
+        assert!(shown.contains("delete junk1"), "{name}: {shown}");
+        assert!(shown.contains("lready being deleted"), "{name}: {shown}");
+        assert!(h.app.overlay.is_none(), "{name}");
+    }
+}
+
+#[test]
+fn the_rows_of_what_is_being_deleted_and_what_waits_say_so_until_they_are_gone() {
+    // Arrange: junk0 and junk1 marked and being deleted; junk2 waiting.
+    let mut h = held();
+    h.mark(&["junk0", "junk1"]);
+    delete_for_good(&mut h.app);
+    h.delete("junk2", true);
+
+    // Act
+    let rows = ["junk0", "junk1", "junk2", "junk3"].map(|name| h.row(name));
+    h.app.selected = Some(h.item("junk0"));
+    press(&mut h.app, KeyCode::Enter);
+    let inside = h.row("f.bin");
+
+    // Assert: a file in one being deleted says so too.
+    assert!(rows[0].contains("deleting") && rows[1].contains("deleting"), "{rows:?}");
+    assert!(rows[2].contains("waiting"), "{rows:?}");
+    assert!(
+        !rows[3].contains("deleting") && !rows[3].contains("waiting"),
+        "{rows:?}"
+    );
+    assert!(inside.contains("deleting"), "{inside}");
 }
 
 #[test]

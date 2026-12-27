@@ -2,6 +2,9 @@
 //! another runs waits its turn, and each starts once the one before has
 //! ended: never two at once, as each acts on the tree's folders by their
 //! ids. Nothing confirmed may act on what one under way or waiting acts on.
+//! What was confirmed is no longer marked, so the next key acts on what is
+//! marked, or chosen, after it; its rows say it is being deleted or
+//! replaced, or waiting. A key on nothing else opens the list.
 //! `Q` lists the one under way, as far as it has got, then each waiting,
 //! gone from the list as it starts; `x` calls the chosen waiting one off,
 //! and with nothing left the list says all is done. Quitting calls off
@@ -11,11 +14,15 @@
 //! waited would name them by numbers no longer theirs. One whose items left
 //! the tree meanwhile anyway is called off when its turn comes.
 
+use std::collections::{HashMap, HashSet};
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tracing::{info, warn};
 use tss_duplicates::replace::How;
 use tss_scan::{DirId, names};
+use tss_strings::Strings;
+use tss_tree::Tree;
 
 use crate::app::{App, Overlay};
 use crate::delete::{Asking, Summary};
@@ -42,6 +49,14 @@ impl Queued {
         match self {
             Queued::Delete { summary, .. } => summary.items.clone(),
             Queued::Replace(plan) => plan.items(),
+        }
+    }
+
+    /// What it takes away or replaces: not the originals, which stay.
+    fn changes(&self) -> Vec<Item> {
+        match self {
+            Queued::Delete { summary, .. } => summary.items.clone(),
+            Queued::Replace(plan) => plan.replaced(),
         }
     }
 
@@ -103,9 +118,127 @@ impl Queued {
     }
 }
 
+/// What becomes of an item a delete or replace acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Deleting,
+    Replacing,
+    /// Its delete or replace waits its turn.
+    Waiting,
+}
+
+impl Fate {
+    /// What its row says.
+    pub fn word(self, w: &Strings) -> &'static str {
+        match self {
+            Fate::Deleting => w.queue.row_deleting,
+            Fate::Replacing => w.queue.row_replacing,
+            Fate::Waiting => w.queue.row_waiting,
+        }
+    }
+}
+
+/// What the deletes and replaces under way and waiting act on, to look
+/// items up in.
+#[derive(Debug, Default)]
+pub struct Claims {
+    /// Each item one acts on, and what becomes of it: nothing, of an
+    /// original, which only has to stay as it is.
+    items: HashMap<Item, Option<Fate>>,
+    /// Every folder that holds one of them.
+    above: HashSet<DirId>,
+}
+
+impl Claims {
+    /// All there are now.
+    pub fn of(app: &App) -> Claims {
+        let mut claims = Claims::default();
+        let Some(tree) = app.tree() else {
+            return claims;
+        };
+        if let Some(d) = &app.deleting {
+            claims.add(tree, d.items(), Some(Fate::Deleting));
+        }
+        if let Some(r) = &app.replacing {
+            claims.add(tree, r.replaced(), Some(Fate::Replacing));
+            claims.add(tree, r.items(), None);
+        }
+        for job in &app.queued {
+            claims.add(tree, job.changes(), Some(Fate::Waiting));
+            claims.add(tree, job.items(), None);
+        }
+        claims
+    }
+
+    /// Adds `items`, of each of which `fate` becomes, unless something is
+    /// known to already. Those that have left the tree are passed over.
+    fn add(&mut self, tree: &Tree, items: Vec<Item>, fate: Option<Fate>) {
+        for item in items.into_iter().filter(|i| tree.is_live(i.folder())) {
+            let known = self.items.entry(item).or_insert(fate);
+            *known = known.or(fate);
+            let mut above = match item {
+                Item::Dir(d) => tree.parent(d),
+                Item::File { dir, .. } => Some(dir),
+            };
+            while let Some(d) = above
+                && self.above.insert(d)
+            {
+                above = tree.parent(d);
+            }
+        }
+    }
+
+    /// What `item` is down for, itself or with the nearest folder it is in
+    /// that is acted on: if at all, what becomes of it.
+    fn on(&self, tree: &Tree, item: Item) -> Option<Option<Fate>> {
+        if self.items.is_empty() {
+            return None;
+        }
+        self.items.get(&item).copied().or_else(|| {
+            let folder = Some(item.folder()).filter(|&d| tree.is_live(d));
+            std::iter::successors(folder, |&d| tree.parent(d)).find_map(|d| self.items.get(&Item::Dir(d)).copied())
+        })
+    }
+
+    /// What becomes of `item`: with a folder it is in, too.
+    pub fn fate(&self, tree: &Tree, item: Item) -> Option<Fate> {
+        self.on(tree, item).flatten()
+    }
+
+    /// Whether `item` is acted on, or is in, or holds, what is.
+    pub fn overlap(&self, tree: &Tree, item: Item) -> bool {
+        self.on(tree, item).is_some() || matches!(item, Item::Dir(d) if self.above.contains(&d))
+    }
+}
+
+/// What was asked for is all acted on already: opens the list, which shows
+/// how far it has got, saying why.
+pub fn already(app: &mut App) {
+    info!("no dialog opened: all it would ask about is being deleted or replaced, waits to be, or holds what is");
+    app.say(app.words.queue.taken);
+    app.overlay = Some(Overlay::Queue { row: 0, taken: true });
+}
+
+/// What `job` acts on is out of the user's hands: no longer marked, so the
+/// next key acts on what is marked, or chosen, after it.
+fn hand_over(app: &mut App, job: &Queued) {
+    let mut marks = std::mem::take(&mut app.marks);
+    if let Some(tree) = app.tree() {
+        let mut claims = Claims::default();
+        claims.add(tree, job.changes(), Some(Fate::Waiting));
+        marks.retain(|&m| claims.fate(tree, m).is_none());
+    }
+    // A Trash folder it empties stays, and was asked about by its contents.
+    if let Queued::Delete { summary, .. } = job {
+        marks.retain(|m| !summary.emptied.contains(m));
+    }
+    app.marks = marks;
+}
+
 /// Starts `job` at once, or, with another under way or waiting, has it
 /// wait its turn, saying so.
 pub fn start_or_queue(app: &mut App, job: Queued) {
+    hand_over(app, &job);
     if !app.job_running() && app.queued.is_empty() {
         job.start(app);
         return;
@@ -164,19 +297,9 @@ pub fn call_off(app: &mut App) {
     }
 }
 
-/// Whether `a` and `b` act on the same: the same item, or one inside the
-/// other, a folder.
-pub fn overlap(tree: &tss_tree::Tree, a: Item, b: Item) -> bool {
-    let inside = |item: Item, outer: Item| match outer {
-        Item::Dir(d) => tree.is_live(d) && tree.is_live(item.folder()) && tree.is_within(item.folder(), d),
-        Item::File { .. } => false,
-    };
-    a == b || inside(a, b) || inside(b, a)
-}
-
 /// What a key does while the list is open, the cursor on waiting job
 /// `row`.
-pub fn key(app: &mut App, row: usize, action: Option<Action>) {
+pub fn key(app: &mut App, row: usize, taken: bool, action: Option<Action>) {
     let last = app.queued.len().saturating_sub(1);
     let mut row = row.min(last);
     match action {
@@ -196,12 +319,13 @@ pub fn key(app: &mut App, row: usize, action: Option<Action>) {
         }
         _ => {}
     }
-    app.overlay = Some(Overlay::Queue { row });
+    app.overlay = Some(Overlay::Queue { row, taken });
 }
 
 /// Draws the list over `area`, the cursor on waiting job `row`: the one
-/// under way first, as the status bar has it.
-pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
+/// under way first, as the status bar has it; above it, with `taken`, that
+/// what a key asked for is among them.
+pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize, taken: bool) {
     let th = &app.theme;
     let w = &app.words.queue;
     let r = panes::centred(area, 90, 20);
@@ -225,6 +349,15 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
     }
     let label = 11.min(list.width / 3);
     let mut y = list.y;
+    if taken {
+        for line in text::wrap(w.list_taken, usize::from(list.width)) {
+            if y < list.bottom() {
+                ui::put(buf, list.x, y, &line, list.width, Ink::new(th.warn, th.panel).bold());
+            }
+            y += 1;
+        }
+        y = (y + 1).min(list.bottom());
+    }
     if let Some(p) = under_way {
         let p = match app.stopping {
             true => tss_strings::fill(app.words.status.stopping, &[("job", &p)]),
