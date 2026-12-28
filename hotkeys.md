@@ -63,9 +63,9 @@ Press `?` in tss to search these shortcuts. Unlisted keys have no effect.
 | `n` | Sort by name. Press again to reverse the order. |
 | `C` | Sort by item count. Press again to reverse the order. |
 | `M` | Sort by modification date. Press again to reverse the order. |
-| `→`, `l` | Expand the selected group. |
+| `→`, `l` | Expand the selected group, or open the selected folder in ncdu. |
 | `←`, `h` | Collapse the selected group. From an item, move up to its group heading. |
-| `Enter` | Expand or collapse a group, or show the selected item in ncdu. |
+| `Enter` | Expand or collapse a group, open the selected folder in ncdu, or show the selected file there. |
 | `Space` | Mark or unmark the selected item or group, then move down one row. |
 | `S` | Mark all suggested items. |
 | `d` | Recheck marked items and move them to the Trash. If nothing is marked, use the selected item. |
@@ -87,7 +87,7 @@ Marks carry over to every tab. You can't mark protected items or items that requ
 | `M` | Sort by modification date. Press again to reverse the order. |
 | `Enter` | Show or hide a group's copies. |
 | `Space` | Mark or unmark the selected copy or all eligible copies in the group, then move down one row. |
-| `→`, `l` | Expand the selected group. |
+| `→`, `l` | Expand the selected group, or show the selected copy in ncdu. |
 | `←`, `h` | Collapse the group from its heading or any of its copies. |
 | `p` | Pause or resume reading files. |
 | `R` | Set the selected copy's parent folder as a reference folder. tss treats its files as originals and never suggests removing them. |

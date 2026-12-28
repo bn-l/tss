@@ -653,13 +653,14 @@ pub fn act(app: &mut App, action: Action) {
         return;
     }
     match action {
-        Action::Expand => {
-            if let Some(Row::Group(g)) = s.row()
-                && !s.open(g)
-            {
-                s.toggle(g);
+        Action::Expand => match s.row() {
+            Some(Row::Group(g)) if !s.open(g) => s.toggle(g),
+            Some(Row::Item(i)) => {
+                let item = s.items()[i].item();
+                show(app, item);
             }
-        }
+            _ => {}
+        },
         Action::Parent => match s.row() {
             Some(Row::Group(g)) if s.open(g) => s.toggle(g),
             Some(Row::Group(Group::Category(level, _))) => {
@@ -707,8 +708,9 @@ pub fn under_cursor(app: &mut App) -> Vec<Item> {
     }
 }
 
-/// Shows `item` on the ncdu tab, chosen in its folder.
-fn show(app: &mut App, item: Item) {
+/// Opens `item` on the ncdu tab: a folder, on what it holds; a file, chosen
+/// in its folder.
+pub(crate) fn show(app: &mut App, item: Item) {
     let Some(tree) = app.tree() else {
         return;
     };
@@ -716,12 +718,11 @@ fn show(app: &mut App, item: Item) {
         app.say(app.words.smart.gone);
         return;
     }
-    let dir = match item {
-        Item::Dir(d) => tree.parent(d).unwrap_or(d),
-        Item::File { dir, .. } => dir,
-    };
     app.tab = Tab::Ncdu;
-    app.open(dir, Some(item));
+    match item {
+        Item::Dir(d) => app.open(d, None),
+        Item::File { dir, .. } => app.open(dir, Some(item)),
+    }
 }
 
 /// Why a match can't be ticked, said as the status bar says it.

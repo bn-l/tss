@@ -527,19 +527,25 @@ fn y_copies_the_chosen_match_s_path_or_its_category_s_and_capital_y_the_folder_h
 }
 
 #[test]
-fn enter_on_an_item_shows_it_chosen_on_the_ncdu_tab() {
-    // Arrange
-    let home = home();
-    let mut app = app(&home, Options::default());
-    choose_item(&mut app, &home, "proj/node_modules");
-    let modules = item(&app, &home, "proj/node_modules");
-    let proj = app.tree().and_then(|t| t.parent(modules.folder())).expect("its folder");
+fn enter_right_and_l_on_a_folder_open_it_on_the_ncdu_tab_and_left_goes_up_from_it() {
+    for key in [KeyCode::Enter, KeyCode::Right, KeyCode::Char('l')] {
+        // Arrange
+        let home = home();
+        let mut app = app(&home, Options::default());
+        choose_item(&mut app, &home, "proj/node_modules");
+        let modules = item(&app, &home, "proj/node_modules");
+        let proj = app.tree().and_then(|t| t.parent(modules.folder())).expect("its folder");
 
-    // Act
-    press(&mut app, KeyCode::Enter);
+        // Act
+        press(&mut app, key);
+        let inside = (app.tab, app.cwd, text(&frame(&mut app)));
+        press(&mut app, KeyCode::Left);
 
-    // Assert
-    assert_eq!((app.tab, app.cwd, app.selected), (Tab::Ncdu, proj, Some(modules)));
+        // Assert: what it holds is listed; then the folder above, on it.
+        assert_eq!((inside.0, inside.1), (Tab::Ncdu, modules.folder()), "{key:?}");
+        assert!(inside.2.contains("x/"), "{key:?}: {}", inside.2);
+        assert_eq!((app.cwd, app.selected), (proj, Some(modules)), "{key:?}");
+    }
 }
 
 #[test]

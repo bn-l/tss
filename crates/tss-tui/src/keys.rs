@@ -374,7 +374,7 @@ pub static ROWS: &[Row] = &[
     row(Scope::Smart, BY_ITEMS, |w| w.keys.sort_items),
     row(Scope::Smart, BY_MODIFIED, |w| w.keys.sort_modified),
     row(Scope::Smart, &[(Code(K::Right), A::Expand), (C('l'), A::Expand)], |w| {
-        w.keys.open_group
+        w.keys.open_group_or_folder
     }),
     row(Scope::Smart, &[(Code(K::Left), A::Parent), (C('h'), A::Parent)], |w| {
         w.keys.close_group
@@ -400,7 +400,7 @@ pub static ROWS: &[Row] = &[
     row(
         Scope::Duplicates,
         &[(Code(K::Right), A::Expand), (C('l'), A::Expand)],
-        |w| w.keys.open_group,
+        |w| w.keys.open_group_or_copy,
     ),
     row(
         Scope::Duplicates,

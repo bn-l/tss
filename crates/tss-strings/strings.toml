@@ -49,6 +49,9 @@ catching_up_check = "⟳ catching up on the last {age}"
 # only in the folders on screen.
 live = "● live"
 live_here = "● live: the folders on screen"
+# The system lost track of some changes: until everything is scanned again,
+# which waits a while after the last such scan, some sizes may be old.
+behind = "○ missed changes, rescanning soon"
 # How many items the folder scanned holds, once the scan is done.
 items = "{count} items"
 # How many items are marked, and their size, as deleting them counts
@@ -93,7 +96,7 @@ smart = [
     "`d` trash",
     "`D` delete",
     "`S` suggested",
-    "`↵` show",
+    "`↵` open",
     "`?` help",
     "`y` copy",
     "`s n C M` sort",
@@ -289,9 +292,9 @@ retry = "Retry the selected item."
 # The Smart tab: its heading, the note under it, then its keys.
 smart = "Smart"
 smart_note = "Marks carry over to every tab. You can't mark protected items or items that require their own cleanup tool. Before deleting anything, tss checks again whether Git tracks it or the program that uses it is running."
-open_group = "Expand the selected group."
+open_group_or_folder = "Expand the selected group, or open the selected folder in ncdu."
 close_group = "Collapse the selected group. From an item, move up to its group heading."
-show_or_open = "Expand or collapse a group, or show the selected item in ncdu."
+show_or_open = "Expand or collapse a group, open the selected folder in ncdu, or show the selected file there."
 tick = "Mark or unmark the selected item or group, then move down one row."
 tick_suggested = "Mark all suggested items."
 delete_ticked = "Recheck marked items and move them to the Trash. If nothing is marked, use the selected item."
@@ -300,6 +303,7 @@ delete_ticked_for_good = "Recheck marked items before deleting them permanently.
 duplicates = "Duplicates"
 duplicates_note = "The star (★) marks the original in each group. All other files or folders in the group are copies. If you've marked any items, `d`, `D`, `c` and `L` apply to those marks instead of the current selection."
 expand = "Show or hide a group's copies."
+open_group_or_copy = "Expand the selected group, or show the selected copy in ncdu."
 mark_copies = "Mark or unmark the selected copy or all eligible copies in the group, then move down one row."
 close_copies = "Collapse the group from its heading or any of its copies."
 pause = "Pause or resume reading files."
