@@ -32,6 +32,17 @@ pub(crate) struct Patterns {
     folder_paths: GlobSet,
 }
 
+/// A folder's path below the root, in lower case: worked out once for all
+/// its files.
+#[derive(Debug)]
+pub(crate) struct FolderPath(Vec<u8>);
+
+impl FolderPath {
+    pub fn of(path: &[u8]) -> FolderPath {
+        FolderPath(folded(path).into_owned())
+    }
+}
+
 /// A pattern that doesn't compile, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Invalid {
@@ -116,14 +127,14 @@ impl Patterns {
 
     /// Whether the file `name`, in the folder at `dir` below the root,
     /// matches a file's pattern. `dir` is there when [`Patterns::needs_paths`].
-    pub fn file(&self, name: &[u8], dir: Option<&[u8]>) -> bool {
+    pub fn file(&self, name: &[u8], dir: Option<&FolderPath>) -> bool {
         let name = folded(name);
         if self.names.is_match_candidate(&Candidate::from_bytes(&name)) {
             return true;
         }
         match dir {
             Some(dir) if !self.paths.is_empty() => {
-                let path = join(&folded(dir), &name);
+                let path = join(&dir.0, &name);
                 self.paths.is_match_candidate(&Candidate::from_bytes(&path))
             }
             _ => false,

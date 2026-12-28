@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 use tss_tree::{DirId, File, Stats, Tree};
 
+use crate::patterns::FolderPath;
 use crate::{Matcher, Within};
 
 /// Files tested together, at most: a folder of ten million files is
@@ -132,8 +133,8 @@ impl Filtered {
                 if stop() {
                     return (i, Sums::default());
                 }
-                let path = needs_paths.then(|| path_below_root(tree, order[i]));
-                let kept = files_kept(tree, &matcher, order[i], start..end, within[i], path.as_deref());
+                let path = needs_paths.then(|| FolderPath::of(&path_below_root(tree, order[i])));
+                let kept = files_kept(tree, &matcher, order[i], start..end, within[i], path.as_ref());
                 (i, kept)
             })
             .collect();
@@ -285,9 +286,12 @@ impl Filtered {
         if within.excluded {
             return Sums::default();
         }
-        let path = self.matcher.needs_paths().then(|| path_below_root(tree, dir));
+        let path = self
+            .matcher
+            .needs_paths()
+            .then(|| FolderPath::of(&path_below_root(tree, dir)));
         let n = tree.file_count(dir) as u32;
-        files_kept(tree, &self.matcher, dir, 0..n, within, path.as_deref())
+        files_kept(tree, &self.matcher, dir, 0..n, within, path.as_ref())
     }
 
     /// Folders whose sums were worked out, over this view's life.
@@ -327,7 +331,7 @@ impl Matcher {
         InDir {
             matcher: self,
             within,
-            path: self.needs_paths().then(|| join_names(tree, &chain)),
+            path: self.needs_paths().then(|| FolderPath::of(&join_names(tree, &chain))),
         }
     }
 }
@@ -337,13 +341,13 @@ impl Matcher {
 pub struct InDir<'a> {
     matcher: &'a Matcher,
     within: Within,
-    path: Option<Vec<u8>>,
+    path: Option<FolderPath>,
 }
 
 impl InDir<'_> {
     /// Whether the filter keeps `file`.
     pub fn keeps(&self, file: &File<'_>) -> bool {
-        self.matcher.keeps(self.within, self.path.as_deref(), file)
+        self.matcher.keeps(self.within, self.path.as_ref(), file)
     }
 }
 
@@ -355,7 +359,7 @@ fn files_kept(
     dir: DirId,
     places: std::ops::Range<u32>,
     within: Within,
-    path: Option<&[u8]>,
+    path: Option<&FolderPath>,
 ) -> Sums {
     let mut s = Sums::default();
     if matcher.needs_names() {

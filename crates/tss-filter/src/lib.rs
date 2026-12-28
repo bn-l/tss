@@ -16,7 +16,7 @@ mod patterns;
 
 pub use class::FileClass;
 pub use filtered::{Changed, Filtered, InDir, Sums};
-use patterns::Patterns;
+use patterns::{FolderPath, Patterns};
 use tss_strings::{STRINGS, fill};
 use tss_tree::{File, FileKind, Stats};
 
@@ -162,7 +162,7 @@ impl Matcher {
 
     /// Whether `file`, in a folder `within` says that of, at `dir` below the
     /// root, passes. `dir` is there when [`Matcher::needs_paths`].
-    pub(crate) fn keeps(&self, within: Within, dir: Option<&[u8]>, file: &File<'_>) -> bool {
+    pub(crate) fn keeps(&self, within: Within, dir: Option<&FolderPath>, file: &File<'_>) -> bool {
         self.keeps_stats(within, &file.stats()) && self.keeps_name(within, dir, file.kind, &file.name)
     }
 
@@ -176,7 +176,7 @@ impl Matcher {
 
     /// The tests of a file's name: its type and the patterns. Without
     /// [`Matcher::needs_names`], none reads `name`.
-    pub(crate) fn keeps_name(&self, within: Within, dir: Option<&[u8]>, kind: FileKind, name: &[u8]) -> bool {
+    pub(crate) fn keeps_name(&self, within: Within, dir: Option<&FolderPath>, kind: FileKind, name: &[u8]) -> bool {
         if let Some(class) = self.class {
             let is = match kind {
                 FileKind::File => FileClass::from_name(name),
@@ -210,7 +210,7 @@ pub fn parse_age(text: &str) -> Result<u32, String> {
     let n: f64 = number
         .parse()
         .map_err(|_| fill(STRINGS.values.not_age, &[("value", &format!("{text:?}"))]))?;
-    let days = match unit.trim() {
+    let days = match &*unit.trim().to_ascii_lowercase() {
         "d" | "day" | "days" => 1.0,
         "w" | "week" | "weeks" => 7.0,
         "mo" | "month" | "months" => 365.25 / 12.0,
@@ -221,7 +221,10 @@ pub fn parse_age(text: &str) -> Result<u32, String> {
                 &[("value", &format!("{text:?}"))],
             ));
         }
-        u => return Err(fill(STRINGS.values.not_age_unit, &[("value", &format!("{u:?}"))])),
+        _ => {
+            let unit = format!("{:?}", unit.trim());
+            return Err(fill(STRINGS.values.not_age_unit, &[("value", &unit)]));
+        }
     };
     if !n.is_finite() || n < 0.0 {
         return Err(fill(STRINGS.values.not_age, &[("value", &format!("{text:?}"))]));

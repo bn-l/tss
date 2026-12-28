@@ -26,7 +26,11 @@ fn file(name: &[u8], allocated: u64, mtime: i64) -> File<'_> {
 
 fn keeps(filter: &Filter, name: &[u8], dir: &[u8]) -> bool {
     let m = filter.compile(NOW).expect("valid patterns");
-    m.keeps(Within::default(), Some(dir), &file(name, 4096, NOW - 1))
+    m.keeps(
+        Within::default(),
+        Some(&FolderPath::of(dir)),
+        &file(name, 4096, NOW - 1),
+    )
 }
 
 #[test]
@@ -149,13 +153,16 @@ fn size_age_and_type_each_must_pass() {
 fn ages_read_in_days_weeks_months_and_years() {
     // Arrange
     let texts = ["30d", "2w", "6mo", "1y", "5y", "1.5y"];
+    let shouted = ["30D", "2 Weeks", "6MO", "1Y", "5 YEARS", "1.5Y"];
 
     // Act
-    let got: Vec<u32> = texts.iter().map(|t| parse_age(t).expect(t)).collect();
+    let days = |texts: [&str; 6]| texts.map(|t| parse_age(t).expect(t));
+    let got = [days(texts), days(shouted)];
 
-    // Assert: the same as the drawer's steps.
-    assert_eq!(got, [30, 14, 182, 365, 1826, 547]);
-    for bad in ["30", "3m", "", "d", "-1d"] {
+    // Assert: the same as the drawer's steps, in small letters or capitals;
+    // `M` is no month, as `m` isn't.
+    assert_eq!(got, [[30, 14, 182, 365, 1826, 547]; 2]);
+    for bad in ["30", "3m", "3M", "", "d", "D", "-1d"] {
         assert!(parse_age(bad).is_err(), "{bad:?} read as an age");
     }
 }
