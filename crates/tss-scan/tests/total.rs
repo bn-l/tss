@@ -125,3 +125,18 @@ fn estimate_on_native_backend_is_accurate_not_2000x_too_low() {
         "native estimate {bytes} is nowhere near true allocated bytes {expected}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn the_top_of_a_drive_is_measured_by_what_the_drive_holds_and_a_folder_on_it_is_not() {
+    // Arrange
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let top = dir.path().ancestors().last().expect("the drive");
+
+    // Act
+    let (drive, folder) = (volume(top), volume(dir.path()));
+
+    // Assert
+    assert!(drive.is_some_and(|bytes| bytes > 1 << 20), "{drive:?}");
+    assert_eq!(folder, None);
+}

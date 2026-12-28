@@ -123,9 +123,11 @@ impl Bulk {
 
 impl Backend for Bulk {
     type Dir = OwnedFd;
-    /// Nothing: `getattrlistbulk` reads on from the handle's own offset,
-    /// which only the worker listing the directory moves.
-    type Listing = ();
+    /// Where in [`Targets`] the folder is, if a firmlink leads into it:
+    /// asked once a folder, not once a batch. Nothing else is kept, as
+    /// `getattrlistbulk` reads on from the handle's own offset, which only
+    /// the worker listing the directory moves.
+    type Listing = Option<(u64, u64)>;
 
     fn open_root(&self, path: &Path) -> io::Result<(OwnedFd, RawEntry)> {
         let dir = crate::backend::open_dir(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC)?;
@@ -149,12 +151,16 @@ impl Backend for Bulk {
         Ok(from_stat(&rustix::fs::statat(dir, name, AtFlags::empty())?))
     }
 
-    fn list(&self, _dir: &OwnedFd) -> io::Result<()> {
-        Ok(())
+    fn list(&self, dir: &OwnedFd) -> io::Result<Self::Listing> {
+        let Some(targets) = self.firmlinked.get().filter(|t| !t.is_empty()) else {
+            return Ok(None);
+        };
+        let folder = rustix::fs::fstat(dir).ok().map(|st| (dev(st.st_dev), st.st_ino));
+        Ok(folder.filter(|f| targets.contains_key(f)))
     }
 
-    fn read_batch(&self, dir: &OwnedFd, _listing: &mut (), out: &mut EntryBatch) -> io::Result<bool> {
-        let firmlinked = self.firmlinks_in(dir);
+    fn read_batch(&self, dir: &OwnedFd, listing: &mut Self::Listing, out: &mut EntryBatch) -> io::Result<bool> {
+        let firmlinked = self.firmlinks_in(*listing);
         FILLED.with_borrow_mut(|buf| {
             let request = if self.exclusive { &EXCLUSIVE } else { &REQUEST };
             let Some(records) = bulk::read(dir.as_fd(), request, buf)? else {
@@ -174,7 +180,7 @@ impl Backend for Bulk {
                         own_sizes(dir, e.name, entry)
                     }
                     Some(entry) => entry,
-                    None => stat_instead(dir, e.name),
+                    None => stat_instead(dir, e.name, e.kind),
                 };
                 if entry.kind == EntryKind::Dir && firmlinked.iter().any(|name| **name == *e.name) {
                     entry.flags.insert(EntryFlags::FIRMLINKED);
@@ -191,15 +197,11 @@ impl Backend for Bulk {
 }
 
 impl Bulk {
-    /// The names of the firmlinks' targets that `dir` holds: none, unless
+    /// The names of the firmlinks' targets that `folder` holds: none, unless
     /// the scan started at `/`.
-    fn firmlinks_in(&self, dir: &OwnedFd) -> &[Box<[u8]>] {
-        let Some(targets) = self.firmlinked.get().filter(|t| !t.is_empty()) else {
-            return &[];
-        };
-        rustix::fs::fstat(dir)
-            .ok()
-            .and_then(|st| targets.get(&(dev(st.st_dev), st.st_ino)))
+    fn firmlinks_in(&self, folder: Option<(u64, u64)>) -> &[Box<[u8]>] {
+        folder
+            .and_then(|f| self.firmlinked.get()?.get(&f))
             .map_or(&[], Vec::as_slice)
     }
 }
@@ -237,12 +239,7 @@ fn targets(list: &str, data: &Path) -> Targets {
 /// sizes aren't asked for, so they are 0 here. With `exclusive`, a file's
 /// size on disk is its private size, where the record has one.
 fn raw(e: &bulk::Entry<'_>, exclusive: bool) -> Option<RawEntry> {
-    let kind = match e.kind? {
-        Kind::File => EntryKind::File,
-        Kind::Dir => EntryKind::Dir,
-        Kind::Symlink => EntryKind::Symlink,
-        Kind::Other => EntryKind::Other,
-    };
+    let kind = kind(e.kind?);
     if let Some(code) = e.error {
         return Some(RawEntry::failed(kind, &io::Error::from_raw_os_error(code as i32)));
     }
@@ -275,6 +272,15 @@ fn raw(e: &bulk::Entry<'_>, exclusive: bool) -> Option<RawEntry> {
     })
 }
 
+fn kind(k: Kind) -> EntryKind {
+    match k {
+        Kind::File => EntryKind::File,
+        Kind::Dir => EntryKind::Dir,
+        Kind::Symlink => EntryKind::Symlink,
+        Kind::Other => EntryKind::Other,
+    }
+}
+
 /// `entry`, a directory in `dir`, with its own sizes. If they can't be
 /// read, it keeps none: opening it reports what's wrong.
 fn own_sizes(dir: &OwnedFd, name: &[u8], entry: RawEntry) -> RawEntry {
@@ -294,8 +300,11 @@ fn own_sizes(dir: &OwnedFd, name: &[u8], entry: RawEntry) -> RawEntry {
 }
 
 /// Reads an entry of `dir` whose record left something out, with
-/// `fstatat`.
-fn stat_instead(dir: &OwnedFd, name: &[u8]) -> RawEntry {
+/// `fstatat`: of kind `said`, if the record told that much. A folder on
+/// another device than `dir` is where a disk is mounted. No file system
+/// that leaves something out shares files' data, so there is no private
+/// size to ask for.
+fn stat_instead(dir: &OwnedFd, name: &[u8], said: Option<Kind>) -> RawEntry {
     STAT_INSTEAD.fetch_add(1, Ordering::Relaxed);
     if !FELL_BACK.swap(true, Ordering::Relaxed) {
         // Which kind of file system, not where: the log names no folder.
@@ -314,8 +323,14 @@ fn stat_instead(dir: &OwnedFd, name: &[u8]) -> RawEntry {
         );
     }
     match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => from_stat(&st),
-        Err(e) => RawEntry::failed(EntryKind::Other, &e.into()),
+        Ok(st) => {
+            let mut entry = from_stat(&st);
+            if entry.kind == EntryKind::Dir && rustix::fs::fstat(dir).is_ok_and(|d| d.st_dev != st.st_dev) {
+                entry.flags.insert(EntryFlags::MOUNT_POINT);
+            }
+            entry
+        }
+        Err(e) => RawEntry::failed(said.map_or(EntryKind::Other, kind), &e.into()),
     }
 }
 

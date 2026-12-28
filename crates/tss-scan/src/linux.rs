@@ -78,6 +78,8 @@ thread_local! {
 pub struct Getdents {
     /// Devices where `O_NOATIME` was refused.
     refused: RwLock<HashSet<u64>>,
+    /// Whether any has been, so that nobody waits for the lock until then.
+    any_refused: AtomicBool,
     /// The root is on a spinning disk, so each block is stat'ed in inode
     /// order, which follows the disk's inode table instead of the hash
     /// order ext4 lists names in (plan, section 4.3).
@@ -157,11 +159,14 @@ impl Backend for Getdents {
             flags |= OFlags::NOFOLLOW;
         }
         let open = |flags| crate::backend::uninterrupted(|| rustix::fs::openat(&parent.fd, name, flags, Mode::empty()));
-        let refused = self
-            .refused
-            .read()
-            .expect("no thread panics holding it")
-            .contains(&device);
+        // Asked at every folder opened, on every thread: the lock is taken
+        // only once some mount has refused.
+        let refused = self.any_refused.load(Ordering::Acquire)
+            && self
+                .refused
+                .read()
+                .expect("no thread panics holding it")
+                .contains(&device);
         let fd = if refused {
             open(flags)?
         } else {
@@ -173,6 +178,7 @@ impl Backend for Getdents {
                         .expect("no thread panics holding it")
                         .insert(device)
                     {
+                        self.any_refused.store(true, Ordering::Release);
                         info!(
                             device,
                             "O_NOATIME refused on a mount not ours; opening without it there"
@@ -258,21 +264,27 @@ impl Backend for Getdents {
     }
 
     fn stat_batch(&self, dir: &Dir, batch: &mut EntryBatch) -> io::Result<()> {
-        let mut order: Vec<usize> = (0..batch.len())
-            .filter(|&i| {
-                let e = &batch.entries()[i];
-                e.error == 0 && !e.flags.contains(EntryFlags::STATTED)
-            })
-            .collect();
-        if self.by_inode.load(Ordering::Relaxed) {
-            order.sort_by_key(|&i| batch.entries()[i].inode);
-        }
-        for i in order {
+        let wanted = |batch: &EntryBatch, i: usize| {
+            let e = &batch.entries()[i];
+            e.error == 0 && !e.flags.contains(EntryFlags::STATTED)
+        };
+        let read = |batch: &mut EntryBatch, i: usize| {
             let mut entry = stat(dir, batch.name(i), batch.entries()[i].kind);
             if self.exclusive && entry.kind == EntryKind::File && entry.allocated > 0 {
                 entry.allocated = exclusive(dir, batch.name(i)).map_or(entry.allocated, |own| own.min(entry.allocated));
             }
             batch.entries_mut()[i] = entry;
+        };
+        if self.by_inode.load(Ordering::Relaxed) {
+            let mut order: Vec<usize> = (0..batch.len()).filter(|&i| wanted(batch, i)).collect();
+            order.sort_by_key(|&i| batch.entries()[i].inode);
+            order.into_iter().for_each(|i| read(batch, i));
+        } else {
+            for i in 0..batch.len() {
+                if wanted(batch, i) {
+                    read(batch, i);
+                }
+            }
         }
         Ok(())
     }

@@ -147,9 +147,9 @@ fn a_child_is_opened_through_its_parent_and_never_through_a_link() {
     );
 
     // Assert
-    bulk.list(&b).expect("list");
+    let mut listing = bulk.list(&b).expect("list");
     let mut batch = EntryBatch::default();
-    while bulk.read_batch(&b, &mut (), &mut batch).expect("read") {}
+    while bulk.read_batch(&b, &mut listing, &mut batch).expect("read") {}
     assert_eq!(batch.iter().map(|(n, _)| n).collect::<Vec<_>>(), [b"deep.txt"]);
     assert!(through_link.is_err(), "a link was followed");
 }
@@ -234,4 +234,51 @@ fn a_backend_reading_below_a_scan_of_the_root_marks_the_firmlinks_targets_as_tha
     // Assert
     assert!(marked(&below_root));
     assert!(!marked(&below_home));
+}
+
+#[test]
+fn an_entry_read_by_itself_is_a_mount_point_where_a_disk_is_and_keeps_its_kind_when_it_cant_be_read() {
+    // Arrange: a folder with a disk mounted in it, a plain folder and a
+    // file beside that.
+    let tmp = tempfile::tempdir().expect("temporary folder");
+    let (image, at) = (tmp.path().join("disk.dmg"), tmp.path().join("disk"));
+    std::fs::create_dir(&at).expect("a folder");
+    std::fs::create_dir(tmp.path().join("plain")).expect("a folder");
+    std::fs::write(tmp.path().join("file"), b"bytes").expect("a file");
+    let hdiutil = |args: &[&std::ffi::OsStr]| {
+        std::process::Command::new("hdiutil")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let word = std::ffi::OsStr::new;
+    assert!(hdiutil(&[
+        word("create"),
+        word("-size"),
+        word("4m"),
+        word("-fs"),
+        word("HFS+"),
+        word("-layout"),
+        word("NONE"),
+        image.as_os_str(),
+    ]));
+    assert!(hdiutil(&[
+        word("attach"),
+        word("-nobrowse"),
+        word("-mountpoint"),
+        at.as_os_str(),
+        image.as_os_str(),
+    ]));
+    let (dir, _) = Bulk::default().open_root(tmp.path()).expect("open");
+
+    // Act
+    let marked = [b"disk".as_slice(), b"plain", b"file"]
+        .map(|name| stat_instead(&dir, name, None).flags.contains(EntryFlags::MOUNT_POINT));
+    let gone = [Some(Kind::Dir), Some(Kind::Symlink), None].map(|said| stat_instead(&dir, b"gone", said).kind);
+    hdiutil(&[word("detach"), word("-force"), at.as_os_str()]);
+
+    // Assert
+    assert_eq!(marked, [true, false, false]);
+    assert_eq!(gone, [EntryKind::Dir, EntryKind::Symlink, EntryKind::Other]);
 }

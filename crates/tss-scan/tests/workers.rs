@@ -1039,6 +1039,81 @@ fn stuck_stat_task_is_abandoned_and_scan_finishes_cleanly() {
     assert!(timed_out >= 1);
 }
 
+/// [`MemFs`], counting the batches read.
+struct Reads {
+    fs: MemFs,
+    batches: Arc<AtomicUsize>,
+}
+
+impl Backend for Reads {
+    type Dir = MemDir;
+    type Listing = MemListing;
+
+    fn open_root(&self, path: &Path) -> io::Result<(MemDir, RawEntry)> {
+        self.fs.open_root(path)
+    }
+    fn open_child(&self, parent: &MemDir, child: Child<'_>) -> io::Result<MemDir> {
+        self.fs.open_child(parent, child)
+    }
+    fn follow(&self, dir: &MemDir, name: &[u8]) -> io::Result<RawEntry> {
+        self.fs.follow(dir, name)
+    }
+    fn list(&self, dir: &MemDir) -> io::Result<MemListing> {
+        self.fs.list(dir)
+    }
+    fn read_batch(&self, dir: &MemDir, l: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
+        self.batches.fetch_add(1, Ordering::Relaxed);
+        self.fs.read_batch(dir, l, out)
+    }
+    fn stat_batch(&self, dir: &MemDir, batch: &mut EntryBatch) -> io::Result<()> {
+        self.fs.stat_batch(dir, batch)
+    }
+}
+
+#[test]
+fn a_folder_given_up_on_while_it_is_still_being_listed_is_read_no_further_and_the_scan_stays_done() {
+    // Arrange: a wide folder scanned by one worker, part way through its
+    // listing, blocks of it handed off, when it is given up on, as when
+    // another worker is stuck on one of those blocks.
+    let sim = wide_tree(11, 60_000);
+    let batches = Arc::new(AtomicUsize::new(0));
+    let scan = Scan::new(
+        Reads {
+            fs: MemFs::new(Arc::clone(&sim)).names_first().rooted_at(widest(&sim)),
+            batches: Arc::clone(&batches),
+        },
+        PathBuf::from("/"),
+        ScanOptions::default(),
+    );
+    let read = || batches.load(Ordering::Relaxed);
+    let mut worker = scan.worker(1);
+    let mut log = Vec::new();
+    while read() < 4 {
+        assert_ne!(worker.step(&scan, &mut |m| log.push(m)), tss_scan::Step::Done);
+    }
+    let before = read();
+    assert!(scan.skip(DirId::ROOT, Operation::Stat, &mut |m| log.push(m)));
+
+    // Act
+    let mut steps = 0;
+    while worker.step(&scan, &mut |m| log.push(m)) != tss_scan::Step::Done {
+        steps += 1;
+        assert!(steps < 10_000, "the scan ends");
+    }
+
+    // Assert: nothing more was read of it, and nothing said of it after the
+    // close that gave it up.
+    assert_eq!(read(), before);
+    assert!(scan.is_done());
+    assert!(
+        matches!(log.last(), Some(Message::Close { dir: DirId::ROOT, .. })),
+        "{} messages",
+        log.len()
+    );
+    let closes = log.iter().filter(|m| matches!(m, Message::Close { .. })).count();
+    assert_eq!(closes, 1);
+}
+
 #[test]
 fn replaced_worker_with_low_handle_cap_does_not_livelock() {
     // Arrange: one folder hangs on open, handle_cap = 1, 2 workers.

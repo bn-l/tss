@@ -58,10 +58,11 @@ pub fn volume(path: &Path) -> Option<u64> {
     Some(v.f_blocks.saturating_sub(v.f_bfree).saturating_mul(v.f_frsize))
 }
 
-/// Windows' volumes come with the native backend, in phase 8.
+/// On Windows, the top of a drive.
 #[cfg(not(unix))]
-pub fn volume(_path: &Path) -> Option<u64> {
-    None
+pub fn volume(path: &Path) -> Option<u64> {
+    let whole = std::path::absolute(path).ok()?;
+    whole.parent().is_none().then(|| tss_os::space::used(&whole)).flatten()
 }
 
 /// Estimates the bytes below `root`, walking for at most `budget` while

@@ -147,34 +147,31 @@ impl Lineage {
     /// The folders above `path`, the nearest first: a link to one of them
     /// from inside a folder scanned again is a loop, as it is in a scan of
     /// the whole tree, which has them above it.
-    fn above(path: &std::path::Path) -> Option<Arc<Lineage>> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            // Where it really is, through every link: a path through a
-            // link has above it, on the disk, folders its words don't name.
-            let whole = std::fs::canonicalize(path)
-                .or_else(|_| std::path::absolute(path))
-                .ok()?;
-            let mut up = None;
-            let mut folders: Vec<&std::path::Path> = whole.ancestors().skip(1).collect();
-            folders.reverse();
-            for folder in folders {
-                if let Ok(m) = std::fs::metadata(folder) {
-                    up = Some(Arc::new(Lineage {
-                        device: m.dev(),
-                        inode: m.ino(),
-                        up,
-                    }));
-                }
+    fn above<B: Backend>(path: &std::path::Path, backend: &B) -> Option<Arc<Lineage>> {
+        // Where it really is, through every link: a path through a link has
+        // above it, on the disk, folders its words don't name.
+        let whole = std::fs::canonicalize(path)
+            .or_else(|_| std::path::absolute(path))
+            .ok()?;
+        let identity = |folder: &std::path::Path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let _ = backend;
+                std::fs::metadata(folder).ok().map(|m| (m.dev(), m.ino()))
             }
-            up
+            // As the backend tells folders apart, which the system's own
+            // calls don't say in the same numbers.
+            #[cfg(not(unix))]
+            backend.open_root(folder).ok().map(|(_, e)| (e.device, e.inode))
+        };
+        let mut up = None;
+        let mut folders: Vec<&std::path::Path> = whole.ancestors().skip(1).collect();
+        folders.reverse();
+        for (device, inode) in folders.into_iter().filter_map(identity) {
+            up = Some(Arc::new(Lineage { device, inode, up }));
         }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            None
-        }
+        up
     }
 }
 
@@ -346,6 +343,9 @@ pub struct Scan<B: Backend> {
     /// them.
     stuck: AtomicUsize,
     workers: RwLock<Vec<Member<B::Dir>>>,
+    /// How many `workers` there are: each keeps a list of its own to steal
+    /// from, made again only when there are more.
+    made: AtomicUsize,
     /// Workers not currently abandoned in a hung syscall; used by `may_open`
     /// so abandoned workers never livelock handle-cap throttling.
     live_workers: AtomicUsize,
@@ -366,6 +366,8 @@ pub struct Scan<B: Backend> {
     /// this for reading, and giving one up holds it for writing, so nothing
     /// for a directory can follow the close that gives it up.
     skipped: RwLock<HashSet<DirId>>,
+    /// Whether any was, asked before each read without waiting on `skipped`.
+    any_skipped: AtomicBool,
     /// Directories being listed when the user's focus came to them: what
     /// they name goes first. Read after sending, never during, so whoever
     /// is sent to may move the focus.
@@ -402,6 +404,7 @@ impl<B: Backend> Scan<B> {
             openers: Mutex::new(HashMap::new()),
             stuck: AtomicUsize::new(0),
             workers: RwLock::new(Vec::new()),
+            made: AtomicUsize::new(0),
             live_workers: AtomicUsize::new(0),
             batches: Batches::new(SPARE_BATCHES),
             handles: Arc::new(AtomicUsize::new(0)),
@@ -412,6 +415,7 @@ impl<B: Backend> Scan<B> {
             entries: AtomicU64::new(0),
             folders: AtomicU64::new(0),
             skipped: RwLock::new(HashSet::new()),
+            any_skipped: AtomicBool::new(false),
             focused: RwLock::new(HashSet::new()),
         }
     }
@@ -519,6 +523,7 @@ impl<B: Backend> Scan<B> {
     /// nor does any other. False if it was given up on already.
     pub fn skip(&self, dir: DirId, operation: Operation, send: &mut dyn FnMut(Message)) -> bool {
         let mut skipped = self.skipped.write().expect("no worker panics holding the skipped");
+        self.any_skipped.store(true, Ordering::Release);
         if !skipped.insert(dir) {
             return false;
         }
@@ -551,6 +556,7 @@ impl<B: Backend> Scan<B> {
         self.live_workers.fetch_sub(1, Ordering::AcqRel);
         let first_skip = {
             let mut skipped = self.skipped.write().expect("no worker panics holding the skipped");
+            self.any_skipped.store(true, Ordering::Release);
             if skipped.insert(dir) {
                 send(Message::Close {
                     dir,
@@ -582,10 +588,12 @@ impl<B: Backend> Scan<B> {
     }
 
     fn is_skipped(&self, dir: DirId) -> bool {
-        self.skipped
-            .read()
-            .expect("no worker panics holding the skipped")
-            .contains(&dir)
+        self.any_skipped.load(Ordering::Acquire)
+            && self
+                .skipped
+                .read()
+                .expect("no worker panics holding the skipped")
+                .contains(&dir)
     }
 
     /// Runs `send` unless `dir` was given up on: if it ran, whether what
@@ -653,19 +661,21 @@ impl<B: Backend> Scan<B> {
     pub fn worker(&self, seed: u64) -> Worker<B> {
         let deque = Deque::new_lifo();
         let slot = Arc::new(Slot::default());
-        self.workers
-            .write()
-            .expect("no worker panics holding the list")
-            .push(Member {
+        {
+            let mut workers = self.workers.write().expect("no worker panics holding the list");
+            workers.push(Member {
                 stealer: deque.stealer(),
                 slot: Arc::clone(&slot),
             });
+            self.made.store(workers.len(), Ordering::Release);
+        }
         self.live_workers.fetch_add(1, Ordering::AcqRel);
         Worker {
             deque,
             current: None,
             batch: self.batches.take(),
             slot,
+            others: Vec::new(),
             seed: seed | 1,
             at_cap: false,
         }
@@ -731,6 +741,9 @@ pub struct Worker<B: Backend> {
     /// wait for their sizes, or a block being stat'ed.
     batch: EntryBatch,
     slot: Arc<Slot>,
+    /// What to steal from: every worker's queue, as many as there were when
+    /// it last looked.
+    others: Vec<Stealer<Task<B::Dir>>>,
     seed: u64,
     /// Counted among the workers waiting for a handle.
     at_cap: bool,
@@ -779,10 +792,15 @@ impl<B: Backend> Worker<B> {
         if let Some(task) = steal(|| scan.shared.steal_batch_and_pop(&self.deque)) {
             return Some(task);
         }
-        let workers = scan.workers.read().expect("no worker panics holding the list");
-        let n = workers.len();
+        // The scan's list is locked only when there are more workers, not at
+        // each look: with 48 idle, the lock itself is what they'd wait for.
+        if self.others.len() != scan.made.load(Ordering::Acquire) {
+            let workers = scan.workers.read().expect("no worker panics holding the list");
+            self.others = workers.iter().map(|m| m.stealer.clone()).collect();
+        }
+        let n = self.others.len();
         let start = self.random() as usize % n.max(1);
-        (0..n).find_map(|i| steal(|| workers[(start + i) % n].stealer.steal_batch_and_pop(&self.deque)))
+        (0..n).find_map(|i| steal(|| self.others[(start + i) % n].steal_batch_and_pop(&self.deque)))
     }
 
     /// True when this worker may open a directory now. At the cap on open
@@ -904,7 +922,7 @@ impl<B: Backend> Worker<B> {
                     lineage: scan.options.follow_symlinks.then(|| {
                         let up = match &from {
                             From::Parent { parent, .. } => parent.lineage.clone(),
-                            From::Root(path) => Lineage::above(path),
+                            From::Root(path) => Lineage::above(path, &scan.backend),
                         };
                         Arc::new(Lineage {
                             device: identity.0,
@@ -928,6 +946,13 @@ impl<B: Backend> Worker<B> {
     fn read(&mut self, scan: &Scan<B>, send: &mut dyn FnMut(Message)) {
         let cur = self.current.as_mut().expect("a directory being read");
         let dir = Arc::clone(&cur.dir);
+        // Given up on while another worker was stuck on a block of it:
+        // closed already, so the rest of it is read for nobody.
+        if scan.is_skipped(dir.id) {
+            self.batch.clear();
+            self.current = None;
+            return;
+        }
         let (read, abandoned) = call(&self.slot, dir.id, Operation::List, false, || {
             scan.backend.read_batch(&dir.handle, &mut cur.listing, &mut self.batch)
         });
@@ -954,9 +979,15 @@ impl<B: Backend> Worker<B> {
                     return;
                 }
             } else if self.batch.len() >= STAT_BLOCK {
+                // Given up on this moment, it may have been the scan's last,
+                // which is done then and takes no more tasks.
+                if !scan.one_more() {
+                    self.batch.clear();
+                    self.current = None;
+                    return;
+                }
                 let block = std::mem::replace(&mut self.batch, scan.batches.take());
                 dir.left.fetch_add(1, Ordering::AcqRel);
-                scan.outstanding.fetch_add(1, Ordering::AcqRel);
                 self.deque.push(Task::Stat { dir, block });
             }
             return;
