@@ -48,6 +48,26 @@ pub trait Backend: Send + Sync {
     fn stat_batch(&self, dir: &Self::Dir, batch: &mut EntryBatch) -> io::Result<()>;
 }
 
+/// Tries at a call the OS says was interrupted, at most: a file system that
+/// says so for ever mustn't hold a scan.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const TRIES: usize = 100;
+
+/// What `call` does, done again when the OS says it was interrupted
+/// (`EINTR`): on a busy Mac, opening a folder is, now and then, and nothing
+/// is wrong with the folder. Without it, a scan of the user's disk missed
+/// about 20 folders, others each time.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn uninterrupted<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> rustix::io::Result<T> {
+    for _ in 1..TRIES {
+        match call() {
+            Err(rustix::io::Errno::INTR) => std::thread::yield_now(),
+            done => return done,
+        }
+    }
+    call()
+}
+
 /// Opens folder `path` with `flags`, even one whose whole path is longer
 /// than the system takes in one call, as a folder deep enough is: then a
 /// folder at a time from the top, each inside the one above, following
@@ -61,7 +81,7 @@ pub trait Backend: Send + Sync {
 pub(crate) fn open_dir(path: &Path, flags: rustix::fs::OFlags) -> rustix::io::Result<std::os::fd::OwnedFd> {
     use rustix::fs::{CWD, Mode, OFlags};
     use std::path::Component;
-    match rustix::fs::open(path, flags, Mode::empty()) {
+    match uninterrupted(|| rustix::fs::open(path, flags, Mode::empty())) {
         Err(rustix::io::Errno::NAMETOOLONG) => {}
         opened => return opened,
     }
@@ -79,8 +99,8 @@ pub(crate) fn open_dir(path: &Path, flags: rustix::fs::OFlags) -> rustix::io::Re
     for (i, name) in names.iter().enumerate() {
         let how = if i + 1 == names.len() { flags } else { on_the_way };
         at = Some(match &at {
-            Some(above) => rustix::fs::openat(above, *name, how, Mode::empty())?,
-            None => rustix::fs::openat(CWD, *name, how, Mode::empty())?,
+            Some(above) => uninterrupted(|| rustix::fs::openat(above, *name, how, Mode::empty()))?,
+            None => uninterrupted(|| rustix::fs::openat(CWD, *name, how, Mode::empty()))?,
         });
     }
     at.ok_or(rustix::io::Errno::NOENT)
@@ -100,4 +120,33 @@ pub fn listing<B: Backend>(backend: &B, path: &std::path::Path) -> io::Result<(R
     while backend.read_batch(&dir, &mut position, &mut all)? {}
     backend.stat_batch(&dir, &mut all)?;
     Ok((own, all))
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use rustix::io::Errno;
+
+    use super::*;
+
+    #[test]
+    fn a_call_the_os_interrupts_is_made_again_any_other_error_is_said_and_one_always_interrupted_ends() {
+        // Arrange: how often each is interrupted, then what it gives.
+        for (interrupted, then, expected) in [
+            (0, Ok(7), Ok(7)),
+            (5, Ok(7), Ok(7)),
+            (2, Err(Errno::ACCESS), Err(Errno::ACCESS)),
+            (usize::MAX, Ok(7), Err(Errno::INTR)),
+        ] {
+            // Act
+            let mut calls = 0;
+            let got = uninterrupted(|| {
+                calls += 1;
+                if calls <= interrupted { Err(Errno::INTR) } else { then }
+            });
+
+            // Assert
+            assert_eq!(got, expected, "interrupted {interrupted} times");
+            assert_eq!(calls, interrupted.saturating_add(1).min(TRIES));
+        }
+    }
 }

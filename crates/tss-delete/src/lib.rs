@@ -257,10 +257,9 @@ impl Deleter {
     /// for `--recover` to finish or report. None if it can't be read.
     pub fn unfinished(&self) -> Option<usize> {
         self.journal
-            .interrupted()
+            .unfinished()
             .inspect_err(|e| warn!("can't read the journal of deletions: {e}"))
             .ok()
-            .map(|v| v.len())
     }
 
     /// Deletes each of `items` the way it says, as [`Deleter::delete`] does

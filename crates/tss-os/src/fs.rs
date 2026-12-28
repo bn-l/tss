@@ -36,7 +36,7 @@ pub fn write_atomic(path: &Path, write: impl FnOnce(&mut BufWriter<&File>) -> io
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let tmp = tempfile::Builder::new().prefix(".tss-tmp-").tempfile_in(parent)?;
+    let tmp = tempfile::Builder::new().prefix(UNFINISHED).tempfile_in(parent)?;
     let mut out = BufWriter::new(tmp.as_file());
     write(&mut out)?;
     out.flush()?;
@@ -58,6 +58,37 @@ pub fn write_atomic(path: &Path, write: impl FnOnce(&mut BufWriter<&File>) -> io
             Err(e) => return Err(e.error),
         }
     }
+}
+
+/// What [`write_atomic`] names a file until it is whole.
+pub const UNFINISHED: &str = ".tss-tmp-";
+
+/// A write untouched for this long was cut off: none under way waits so.
+const CUT_OFF_AFTER: std::time::Duration = std::time::Duration::from_secs(3_600);
+
+/// Removes from folder `dir` the files `torn` says by name are parts of
+/// writes, once they have been left alone for an hour: a crash, or a
+/// process ended part way, cut them off, and nothing else removes them.
+/// How many bytes they held.
+///
+/// # Errors
+///
+/// If `dir` can't be read, or one of them removed.
+pub fn remove_cut_off(dir: &Path, torn: impl Fn(&str) -> bool) -> io::Result<u64> {
+    let mut removed = 0;
+    for e in fs::read_dir(dir)?.filter_map(Result::ok) {
+        let Ok(meta) = e.metadata() else {
+            continue;
+        };
+        let left_alone = meta
+            .modified()
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > CUT_OFF_AFTER));
+        if meta.is_file() && left_alone && torn(&e.file_name().to_string_lossy()) {
+            fs::remove_file(e.path())?;
+            removed += meta.len();
+        }
+    }
+    Ok(removed)
 }
 
 /// Sets the time `path`, a file or a folder, was last modified. Windows

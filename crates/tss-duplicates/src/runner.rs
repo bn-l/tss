@@ -431,10 +431,21 @@ impl Finder {
 }
 
 impl Drop for Finder {
-    /// Stops the readers, and saves the hashes they found on a thread of
-    /// its own if [`Finder::save_cache`] was not already called.
+    /// Stops the readers. The hashes they found are saved as the last of
+    /// those holding the cache lets it go ([`HashCache`]), this on a thread
+    /// of its own in case it is the last: saved here while a reader still
+    /// had a file in hand, the whole cache was written twice, half a
+    /// gigabyte each time, and quitting could cut the second off.
     fn drop(&mut self) {
         self.control.stopped.store(true, Ordering::Release);
-        let _ = self.save_cache();
+        let Some(cache) = self.cache.take() else {
+            return;
+        };
+        let letting_go = std::thread::Builder::new()
+            .name("tss-hash-save".into())
+            .spawn(move || drop(cache));
+        if let Err(e) = letting_go {
+            warn!("can't save the hash cache on a thread of its own: {e}");
+        }
     }
 }

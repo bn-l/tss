@@ -26,8 +26,8 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use tracing::info;
@@ -76,10 +76,11 @@ type Targets = HashMap<(u64, u64), Vec<Box<[u8]>>>;
 
 /// The macOS backend. It returns sizes with the names, so `stat_batch` has
 /// nothing to do.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Bulk {
-    /// Set when the scan starts at `/`, or reads below it.
-    firmlinked: OnceLock<Targets>,
+    /// Set when the scan starts at `/`, or reads below it. Its clones share
+    /// it: they are read once, however many folders are read again.
+    firmlinked: Arc<OnceLock<Targets>>,
     /// Each file's size on disk is what it alone holds.
     exclusive: bool,
 }
@@ -140,7 +141,8 @@ impl Backend for Bulk {
         if !child.link {
             flags |= OFlags::NOFOLLOW;
         }
-        Ok(rustix::fs::openat(parent, child.name, flags, Mode::empty())?)
+        let open = || rustix::fs::openat(parent, child.name, flags, Mode::empty());
+        Ok(crate::backend::uninterrupted(open)?)
     }
 
     fn follow(&self, dir: &OwnedFd, name: &[u8]) -> io::Result<RawEntry> {

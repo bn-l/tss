@@ -139,17 +139,11 @@ impl Cache {
     /// Removes the oldest snapshots, not `keep`, while the cache holds more
     /// than it may; and what writes cut off by a crash left, an hour on.
     fn prune(&self, keep: &Path) -> io::Result<()> {
-        for e in fs::read_dir(&self.dir)?.filter_map(Result::ok) {
-            let name = e.file_name();
-            let lossy = name.to_string_lossy();
-            let torn = lossy.contains(".tmp-") || lossy.starts_with(".tss-tmp-");
-            let old = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3_600));
-            if torn && old {
-                let _ = fs::remove_file(e.path());
-            }
+        let torn = |name: &str| name.contains(".tmp-") || name.starts_with(tss_os::fs::UNFINISHED);
+        match tss_os::fs::remove_cut_off(&self.dir, torn) {
+            Ok(0) => {}
+            Ok(bytes) => info!(bytes, "removed what writes to the scan cache cut off part way left"),
+            Err(e) => warn!("can't remove what a write to the scan cache cut off part way left: {e}"),
         }
         let mut snapshots: Vec<(SystemTime, u64, PathBuf)> = fs::read_dir(&self.dir)?
             .filter_map(Result::ok)

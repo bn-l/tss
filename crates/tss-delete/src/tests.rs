@@ -900,6 +900,33 @@ fn journals_opened_at_the_same_moment_each_write_down_intents_without_waiting_on
 }
 
 #[test]
+fn a_journal_left_full_of_what_was_all_finished_is_emptied_by_the_next_run() {
+    // Arrange: a run ended once everything was done, but before it emptied
+    // its journal, as one killed just then: 15 MB of it was read at every
+    // start for weeks.
+    let s = Setup::new();
+    let path = s.path("journal.jsonl");
+    let earlier = Journal::at(path.clone());
+    for name in ["scan/doomed.txt", "scan/stuff"] {
+        let target = s.seen(name);
+        let id = earlier
+            .intend(journal::deleting(&target, &Mode::Folder(s.path("trash"))))
+            .expect("the intent");
+        earlier.done(id).expect("its end");
+    }
+    drop(earlier);
+    let left = fs::metadata(&path).expect("the journal").len();
+
+    // Act
+    let said = s.deleter().unfinished();
+
+    // Assert
+    assert!(left > 0);
+    assert_eq!(said, Some(0));
+    assert_eq!(fs::metadata(&path).expect("the journal").len(), 0);
+}
+
+#[test]
 fn another_runs_delete_under_way_is_neither_said_unfinished_nor_recovered_until_that_run_has_ended() {
     // Arrange: another tss, sharing the journal, mid-delete: its intent
     // written, its item not yet gone.

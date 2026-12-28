@@ -1807,3 +1807,30 @@ fn the_log_says_how_tss_was_started_each_flag_and_setting_and_names_no_folder() 
     );
     assert!(!line.contains("Cli="), "only arguments, not their groups: {line}");
 }
+
+#[test]
+fn a_log_grown_large_is_set_aside_as_tss_starts_the_one_before_it_let_go_and_one_named_by_hand_left() {
+    // Arrange: a log past what tss keeps, and one set aside before it.
+    let s = Sandbox::new();
+    fs::write(s.tree().join("a"), b"a").expect("a file");
+    let large = "an old line\n".repeat(1_500_000);
+    fs::write(s.state("tss.log"), &large).expect("a large log");
+    fs::write(s.state("tss.log.1"), b"older still").expect("the one before");
+    fs::write(s.state("mine.log"), &large).expect("a log named by hand");
+
+    // Act
+    let own = s.tss([s.tree()]);
+    let by_hand = s.tss([
+        OsStr::new("--log-file"),
+        s.state("mine.log").as_os_str(),
+        s.tree().as_os_str(),
+    ]);
+
+    // Assert
+    assert!(own.status.success() && by_hand.status.success(), "{}", stderr(&own));
+    let len = |name: &str| fs::metadata(s.state(name)).map_or(0, |m| m.len());
+    assert!(len("tss.log") > 0 && len("tss.log") < 1_000_000, "{}", len("tss.log"));
+    assert_eq!(len("tss.log.1"), large.len() as u64);
+    assert!(len("mine.log") > large.len() as u64);
+    assert!(!s.state("mine.log.1").exists());
+}

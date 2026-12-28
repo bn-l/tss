@@ -1093,6 +1093,106 @@ mod caching {
         )
     }
 
+    /// The disk, a file named `slow` waiting to be read until let go.
+    struct Slow {
+        reading: Arc<std::sync::atomic::AtomicBool>,
+        go: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Source for Slow {
+        type File = (fs::File, bool);
+
+        fn open(&self, path: &Path) -> io::Result<Opened<(fs::File, bool)>> {
+            let slow = path.ends_with("slow");
+            Disk.open(path).map(|o| Opened {
+                file: (o.file, slow),
+                identity: o.identity,
+                len: o.len,
+                stamp: o.stamp,
+            })
+        }
+
+        fn read_at(&self, file: &mut (fs::File, bool), offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            if file.1 {
+                self.reading.store(true, Ordering::Relaxed);
+                while !self.go.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            Disk.read_at(&mut file.0, offset, buf)
+        }
+    }
+
+    #[test]
+    fn a_search_stopped_while_a_file_is_still_being_read_saves_what_it_learned_once_not_twice() {
+        // Arrange: one file hashed, another still being read, slowly. Saved
+        // at once and again after, the second of two writes of 565 MB was
+        // cut off by quitting (28 Dec), and what it left never removed.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let paths: Vec<PathBuf> = ["quick", "slow"].iter().map(|n| dir.path().join(n)).collect();
+        for p in &paths {
+            fs::write(p, vec![7u8; 9_000]).expect("a file");
+        }
+        let store = crate::HashStore::at(dir.path().join("hashes.bin"));
+        let source = Slow {
+            reading: Arc::default(),
+            go: Arc::default(),
+        };
+        let (reading, go) = (Arc::clone(&source.reading), Arc::clone(&source.go));
+        let how = Reading {
+            cache: Some(store.hold()),
+            ..Reading::default()
+        };
+        let mut finder = Finder::start(Arc::new(source), 1, how).expect("a reader");
+        finder.give_whole(vec![seen(&paths[0])]);
+        assert!(finder.wait_found().is_some(), "the quick one hashed");
+        finder.give_whole(vec![seen(&paths[1])]);
+        while !reading.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // Act: the search is let go; then the file's read ends.
+        drop(finder);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let early = dir.path().join("hashes.bin").exists();
+        go.store(true, Ordering::Relaxed);
+        store.settle(std::time::Duration::from_secs(10));
+
+        // Assert: written once nobody could learn more, with what it knew.
+        assert!(!early, "saved while a file was still being read");
+        let (_, _, _, read) = hash_whole(&paths[..1], &dir.path().join("hashes.bin"));
+        assert_eq!(read, 0, "the quick one's hash was not remembered");
+    }
+
+    #[test]
+    fn saving_the_hashes_removes_what_a_write_cut_off_long_ago_left_beside_them_and_nothing_else() {
+        // Arrange: beside the hashes, what a write cut off two hours ago
+        // left, one another tss may still be writing, and a file of the
+        // user's as old.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7_200);
+        for (name, old) in [(".tss-tmp-old", true), (".tss-tmp-new", false), ("mine.bin", true)] {
+            let path = dir.path().join(name);
+            fs::write(&path, b"part of it").expect("a file");
+            if old {
+                tss_os::fs::set_modified(&path, two_hours_ago).expect("its time");
+            }
+        }
+        let quick = dir.path().join("quick");
+        fs::write(&quick, vec![7u8; 9_000]).expect("a file");
+
+        // Act
+        hash_whole(&[quick], &dir.path().join("hashes.bin"));
+
+        // Assert
+        let there = |name: &str| dir.path().join(name).exists();
+        assert_eq!(
+            (there(".tss-tmp-old"), there(".tss-tmp-new"), there("mine.bin")),
+            (false, true, true)
+        );
+        assert!(there("hashes.bin"));
+    }
+
     #[test]
     fn a_size_groups_files_whose_hashes_are_remembered_are_looked_at_not_opened_and_clones_still_known() {
         // Arrange: four files of one size: an original, a copy, a clone of

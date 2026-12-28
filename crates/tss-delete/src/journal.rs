@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Value as Json, json};
+use tracing::warn;
 
 use crate::protect::journal_path;
 use crate::{Backing, Exact, Expect, Kind, Mode, Refused, Target};
@@ -226,6 +227,23 @@ impl Journal {
             .into_iter()
             .filter(|r| !self.still_running(r))
             .collect())
+    }
+
+    /// How many intents interrupted runs left ([`Journal::interrupted`]); with
+    /// none, the journal is emptied if it can be: a run killed before it did
+    /// left it full of what was all finished, read again at every start.
+    ///
+    /// # Errors
+    ///
+    /// If it can't be read.
+    pub fn unfinished(&self) -> io::Result<usize> {
+        let left = self.interrupted()?.len();
+        if left == 0
+            && let Err(e) = self.tidy()
+        {
+            warn!("can't empty a journal with nothing left unfinished in it: {e}");
+        }
+        Ok(left)
     }
 
     /// Writes down that `intents`, interrupted, were dealt with: recovered

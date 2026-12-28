@@ -183,10 +183,9 @@ impl Replacer {
     /// crash, for `--recover` to tidy up after. None if it can't be read.
     pub fn unfinished(&self) -> Option<usize> {
         self.journal
-            .interrupted()
+            .unfinished()
             .inspect_err(|e| warn!("can't read the journal of replaced duplicates: {e}"))
             .ok()
-            .map(|v| v.len())
     }
 
     fn replace_each(

@@ -171,7 +171,7 @@ fn a_firmlinks_target_is_marked_where_it_sits_and_its_firmlink_is_not() {
     }
     let list = "/Users\tUsers\n/System/Library/Caches\tSystem/Library/Caches\n/AppleInternal\tAppleInternal\n";
     let bulk = Bulk {
-        firmlinked: OnceLock::from(targets(list, &data)),
+        firmlinked: Arc::new(OnceLock::from(targets(list, &data))),
         ..Bulk::default()
     };
 

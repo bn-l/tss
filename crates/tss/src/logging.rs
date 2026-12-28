@@ -19,6 +19,23 @@ use tss_strings::{STRINGS, fill};
 /// Log lines that may wait for the log's writer thread.
 const LOG_QUEUE: usize = 1_024;
 
+/// A log past this many bytes is set aside as tss starts.
+const LOG_MOST: u64 = 16 << 20;
+
+/// Sets a log at `path` aside once it is past [`LOG_MOST`], as `tss.log.1`,
+/// over the one set aside before it: the log never takes more than about
+/// twice that and what one run writes. Another tss still writing to it goes
+/// on doing so there. The file's size, if it was.
+pub fn set_aside(path: &Path) -> Option<u64> {
+    let len = fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file() && m.len() > LOG_MOST)?
+        .len();
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".1");
+    fs::rename(path, aside).ok().map(|()| len)
+}
+
 /// Starts logging to `path` at `level`. Keep the guard until the process
 /// ends: dropping it writes out what is still queued. If the log can't be
 /// opened, says so on stderr and goes on without one. The log names the

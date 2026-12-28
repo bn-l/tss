@@ -548,6 +548,15 @@ impl HashCache {
             seconds = began.elapsed().as_secs_f64(),
             "hash cache saved"
         );
+        let dir = self.path.parent().unwrap_or(std::path::Path::new("."));
+        match tss_os::fs::remove_cut_off(dir, |name| name.starts_with(tss_os::fs::UNFINISHED)) {
+            Ok(0) => {}
+            Ok(bytes) => info!(
+                bytes,
+                "removed what a write cut off part way left beside the hash cache"
+            ),
+            Err(e) => warn!("can't remove what a write cut off part way left beside the hash cache: {e}"),
+        }
         Ok(())
     }
 }

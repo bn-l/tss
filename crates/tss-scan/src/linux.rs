@@ -156,15 +156,16 @@ impl Backend for Getdents {
         if !link {
             flags |= OFlags::NOFOLLOW;
         }
+        let open = |flags| crate::backend::uninterrupted(|| rustix::fs::openat(&parent.fd, name, flags, Mode::empty()));
         let refused = self
             .refused
             .read()
             .expect("no thread panics holding it")
             .contains(&device);
         let fd = if refused {
-            rustix::fs::openat(&parent.fd, name, flags, Mode::empty())?
+            open(flags)?
         } else {
-            match rustix::fs::openat(&parent.fd, name, flags | OFlags::NOATIME, Mode::empty()) {
+            match open(flags | OFlags::NOATIME) {
                 Err(Errno::PERM) => {
                     if self
                         .refused
@@ -177,7 +178,7 @@ impl Backend for Getdents {
                             "O_NOATIME refused on a mount not ours; opening without it there"
                         );
                     }
-                    rustix::fs::openat(&parent.fd, name, flags, Mode::empty())?
+                    open(flags)?
                 }
                 opened => opened?,
             }

@@ -80,7 +80,15 @@ fn run(
 ) -> eyre::Result<ExitCode> {
     let locations = Locations::from_env()?;
     let log = cli.log_file.as_deref().unwrap_or(&locations.log);
+    // One named by hand is the user's to keep as long as they like.
+    let aside = cli.log_file.is_none().then(|| logging::set_aside(log)).flatten();
     *log_kept = logging::start(log, cli.log_level);
+    if let Some(bytes) = aside {
+        info!(
+            bytes,
+            "the log had grown large, so it was set aside and a new one begun"
+        );
+    }
     logging::panic_hook(log.parent().unwrap_or(Path::new(".")).to_owned());
     let open_files = tss_scan::raise_open_file_limit();
     info!(?open_files, "the open-file limit, after raising it");
@@ -817,18 +825,19 @@ fn native(settings: &Settings) -> Native {
 )]
 fn native_backends(settings: &Settings, top: &Path) -> Backends<Native> {
     let exclusive = settings.get(&EXCLUSIVE_SIZE);
+    // A folder of the data volume scanned again below a scan of `/` marks
+    // the firmlinks' targets in it, as that scan did: found once, for every
+    // folder read again.
     #[cfg(target_os = "macos")]
-    let top = top.to_owned();
+    {
+        let ready = Native::default().exclusive_size(exclusive).below(top);
+        Arc::new(move |_: &Path| Ok(ready.clone()))
+    }
     #[cfg(not(target_os = "macos"))]
-    let _ = top;
-    Arc::new(move |_: &Path| {
-        let backend = Native::default().exclusive_size(exclusive);
-        // A folder of the data volume scanned again below a scan of `/`
-        // marks the firmlinks' targets in it, as that scan did.
-        #[cfg(target_os = "macos")]
-        let backend = backend.below(&top);
-        Ok(backend)
-    })
+    {
+        let _ = top;
+        Arc::new(move |_: &Path| Ok(Native::default().exclusive_size(exclusive)))
+    }
 }
 
 /// The threads a scan reads with.
