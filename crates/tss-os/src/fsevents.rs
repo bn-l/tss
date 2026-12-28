@@ -263,7 +263,10 @@ unsafe extern "C-unwind" fn release_state(info: *const c_void) {
     if !info.is_null() {
         // SAFETY: `info` was created with `Box::into_raw(Box::new(CallbackState { .. }))`
         // and Apple calls `release` once when the stream is deallocated.
-        let _ = unsafe { Box::from_raw(info.cast::<CallbackState>().cast_mut()) };
+        let state = unsafe { Box::from_raw(info.cast::<CallbackState>().cast_mut()) };
+        // What it holds is the caller's to drop: a panic there mustn't go on
+        // into the system's code, which has no way to unwind.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state)));
     }
 }
 

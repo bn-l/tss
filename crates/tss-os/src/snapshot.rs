@@ -94,9 +94,26 @@ pub enum Compared<'a> {
 /// # Errors
 ///
 /// If either can't be opened or read.
-pub fn same_bytes<'a>(
+pub fn same_bytes<'a>(a: (&'a Path, Snapshot), b: (&'a Path, Snapshot)) -> io::Result<Compared<'a>> {
+    same(a, b, true)
+}
+
+/// As [`same_bytes`], comparing their resource forks alone: what tells apart
+/// two files whose bytes are known to be the same.
+///
+/// # Errors
+///
+/// As [`same_bytes`].
+pub fn same_forks<'a>(a: (&'a Path, Snapshot), b: (&'a Path, Snapshot)) -> io::Result<Compared<'a>> {
+    same(a, b, false)
+}
+
+/// Compares the files at `a` and `b`: their bytes, if `bytes`, and their
+/// resource forks.
+fn same<'a>(
     (a, snap_a): (&'a Path, Snapshot),
     (b, snap_b): (&'a Path, Snapshot),
+    bytes: bool,
 ) -> io::Result<Compared<'a>> {
     let mut fa = crate::fs::open_read_nofollow(a)?;
     let mut fb = crate::fs::open_read_nofollow(b)?;
@@ -112,32 +129,57 @@ pub fn same_bytes<'a>(
     if let Some(changed) = unchanged(&fa, &fb)? {
         return Ok(changed);
     }
-    if snap_a.len != snap_b.len {
+    if bytes && snap_a.len != snap_b.len {
         return Ok(Compared::Differ);
     }
+    if bytes {
+        let found = alike((a, &mut fa), (b, &mut fb), snap_a.len)?;
+        if found != Compared::Same {
+            return Ok(found);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use crate::mac_attributes::Fork;
+        let (mut x, mut y) = (Fork::of(&fa)?, Fork::of(&fb)?);
+        if x.len() != y.len() {
+            return Ok(Compared::Differ);
+        }
+        let len = x.len();
+        let found = alike((a, &mut x), (b, &mut y), len)?;
+        if found != Compared::Same {
+            return Ok(found);
+        }
+    }
+    Ok(unchanged(&fa, &fb)?.unwrap_or(Compared::Same))
+}
+
+/// Compares the next `len` bytes of `x` and `y`, read of the files at `a`
+/// and `b`: one that ends before was cut short as it was read.
+fn alike<'a, 'r>(
+    (a, x): (&'a Path, &mut (dyn Read + 'r)),
+    (b, y): (&'a Path, &mut (dyn Read + 'r)),
+    len: u64,
+) -> io::Result<Compared<'a>> {
     // No bigger than the files, so many small ones cost little.
-    let block = snap_a.len.clamp(1, 1 << 20) as usize;
-    let (mut x, mut y) = (vec![0u8; block], vec![0u8; block]);
-    let mut left = snap_a.len;
+    let block = len.clamp(1, 1 << 20) as usize;
+    let (mut in_a, mut in_b) = (vec![0u8; block], vec![0u8; block]);
+    let mut left = len;
     while left > 0 {
         let n = left.min(block as u64) as usize;
-        for (f, buf, path) in [(&mut fa, &mut x, a), (&mut fb, &mut y, b)] {
+        for (f, buf, path) in [(&mut *x, &mut in_a, a), (&mut *y, &mut in_b, b)] {
             match f.read_exact(&mut buf[..n]) {
                 Ok(()) => {}
-                // Shorter than its snapshot: cut short as it was read.
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(Compared::Changed(path)),
                 Err(e) => return Err(e),
             }
         }
-        if x[..n] != y[..n] {
+        if in_a[..n] != in_b[..n] {
             return Ok(Compared::Differ);
         }
         left -= n as u64;
     }
-    if !same_forks(a, b)? {
-        return Ok(Compared::Differ);
-    }
-    Ok(unchanged(&fa, &fb)?.unwrap_or(Compared::Same))
+    Ok(Compared::Same)
 }
 
 /// Whether the file at `path`, as `now`, holds any bytes, its resource
@@ -147,31 +189,23 @@ pub fn same_bytes<'a>(
 ///
 /// If it can't be asked.
 pub fn holds_bytes(path: &Path, now: &Snapshot) -> io::Result<bool> {
-    #[cfg(target_os = "macos")]
-    if now.len == 0 {
-        return Ok(crate::mac_attributes::fork_len(path)? > 0);
-    }
-    let _ = path;
-    Ok(now.len > 0)
+    Ok(now.len > 0 || holds_fork(path)?)
 }
 
-/// Whether the files at `a` and `b` have the same resource fork, or none: a
-/// Mac file's second run of bytes, which its length doesn't count.
-fn same_forks(a: &Path, b: &Path) -> io::Result<bool> {
+/// Whether the file at `path` has a resource fork: a Mac file's second run
+/// of bytes, which its length doesn't count. Never so elsewhere.
+///
+/// # Errors
+///
+/// If it can't be asked.
+pub fn holds_fork(path: &Path) -> io::Result<bool> {
     #[cfg(target_os = "macos")]
-    {
-        use crate::mac_attributes::{fork_len, fork_of};
-        let len = fork_len(a)?;
-        if len != fork_len(b)? {
-            return Ok(false);
-        }
-        if len > 0 {
-            return Ok(std::fs::read(fork_of(a))? == std::fs::read(fork_of(b))?);
-        }
-    }
+    return Ok(crate::mac_attributes::fork_len(path)? > 0);
     #[cfg(not(target_os = "macos"))]
-    let _ = (a, b);
-    Ok(true)
+    {
+        let _ = path;
+        Ok(false)
+    }
 }
 
 #[cfg(test)]

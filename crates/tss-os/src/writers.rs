@@ -15,6 +15,11 @@ use std::time::Instant;
 
 use crate::identity::FileIdentity;
 
+/// Whether [`held`] may answer from a look it took before, so that one a
+/// moment old can be asked to look again: where each call looks, asking
+/// twice only doubles the work.
+pub const REMEMBERS: bool = cfg!(target_os = "macos");
+
 /// Whether each of `files`, a path and the file it was last seen to be, is
 /// held by a program that may write to it, as looked at after `since`.
 pub fn held(files: &[(&Path, FileIdentity)], since: Instant) -> Vec<bool> {
@@ -26,7 +31,14 @@ pub fn held(files: &[(&Path, FileIdentity)], since: Instant) -> Vec<bool> {
     #[cfg(target_os = "linux")]
     {
         let _ = since;
-        files.iter().map(|(path, _)| linux::held(path)).collect()
+        // Looked for at most once, for all the files a lease can't tell of.
+        let writing = std::cell::OnceCell::new();
+        files
+            .iter()
+            .map(|(path, id)| {
+                linux::held(path).unwrap_or_else(|| writing.get_or_init(linux::open_for_writing).contains(id))
+            })
+            .collect()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -170,16 +182,27 @@ mod mac {
         let Some(need) = usize::try_from(need).ok().filter(|&n| n > 0) else {
             return Vec::new();
         };
-        // Room for a few more, opened since it was asked.
-        let count = need / size_of::<proc_fdinfo>() + 16;
-        let mut fds: Vec<proc_fdinfo> = Vec::with_capacity(count);
-        let bytes = c_int::try_from(count * size_of::<proc_fdinfo>()).unwrap_or(c_int::MAX);
-        // SAFETY: `fds` has room for `bytes` bytes.
-        let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), bytes) };
-        // SAFETY: the call wrote that many whole entries, plain integers.
-        unsafe { fds.set_len(usize::try_from(got).unwrap_or(0) / size_of::<proc_fdinfo>()) };
-        fds
+        // Room for a few more, opened since it was asked; filled whole, there
+        // may be more still, so it is asked again with twice the room.
+        let mut count = need / size_of::<proc_fdinfo>() + 16;
+        loop {
+            let mut fds: Vec<proc_fdinfo> = Vec::with_capacity(count);
+            let bytes = c_int::try_from(count * size_of::<proc_fdinfo>()).unwrap_or(c_int::MAX);
+            // SAFETY: `fds` has room for `bytes` bytes.
+            let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), bytes) };
+            let got = usize::try_from(got).unwrap_or(0) / size_of::<proc_fdinfo>();
+            if got >= count && count < MOST_DESCRIPTORS {
+                count *= 2;
+                continue;
+            }
+            // SAFETY: the call wrote that many whole entries, plain integers.
+            unsafe { fds.set_len(got.min(count)) };
+            return fds;
+        }
     }
+
+    /// Far more descriptors than any process may have open.
+    const MOST_DESCRIPTORS: usize = 1 << 24;
 
     /// The first file process `pid` has mapped at or after `address`.
     fn mapped_from(pid: c_int, address: u64) -> Option<MappedInfo> {
@@ -194,18 +217,58 @@ mod mac {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::collections::HashSet;
     use std::io;
     use std::os::fd::AsRawFd;
     use std::path::Path;
 
     use linux_raw_sys::general::F_SETSIG;
 
+    use crate::identity::FileIdentity;
+
+    /// The files this user's own programs have open for writing, as each
+    /// says of itself: what can be told of a file no lease can be taken on.
+    /// Those of others aren't seen, unless tss is root.
+    pub fn open_for_writing() -> HashSet<FileIdentity> {
+        let entries = |p: &Path| std::fs::read_dir(p).into_iter().flatten().flatten();
+        let mut writing = HashSet::new();
+        for process in entries(Path::new("/proc")) {
+            if !process
+                .file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+            for fd in entries(&process.path().join("fd")) {
+                // "flags:" then how it was opened, in octal.
+                let says = std::fs::read_to_string(process.path().join("fdinfo").join(fd.file_name()));
+                let flags = says.ok().and_then(|s| {
+                    let flags = s.lines().find_map(|l| l.strip_prefix("flags:"))?;
+                    libc::c_int::from_str_radix(flags.trim(), 8).ok()
+                });
+                if flags.is_none_or(|f| f & libc::O_ACCMODE == libc::O_RDONLY) {
+                    continue;
+                }
+                if let Some(id) = std::fs::metadata(fd.path())
+                    .ok()
+                    .and_then(|m| crate::identity::from_metadata(&m))
+                {
+                    writing.insert(id);
+                }
+            }
+        }
+        writing
+    }
+
     /// Whether anyone has the file at `path` open or mapped to write to it.
-    /// Asked by taking a read lease and giving it straight back. A disk
-    /// that has no leases can't say, and is taken to hold nothing.
-    pub fn held(path: &Path) -> bool {
+    /// Asked by taking a read lease and giving it straight back. None if it
+    /// can't be told so: the file is another user's, or its disk, or this
+    /// system, has no leases.
+    pub fn held(path: &Path) -> Option<bool> {
         let Ok(file) = crate::fs::open_read_nofollow_nonblock(path) else {
-            return false;
+            return Some(false);
         };
         let fd = file.as_raw_fd();
         // SAFETY: `fd` is open for all three calls. Someone opening the file
@@ -218,9 +281,9 @@ mod linux {
         if leased {
             // SAFETY: as above.
             unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK) };
-            return false;
+            return Some(false);
         }
-        io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)
+        (io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)).then_some(true)
     }
 }
 
@@ -273,5 +336,30 @@ mod tests {
         // SAFETY: the map made above, not used again.
         unsafe { libc::munmap(at, LEN) };
         assert!(!held(), "by nothing any more");
+    }
+
+    /// What tells of a file no lease can be taken on, as one of another
+    /// user's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_files_open_for_writing_are_told_apart_from_those_only_read() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let paths = ["read", "written", "appended", "closed"].map(|n| dir.path().join(n));
+        for p in &paths {
+            std::fs::write(p, b"bytes").expect("a file");
+        }
+        let ids = paths
+            .each_ref()
+            .map(|p| crate::identity::from_path_nofollow(p).expect("its identity"));
+        let _read = File::open(&paths[0]).expect("open");
+        let _written = OpenOptions::new().read(true).write(true).open(&paths[1]).expect("open");
+        let _appended = OpenOptions::new().append(true).open(&paths[2]).expect("open");
+
+        // Act
+        let writing = linux::open_for_writing();
+
+        // Assert
+        assert_eq!(ids.map(|id| writing.contains(&id)), [false, true, true, false]);
     }
 }

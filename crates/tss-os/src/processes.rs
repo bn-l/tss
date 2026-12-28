@@ -32,8 +32,8 @@ pub(crate) fn pids() -> Vec<libc::c_int> {
     pids
 }
 
-/// The names of the programs running now, as the system lists them; none
-/// where it can't be asked.
+/// The names of the programs running now, as the system lists them, on
+/// Windows without their `.exe`; none where it can't be asked.
 pub fn running() -> HashSet<String> {
     #[cfg(target_os = "macos")]
     {
@@ -70,13 +70,57 @@ pub fn running() -> HashSet<String> {
             .flatten()
             .collect()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        windows_names()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         HashSet::new()
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn windows_names() -> HashSet<String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+
+    let mut names = HashSet::new();
+    // SAFETY: the call takes no pointers.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return names;
+    }
+    // SAFETY: a valid handle the call just gave, this function's to close.
+    let list = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // SAFETY: plain integers and an array of them, for which zeros are valid.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: the handle is open, and `entry` says its own size.
+    let mut more = unsafe { Process32FirstW(list.as_raw_handle(), &raw mut entry) } != 0;
+    while more {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        let stem = match name.len().checked_sub(4).and_then(|at| name.split_at_checked(at)) {
+            Some((stem, end)) if end.eq_ignore_ascii_case(".exe") => stem.to_owned(),
+            _ => name,
+        };
+        names.insert(stem);
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(list.as_raw_handle(), &raw mut entry) } != 0;
+    }
+    names
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
 mod tests {
     #[cfg(target_os = "linux")]
     #[test]
@@ -111,6 +155,7 @@ mod tests {
         // Arrange
         let me = std::env::current_exe().expect("this test's program");
         let name = me.file_name().expect("a name").to_string_lossy().into_owned();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
 
         // Act
         let running = super::running();

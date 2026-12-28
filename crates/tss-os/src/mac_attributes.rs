@@ -4,8 +4,10 @@
 //! made to stand in for a copy carries its original's, and is given its
 //! copy's instead (tss-duplicates' replace).
 
-use std::ffi::CString;
-use std::io;
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::macos::fs::MetadataExt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -90,12 +92,15 @@ pub fn access_list(path: &Path) -> io::Result<Vec<u8>> {
     out
 }
 
+/// The attribute a file's resource fork is read as.
+const RESOURCE_FORK: &CStr = c"com.apple.ResourceFork";
+
 /// How long the resource fork of the file at `path` is; 0 if it has none.
 /// A compressed file keeps its bytes there, which the system hides: none.
 ///
 /// # Errors
 ///
-/// If it can't be asked.
+/// If it can't be asked, as one the user may not read can't.
 pub fn fork_len(path: &Path) -> io::Result<u64> {
     let p = c_path(path)?;
     // SAFETY: both strings are NUL-terminated; a null buffer asks only how
@@ -103,25 +108,99 @@ pub fn fork_len(path: &Path) -> io::Result<u64> {
     let len = unsafe {
         libc::getxattr(
             p.as_ptr(),
-            c"com.apple.ResourceFork".as_ptr(),
+            RESOURCE_FORK.as_ptr(),
             std::ptr::null_mut(),
             0,
             0,
             libc::XATTR_NOFOLLOW,
         )
     };
-    match u64::try_from(len) {
-        Ok(len) => Ok(len),
-        Err(_) => match io::Error::last_os_error() {
-            e if matches!(e.raw_os_error(), Some(libc::ENOATTR | libc::ENOTSUP | libc::EPERM)) => Ok(0),
-            e => Err(e),
-        },
+    fork_said(len, || Ok(std::fs::symlink_metadata(path)?.is_file()))
+}
+
+/// How long a resource fork is, by what `getxattr` returned, `len`. Asked of
+/// anything but a file it says `EPERM`: that has none. Said of a file, the
+/// fork is there or not, and may not be read.
+fn fork_said(len: isize, is_file: impl FnOnce() -> io::Result<bool>) -> io::Result<u64> {
+    if let Ok(len) = u64::try_from(len) {
+        return Ok(len);
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENOATTR | libc::ENOTSUP) => Ok(0),
+        Some(libc::EPERM) if !is_file()? => Ok(0),
+        _ => Err(e),
     }
 }
 
-/// The path of the resource fork of the file at `path`, to read and write
-/// it by, whole: asked for as an attribute, a buffer too small for it is
-/// filled and nothing said.
+/// The resource fork of an open file, read from its start to its end as any
+/// bytes are, a stretch at a time however long it is.
+#[derive(Debug)]
+pub struct Fork<'a> {
+    file: &'a File,
+    len: u64,
+    at: u64,
+}
+
+impl<'a> Fork<'a> {
+    /// Of `file`, open to be read: of no length if it has none.
+    ///
+    /// # Errors
+    ///
+    /// As [`fork_len`].
+    pub fn of(file: &'a File) -> io::Result<Fork<'a>> {
+        // SAFETY: the name is NUL-terminated and the file open; a null
+        // buffer asks only how long the attribute is.
+        let len = unsafe { libc::fgetxattr(file.as_raw_fd(), RESOURCE_FORK.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+        let len = fork_said(len, || Ok(file.metadata()?.is_file()))?;
+        Ok(Fork { file, len, at: 0 })
+    }
+
+    /// How long it is, read or not.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Read for Fork<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let most = usize::try_from(self.len - self.at).map_or(buf.len(), |left| left.min(buf.len()));
+        if most == 0 {
+            return Ok(0);
+        }
+        // Where to read from is told in 32 bits.
+        let at = u32::try_from(self.at).map_err(|_| io::Error::from(io::ErrorKind::FileTooLarge))?;
+        // SAFETY: the name is NUL-terminated, the file open, and `buf` valid
+        // for writes of the `most` bytes asked for.
+        let got = unsafe {
+            libc::fgetxattr(
+                self.file.as_raw_fd(),
+                RESOURCE_FORK.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                most,
+                at,
+                0,
+            )
+        };
+        match usize::try_from(got) {
+            // Shorter than it was a moment ago: cut short as it was read.
+            Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(got) => {
+                let got = got.min(most);
+                self.at += got as u64;
+                Ok(got)
+            }
+            Err(_) => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+/// The path of the resource fork of the file at `path`, to write it by. It
+/// follows a link at `path`: one that may be there is read by [`Fork`].
 pub fn fork_of(path: &Path) -> std::path::PathBuf {
     path.join("..namedfork/rsrc")
 }
@@ -149,9 +228,10 @@ pub fn unlock(path: &Path) -> io::Result<()> {
 /// If any can't be read or set.
 pub fn take_on(from: &Path, to: &Path) -> io::Result<()> {
     let (f, t) = (c_path(from)?, c_path(to)?);
+    let what = libc::COPYFILE_ACL | libc::COPYFILE_NOFOLLOW;
     // SAFETY: both paths are NUL-terminated and valid for the call, and a
     // null state is one copyfile takes.
-    if unsafe { libc::copyfile(f.as_ptr(), t.as_ptr(), std::ptr::null_mut(), libc::COPYFILE_ACL) } < 0 {
+    if unsafe { libc::copyfile(f.as_ptr(), t.as_ptr(), std::ptr::null_mut(), what) } < 0 {
         return Err(io::Error::last_os_error());
     }
     let meta = std::fs::symlink_metadata(from)?;
@@ -188,4 +268,76 @@ pub fn take_on(from: &Path, to: &Path) -> io::Result<()> {
         set_flags(to, want)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file of `bytes` at `name` in `dir`, with a resource fork of `fork`.
+    fn forked(dir: &Path, name: &str, bytes: &[u8], fork: &[u8]) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("a file");
+        if !fork.is_empty() {
+            std::fs::write(fork_of(&path), fork).expect("a fork");
+        }
+        path
+    }
+
+    #[test]
+    fn a_resource_fork_is_read_whole_through_its_open_file_whatever_the_buffer() {
+        // Arrange: forks of none, a few, and more bytes than any buffer.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let long: Vec<u8> = (0..(5u32 << 20) + 123).map(|i| (i % 253) as u8).collect();
+        for fork in [&b""[..], b"few", &long] {
+            let path = forked(dir.path(), "file", b"bytes", fork);
+            let file = File::open(&path).expect("open");
+            for size in [7, 4096, 1 << 20, 16 << 20] {
+                if size == 7 && fork.len() > 100 {
+                    continue;
+                }
+
+                // Act
+                let mut got = Vec::new();
+                let read = Fork::of(&file).expect("asked");
+                let len = read.len();
+                io::copy(&mut io::BufReader::with_capacity(size, read), &mut got).expect("read");
+
+                // Assert
+                assert!(got == fork, "{} bytes, {size} at a time: {}", fork.len(), got.len());
+                assert_eq!(len, fork.len() as u64);
+                assert_eq!(fork_len(&path).expect("asked"), len);
+            }
+            std::fs::remove_file(&path).expect("gone");
+        }
+    }
+
+    #[test]
+    fn a_folder_a_link_and_a_compressed_file_have_no_fork_and_one_that_may_not_be_read_is_an_error() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let path = forked(dir.path(), "file", b"bytes", b"a fork");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).expect("a link");
+        let (plain, compressed) = (dir.path().join("plain"), dir.path().join("compressed"));
+        std::fs::write(&plain, vec![b'a'; 1 << 20]).expect("a file");
+        let packed = std::process::Command::new("ditto")
+            .arg("--hfsCompression")
+            .args([&plain, &compressed])
+            .status()
+            .expect("ditto runs");
+        assert!(packed.success());
+
+        // Act and assert
+        assert_eq!(fork_len(dir.path()).expect("a folder"), 0);
+        assert_eq!(fork_len(&link).expect("a link, not what it leads to"), 0);
+        assert_eq!(fork_len(&compressed).expect("compressed"), 0);
+        assert_eq!(fork_len(&path).expect("a file"), 6);
+        // Root reads anything.
+        if crate::user::uid() != 0 {
+            let unread = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o000);
+            std::fs::set_permissions(&path, unread).expect("its mode");
+            assert!(fork_len(&path).is_err(), "may not be read, so not said to be none");
+        }
+    }
 }

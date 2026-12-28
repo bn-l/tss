@@ -132,7 +132,8 @@ pub struct WasMode(rustix::fs::Mode);
 /// downloaded site's or a module cache's read-only folders keep it. Changed
 /// through the handle, never a path, so no link put in its place can turn
 /// it onto another. The mode it had, if it was changed; none if it needn't
-/// be, or the folder is another user's.
+/// be, the folder is another user's, or they may not read it: what it holds
+/// was never seen, and it couldn't be listed to be emptied.
 ///
 /// # Errors
 ///
@@ -143,7 +144,7 @@ pub fn open_up(dir: impl std::os::fd::AsFd) -> io::Result<Option<WasMode>> {
     let st = rustix::fs::fstat(&dir)?;
     let was = Mode::from_raw_mode(st.st_mode);
     let wanted = was | Mode::WUSR | Mode::XUSR;
-    if wanted == was || st.st_uid != rustix::process::geteuid().as_raw() {
+    if wanted == was || !was.contains(Mode::RUSR) || st.st_uid != rustix::process::geteuid().as_raw() {
         return Ok(None);
     }
     set_mode(&dir, wanted)?;
@@ -322,6 +323,37 @@ pub fn swap(a: &Path, b: &Path) -> io::Result<bool> {
     {
         let _ = (a, b);
         Ok(false)
+    }
+}
+
+/// Moves `from` to `to` on the same disk, failing if anything is at `to`:
+/// in one step, so nothing another program puts there meanwhile is lost.
+/// Where the disk can't move so, `to` is looked at first.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::AlreadyExists`] if something is at `to`; anything else
+/// if it can't be moved.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::moving::without_replacing(from, to)
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from) {
+                // Linux's file systems say `EINVAL` to a flag they don't know.
+                Err(e) if crate::errno::unsupported(&e) || e.kind() == io::ErrorKind::InvalidInput => {}
+                done => return done,
+            }
+        }
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(from, to)
     }
 }
 
@@ -519,5 +551,57 @@ mod tests {
         let len = created.file_name().expect("file_name").len();
         assert!(len <= 255, "filename length {len} exceeds 255");
         assert!(created.exists());
+    }
+
+    #[test]
+    fn a_file_moved_where_there_must_be_none_never_takes_the_place_of_one_and_of_many_at_once_none_is_lost() {
+        // Arrange: a file, and something of each kind already where it goes.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = |n: &str| dir.path().join(n);
+        fs::write(at("from"), b"moved").expect("a file");
+        fs::write(at("file"), b"there first").expect("a file");
+        fs::create_dir(at("folder")).expect("a folder");
+
+        // Act and assert
+        for taken in ["file", "folder"] {
+            let e = rename_new(&at("from"), &at(taken)).expect_err("taken");
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+        }
+        assert_eq!(fs::read(at("file")).expect("there"), b"there first");
+        rename_new(&at("from"), &at("free")).expect("moved");
+        assert_eq!(fs::read(at("free")).expect("there"), b"moved");
+        assert!(!at("from").exists());
+
+        for round in 0..50 {
+            // Arrange: four files to go to one place at once.
+            let to = at(&format!("to{round}"));
+            let from: Vec<PathBuf> = (0..4).map(|i| at(&format!("{round}-{i}"))).collect();
+            for f in &from {
+                fs::write(f, b"one of four").expect("a file");
+            }
+            let start = std::sync::Barrier::new(from.len());
+
+            // Act
+            let moved = std::thread::scope(|scope| {
+                let movers: Vec<_> = from
+                    .iter()
+                    .map(|f| {
+                        scope.spawn(|| {
+                            start.wait();
+                            rename_new(f, &to).is_ok()
+                        })
+                    })
+                    .collect();
+                movers
+                    .into_iter()
+                    .filter_map(|m| m.join().ok())
+                    .filter(|&ok| ok)
+                    .count()
+            });
+
+            // Assert: one is there, and the three others where they were.
+            let left = from.iter().filter(|f| f.exists()).count();
+            assert_eq!((moved, left, to.exists()), (1, 3, true), "round {round}");
+        }
     }
 }

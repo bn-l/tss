@@ -55,23 +55,26 @@ fn imp(path: &Path) -> Option<u64> {
 
 #[cfg(windows)]
 fn imp(path: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
+    room(path).map(|(available, ..)| available)
+}
 
+/// Bytes in use on the volume holding `path`; none if it can't be asked.
+#[cfg(windows)]
+pub fn used(path: &Path) -> Option<u64> {
+    room(path).map(|(_, all, free)| all.saturating_sub(free))
+}
+
+/// The bytes this user may still use on the volume holding `path`, all it
+/// holds, and all it has free.
+#[cfg(windows)]
+fn room(path: &Path) -> Option<(u64, u64, u64)> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut available = 0u64;
-    // SAFETY: `wide` is a NUL-terminated path; `available` is ours to fill;
-    // the two totals not wanted may be null.
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &raw mut available,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0).then_some(available)
+    let wide = crate::windir::encode_path_wide(path);
+    let (mut available, mut all, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is a NUL-terminated path; the three are ours to fill.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &raw mut available, &raw mut all, &raw mut free) };
+    (ok != 0).then_some((available, all, free))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -79,9 +82,36 @@ fn imp(_path: &Path) -> Option<u64> {
     None
 }
 
+/// Bytes in use on the volume holding `path`: told only where a scan's
+/// total is asked for this way.
+#[cfg(not(any(unix, windows)))]
+pub fn used(_path: &Path) -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_past_the_longest_path_most_calls_take_says_how_much_room_its_volume_has() {
+        // Arrange: folders 300 characters deep.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let deep = (0..6).fold(dir.path().canonicalize().expect("its path"), |p, _| {
+            p.join("d".repeat(50))
+        });
+        std::fs::create_dir_all(&deep).expect("folders");
+        let plain = deep.to_string_lossy().trim_start_matches(r"\\?\").to_owned();
+        assert!(plain.len() > 260, "{}", plain.len());
+
+        // Act
+        let said = free(Path::new(&plain));
+
+        // Assert
+        assert!(said.is_some_and(|b| b > 0), "{said:?}");
+        assert!(used(dir.path()).is_some_and(|b| b > 0));
+    }
 
     #[test]
     fn a_volume_says_how_much_room_it_has_and_a_path_that_isnt_there_says_nothing() {

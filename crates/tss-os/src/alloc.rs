@@ -98,6 +98,49 @@ unsafe impl GlobalAlloc for Pages {
             unsafe { System.dealloc(block, layout) }
         }
     }
+
+    /// Without this a block grown is a new block, the old one copied to it:
+    /// the system allocator can often grow a small one where it is, and
+    /// Linux move a large one's pages, copying nothing.
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller promises a size that, rounded up to the
+        // alignment, is in range.
+        let now = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+        match (large(layout), large(now)) {
+            // SAFETY: `block` came from the system allocator with `layout`,
+            // and the block of the new size is freed there too.
+            (false, false) => unsafe { System.realloc(block, layout, new_size) },
+            #[cfg(target_os = "linux")]
+            (true, true) => {
+                let may_move = rustix::mm::MremapFlags::MAYMOVE;
+                // SAFETY: `block` was mapped by `alloc` with this length, and
+                // the caller uses only what is returned from now on; if it
+                // fails, the block is as it was.
+                match unsafe { rustix::mm::mremap(block.cast(), layout.size(), new_size, may_move) } {
+                    Ok(moved) => {
+                        MAPPED.fetch_add(new_size, Ordering::Relaxed);
+                        MAPPED.fetch_sub(layout.size(), Ordering::Relaxed);
+                        moved.cast()
+                    }
+                    Err(_) => std::ptr::null_mut(),
+                }
+            }
+            _ => {
+                // SAFETY: the caller promises that the new size isn't zero.
+                let new = unsafe { self.alloc(now) };
+                if !new.is_null() {
+                    // SAFETY: each block holds at least the smaller of the
+                    // two sizes, the new one is apart from the old, and the
+                    // caller is done with the old, which `layout` describes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(block, new, layout.size().min(new_size));
+                        self.dealloc(block, layout);
+                    }
+                }
+                new
+            }
+        }
+    }
 }
 
 /// Bytes of large blocks [`Pages`] holds from the OS now: the tree's
@@ -242,11 +285,12 @@ mod tests {
     }
 
     #[test]
-    fn a_block_keeps_its_contents_as_it_grows_across_the_threshold() {
+    fn a_block_keeps_its_contents_as_it_grows_and_shrinks_across_the_threshold() {
         // Arrange: sizes below, at and above the threshold, so the block
-        // moves from the system allocator to the OS's pages, then from one
-        // mapping to another.
-        let sizes = [16, LARGE - 8, LARGE, 3 * LARGE + 5];
+        // moves from the system allocator to the OS's pages, from one
+        // mapping to another, and back again.
+        let sizes = [16, LARGE - 8, LARGE, 3 * LARGE + 5, 300 * LARGE, 2 * LARGE, 900, 24];
+        let before = mapped();
         let mut layout = Layout::from_size_align(sizes[0], 8).expect("a valid layout");
         // SAFETY: a non-zero size; the block is freed below with the
         // layout it has by then.
@@ -262,15 +306,20 @@ mod tests {
 
             // Assert: everything written before the move is still there.
             assert!(!block.is_null());
-            // SAFETY: the block holds at least the old size, all written.
-            let kept = unsafe { std::slice::from_raw_parts(block, layout.size()) };
+            // SAFETY: the block holds at least the smaller of the two sizes,
+            // all written.
+            let kept = unsafe { std::slice::from_raw_parts(block, layout.size().min(size)) };
             assert!(
                 kept.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8),
-                "growing to {size}"
+                "from {} to {size}",
+                layout.size()
             );
             // SAFETY: the block now holds `size` bytes.
             unsafe { pattern(block, layout.size(), size) };
             layout = Layout::from_size_align(size, 8).expect("a valid layout");
+            // What it says it holds from the OS is this block alone.
+            let expected = before.map(|b| b + if size >= LARGE { size } else { 0 });
+            assert_eq!(mapped(), expected, "at {size}");
         }
         // SAFETY: `block` came from `Pages` with `layout`.
         unsafe { Pages.dealloc(block, layout) };
