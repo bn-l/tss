@@ -14,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tss_tree::Tree;
 
 use crate::Header;
@@ -55,7 +55,8 @@ impl Cache {
         match crate::read_header(&file) {
             Ok(header) if header.root == root && header.options == options => Some(header),
             Ok(_) => {
-                warn!(path = %file.display(), "a cached snapshot of another folder or settings, set aside");
+                warn!("a cached snapshot of another folder or settings, set aside");
+                debug!(path = %file.display(), "set aside");
                 None
             }
             Err(crate::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
@@ -63,7 +64,8 @@ impl Cache {
                 None
             }
             Err(e) => {
-                warn!(path = %file.display(), "a cached snapshot rejected: {e}");
+                warn!("a cached snapshot rejected: {e}");
+                debug!(path = %file.display(), "rejected");
                 None
             }
         }
@@ -79,18 +81,24 @@ impl Cache {
         match crate::read(&file) {
             Ok((header, sections)) if header.root == root && header.options == options => {
                 info!(
-                    path = %file.display(),
                     seconds = began.elapsed().as_secs_f64(),
-                    bytes = [&sections.dirs, &sections.dir_names, &sections.files, &sections.file_names, &sections.rest]
-                        .iter()
-                        .map(|s| s.len())
-                        .sum::<usize>(),
+                    bytes = [
+                        &sections.dirs,
+                        &sections.dir_names,
+                        &sections.files,
+                        &sections.file_names,
+                        &sections.rest
+                    ]
+                    .iter()
+                    .map(|s| s.len())
+                    .sum::<usize>(),
                     "scan cache hit"
                 );
                 Some((header, sections))
             }
             Ok(_) => {
-                warn!(path = %file.display(), "a cached snapshot of another folder or settings, set aside");
+                warn!("a cached snapshot of another folder or settings, set aside");
+                debug!(path = %file.display(), "set aside");
                 None
             }
             Err(crate::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
@@ -98,7 +106,8 @@ impl Cache {
                 None
             }
             Err(e) => {
-                warn!(path = %file.display(), "a cached snapshot rejected: {e}");
+                warn!("a cached snapshot rejected: {e}");
+                debug!(path = %file.display(), "rejected");
                 None
             }
         }
@@ -162,7 +171,8 @@ impl Cache {
             if path != keep {
                 match fs::remove_file(&path) {
                     Ok(()) => {
-                        info!(path = %path.display(), "an old snapshot removed from the scan cache");
+                        info!("an old snapshot removed from the scan cache");
+                        debug!(path = %path.display(), "removed");
                         total = total.saturating_sub(len);
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {

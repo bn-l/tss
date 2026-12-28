@@ -27,7 +27,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use serde_json::{Value as Json, json};
-use tracing::info;
+use tracing::{debug, info};
 use tss_strings::{STRINGS, fill};
 use tss_tree::Tree;
 pub use tss_tree::snapshot::Sections;
@@ -140,12 +140,8 @@ pub fn save(path: &Path, header: &Header, tree: &Tree) -> io::Result<()> {
 pub fn write(path: &Path, header: &Header, sections: &Sections) -> io::Result<()> {
     let began = std::time::Instant::now();
     let bytes = tss_os::fs::write_atomic(path, |out| encode_to(out, header, sections))?;
-    info!(
-        path = %path.display(),
-        bytes,
-        seconds = began.elapsed().as_secs_f64(),
-        "snapshot written"
-    );
+    debug!(path = %path.display(), "snapshot written");
+    info!(bytes, seconds = began.elapsed().as_secs_f64(), "snapshot written");
     Ok(())
 }
 
@@ -290,14 +286,83 @@ pub fn open(path: &Path) -> Result<(Tree, Opened), Error> {
     if head.starts_with(MAGIC) {
         // Read on from what is open, never opened again: a pipe, as
         // /dev/stdin is, can be read only once.
-        let (header, sections) = read_snapshot_from(input, MAX_SNAPSHOT_READ)?;
+        let (header, sections) = read_snapshot_from(input, MAX_SNAPSHOT_READ, 0)?;
         return Ok((Tree::from_sections(&sections)?, Opened::Snapshot(header)));
     }
     if head.starts_with(&ZSTD) {
-        let unpacked = io::BufReader::new(zstd::stream::read::Decoder::with_buffer(input)?);
-        return Ok((ncdu::import(unpacked, None)?, Opened::Ncdu));
+        let unpacked = Unpacked::new(input, UNPACKED_FREELY, UNPACKED_MOST)?;
+        return Ok((ncdu::import(io::BufReader::new(unpacked), None)?, Opened::Ncdu));
     }
     Ok((ncdu::import(input, None)?, Opened::Ncdu))
+}
+
+/// A compressed export unpacks to at most this many times its size, past
+/// its first [`UNPACKED_FREELY`] bytes. Names and numbers shrink ten or
+/// twenty times; a file that grows a thousandfold was made to fill the
+/// memory of whoever opens it.
+const UNPACKED_MOST: u64 = 1_000;
+const UNPACKED_FREELY: u64 = 64 << 20;
+
+/// Bytes counted as they are taken.
+struct Counted<R> {
+    input: R,
+    taken: u64,
+}
+
+impl<R: io::BufRead> io::Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.taken += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: io::BufRead> io::BufRead for Counted<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.input.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.taken += n as u64;
+        self.input.consume(n);
+    }
+}
+
+/// What a zstd stream unpacks to, an error once that is far more than any
+/// export holds in as few bytes.
+struct Unpacked<R: io::BufRead> {
+    unpacker: zstd::stream::read::Decoder<'static, Counted<R>>,
+    given: u64,
+    freely: u64,
+    most: u64,
+}
+
+impl<R: io::BufRead> Unpacked<R> {
+    /// `input` unpacked: `freely` bytes, and then `most` for each of its
+    /// own.
+    fn new(input: R, freely: u64, most: u64) -> io::Result<Unpacked<R>> {
+        Ok(Unpacked {
+            unpacker: zstd::stream::read::Decoder::with_buffer(Counted { input, taken: 0 })?,
+            given: 0,
+            freely,
+            most,
+        })
+    }
+}
+
+impl<R: io::BufRead> io::Read for Unpacked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.unpacker.read(buf)?;
+        self.given += n as u64;
+        let packed = self.unpacker.get_ref().taken;
+        if self.given > self.freely.saturating_add(packed.saturating_mul(self.most)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "it unpacks to far more than an export holds",
+            ));
+        }
+        Ok(n)
+    }
 }
 
 /// The header and sections of the snapshot at `path`, every frame checked.
@@ -306,8 +371,12 @@ pub fn open(path: &Path) -> Result<(Tree, Opened), Error> {
 ///
 /// As [`load`].
 pub fn read(path: &Path) -> Result<(Header, Sections), Error> {
-    let bytes = fs::read(path)?;
-    decode(&bytes)
+    let file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > MAX_SNAPSHOT_READ {
+        return Err(Error::Damaged("a snapshot too large"));
+    }
+    read_snapshot_from(file, MAX_SNAPSHOT_READ, len as usize)
 }
 
 /// The most of a snapshot read from a stream: its sections at their
@@ -316,13 +385,13 @@ pub fn read(path: &Path) -> Result<(Header, Sections), Error> {
 const MAX_SNAPSHOT_READ: u64 = (MAX_SNAPSHOT_RAW + MAX_SNAPSHOT_RAW / 8 + HEADER_MAX) as u64;
 
 /// The header and sections of the snapshot `input` holds, read to its end
-/// but no further than `most` bytes.
+/// but no further than `most` bytes, `likely` that many.
 ///
 /// # Errors
 ///
 /// As [`load`], and if it goes on past `most`.
-fn read_snapshot_from(input: impl io::Read, most: u64) -> Result<(Header, Sections), Error> {
-    let mut bytes = Vec::new();
+fn read_snapshot_from(input: impl io::Read, most: u64, likely: usize) -> Result<(Header, Sections), Error> {
+    let mut bytes = Vec::with_capacity(likely);
     io::Read::read_to_end(&mut io::Read::take(input, most + 1), &mut bytes)?;
     if bytes.len() as u64 > most {
         return Err(Error::Damaged("a snapshot too large"));

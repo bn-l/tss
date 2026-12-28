@@ -287,8 +287,65 @@ fn a_stream_that_starts_as_a_snapshot_and_never_ends_is_refused_once_bigger_than
     let endless = std::io::Read::chain(&MAGIC[..], std::io::repeat(7));
 
     // Act
-    let read = read_snapshot_from(endless, 1 << 20);
+    let read = read_snapshot_from(endless, 1 << 20, 0);
 
     // Assert
     assert!(matches!(read, Err(Error::Damaged(_))), "{read:?}");
+}
+
+#[test]
+fn a_packed_export_that_unpacks_without_end_is_refused_and_an_ordinary_one_opens() {
+    // Arrange: an export as ncdu packs it, and one of a few kilobytes that
+    // is 256 MiB of spaces unpacked.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (ordinary, bomb) = (dir.path().join("ordinary.zst"), dir.path().join("bomb.zst"));
+    let export = br#"[1,2,{"progname":"ncdu"},[{"name":"/home"},{"name":"a","asize":5,"dsize":4096}]]"#;
+    fs::write(&ordinary, zstd::encode_all(&export[..], 3).expect("packed")).expect("a file");
+    let mut packer = zstd::Encoder::new(fs::File::create(&bomb).expect("a file"), 1).expect("a packer");
+    let (head, tail) = export.split_at(export.len() - 1);
+    io::Write::write_all(&mut packer, head).expect("packed");
+    let spaces = vec![b' '; 1 << 20];
+    for _ in 0..256 {
+        io::Write::write_all(&mut packer, &spaces).expect("packed");
+    }
+    io::Write::write_all(&mut packer, tail).expect("packed");
+    packer.finish().expect("packed");
+    assert!(fs::metadata(&bomb).expect("the file").len() < 100_000);
+
+    // Act
+    let (opened, refused) = (open(&ordinary), open(&bomb));
+
+    // Assert
+    let (tree, _) = opened.expect("an ordinary export opens");
+    assert_eq!(tree.totals(DirId::ROOT).items, 1);
+    let said = refused.map(|_| "opened").map_err(|e| e.to_string());
+    assert!(
+        said.as_ref().is_err_and(|e| e.contains("unpacks to far more")),
+        "{said:?}"
+    );
+}
+
+/// Its length alone says it is no snapshot tss wrote. Not on Windows, where
+/// a file this long takes the space.
+#[cfg(unix)]
+#[test]
+fn a_file_longer_than_any_snapshot_is_refused_before_any_of_it_is_read() {
+    // Arrange: a snapshot, then nothing to beyond the most one can hold.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let path = dir.path().join("long.tss");
+    fs::write(&path, small()).expect("a file");
+    let long = fs::File::options().write(true).open(&path).expect("the file");
+    long.set_len(MAX_SNAPSHOT_READ + 1).expect("made long");
+
+    // Act
+    let began = std::time::Instant::now();
+    let read = read(&path);
+
+    // Assert
+    assert!(
+        matches!(read, Err(Error::Damaged("a snapshot too large"))),
+        "{:?}",
+        read.err()
+    );
+    assert!(began.elapsed().as_secs() < 1, "{:?}", began.elapsed());
 }
