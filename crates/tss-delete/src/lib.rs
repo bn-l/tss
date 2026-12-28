@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tracing::{info, warn};
-use tss_os::snapshot::{Compared, Snapshot, holds_bytes, same_bytes};
+use tss_os::snapshot::{Compared, Snapshot, holds_bytes, holds_fork, same_bytes, same_forks};
 use tss_strings::{STRINGS, fill};
 
 pub use journal::{Journal, Recovered, hex, unhex};
@@ -167,6 +167,28 @@ pub enum Refused {
     /// could lose them: why.
     #[error("{0}")]
     Unbacked(&'static str),
+}
+
+impl Refused {
+    /// Why, for the log, which names no file or folder: a failure's own
+    /// words may.
+    pub fn logged(&self) -> &str {
+        match self {
+            Refused::Changed(why) | Refused::Protected(why) | Refused::Unbacked(why) => why,
+            Refused::Gone => STRINGS.refused.gone,
+            Refused::Failed(why) | Refused::Partly { why, .. } => logged(why),
+        }
+    }
+}
+
+/// `why` something failed, for the log: the system's own words for its
+/// error, which name nothing; else only that it failed.
+pub fn logged(why: &str) -> &str {
+    if why.contains("(os error ") && !why.contains(['/', '\\']) {
+        why
+    } else {
+        "it failed"
+    }
 }
 
 /// What a batch of deletes shares with whoever watches it.
@@ -402,11 +424,17 @@ fn home_trash() -> Option<PathBuf> {
     None
 }
 
-/// Whether `folder` is a disk's own Trash, by the names those go by:
+/// Whether `folder`, by its real path, is a disk's own Trash: at the top of
+/// that disk, by the names those go by:
 /// - macOS: `.Trashes/<uid>`;
 /// - elsewhere on Unix: `.Trash/<uid>` and `.Trash-<uid>`;
 /// - Windows: `$Recycle.Bin\<the user's id>`.
+///
+/// One further down is a folder like any other, as in a backup of a disk:
+/// what is in it can go to the Trash.
 fn is_disk_trash(folder: &Path) -> bool {
+    let top = |p: Option<&Path>| p.is_some_and(is_disk_top);
+    let above_that = folder.parent().and_then(Path::parent);
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
     let (own, above) = (
         name(folder).unwrap_or_default(),
@@ -416,15 +444,23 @@ fn is_disk_trash(folder: &Path) -> bool {
     {
         let uid = tss_os::user::uid().to_string();
         if cfg!(target_os = "macos") {
-            above == ".Trashes" && own == uid
+            above == ".Trashes" && own == uid && top(above_that)
         } else {
-            above == ".Trash" && own == uid || own == format!(".Trash-{uid}")
+            above == ".Trash" && own == uid && top(above_that) || own == format!(".Trash-{uid}") && top(folder.parent())
         }
     }
     #[cfg(not(unix))]
     {
-        above.eq_ignore_ascii_case("$Recycle.Bin") && own.starts_with("S-")
+        above.eq_ignore_ascii_case("$Recycle.Bin") && own.starts_with("S-") && top(above_that)
     }
+}
+
+/// Whether `folder` is the top of a disk.
+fn is_disk_top(folder: &Path) -> bool {
+    #[cfg(windows)]
+    return protect::is_drive_root(folder);
+    #[cfg(unix)]
+    return folder.parent().is_none() || tss_os::identity::is_mount_top(folder);
 }
 
 /// The system's Trash, as moved to: on macOS by `NSFileManager`'s
@@ -493,7 +529,8 @@ fn check(t: &Target) -> Result<(), Refused> {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(Refused::Changed(STRINGS.refused.not_a_folder));
             }
-            if inode != 0 && now_id.is_some_and(|id| fold_inode(id.inode) != inode) {
+            // One whose identity can't be read may be another.
+            if inode != 0 && now_id.is_none_or(|id| fold_inode(id.inode) != inode) {
                 return Err(Refused::Changed(STRINGS.refused.another_folder));
             }
             if let (Some(ex), Some(id)) = (t.exact, now_id)
@@ -517,7 +554,7 @@ fn check(t: &Target) -> Result<(), Refused> {
                 return Err(Refused::Changed(STRINGS.refused.length_changed));
             }
             let modified = meta.modified().ok().map(tss_os::time::unix_seconds);
-            if modified.is_some_and(|m| m != mtime) {
+            if modified != Some(mtime) {
                 return Err(Refused::Changed(STRINGS.refused.modified));
             }
             if let Some(ex) = t.exact {
@@ -560,7 +597,7 @@ fn backed(t: &Target) -> Result<Vec<(PathBuf, Snapshot)>, Refused> {
     backing
         .files
         .iter()
-        .map(|(_, original)| {
+        .map(|(place, original)| {
             check(original).map_err(|why| match why {
                 Refused::Gone => Refused::Unbacked(STRINGS.refused.original_gone),
                 Refused::Changed(_) => Refused::Unbacked(STRINGS.refused.original_changed),
@@ -578,15 +615,30 @@ fn backed(t: &Target) -> Result<Vec<(PathBuf, Snapshot)>, Refused> {
                     STRINGS.refused.original_inside
                 }));
             }
-            Ok((original.path.clone(), snapshot(&original.path)?))
+            let held = snapshot(&original.path)?;
+            // Reached through a folder shown in two places (a bind mount),
+            // the two are one file, which would go from both.
+            let at = if place.as_os_str().is_empty() {
+                t.path.clone()
+            } else {
+                t.path.join(place)
+            };
+            if tss_os::identity::from_path_nofollow(&at).is_ok_and(|id| id == held.identity)
+                && one_name(&at, &original.path).map_err(|e| Refused::Failed(e.to_string()))?
+            {
+                return Err(Refused::Unbacked(STRINGS.refused.own_original));
+            }
+            Ok((original.path.clone(), held))
         })
         .collect()
 }
 
-/// Whether `a` and `b` are one name of one file, reached two ways, as
-/// through a folder mounted in two places: the same file in the same
-/// folder under the same name. Two names of a file (hard links) aren't.
+/// Whether `a` and `b`, one file, are one name of it, reached two ways, as
+/// through a folder mounted in two places: in the same folder under the
+/// same name. Two names of a file (hard links) aren't, unless they differ
+/// in letter case alone: most disks can't have both, so they are one.
 fn one_name(a: &Path, b: &Path) -> io::Result<bool> {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
     let folder = |p: &Path| {
         let above = p
             .parent()
@@ -594,21 +646,28 @@ fn one_name(a: &Path, b: &Path) -> io::Result<bool> {
             .unwrap_or(Path::new("."));
         tss_os::identity::from_path_nofollow(&fs::canonicalize(above)?)
     };
-    Ok(a.file_name() == b.file_name() && folder(a)? == folder(b)?)
+    Ok(name(a) == name(b) && folder(a)? == folder(b)?)
 }
 
 /// Going for good, compares each file of copy `t` with any bytes, as found
 /// on disk now, with the file its backing says holds the same, as `held`
-/// snapshotted it; anything else isn't compared.
+/// snapshotted it. Going to the Trash, where it can be got back, only the
+/// resource forks of files that have one are: the search for copies reads
+/// none, so nothing else would tell that one holds what its original lacks.
+/// Anything but a copy isn't compared.
 ///
 /// # Errors
 ///
 /// [`Refused::Unbacked`] if a file's bytes may be held nowhere else;
 /// anything else if a file can't be read, or `stop` was set.
 fn compare(t: &Target, mode: &Mode, held: &[(PathBuf, Snapshot)], stop: &AtomicBool) -> Result<(), Refused> {
-    let (Some(backing), Mode::Permanent) = (&t.backing, mode) else {
+    let Some(backing) = &t.backing else {
         return Ok(());
     };
+    let for_good = matches!(mode, Mode::Permanent);
+    if !for_good && !cfg!(target_os = "macos") {
+        return Ok(());
+    }
     let copy = &t.path;
     let failed = |e: io::Error| Refused::Failed(e.to_string());
     let by_place: std::collections::HashMap<&Path, &(PathBuf, Snapshot)> = backing
@@ -638,7 +697,12 @@ fn compare(t: &Target, mode: &Mode, held: &[(PathBuf, Snapshot)], stop: &AtomicB
         let Some(now) = Snapshot::of(&at, &meta).map_err(failed)? else {
             continue;
         };
-        if !holds_bytes(&at, &now).map_err(failed)? {
+        let matters = if for_good {
+            holds_bytes(&at, &now)
+        } else {
+            holds_fork(&at)
+        };
+        if !matters.map_err(failed)? {
             continue;
         }
         let place = at.strip_prefix(copy).expect("listed below the copy");
@@ -648,7 +712,8 @@ fn compare(t: &Target, mode: &Mode, held: &[(PathBuf, Snapshot)], stop: &AtomicB
         if now.identity == then.identity && one_name(&at, original).map_err(failed)? {
             return Err(Refused::Unbacked(STRINGS.refused.own_original));
         }
-        match same_bytes((&at, now), (original, *then)).map_err(failed)? {
+        let same = if for_good { same_bytes } else { same_forks };
+        match same((&at, now), (original, *then)).map_err(failed)? {
             Compared::Same => {}
             Compared::Differ => return Err(Refused::Unbacked(STRINGS.refused.differs)),
             Compared::Changed(path) if path == original => {
@@ -732,32 +797,29 @@ fn act(path: &Path, expect: &Expect, mode: &Mode, progress: &Progress) -> Result
             let name = path.file_name().map_or_else(|| OsString::from("item"), OsString::from);
             let stamp = tss_os::time::unix_nanos(std::time::SystemTime::now());
             let mut into = folder.join(&name);
-            if fs::symlink_metadata(&into).is_ok() {
-                let prefix = truncate_name(&name, 190);
-                let mut found = None;
-                for _ in 0..1024 {
-                    let seq = TRASH_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let mut unique = prefix.clone();
-                    unique.push(format!(".{stamp}.{seq}"));
-                    let candidate = folder.join(unique);
-                    if fs::symlink_metadata(&candidate).is_err() {
-                        found = Some(candidate);
-                        break;
+            // Another tss may take a name as this one is about to: moved
+            // only where nothing is, and else under another.
+            for _ in 0..1024 {
+                match tss_os::fs::rename_new(path, &into) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    moved => {
+                        return moved.map_err(|e| {
+                            failed(fill(
+                                STRINGS.refused.cant_move,
+                                &[("folder", &folder.display()), ("error", &e)],
+                            ))
+                        });
                     }
                 }
-                into = found
-                    .ok_or_else(|| failed(fill(STRINGS.refused.no_free_name, &[("folder", &folder.display())])))?;
+                let seq = TRASH_SEQ.fetch_add(1, Ordering::Relaxed);
+                let mut unique = truncate_name(&name, 190);
+                unique.push(format!(".{stamp}.{seq}"));
+                into = folder.join(unique);
             }
-            #[cfg(windows)]
-            let moved = tss_os::moving::without_replacing(path, &into);
-            #[cfg(not(windows))]
-            let moved = fs::rename(path, &into);
-            moved.map_err(|e| {
-                failed(fill(
-                    STRINGS.refused.cant_move,
-                    &[("folder", &folder.display()), ("error", &e)],
-                ))
-            })
+            Err(failed(fill(
+                STRINGS.refused.no_free_name,
+                &[("folder", &folder.display())],
+            )))
         }
         Mode::Permanent => {
             let meta = fs::symlink_metadata(path).map_err(|e| failed(e.to_string()))?;

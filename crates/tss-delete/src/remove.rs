@@ -43,14 +43,18 @@ struct Level {
 
 impl Level {
     /// Opens `dir` to be emptied: the user's own folder that they may not
-    /// write in is made so they may, as it goes whole anyway.
+    /// write in is made so they may, as it goes whole anyway. If it can't
+    /// be listed, it is left as it was.
     fn open(dir: Dir, name: OsString) -> io::Result<Level> {
         #[cfg(unix)]
         let was = tss_os::fs::open_up(&dir).unwrap_or_else(|e| {
             tracing::debug!("a folder's mode can't be changed to empty it: {e}");
             None
         });
-        let entries = dir.entries()?;
+        let entries = dir.entries().inspect_err(|_| {
+            #[cfg(unix)]
+            put_back(&dir, was);
+        })?;
         Ok(Level {
             dir,
             entries,
@@ -66,11 +70,17 @@ impl Level {
     /// It stays: as read-only as it was, if it was.
     fn stays(&self) {
         #[cfg(unix)]
-        if let Some(was) = self.was
-            && let Err(e) = tss_os::fs::close_up(&self.dir, was)
-        {
-            tracing::warn!("a folder left as it was made writable, to empty it: {e}");
-        }
+        put_back(&self.dir, self.was);
+    }
+}
+
+/// Gives `dir`, which stays, the mode it had, if it was changed.
+#[cfg(unix)]
+fn put_back(dir: &Dir, was: Option<tss_os::fs::WasMode>) {
+    if let Some(was) = was
+        && let Err(e) = tss_os::fs::close_up(dir, was)
+    {
+        tracing::warn!("a folder left as it was made writable, to empty it: {e}");
     }
 }
 

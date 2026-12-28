@@ -388,7 +388,7 @@ fn ends_with_dot_or_dotdot(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn is_drive_root(path: &Path) -> bool {
+pub(crate) fn is_drive_root(path: &Path) -> bool {
     let mut comps = path.components();
     matches!(
         (comps.next(), comps.next(), comps.next()),

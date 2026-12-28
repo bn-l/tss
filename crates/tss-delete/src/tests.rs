@@ -1099,9 +1099,31 @@ fn a_link_to_the_trash_isn_t_in_it_and_what_is_reached_through_the_link_is() {
     assert_eq!(places, [Place::Outside, Place::Inside]);
 }
 
+/// The top of a disk to look for a Trash at: one mounted at `vol` for the
+/// test, which goes with what is returned beside it; without the right to,
+/// one there already.
+#[cfg(unix)]
+fn top_of_a_disk(s: &Setup) -> Option<(PathBuf, Option<Mounted>)> {
+    match Mounted::at(&s.path("vol"), &s.path("disk.dmg"), None) {
+        Some(disk) => Some((s.path("vol"), Some(disk))),
+        None => {
+            let shared = PathBuf::from("/dev/shm");
+            tss_os::identity::is_mount_top(&shared).then_some((shared, None))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn top_of_a_disk(s: &Setup) -> Option<(PathBuf, Option<()>)> {
+    let top = s.path("").ancestors().last().expect("its drive").to_owned();
+    Some((top, None))
+}
+
 #[test]
-fn each_disk_s_own_trash_is_known_by_its_name() {
-    // Arrange: a deleter that uses the system's Trash; it only looks.
+fn each_disk_s_own_trash_is_known_at_its_top_and_a_folder_of_that_name_elsewhere_is_a_folder() {
+    // Arrange: a deleter that uses the system's Trash; it only looks. The
+    // names a disk's Trash goes by, at the top of one and in a folder, as a
+    // backup of a disk has them.
     let s = Setup::new();
     let d = Deleter::new(
         Mode::Trash,
@@ -1112,30 +1134,94 @@ fn each_disk_s_own_trash_is_known_by_its_name() {
     let uid = tss_os::user::uid();
     #[cfg(target_os = "macos")]
     let (trashes, not) = (
-        vec![format!("vol/.Trashes/{uid}")],
-        vec!["vol/.Trashes", "vol/.Trashes/99999999", "vol/.Trashes/99999999/x"],
+        vec![format!(".Trashes/{uid}")],
+        vec![".Trashes", ".Trashes/99999999", ".Trashes/99999999/x"],
     );
     #[cfg(all(unix, not(target_os = "macos")))]
     let (trashes, not) = (
-        vec![format!("vol/.Trash-{uid}"), format!("vol/.Trash/{uid}")],
-        vec!["vol/.Trash", "vol/.Trash/99999999/x", "vol/data/x"],
+        vec![format!(".Trash-{uid}"), format!(".Trash/{uid}")],
+        vec![".Trash", ".Trash/99999999/x", "data/x"],
     );
     #[cfg(windows)]
     let (trashes, not) = (
-        vec!["vol/$RECYCLE.BIN/S-1-5-21-1".to_owned()],
-        vec!["vol/$RECYCLE.BIN", "vol/data/S-1-5-21-1/x"],
+        vec!["$RECYCLE.BIN/S-1-5-21-1".to_owned()],
+        vec!["$RECYCLE.BIN", "data/S-1-5-21-1/x"],
     );
     let at = |p: &Path| d.places([p])[0];
+    let backup = s.path("scan/backup of a disk");
 
     // Act and assert
-    for trash in trashes {
-        let trash = s.path(&trash);
+    for trash in &trashes {
+        let trash = backup.join(trash);
+        fs::create_dir_all(trash.join("files")).expect("a folder of that name");
+        assert_eq!(at(&trash), Place::Outside, "{trash:?}");
+        assert_eq!(at(&trash.join("files").join("x")), Place::Outside, "{trash:?}");
+    }
+    let (top, _disk) = top_of_a_disk(&s).expect("the top of a disk");
+    for trash in &trashes {
+        let trash = top.join(trash);
         assert_eq!(at(&trash), Place::Itself, "{trash:?}");
         assert_eq!(at(&trash.join("files").join("x")), Place::Inside, "{trash:?}");
     }
     for beside in not {
-        assert_eq!(at(&s.path(beside)), Place::Outside, "{beside}");
+        assert_eq!(at(&top.join(beside)), Place::Outside, "{beside}");
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_junction_is_deleted_as_the_link_it_is_alone_and_in_a_folder_and_what_it_leads_to_stays() {
+    // Arrange: a folder outside, and junctions to it: one alone for each
+    // way of deleting, and one in a folder deleted for good.
+    let s = Setup::new();
+    fs::create_dir_all(s.path("outside")).expect("a folder");
+    fs::write(s.path("outside/keep.txt"), b"not to be deleted").expect("a file");
+    let junction = |at: &str| {
+        // `mklink` takes `/` for the start of a switch.
+        let native = |p: &str| s.path(p).to_string_lossy().replace('/', "\\");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &native(at), &native("outside")])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("cmd runs");
+        assert!(made.success(), "{at}");
+    };
+    for at in ["scan/to-trash", "scan/for-good", "scan/stuff/inner/link"] {
+        junction(at);
+    }
+    // As a scan records one: a link.
+    let link = |at: &str| {
+        let path = s.path(at);
+        let meta = fs::symlink_metadata(&path).expect("there");
+        Target::new(
+            path,
+            Expect::File {
+                kind: Kind::Symlink,
+                size: meta.len(),
+                mtime: meta.modified().map(tss_os::time::unix_seconds).expect("a time"),
+            },
+        )
+    };
+    let asked = [
+        (link("scan/to-trash"), Way::Trash),
+        (link("scan/for-good"), Way::ForGood),
+        (s.seen("scan/stuff"), Way::ForGood),
+    ];
+
+    // Act
+    let mut results = Vec::new();
+    s.deleter()
+        .delete_all(&asked, &Progress::default(), || {}, |_, r| results.push(r));
+
+    // Assert
+    assert_eq!(results, [Ok(()), Ok(()), Ok(())]);
+    for gone in ["scan/to-trash", "scan/for-good", "scan/stuff"] {
+        assert!(fs::symlink_metadata(s.path(gone)).is_err(), "{gone}");
+    }
+    assert_eq!(
+        fs::read(s.path("outside/keep.txt")).expect("still there"),
+        b"not to be deleted"
+    );
 }
 
 /// What the stand-in for the folder deleted for good holds: files nested
@@ -1297,7 +1383,9 @@ fn a_folder_deleted_for_good_goes_whole_with_read_only_folders_of_yours_in_it_an
     let mut results = Vec::new();
     s.deleter()
         .delete_all(&asked, &Progress::default(), || {}, |i, r| results.push((i, r)));
-    let ro_mode = fs::metadata(s.path("scan/kept/ro")).map(|m| m.permissions().mode() & 0o7777);
+    let mode_of = |p: &str| fs::metadata(s.path(p)).map(|m| m.permissions().mode() & 0o7777);
+    let ro_mode = mode_of("scan/kept/ro");
+    let unreadable_mode = mode_of("scan/kept/ro/unreadable");
     for p in [
         "scan/kept/ro",
         "scan/kept/ro/unreadable",
@@ -1317,6 +1405,11 @@ fn a_folder_deleted_for_good_goes_whole_with_read_only_folders_of_yours_in_it_an
     assert!(!s.path("scan/kept/ro/f").exists());
     assert!(s.path("scan/kept/ro/unreadable").exists());
     assert_eq!(ro_mode.ok(), Some(0o555));
+    assert_eq!(
+        unreadable_mode.ok(),
+        Some(0o000),
+        "one no one may read is left as it was"
+    );
 }
 
 #[cfg(unix)]
@@ -1687,9 +1780,9 @@ fn a_copy_whose_original_is_inside_it_reached_through_a_link_is_never_deleted_ei
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_copy_whose_original_is_inside_it_mounted_elsewhere_too_is_never_deleted_for_good() {
+fn a_copy_that_is_its_original_mounted_elsewhere_too_or_holds_it_is_never_deleted_either_way() {
     // Arrange: deep/er/A holding a file, shown at `a` too by a bind mount;
-    // `deep` said to be a copy of `a`.
+    // `deep` said to be a copy of `a`, and the file of itself seen there.
     let s = Setup::new();
     let real = s.path("scan/deep/er/A");
     fs::create_dir_all(&real).expect("folders");
@@ -1697,25 +1790,34 @@ fn a_copy_whose_original_is_inside_it_mounted_elsewhere_too_is_never_deleted_for
     let Some(_bound) = Mounted::at(&s.path("scan/a"), &s.path("unused"), Some(&real)) else {
         return;
     };
-    let folder = Target {
+    let backed_by_a = |place: &str, copy: &str| Target {
         backing: Some(Backing {
-            files: vec![(PathBuf::from("er/A/f1"), s.seen("scan/a/f1"))],
+            files: vec![(PathBuf::from(place), s.seen("scan/a/f1"))],
         }),
-        ..s.seen("scan/deep")
+        ..s.seen(copy)
     };
+    let copies = [
+        backed_by_a("er/A/f1", "scan/deep"),
+        backed_by_a("", "scan/deep/er/A/f1"),
+    ];
 
-    // Act
-    let mut results = Vec::new();
-    s.deleter().delete_all(
-        &[(folder, Way::ForGood)],
-        &Progress::default(),
-        || {},
-        |_, r| results.push(r),
-    );
+    for way in [Way::Trash, Way::ForGood] {
+        // Act
+        let mut results = Vec::new();
+        s.deleter().delete_all(
+            &copies.clone().map(|c| (c, way)),
+            &Progress::default(),
+            || {},
+            |_, r| results.push(r),
+        );
 
-    // Assert
-    assert!(matches!(&results[..], [Err(Refused::Unbacked(_))]), "{results:?}");
-    assert_eq!(fs::read(real.join("f1")).expect("still there"), b"the only bytes");
+        // Assert
+        assert!(
+            matches!(&results[..], [Err(Refused::Unbacked(_)), Err(Refused::Unbacked(_))]),
+            "{way:?}: {results:?}"
+        );
+        assert_eq!(fs::read(real.join("f1")).expect("still there"), b"the only bytes");
+    }
 }
 
 #[test]
@@ -1980,7 +2082,7 @@ fn trashing_from_a_disk_with_no_trash_the_user_may_use_refuses_rather_than_copy_
 
 #[cfg(target_os = "macos")]
 #[test]
-fn a_copy_whose_resource_fork_its_original_lacks_is_never_deleted_for_good() {
+fn a_copy_whose_resource_fork_its_original_lacks_is_never_deleted_either_way_and_one_alike_is() {
     // Arrange: files alike but for a fork, one kind with no other bytes, as
     // old fonts have none: each alone, and in a folder.
     for (bytes, in_folder) in [(&b"alike"[..], false), (b"alike", true), (b"", true)] {
@@ -2024,27 +2126,42 @@ fn a_copy_whose_resource_fork_its_original_lacks_is_never_deleted_for_good() {
             ..seen(&copy)
         };
         let deleter = Deleter::new(
-            Mode::Permanent,
+            Mode::Folder(dir.path().join("trash")),
             Protect::new(None, &dir.path().join("root"), &[]),
             Journal::at(dir.path().join("journal.jsonl")),
         );
 
+        for way in [Way::Trash, Way::ForGood] {
+            // Act
+            let mut results = Vec::new();
+            deleter.delete_all(
+                &[(target.clone(), way)],
+                &Progress::default(),
+                || {},
+                |_, r| results.push(r),
+            );
+
+            // Assert
+            let case = format!("{} bytes, in a folder {in_folder}, {way:?}: {results:?}", bytes.len());
+            assert!(matches!(&results[..], [Err(Refused::Unbacked(_))]), "{case}");
+            assert_eq!(
+                fs::read(forked.join("..namedfork/rsrc")).expect("the fork"),
+                b"only here",
+                "{case}"
+            );
+        }
+
+        // Arrange: the original given the same fork, its time put back.
+        let then = fs::metadata(&held_by).and_then(|m| m.modified()).expect("a time");
+        fs::write(held_by.join("..namedfork/rsrc"), b"only here").expect("a fork");
+        fs::File::open(&held_by)
+            .and_then(|f| f.set_modified(then))
+            .expect("its time back");
+
         // Act
-        let mut results = Vec::new();
-        deleter.delete_all(
-            &[(target, Way::ForGood)],
-            &Progress::default(),
-            || {},
-            |_, r| results.push(r),
-        );
+        let result = deleter.delete_as(&target, Way::Trash);
 
         // Assert
-        let case = format!("{} bytes, in a folder {in_folder}: {results:?}", bytes.len());
-        assert!(matches!(&results[..], [Err(Refused::Unbacked(_))]), "{case}");
-        assert_eq!(
-            fs::read(forked.join("..namedfork/rsrc")).expect("the fork"),
-            b"only here",
-            "{case}"
-        );
+        assert_eq!(result, Ok(()), "{} bytes, in a folder {in_folder}", bytes.len());
     }
 }

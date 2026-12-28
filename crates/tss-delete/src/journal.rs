@@ -33,11 +33,20 @@ pub struct Recovered {
     pub result: Result<(), Refused>,
 }
 
-/// The next intent's id, for every journal of this process: from the
-/// clock, so this run's never meet an earlier run's, and one count, so two
-/// journals opened at once never give the same id.
-static NEXT: std::sync::LazyLock<AtomicU64> =
-    std::sync::LazyLock::new(|| AtomicU64::new(tss_os::time::unix_nanos(std::time::SystemTime::now()) as u64));
+/// The next intent's id, for every journal of this process: counted from a
+/// place of this process's own, so its ids meet neither an earlier run's nor
+/// those of one started at the same tick of the clock, which on Windows is
+/// a long one; and one count, so two journals opened at once never give the
+/// same id.
+static NEXT: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| AtomicU64::new(process_id()));
+
+/// What tells this process from every other, before it or beside it.
+fn process_id() -> u64 {
+    let mut id = Vec::with_capacity(12);
+    id.extend(std::process::id().to_le_bytes());
+    id.extend(STARTED.to_le_bytes());
+    tss_os::fs::fnv1a64(&id)
+}
 
 /// Journals opened by this process, for each one's run id.
 static OPENED: AtomicU64 = AtomicU64::new(0);
