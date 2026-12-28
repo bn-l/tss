@@ -77,9 +77,15 @@ pub struct Sections {
 pub struct Invalid(pub &'static str);
 
 impl Tree {
+    /// Whether [`Tree::to_sections`] can give it as it stands: nothing in it
+    /// is being scanned, or read again and still to be put in.
+    pub fn is_whole(&self) -> bool {
+        !self.dirs[0].flags.contains(DirFlags::SCANNING) && self.staging.is_empty()
+    }
+
     /// The tree as sections; none while it is still being scanned.
     pub fn to_sections(&self) -> Option<Sections> {
-        if self.dirs[0].flags.contains(DirFlags::SCANNING) || !self.staging.is_empty() {
+        if !self.is_whole() {
             return None;
         }
         let top = DirId::ROOT;

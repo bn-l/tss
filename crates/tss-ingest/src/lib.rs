@@ -764,6 +764,14 @@ impl Engine {
         self.sorting > 0 || !matches!(self.aside, Aside::Idle)
     }
 
+    /// Waits for folder `dir`'s files, if they are being sorted aside, and
+    /// puts them in: only then do they keep the places they are told by.
+    pub fn wait_sorted_in(&mut self, dir: DirId) {
+        if self.sorting > 0 && self.tree().is_some_and(|t| t.being_listed(dir)) {
+            self.wait_sorted();
+        }
+    }
+
     /// Waits for every big folder still being sorted, and puts it in.
     pub fn wait_sorted(&mut self) {
         while self.sorting > 0 {
@@ -782,8 +790,11 @@ impl Engine {
             let dir = sorted.dir();
             tree.end_close(sorted);
             // Until now its files read as being listed: whatever was worked
-            // out of it meanwhile is worked out again.
-            self.feed.record(Change::Listed(dir));
+            // out of it meanwhile is worked out again. One taken out of the
+            // tree meanwhile was said to be.
+            if tree.is_live(dir) {
+                self.feed.record(Change::Listed(dir));
+            }
         }
         self.note_scanned();
     }
@@ -947,6 +958,8 @@ impl Engine {
         own: &RawEntry,
         staged: tss_tree::Staged,
     ) -> Result<Option<tss_tree::Relisted>, RescanError> {
+        // Read again before its files were sorted: those are put in first.
+        self.wait_sorted_in(dir);
         let Built::Tree(tree) = &mut self.built else {
             return Err(RescanError::NoTree);
         };
@@ -1041,11 +1054,12 @@ impl Engine {
     }
 
     /// Takes the files at `places` of folder `dir`, deleted, out of the
-    /// tree. False, changing nothing, if one of them has other names: then
-    /// the folder must be scanned again to know what still counts it.
+    /// tree. False, changing nothing, if one of them has other names, or the
+    /// folder is being listed or sorted ([`Engine::wait_sorted_in`]): then
+    /// it must be read again to know what it still holds.
     pub fn forget_files(&mut self, dir: DirId, places: &[u32]) -> bool {
         let removed = match &mut self.built {
-            Built::Tree(tree) => tree.remove_files(dir, places),
+            Built::Tree(tree) => tree.is_live(dir) && !tree.being_listed(dir) && tree.remove_files(dir, places),
             _ => false,
         };
         if removed {
@@ -1195,6 +1209,13 @@ impl Engine {
         match &mut self.built {
             Built::Tree(tree) => tree.take_met(),
             _ => tss_tree::Met::default(),
+        }
+    }
+
+    /// Gives back what [`Engine::take_met`] took, nothing having come of it.
+    pub fn give_back_met(&mut self, met: tss_tree::Met) {
+        if let Built::Tree(tree) = &mut self.built {
+            tree.give_back_met(met);
         }
     }
 

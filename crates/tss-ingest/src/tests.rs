@@ -304,11 +304,16 @@ fn real(root: &std::path::Path) -> Engine {
     real_with(root, ScanOptions::default())
 }
 
+/// The system's own calls, as tss scans by. On Windows it is a struct of no
+/// fields, which clippy won't have made by its name's `default`.
+fn native() -> tss_scan::Native {
+    Default::default()
+}
+
 /// A scan of the real folder `root` as tss scans one, by the system's own
 /// calls.
-#[cfg(unix)]
 fn native_with(root: &std::path::Path, options: ScanOptions) -> Engine {
-    let scan = Scan::new(tss_scan::Native::default(), root.to_owned(), options);
+    let scan = Scan::new(native(), root.to_owned(), options);
     let mut engine = Engine::new(&tss_scan::names::to_bytes(root.as_os_str()), Keep::Tree);
     run_scan(&scan, 2, 1, |m| engine.apply(m));
     engine.wait_sorted();
@@ -399,7 +404,20 @@ fn following_links_a_scan_of_a_path_through_a_link_knows_the_folders_really_abov
     assert_eq!(total(&through), total(&direct));
 }
 
-#[cfg(unix)]
+/// A link at `at` to folder `to`: false, having made none, where Windows
+/// lets only an administrator make one.
+fn link_to_folder(to: &std::path::Path, at: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(to, at).expect("a link");
+        true
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(to, at).is_ok()
+    }
+}
+
 #[test]
 fn following_links_a_folder_scanned_again_follows_none_back_up_to_a_folder_above_it() {
     // Arrange: links followed (-L); in `real/sub`, `up`, a link back to
@@ -409,7 +427,10 @@ fn following_links_a_folder_scanned_again_follows_none_back_up_to_a_folder_above
     std::fs::create_dir_all(root.join("real/sub")).expect("folders");
     std::fs::write(root.join("real/sub/a.bin"), vec![1u8; 40_000]).expect("a file");
     std::fs::write(root.join("big.bin"), vec![2u8; 400_000]).expect("a file");
-    std::os::unix::fs::symlink(&root, root.join("real/sub/up")).expect("a link");
+    if !link_to_folder(&root, &root.join("real/sub/up")) {
+        eprintln!("no links may be made here, so nothing is tested");
+        return;
+    }
     let follow = ScanOptions {
         follow_symlinks: true,
         ..ScanOptions::default()
@@ -429,7 +450,7 @@ fn following_links_a_folder_scanned_again_follows_none_back_up_to_a_folder_above
     let fresh = ids.next();
     let path = engine.rescan(real, fresh).expect("taken out");
     let rescan = Scan::under(
-        tss_scan::Native::default(),
+        native(),
         PathBuf::from(tss_scan::names::to_os(&path)),
         follow.clone(),
         Arc::clone(&ids),
@@ -927,52 +948,69 @@ fn the_feed_records_a_rescan_and_a_relist_as_they_happen() {
     );
 }
 
-#[test]
-fn a_very_wide_folder_read_again_has_its_files_sorted_aside_and_put_in_largest_first() {
-    // Arrange: a folder of more files than are sorted in place.
-    let dir = |inode| tss_scan::RawEntry {
+/// Folder `inode`'s own attributes.
+fn a_dir(inode: u64) -> tss_scan::RawEntry {
+    tss_scan::RawEntry {
         kind: tss_scan::EntryKind::Dir,
         flags: tss_scan::EntryFlags::STATTED,
         inode,
         device: 1,
         ..tss_scan::RawEntry::default()
-    };
-    let listing = |bump: u64| {
-        let mut batch = tss_scan::EntryBatch::default();
-        for f in 0..(RELIST_ASIDE as u64 + 10) {
-            let size = 512 * ((f * 7_919) % 1_000 + 1) + if f == 3 { bump } else { 0 };
-            batch.push(
-                format!("f{f}").as_bytes(),
-                tss_scan::RawEntry {
-                    kind: tss_scan::EntryKind::File,
-                    flags: tss_scan::EntryFlags::STATTED,
-                    inode: 10 + f,
-                    links: 1,
-                    device: 1,
-                    allocated: size,
-                    apparent: size,
-                    ..tss_scan::RawEntry::default()
-                },
-            );
-        }
-        batch
-    };
-    let ids = tss_scan::DirIds::default();
-    let mut tree = tss_tree::Tree::new(b"root", &dir(1));
-    let wide = ids.next();
-    let mut top = tss_scan::EntryBatch::default();
-    top.push(b"wide", dir(2));
-    tree.apply_chunk(DirId::ROOT, &top, &[wide]);
-    tree.apply_chunk(wide, &listing(0), &[]);
-    tree.close_dir(wide, tss_tree::DirStatus::Listed);
-    tree.close_dir(DirId::ROOT, tss_tree::DirStatus::Listed);
-    let mut engine = Engine::loaded(b"root", tree);
+    }
+}
 
-    // Act: one file grows past every other, and the folder is read again.
+/// The listing of a folder of more files than are sorted in place, `f3`
+/// bigger by `bump`.
+fn wide_listing(bump: u64) -> tss_scan::EntryBatch {
+    let mut batch = tss_scan::EntryBatch::default();
+    for f in 0..(RELIST_ASIDE as u64 + 10) {
+        let size = 512 * ((f * 7_919) % 1_000 + 1) + if f == 3 { bump } else { 0 };
+        batch.push(
+            format!("f{f}").as_bytes(),
+            tss_scan::RawEntry {
+                kind: tss_scan::EntryKind::File,
+                flags: tss_scan::EntryFlags::STATTED,
+                inode: 10 + f,
+                links: 1,
+                device: 1,
+                allocated: size,
+                apparent: size,
+                ..tss_scan::RawEntry::default()
+            },
+        );
+    }
+    batch
+}
+
+/// An engine over `root/above/wide`, finished, `wide` then read again with
+/// `f3` past every other, its files being sorted aside; and the ids of
+/// `above` and `wide`.
+fn sorting_aside() -> (Engine, DirId, DirId) {
+    let ids = tss_scan::DirIds::default();
+    let mut tree = tss_tree::Tree::new(b"root", &a_dir(1));
+    let (above, wide) = (ids.next(), ids.next());
+    for (holder, name, inode, id) in [(DirId::ROOT, "above", 2, above), (above, "wide", 3, wide)] {
+        let mut batch = tss_scan::EntryBatch::default();
+        batch.push(name.as_bytes(), a_dir(inode));
+        tree.apply_chunk(holder, &batch, &[id]);
+    }
+    tree.apply_chunk(wide, &wide_listing(0), &[]);
+    for d in [wide, above, DirId::ROOT] {
+        tree.close_dir(d, tss_tree::DirStatus::Listed);
+    }
+    let mut engine = Engine::loaded(b"root", tree);
     engine
-        .relist(wide, &dir(2), &listing(1 << 30))
+        .relist(wide, &a_dir(3), &wide_listing(1 << 30))
         .expect("a tree")
         .expect("read again");
+    (engine, above, wide)
+}
+
+#[test]
+fn a_very_wide_folder_read_again_has_its_files_sorted_aside_and_put_in_largest_first() {
+    // Arrange, and act: a folder of more files than are sorted in place,
+    // read again, one file grown past every other.
+    let (mut engine, _, wide) = sorting_aside();
     let aside = !engine.is_finished();
     let sorting = engine.feed_now();
     engine.wait_sorted();
@@ -990,6 +1028,76 @@ fn a_very_wide_folder_read_again_has_its_files_sorted_aside_and_put_in_largest_f
         files.windows(2).all(|w| w[0].allocated >= w[1].allocated),
         "largest first"
     );
+}
+
+#[test]
+fn a_file_deleted_while_its_wide_folder_is_sorted_aside_never_panics_and_is_taken_out_once_it_is() {
+    // Arrange
+    let (mut engine, _, wide) = sorting_aside();
+    let f3 = |engine: &Engine| {
+        let files = engine.tree().expect("a tree").files(wide);
+        files.iter().position(|f| &*f.name == b"f3").expect("f3") as u32
+    };
+
+    // Act: taken out by its place while they are sorted, then once they are.
+    let place = f3(&engine);
+    let while_sorting = engine.forget_files(wide, &[place]);
+    engine.wait_sorted();
+    let place = f3(&engine);
+    let after = engine.forget_files(wide, &[place]);
+
+    // Assert
+    assert_eq!((while_sorting, after), (false, true));
+    let tree = engine.tree().expect("a tree");
+    let files = tree.files(wide);
+    assert_eq!(files.len(), RELIST_ASIDE + 9);
+    assert!(files.iter().all(|f| &*f.name != b"f3"));
+    assert_eq!(
+        tree.totals(DirId::ROOT).allocated,
+        files.iter().map(|f| f.allocated).sum::<u64>()
+    );
+}
+
+#[test]
+fn a_wide_folder_taken_out_or_read_again_while_its_files_are_sorted_aside_leaves_the_tree_sound() {
+    for (case, whole) in [("itself", false), ("with the folder above", true)] {
+        for scanned_again in [false, true] {
+            // Arrange
+            let (mut engine, above, wide) = sorting_aside();
+            let dir = if whole { above } else { wide };
+
+            // Act: deleted, or scanned again, before its files are in.
+            let fresh = DirId(engine.tree().expect("a tree").dir_capacity() as u32);
+            if scanned_again {
+                engine.rescan(dir, fresh).expect("taken out");
+            } else {
+                engine.forget(dir).expect("taken out");
+            }
+            engine.wait_sorted();
+
+            // Assert: what it held is counted nowhere, and its files are to
+            // be freed.
+            let tree = engine.tree().expect("a tree");
+            let case = format!("{case}, scanned again {scanned_again}");
+            assert_eq!(tree.dead_files(), tree.dead_files_counted(), "{case}");
+            assert_eq!(tree.totals(DirId::ROOT).items, u64::from(!whole), "{case}");
+            if !scanned_again {
+                assert!(engine.is_finished(), "{case}");
+            }
+        }
+    }
+    // Arrange: read again once more before its files are in.
+    let (mut engine, _, wide) = sorting_aside();
+
+    // Act
+    let again = engine.relist(wide, &a_dir(3), &wide_listing(0)).expect("a tree");
+    engine.wait_sorted();
+
+    // Assert: read, not to be scanned whole.
+    assert!(again.is_some());
+    let tree = engine.tree().expect("a tree");
+    assert_eq!(tree.file_count(wide), RELIST_ASIDE + 10);
+    assert_eq!(tree.dead_files(), tree.dead_files_counted());
 }
 
 #[cfg(unix)]

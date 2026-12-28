@@ -93,7 +93,7 @@ impl<T: Copy, const N: usize> Chunked<T, N> {
     /// chunks as soon as it is copied, so the two never both hold all of
     /// them.
     pub fn append<const M: usize>(&mut self, other: Chunked<T, M>) {
-        for chunk in &other.chunks {
+        for chunk in other.chunks {
             self.extend_from_slice(chunk.get());
         }
     }

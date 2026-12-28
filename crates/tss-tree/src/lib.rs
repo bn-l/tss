@@ -1207,6 +1207,13 @@ impl Tree {
         self.attach_reserved(parent, dir, name, root);
     }
 
+    /// Whether folder `dir` is being listed, or its files, read again, are
+    /// being sorted on another thread ([`Tree::relist_aside`]): their places
+    /// in it change as that ends.
+    pub fn being_listed(&self, dir: DirId) -> bool {
+        self.staging.contains_key(&dir) || self.closing.contains_key(&dir)
+    }
+
     /// Takes the files at `places` out of `dir`, a listed folder, their
     /// sizes off every folder above (plan, section 8.6). The folder's other
     /// files move to the end of the arena, in the same order, and its old
@@ -1463,7 +1470,8 @@ impl Tree {
     /// Puts files sorted by [`Sorting::sort`] into the arena and ends their
     /// folder's listing. The arena first runs on to a chunk's end, so the
     /// sorted records and names move in whole chunks, costing nothing per
-    /// file; the gap is a hole, as [`Tree::remove_files`] leaves.
+    /// file; the gap is a hole, as [`Tree::remove_files`] leaves. Those of a
+    /// folder taken out of the tree meanwhile go with it.
     ///
     /// # Panics
     ///
@@ -1475,6 +1483,9 @@ impl Tree {
             .remove(&dir)
             .unwrap_or_else(|| panic!("{dir:?} isn't being closed"));
         self.staging.remove(&dir);
+        if !self.is_live(dir) {
+            return;
+        }
         let gap = (ARENA_CHUNK - self.files.len() % ARENA_CHUNK) % ARENA_CHUNK;
         let hole = FileRec::new(FileKind::Other, FileFlags::default(), 0, 0, 0);
         for _ in 0..gap {
@@ -1791,6 +1802,28 @@ impl Tree {
                 }
             })
             .collect()
+    }
+
+    /// The files of several names that folder `dir` holds, each name by its
+    /// hash ([`HardLink::name_hashes`]): two names here or elsewhere with the
+    /// same value are one file.
+    pub fn links_in(&self, dir: DirId) -> HashMap<u64, (u64, u64)> {
+        let keys = self.named_in.get(&dir).map_or(&[][..], Vec::as_slice);
+        keys.iter()
+            .filter_map(|key| Some((key, self.links.get(key)?)))
+            .flat_map(|(key, link)| {
+                let file = (self.devices[usize::from(key.0)], key.1);
+                self.link_entries(key, link)
+                    .filter(move |&(d, _)| d == dir)
+                    .map(move |(_, name)| (name, file))
+            })
+            .collect()
+    }
+
+    /// Gives back what [`Tree::take_met`] took, for the next to ask.
+    pub fn give_back_met(&mut self, met: Met) {
+        let since = std::mem::replace(&mut self.met, met);
+        self.met.0.append(since.0);
     }
 
     /// How many files have several names, and the most names any one has

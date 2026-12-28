@@ -76,11 +76,13 @@ impl Compacted {
 
 impl Tree {
     /// Folds finished folder `dir` to its record: false, changing nothing,
-    /// if it is the root, isn't finished, or is folded already.
+    /// if it is the root, isn't finished, or is folded already, or the files
+    /// of a folder in it are being sorted elsewhere.
     pub fn fold(&mut self, dir: DirId) -> bool {
         let flags = self.dirs[dir.index()].flags;
         let open = flags.contains(DirFlags::SCANNING) || !flags.contains(DirFlags::LISTED);
-        if dir == DirId::ROOT || open || flags.contains(DirFlags::FOLDED) || self.closing.contains_key(&dir) {
+        let sorting = self.closing.keys().any(|&d| self.is_live(d) && self.is_within(d, dir));
+        if dir == DirId::ROOT || open || flags.contains(DirFlags::FOLDED) || sorting {
             return false;
         }
         let mut below = Vec::new();

@@ -1219,6 +1219,94 @@ fn files_of_many_names_some_in_one_folder_keep_every_total_and_share_exact_throu
 }
 
 #[test]
+fn a_folder_isnt_folded_while_the_files_of_one_in_it_are_sorted_aside_and_one_taken_out_takes_them_with_it() {
+    // Arrange: root/a/w, w holding three files, read again and handed out
+    // to be sorted.
+    let dir = |inode| RawEntry {
+        kind: EntryKind::Dir,
+        flags: EntryFlags::STATTED,
+        inode,
+        device: 1,
+        ..RawEntry::default()
+    };
+    let mut files = EntryBatch::default();
+    for i in 1..=3u64 {
+        files.push(
+            format!("f{i}").as_bytes(),
+            RawEntry {
+                kind: EntryKind::File,
+                flags: EntryFlags::STATTED,
+                allocated: i * 4096,
+                apparent: i * 4096,
+                inode: 10 + i,
+                links: 1,
+                device: 1,
+                ..RawEntry::default()
+            },
+        );
+    }
+    let (a, w) = (DirId(1), DirId(2));
+    let mut tree = Tree::new(b"root", &dir(1));
+    for (holder, name, inode, id) in [(DirId::ROOT, "a", 2, a), (a, "w", 3, w)] {
+        let mut batch = EntryBatch::default();
+        batch.push(name.as_bytes(), dir(inode));
+        tree.apply_chunk(holder, &batch, &[id]);
+    }
+    tree.apply_chunk(w, &files, &[]);
+    for d in [w, a, DirId::ROOT] {
+        tree.close_dir(d, DirStatus::Listed);
+    }
+    let read_again = |tree: &mut Tree| {
+        let (_, sorting) = tree
+            .relist_aside(w, &dir(3), Staged::of(&files), 1)
+            .expect("read again");
+        sorting.expect("to be sorted aside")
+    };
+
+    // Act: `a` folded before the files are in, and after.
+    let sorting = read_again(&mut tree);
+    let folded_early = tree.fold(a);
+    let whole_early = (tree.is_whole(), tree.to_sections().is_some());
+    tree.end_close(sorting.sort());
+    let whole = (tree.is_whole(), tree.to_sections().is_some());
+    let totals = (tree.totals(DirId::ROOT), tree.dead_files(), tree.dead_files_counted());
+
+    // Assert: nor can it be saved until they are in.
+    assert!(!folded_early);
+    assert_eq!((whole_early, whole), ((false, false), (true, true)));
+    assert_eq!((totals.0.items, totals.1), (5, totals.2));
+    assert_eq!(tree.file_count(w), 3);
+
+    // Act: `a` taken out before the files are in.
+    let sorting = read_again(&mut tree);
+    tree.detach(a);
+    tree.end_close(sorting.sort());
+
+    // Assert: none of them counted, nor kept.
+    assert_eq!(tree.totals(DirId::ROOT).items, 0);
+    assert_eq!(tree.dead_files(), tree.dead_files_counted());
+    assert!(tree.compact());
+    assert_eq!(tree.dead_files(), 0);
+}
+
+#[test]
+fn files_of_several_names_taken_to_look_for_the_rest_of_them_and_given_back_are_there_to_take_again() {
+    // Arrange: a scanned tree with hard links in it.
+    let sim = tss_fakefs::generate(&Shape::new(5, 3_000));
+    let (mut tree, _) = scan(&sim, 5);
+    let scanned = tree.met().len();
+    assert!(scanned > 0, "no hard links, so this tests nothing");
+
+    // Act
+    let taken = tree.take_met();
+    let left = tree.met().len();
+    tree.give_back_met(taken);
+
+    // Assert
+    assert_eq!((left, tree.met().len()), (0, scanned));
+}
+
+#[test]
 fn a_file_named_in_thousands_of_folders_costs_each_name_the_folders_above_it_not_every_name_before_it() {
     // Arrange: one file with 2,000 names, one in each of 2,000 folders, 100
     // under each of 20 under `t`; the scan has named every folder.
