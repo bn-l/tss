@@ -280,6 +280,104 @@ fn a_cachedir_tag_matches_only_with_the_right_signature() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_cachedir_tag_that_is_a_pipe_or_a_link_is_no_match_and_a_pipe_isnt_waited_on() {
+    // Arrange: folders whose tag is a pipe nobody writes to, and a link to
+    // a right one outside.
+    let (_keep, root) = folder();
+    put(&root, "outside/TAG", TAG);
+    for f in ["pipe/blob", "link/blob"] {
+        put(&root, f, b"blob");
+    }
+    let made = std::process::Command::new("mkfifo")
+        .arg(root.join("pipe/CACHEDIR.TAG"))
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success());
+    std::os::unix::fs::symlink(root.join("outside/TAG"), root.join("link/CACHEDIR.TAG")).expect("a link");
+
+    // Act: matched on a thread, as waiting on the pipe would never end.
+    let (done, matched) = std::sync::mpsc::channel();
+    let at = root.clone();
+    std::thread::spawn(move || {
+        let found = matches(&at, Os::here());
+        done.send(found.iter().map(|f| f.path.clone()).collect::<Vec<_>>())
+    });
+    let found = matched.recv_timeout(std::time::Duration::from_secs(10));
+
+    // Assert
+    assert_eq!(found, Ok(Vec::new()));
+}
+
+#[test]
+fn an_android_emulator_is_found_beside_its_ini_and_its_command_names_it() {
+    // Arrange: two emulators, one's `.ini` gone, and the environment
+    // saying nothing.
+    let (_keep, root) = folder();
+    for name in ["Pixel_8", "Lost"] {
+        put(&root, &format!(".android/avd/{name}.avd/config.ini"), b"c");
+        put(&root, &format!(".android/avd/{name}.avd/userdata.img"), &[1; 4_000]);
+    }
+    put(&root, ".android/avd/Pixel_8.ini", b"path=Pixel_8.avd");
+
+    // Act
+    let found = matches(&root, Os::Linux);
+
+    // Assert
+    let avds: Vec<&Found> = found.iter().filter(|f| f.rule.id == "android.avd").collect();
+    let [avd] = avds[..] else {
+        panic!("{:?}", named(&found, &root));
+    };
+    assert_eq!(avd.path, root.join(".android/avd/Pixel_8.avd"));
+    assert_eq!(avd.command().as_deref(), Some("avdmanager delete avd -n Pixel_8"));
+}
+
+#[test]
+fn no_rules_command_is_left_with_a_blank_to_fill_and_an_odd_name_in_one_is_quoted() {
+    for rule in RULES.iter().filter(|r| r.native.is_some()) {
+        for name in ["plain", "with space", "it's"] {
+            // Arrange
+            let found = Found {
+                path: PathBuf::from("/h").join(name),
+                ..found(rule.id, 0, 0)
+            };
+
+            // Act
+            let command = found.command().expect("its tool's command");
+
+            // Assert
+            assert!(!command.contains(['{', '}']), "{}: {command}", rule.id);
+            if name == "with space" && rule.native.is_some_and(|n| n.command.contains(&"{name}")) {
+                let quote = if cfg!(windows) { '"' } else { '\'' };
+                assert!(command.ends_with(&format!("{quote}with space{quote}")), "{command}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rules_place_is_found_however_its_letters_are_written_where_the_system_ignores_case() {
+    // Arrange: a home folder whose rules were told of it in other letters.
+    let (_keep, root) = folder();
+    put(&root, "Library/Caches/pip/http/a", b"a");
+    put(&root, ".cache/pip/http/a", b"a");
+    let other_letters = |p: &Path| PathBuf::from(p.to_string_lossy().to_uppercase());
+    let mut engine = engine(&root);
+    messages(&root).into_iter().for_each(|m| engine.apply(m));
+    let tree = engine.tree().expect("a tree");
+    let ids = |os: Os| {
+        let found = rules(os, &other_letters(&root))
+            .find(tree, &root, &|| false)
+            .expect("not stopped");
+        found.iter().map(|f| f.rule.id).collect::<HashSet<_>>()
+    };
+
+    // Act and assert
+    assert!(ids(Os::MacOs).contains("pip.cache"), "{:?}", ids(Os::MacOs));
+    assert_eq!(ids(Os::Linux), HashSet::new(), "there, another folder");
+}
+
 #[test]
 fn caches_at_known_places_match_each_at_its_own_place_nested_ones_too() {
     // Arrange: a Mac's home folder.
@@ -298,7 +396,7 @@ fn caches_at_known_places_match_each_at_its_own_place_nested_ones_too() {
         [
             ("npm.cache", ".npm/_cacache".to_owned(), Safety::Safe, None),
             ("pip.cache", "Library/Caches/pip".to_owned(), Safety::Safe, None),
-            ("sys.user-caches", "Library/Caches".to_owned(), Safety::Safe, None),
+            ("sys.user-caches", "Library/Caches".to_owned(), Safety::Review, None),
         ]
     );
 }

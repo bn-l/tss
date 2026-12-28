@@ -152,7 +152,7 @@ impl<'a> Pass<'a> {
         self.dir_rules
             .iter()
             .copied()
-            .find(|r| r.reaches(&text, false) && r.matches_dir(tree, dir, &at.path, &text, &at.above, blind))
+            .find(|r| r.reaches(&text, false, blind) && r.matches_dir(tree, dir, &at.path, &text, &at.above, blind))
     }
 
     /// The matches among the files of folder `dir`, at `path`.
@@ -162,7 +162,7 @@ impl<'a> Pass<'a> {
             .file_rules
             .iter()
             .copied()
-            .filter(|r| r.reaches(&text, true))
+            .filter(|r| r.reaches(&text, true, self.blind))
             .collect();
         if here.is_empty() {
             return;
@@ -491,14 +491,15 @@ fn file_count(tree: &Tree, dir: DirId) -> u32 {
 
 impl Ready {
     /// Whether a folder at `path` may hold a match, or, `in_it` false, may
-    /// be one or lead to one.
-    fn reaches(&self, path: &str, in_it: bool) -> bool {
+    /// be one or lead to one; `blind` to letter case, as the rules' places
+    /// are then matched.
+    fn reaches(&self, path: &str, in_it: bool, blind: bool) -> bool {
         let Some(roots) = &self.roots else {
             return true;
         };
         roots
             .iter()
-            .any(|root| under(path, root) || (!in_it && under(root, path)))
+            .any(|root| under(path, root, blind) || (!in_it && under(root, path, blind)))
     }
 
     fn matches_dir(&self, tree: &Tree, dir: DirId, path: &[u8], text: &str, above: &[usize], blind: bool) -> bool {
@@ -522,14 +523,16 @@ impl Ready {
             return false;
         }
         let parent = tree.parent(dir);
+        let name = String::from_utf8_lossy(tree.name(dir));
+        let stem = stem_of(&name, m.names, blind);
         if !m
             .siblings
             .iter()
-            .all(|any| parent.is_some_and(|p| holds(tree, p, any, "", blind)))
+            .all(|any| parent.is_some_and(|p| holds(tree, p, any, stem, blind)))
         {
             return false;
         }
-        if !m.children.iter().all(|any| holds(tree, dir, any, "", blind)) {
+        if !m.children.iter().all(|any| holds(tree, dir, any, stem, blind)) {
             return false;
         }
         m.markers
@@ -613,6 +616,34 @@ impl Ready {
     }
 }
 
+impl Found {
+    /// The owning tool's command to clean this match, if its rule names
+    /// one, as it is typed in a shell: `{name}` the match's name, and
+    /// `{name_stem}` that without its ending.
+    pub fn command(&self) -> Option<String> {
+        let native = self.rule.native?;
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        let stem = stem_of(&name, self.rule.matcher.names, false);
+        let filled = native
+            .command
+            .iter()
+            .map(|part| quoted(&part.replace("{name_stem}", stem).replace("{name}", &name)));
+        Some(filled.collect::<Vec<_>>().join(" "))
+    }
+}
+
+/// `word` as a shell takes it for one word.
+fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "-_./:@%+=,".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_owned()
+    } else if cfg!(windows) {
+        format!("\"{word}\"")
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
 /// Seconds in a day.
 const DAY: i64 = 86_400;
 
@@ -637,10 +668,18 @@ fn slashed(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Whether `path` is `root` or below it.
-fn under(path: &str, root: &str) -> bool {
-    path.strip_prefix(root)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || root.ends_with('/'))
+/// Whether `path` is `root` or below it, letter case aside if `blind`
+/// (ASCII letters only).
+fn under(path: &str, root: &str, blind: bool) -> bool {
+    let (Some(start), Some(rest)) = (path.get(..root.len()), path.get(root.len()..)) else {
+        return false;
+    };
+    let same = if blind {
+        start.eq_ignore_ascii_case(root)
+    } else {
+        start == root
+    };
+    same && (rest.is_empty() || rest.starts_with('/') || root.ends_with('/'))
 }
 
 /// Whether folder `dir` holds something named any of `wanted`, each with
@@ -732,10 +771,11 @@ fn joined(path: &[u8], name: &str) -> PathBuf {
     PathBuf::from(names::to_os(&names::join([path, name.as_bytes()])))
 }
 
-/// Whether the file at `path` starts with `prefix`.
+/// Whether the file at `path` itself, not what a link there leads to,
+/// starts with `prefix`. A pipe of that name is never waited on.
 fn starts_with(path: &Path, prefix: &str) -> bool {
     let mut head = vec![0u8; prefix.len()];
-    std::fs::File::open(path)
+    tss_os::fs::open_read_nofollow_nonblock(path)
         .and_then(|mut f| f.read_exact(&mut head))
         .is_ok_and(|()| head == prefix.as_bytes())
 }

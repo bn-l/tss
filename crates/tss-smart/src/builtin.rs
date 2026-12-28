@@ -1273,7 +1273,7 @@ pub static RULES: &[Rule] = &[
         id: "sys.user-caches",
         category: "sys.cache",
         name: STRINGS.smart_rules.sys_user_caches_name,
-        safety: Safety::Safe,
+        safety: Safety::Review,
         action: Action::Delete,
         explanation: STRINGS.smart_rules.sys_user_caches_explanation,
         lost: STRINGS.smart_rules.sys_user_caches_lost,

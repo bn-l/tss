@@ -165,13 +165,14 @@ pub fn tracked_by_git(paths: &[&Path], stop: &(dyn Fn() -> bool + Sync)) -> Opti
 }
 
 /// Where `path` really is, through every link: a folder reached through a
-/// link (`-L`) is in the repository it leads into. As it is where it can't
-/// be resolved, and on Windows, whose resolved form (`\\?\C:\…`) git
-/// doesn't take.
+/// link (`-L`) is in the repository it leads into. Only made whole where it
+/// can't be resolved, and on Windows, whose resolved form (`\\?\C:\…`) git
+/// doesn't take: one written from the folder tss is in names none of the
+/// folders above that, where its repository may be.
 fn real(path: &Path) -> PathBuf {
     match std::fs::canonicalize(path) {
         Ok(real) if cfg!(unix) => real,
-        _ => path.to_owned(),
+        _ => std::path::absolute(path).unwrap_or_else(|_| path.to_owned()),
     }
 }
 
@@ -281,11 +282,21 @@ fn ask_git<'a>(repo: &Path, paths: &[(PathBuf, &'a Path)]) -> Vec<&'a Path> {
         let listed = match listed {
             Ok(o) if o.status.success() => o.stdout,
             failed => {
+                // What git says of it names the repository.
                 let why = failed.map_or_else(
-                    |e| e.to_string(),
-                    |o| String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+                    |e| (e.to_string(), String::new()),
+                    |o| {
+                        (
+                            o.status.to_string(),
+                            String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+                        )
+                    },
                 );
-                tracing::warn!(repo = %repo.display(), "git can't say what it tracks, so all asked about are kept: {why}");
+                tracing::warn!(
+                    status = why.0,
+                    "git can't say what it tracks, so all asked about are kept"
+                );
+                tracing::debug!(repo = %repo.display(), "git can't say what it tracks: {}", why.1);
                 tracked.extend(inside.iter().map(|(_, asked)| *asked));
                 continue;
             }
