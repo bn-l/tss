@@ -151,11 +151,18 @@ pub fn started(matches: &ArgMatches, settings: &Settings) {
         .filter(|id| command.get_arguments().any(|a| a.get_id() == *id))
         .filter(|id| matches.value_source(id) == Some(ValueSource::CommandLine))
         .map(|id| {
+            let names = names_files(&command, id);
             let values: Vec<String> = matches
                 .try_get_raw(id)
                 .ok()
                 .flatten()
-                .map(|raw| raw.map(|v| no_path(&v.to_string_lossy())).collect())
+                .map(|raw| {
+                    raw.map(|v| match names {
+                        true => A_PATH.to_owned(),
+                        false => no_path(&v.to_string_lossy()),
+                    })
+                    .collect()
+                })
                 .unwrap_or_default();
             match values.as_slice() {
                 [] => id.to_owned(),
@@ -172,20 +179,37 @@ pub fn started(matches: &ArgMatches, settings: &Settings) {
     info!(flags = %flags.join(" "), settings = %settings.join(" "), "how tss was started");
 }
 
+/// What stands in the log for a file or folder.
+const A_PATH: &str = "(a path)";
+
+/// Whether the value of flag `id` names files or folders, however it is
+/// written: `notes`, a folder beside the one tss runs in, no less than
+/// `/home/me/notes`; and so do the patterns of a filter.
+fn names_files(command: &clap::Command, id: &str) -> bool {
+    let path = std::any::TypeId::of::<std::path::PathBuf>();
+    let patterns = ["include", "exclude"];
+    patterns.contains(&id)
+        || tss_config::settings::DUPLICATES_REFERENCE.long == id
+        || command
+            .get_arguments()
+            .any(|a| a.get_id() == id && a.get_value_parser().type_id() == path)
+}
+
 /// `text`, unless it holds a path: then `(a path)`.
 fn no_path(text: &str) -> String {
     if text.contains(['/', '\\']) {
-        "(a path)".to_owned()
+        A_PATH.to_owned()
     } else {
         text.to_owned()
     }
 }
 
-/// `value` with each string in it that holds a path put as `(a path)`.
+/// `value` with each string in it that holds a path put as `(a path)`. The
+/// only settings that are lists are lists of folders.
 fn without_paths(value: Json) -> Json {
     match value {
         Json::String(s) => Json::String(no_path(&s)),
-        Json::Array(items) => Json::Array(items.into_iter().map(without_paths).collect()),
+        Json::Array(items) => Json::Array(items.iter().map(|_| Json::String(A_PATH.to_owned())).collect()),
         Json::Object(fields) => Json::Object(fields.into_iter().map(|(k, v)| (k, without_paths(v))).collect()),
         other => other,
     }

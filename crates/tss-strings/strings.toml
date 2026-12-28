@@ -656,6 +656,8 @@ updating = "a folder holding copies is being scanned again"
 # In the status bar: `Space`, `d`, `D`, `c` or `L` on the original, which
 # stays.
 original = "★ is the original, which stays: choose a copy, or change the original with R or O"
+# In the status bar: `c` on copies that are clones already.
+clones_already = "already clones: they share their data, so there is nothing to free"
 # What `d`, `D`, `c` or `L` left out of the dialog, and why.
 not_copies = "left out: {count} marked item{s} that aren't copies that may go here"
 unpaired = "left out: {count} folder{s} with a file that couldn't be matched with one of its original's"
@@ -1073,6 +1075,8 @@ ncdu_whole = "an ncdu export needs the whole tree: leave out -s"
 # Warned of after an ncdu export of a tree folded to its memory limit.
 export_folded = "{count} folders were folded to keep within the memory limit: the export keeps their sizes, not what they hold; a higher --memory-limit keeps it all"
 ncdu_unfiltered = "an ncdu export holds everything, so it can't be filtered"
+output_unfiltered = "-o writes everything scanned, so it can't be filtered"
+duplicates_unfiltered = "--duplicates looks through every file, so it can't be filtered"
 # What tss was doing when something failed, said before the reason.
 running = "running the interface"
 starting_readers = "starting the threads that read files"
@@ -1264,7 +1268,7 @@ vscode_caches_name = "VS Code caches"
 vscode_caches_explanation = "HTTP, code and extension download caches of VS Code."
 vscode_caches_lost = "Rebuilt as VS Code runs."
 sys_user_caches_name = "User caches"
-sys_user_caches_explanation = "Caches that applications keep for the user. Specific caches inside are listed by their own rules."
+sys_user_caches_explanation = "Every cache applications keep for the user, tss's own among them. The ones known to be safe are listed by their own rules."
 sys_user_caches_lost = "Applications rebuild their caches; some log in again or download data again."
 sys_logs_name = "User logs"
 sys_logs_explanation = "Log files written by applications for the user."

@@ -52,7 +52,7 @@ use tss_config::settings::{DUPLICATES_ORIGINAL, DUPLICATES_REFERENCE};
 use tss_config::{Original, Paths};
 use tss_duplicates::folders;
 use tss_duplicates::replace::How;
-use tss_duplicates::{Candidate, Finder, First, FolderGroup, Held, MIN_SIZE};
+use tss_duplicates::{Candidate, Choosing, Finder, First, FolderGroup, Held, MIN_SIZE};
 
 use carry::{Carry, Last};
 use results::{Edit, Results, Taken};
@@ -149,6 +149,12 @@ struct Listed {
 }
 
 impl Listed {
+    /// Chooses its original and the copies that may go anew.
+    fn choose(&mut self, choosing: &Choosing) {
+        let chosen = choosing.choose(&self.copies, self.folder);
+        (self.original, self.removable) = (chosen.original, chosen.removable);
+    }
+
     /// What it is put in order by: what removing its copies frees, its
     /// original's name, how many copies, and the newest of them.
     fn keyed(&self) -> model::Keyed<'_> {
@@ -224,6 +230,10 @@ pub struct Dupes {
     /// in it, unshown, until it is built again.
     list: Vec<Listed>,
     lines: Lines,
+    /// How its originals were chosen: it knows already where each copy's
+    /// folder really is, so choosing among them again asks nothing of the
+    /// disk.
+    choosing: Choosing,
     low: u64,
     shown: usize,
     rows: Vec<Row>,
@@ -237,7 +247,7 @@ pub struct Dupes {
     /// how often anything has been.
     edits: Vec<Taken>,
     taken: u64,
-    listing: Option<Running<(Vec<Listed>, Lines)>>,
+    listing: Option<Running<Built>>,
     /// Lists built so far: what a change has cost.
     builds: u64,
     /// The filter in force when the list was last asked for, by the
@@ -296,6 +306,7 @@ impl Dupes {
             seen,
             list: Vec::new(),
             lines: Lines::default(),
+            choosing: Choosing::default(),
             low: 0,
             shown: 0,
             rows: Vec::new(),
@@ -494,12 +505,13 @@ impl Dupes {
                 l.key = l.key.moved(&to).unwrap_or(Key::Folders(first.dir));
             }
             if (2..before).contains(&l.copies.len()) {
-                (l.original, l.removable) = chosen_of(&l.copies, (&self.references, self.first, &self.kept));
+                l.choose(&self.choosing);
                 l.waste = tss_duplicates::waste(&l.copies);
             }
         }
         let lines = Lines::of(&list);
-        self.put_list((list, lines), chosen);
+        let choosing = std::mem::take(&mut self.choosing);
+        self.put_list(Built { list, lines, choosing }, chosen);
         self.relist();
     }
 
@@ -510,6 +522,14 @@ impl Dupes {
             input: self.list_input(filter),
             top: self.top,
             taken: self.taken,
+        }
+    }
+
+    /// The copy on the chosen line; on a group's, its original.
+    pub fn chosen_item(&self) -> Option<Item> {
+        match *self.rows.get(self.cursor)? {
+            Row::Copy(g, c) => Some(copy_item(&self.list[g], c)),
+            Row::Group(g) => Some(copy_item(&self.list[g], self.list[g].original)),
         }
     }
 
@@ -597,8 +617,7 @@ impl Dupes {
     /// weighed as it stands, one left with a copy alone no longer shown.
     fn take_off(&mut self, taken: &Taken) {
         self.search.results.examined += (taken.files.len() + taken.folders.len()) as u64;
-        let choosing = (&self.references[..], self.first, &self.kept);
-        for (i, was, shown) in take_off(&mut self.list, &self.lines, taken, choosing) {
+        for (i, was, shown) in take_off(&mut self.list, &self.lines, taken, &self.choosing) {
             let l = &self.list[i];
             self.low = self.low - was + shown_waste(l);
             if shown && l.copies.len() < 2 {
@@ -717,15 +736,21 @@ impl Dupes {
     /// Puts in a list, just built, with where its copies are, after taking
     /// off it what has been taken off since it was started. The cursor goes
     /// to the line of `chosen`, if it shows, as far down the screen as it was.
-    fn put_list(&mut self, (mut list, lines): (Vec<Listed>, Lines), chosen: Option<Chosen>) {
+    fn put_list(&mut self, built: Built, chosen: Option<Chosen>) {
+        let Built {
+            mut list,
+            lines,
+            choosing,
+        } = built;
         for taken in std::mem::take(&mut self.edits) {
-            take_off(&mut list, &lines, &taken, (&self.references, self.first, &self.kept));
+            take_off(&mut list, &lines, &taken, &choosing);
         }
         self.rows = rows(&self.open, &list);
         self.low = list.iter().map(shown_waste).sum();
         self.shown = list.iter().filter(|l| l.copies.len() >= 2).count();
         self.list = list;
         self.lines = lines;
+        self.choosing = choosing;
         if let Some(at) = chosen.and_then(|c| self.line_of(&c)) {
             self.scroll = (self.scroll + at).saturating_sub(self.cursor);
             self.cursor = at;
@@ -771,7 +796,7 @@ fn shown_waste(l: &Listed) -> u64 {
 /// group touched is weighed as it stands until the list is built again, the
 /// largest copy kept. Each group touched, with what it freed before and
 /// whether it was shown.
-fn take_off(list: &mut [Listed], lines: &Lines, taken: &Taken, choosing: Choosing<'_>) -> Vec<(usize, u64, bool)> {
+fn take_off(list: &mut [Listed], lines: &Lines, taken: &Taken, choosing: &Choosing) -> Vec<(usize, u64, bool)> {
     let mut touched: HashMap<usize, (u64, bool)> = HashMap::new();
     let files = taken
         .files
@@ -792,7 +817,7 @@ fn take_off(list: &mut [Listed], lines: &Lines, taken: &Taken, choosing: Choosin
     for &i in touched.keys() {
         let l = &mut list[i];
         if l.copies.len() >= 2 {
-            (l.original, l.removable) = chosen_of(&l.copies, choosing);
+            l.choose(choosing);
             l.waste = tss_duplicates::waste(&l.copies);
         }
     }
@@ -949,9 +974,9 @@ fn list(app: &mut App) -> bool {
     }
     if let Some(job) = &d.listing {
         match job.poll() {
-            Polled::Done((list, lines)) => {
+            Polled::Done(built) => {
                 let chosen = d.chosen();
-                d.put_list((list, lines), chosen);
+                d.put_list(built, chosen);
                 d.listing = None;
                 changed = true;
             }
@@ -993,6 +1018,14 @@ pub struct ListInput {
     filter: Option<Matcher>,
 }
 
+/// A list, where its copies are, and how its originals were chosen.
+#[derive(Default)]
+struct Built {
+    list: Vec<Listed>,
+    lines: Lines,
+    choosing: Choosing,
+}
+
 /// Every group as listed, largest waste first, folders before files, each
 /// with what it frees beyond the folder groups holding its copies; a file
 /// group they free all of isn't listed, unless its copies are clones. Only
@@ -1000,7 +1033,7 @@ pub struct ListInput {
 ///
 /// A filter picks files: with one, only the copies it keeps count, and
 /// folders, which it can't keep, are listed by their files.
-fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<(Vec<Listed>, Lines)> {
+fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<Built> {
     let view = input.view;
     let shown = |dir: DirId| tree.is_within(dir, view);
     let mut tests: HashMap<DirId, tss_filter::InDir<'_>> = HashMap::new();
@@ -1072,8 +1105,9 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
             files.push(l);
         }
     }
+    let choosing = Choosing::new(&input.references, input.first).keeping(input.kept.clone());
     for l in out.iter_mut().chain(&mut files) {
-        (l.original, l.removable) = chosen_of(&l.copies, (&input.references, input.first, &input.kept));
+        l.choose(&choosing);
     }
     // Folders, then files, each in the list's order; ties in a steady one,
     // so the list doesn't shuffle.
@@ -1086,8 +1120,11 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
         });
     }
     out.extend(files);
-    let lines = Lines::of(&out);
-    Some((out, lines))
+    Some(Built {
+        lines: Lines::of(&out),
+        list: out,
+        choosing,
+    })
 }
 
 /// The group a line belongs to, and the copies an action on it takes: on
@@ -1104,6 +1141,8 @@ fn acted_on(lines: &[Row], cursor: usize, listed: &[Listed]) -> Option<(usize, V
 enum Cannot {
     /// The original is chosen, which stays.
     Original,
+    /// Each shares its data with the original already.
+    Clones,
     /// The folders' files aren't all at the same paths.
     Layout,
     /// Each has other names, which replacing it would part it from.
@@ -1123,6 +1162,9 @@ fn plan(d: &Dupes, tree: &Tree, l: &Listed, chosen: &[usize], how: How) -> Resul
         .map(|&c| &l.copies[c])
         .filter(|c| how == How::Link || c.data.is_none() || c.data != original.data)
         .collect();
+    if todo.is_empty() {
+        return Err(Cannot::Clones);
+    }
     let mut pairs = Vec::new();
     if l.folder {
         for c in &todo {
@@ -1172,30 +1214,6 @@ fn plan_all(d: &Dupes, tree: &Tree, picked: &[(usize, Vec<usize>)], how: How) ->
         }
     }
     if all.pairs.is_empty() { Err(why) } else { Ok(all) }
-}
-
-/// How a group's original is chosen: its reference folders, the rule
-/// that ranks the rest, and the copies kept with `K`.
-type Choosing<'a> = (&'a [PathBuf], First, &'a HashSet<PathBuf>);
-
-/// The original of `copies`, and the copies that may go: as the reference
-/// folders and the rule choose, unless one of them was kept with `K` and
-/// no reference folder holds the one they choose.
-fn chosen_of(copies: &[Candidate], (references, first, kept): Choosing<'_>) -> (usize, Vec<usize>) {
-    let ranked = tss_duplicates::original(copies, references, first);
-    let by_hand = copies
-        .iter()
-        .position(|c| kept.contains(&c.path))
-        .filter(|_| !tss_duplicates::is_referenced(&copies[ranked], references));
-    match by_hand {
-        Some(k) => (
-            k,
-            (0..copies.len())
-                .filter(|&i| i != k && !tss_duplicates::is_referenced(&copies[i], references))
-                .collect(),
-        ),
-        None => (ranked, tss_duplicates::removable(copies, references, first)),
-    }
 }
 
 /// What holds a copy's bytes besides: `files`, each of the copy's files
@@ -1322,7 +1340,7 @@ pub fn tab_figure(app: &App) -> Option<String> {
 }
 
 /// Those of `picked` that nothing under way or waiting acts on, nor on the
-/// group's original, and how many the rest are.
+/// group's original or anything in it, and how many the rest are.
 fn untaken(
     d: &Dupes,
     tree: &Tree,
@@ -1335,7 +1353,7 @@ fn untaken(
         .map(|(g, chosen)| {
             let l = &d.list[g];
             let all = chosen.len();
-            let gone = claims.fate(tree, copy_item(l, l.original)).is_some();
+            let gone = claims.changes(tree, copy_item(l, l.original));
             let free: Vec<usize> = chosen
                 .into_iter()
                 .filter(|&c| !gone && !claims.overlap(tree, copy_item(l, c)))
@@ -1500,7 +1518,8 @@ pub fn act(app: &mut App, action: Action) {
             d.kept.insert(copy.path.clone());
             app.marks.remove(&copy_item(l, c));
             let name = names::escape(&copy.name).into_owned();
-            let referenced = tss_duplicates::is_referenced(&l.copies[l.original], &d.references) && l.original != c;
+            // One of several copies in reference folders may be chosen.
+            let referenced = d.choosing.holds(&l.copies[l.original], l.folder) && !d.choosing.holds(copy, l.folder);
             d.relist();
             let said = if referenced {
                 app.words.duplicates.kept_but_referenced
@@ -1540,6 +1559,7 @@ pub fn act(app: &mut App, action: Action) {
                     }
                 }
                 Err(Cannot::Original) => app.say(app.words.duplicates.original),
+                Err(Cannot::Clones) => app.say(app.words.duplicates.clones_already),
                 Err(Cannot::Layout) => app.say(app.words.duplicates.layout),
                 Err(Cannot::OtherNames) => app.say(app.words.refused.other_names),
             }

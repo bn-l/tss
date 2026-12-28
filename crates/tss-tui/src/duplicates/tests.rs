@@ -1387,7 +1387,7 @@ fn a_group_left_with_one_copy_leaves_the_list_and_one_left_with_more_is_weighed_
     };
 
     // Act: folder a deleted, with a/b inside it.
-    let mut touched = take_off(&mut list, &lines, &taken, (&[], First::default(), &HashSet::new()));
+    let mut touched = take_off(&mut list, &lines, &taken, &Choosing::default());
     touched.sort_unstable();
 
     // Assert: the first group, left with c's copy alone, is no longer
@@ -2675,6 +2675,44 @@ mod original_checked {
     }
 
     #[test]
+    fn a_folder_copy_waits_while_a_file_in_its_original_is_being_deleted_and_can_go_once_that_is_called_off() {
+        for key in ['d', 'D', 'L'] {
+            // Arrange: x/, y/ and z/ alike; and a file deep in x, the
+            // original, being deleted.
+            let dir = tempfile::tempdir().expect("a temporary folder");
+            let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+            three_folders(&root);
+            let mut app = settled(&root, &trash);
+            press(&mut app, KeyCode::Enter);
+            let sub = crate::model::dir_at(app.tree().expect("a tree"), &root.join("x/sub")).expect("x/sub");
+            let hold = crate::testing::hold_jobs(&mut app);
+            crate::delete::ask_for(
+                &mut app,
+                vec![Item::file(sub, b"b.txt")],
+                Vec::new(),
+                crate::delete::Asking::Trash,
+            );
+            crate::testing::until_asking(&mut app);
+            press(&mut app, KeyCode::Char('y'));
+            assert!(app.job_running(), "never started");
+
+            // Act
+            choose(&mut app, copy_named("y"));
+            press(&mut app, KeyCode::Char(key));
+            let asked = matches!(
+                app.overlay,
+                Some(crate::app::Overlay::Delete { .. } | crate::app::Overlay::Replace(_))
+            );
+            let told = matches!(app.overlay, Some(crate::app::Overlay::Queue { taken: true, .. }));
+            hold.store(false, std::sync::atomic::Ordering::Relaxed);
+            wait(&mut app);
+
+            // Assert
+            assert!(!asked && told, "{key}: asked {asked}, told {told}: {}", said(&app));
+        }
+    }
+
+    #[test]
     fn a_folder_copy_whose_files_cant_all_be_matched_with_its_originals_is_left_out_and_says_so() {
         // Arrange: x/, y/ and z/ alike; then the hashes of y/sub's files
         // forgotten, so y/sub/b.txt can't be matched.
@@ -3009,6 +3047,28 @@ mod marking {
     }
 
     #[test]
+    fn c_on_copies_that_are_clones_already_says_so_not_that_they_are_the_original() {
+        // Arrange: a.bin and b.bin, one a clone of the other.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("home");
+        std::fs::create_dir_all(&root).expect("a folder");
+        if !clones_here(&root) {
+            return;
+        }
+        std::fs::write(root.join("a.bin"), bytes(1, 2 << 20)).expect("a file");
+        reflink_copy::reflink(root.join("a.bin"), root.join("b.bin")).expect("a clone");
+        let mut app = settled(&root, &dir.path().join("trash"));
+        choose(&mut app, group_of("b.bin"));
+
+        // Act
+        press(&mut app, KeyCode::Char('c'));
+
+        // Assert
+        assert!(app.overlay.is_none());
+        assert_eq!(app.message(), Some(STRINGS.duplicates.clones_already));
+    }
+
+    #[test]
     fn an_original_cannot_be_marked_and_marks_hold_when_the_list_is_built_again() {
         // Arrange: a.bin's group opened.
         let dir = tempfile::tempdir().expect("a temporary folder");
@@ -3043,6 +3103,47 @@ mod marking {
         assert!(on_original.contains("is the original"), "{on_original}");
         assert!(dialog.contains("Move 1 item") && dialog.contains("b.bin"), "{dialog}");
     }
+}
+
+#[test]
+fn the_info_panel_tells_of_the_copy_chosen_here_and_on_a_groups_line_of_its_original() {
+    // Arrange: a.bin, older, the original of a.bin and b.bin; the group
+    // opened; and another file chosen on the ncdu tab.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+    std::fs::create_dir_all(&root).expect("a folder");
+    for name in ["a.bin", "b.bin"] {
+        std::fs::write(root.join(name), bytes(5, 2 << 20)).expect("a file");
+    }
+    std::fs::write(root.join("elsewhere.txt"), b"not a copy").expect("a file");
+    older(&root, &["a.bin"]);
+    let mut app = settled(&root, &trash);
+    app.selected = Some(Item::file(DirId::ROOT, b"elsewhere.txt"));
+    app.info = true;
+    // The panel: the right of the screen, 44 columns wide.
+    let panel = |app: &mut App| {
+        let rows = screen_rows(&crate::testing::frame(app));
+        let right = |row: &String| {
+            let width = row.chars().count();
+            row.chars().skip(width - 44).collect::<String>()
+        };
+        rows.iter().map(right).collect::<Vec<_>>().join("\n")
+    };
+
+    // Act
+    choose(&mut app, |r, _| matches!(r, Row::Group(_)));
+    let on_group = panel(&mut app);
+    app.handle(&Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    choose(
+        &mut app,
+        |r, listed| matches!(r, Row::Copy(g, c) if listed[*g].copies[*c].name == b"b.bin"),
+    );
+    let on_copy = panel(&mut app);
+
+    // Assert
+    let names = |panel: &str| ["a.bin", "b.bin", "elsewhere.txt"].map(|n| panel.contains(n));
+    assert_eq!(names(&on_group), [true, false, false], "{on_group}");
+    assert_eq!(names(&on_copy), [false, true, false], "{on_copy}");
 }
 
 #[test]

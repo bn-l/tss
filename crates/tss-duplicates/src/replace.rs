@@ -220,6 +220,16 @@ impl Replacer {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            // Cloned in place here, not in its turn below.
+            if cfg!(target_os = "linux")
+                && how == How::Clone
+                && let Some(wait) = before_each.as_mut()
+            {
+                wait();
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
             match self.prepare(copy, original, how) {
                 Ok(Some(r)) => ready.push((i, r)),
                 Ok(None) => each(i, Ok(())),
@@ -236,7 +246,7 @@ impl Replacer {
         // to let one through; to refuse one takes a look now.
         let lately = Instant::now().checked_sub(SETTLE_EVERY).unwrap_or_else(Instant::now);
         let mut held = writers::held(&asked, lately);
-        if held.contains(&true) {
+        if writers::REMEMBERS && held.contains(&true) {
             held = writers::held(&asked, Instant::now());
         }
         let mut held = held.into_iter();
@@ -409,18 +419,27 @@ impl Replacer {
                 each(i, Ok(()));
                 continue;
             };
-            // The new file is put aside only while it holds nothing of its
-            // own; a link's writes are its original's, which stays.
-            let own = s.how == How::Clone && (held[1] || !as_compared(&s.copy, s.made));
-            match (!own).then(|| tss_os::fs::swap(&s.temp, &s.copy)) {
-                Some(Ok(true)) => self.undo(&s.temp, s.id),
-                failed => {
-                    warn!(
-                        ?failed,
-                        "a copy in use was replaced: what it held is kept beside it, for --recover"
-                    );
-                    debug!(kept = %s.temp.display(), "a copy in use was replaced");
-                }
+            // The new file is put aside only while it is the one tss made and
+            // holds nothing of its own; a link's writes are its original's,
+            // which stays.
+            let made = |path: &Path| tss_os::identity::from_path_nofollow(path).is_ok_and(|id| id == s.made.identity);
+            let own = match s.how {
+                How::Clone => held[1] || !as_compared(&s.copy, s.made),
+                How::Link => !made(&s.copy),
+            };
+            let back = (!own).then(|| tss_os::fs::swap(&s.temp, &s.copy));
+            if matches!(back, Some(Ok(true))) && made(&s.temp) {
+                self.undo(&s.temp, s.id);
+            } else {
+                // Another program put a file of its own at the path as the
+                // two were swapped back: it goes back there.
+                let theirs = matches!(back, Some(Ok(true))).then(|| tss_os::fs::swap(&s.temp, &s.copy));
+                warn!(
+                    ?back,
+                    ?theirs,
+                    "a copy in use was replaced: what it held is kept beside it, for --recover"
+                );
+                debug!(kept = %s.temp.display(), "a copy in use was replaced");
             }
             each(i, Err(why));
         }
@@ -921,9 +940,12 @@ fn take_on(path: &Path, (copy_path, copy): (&Path, &fs::Metadata)) -> Result<(),
     }
     #[cfg(target_os = "macos")]
     {
-        use tss_os::mac_attributes::{fork_len, fork_of};
-        if fork_len(copy_path)? > 0 {
-            fs::write(fork_of(path), fs::read(fork_of(copy_path))?)?;
+        use tss_os::mac_attributes::{Fork, fork_of};
+        let from = tss_os::fs::open_read_nofollow(copy_path)?;
+        let fork = Fork::of(&from)?;
+        if !fork.is_empty() {
+            let mut to = fs::File::create(fork_of(path))?;
+            io::copy(&mut io::BufReader::with_capacity(1 << 20, fork), &mut to)?;
         }
     }
     let made = fs::metadata(path)?;

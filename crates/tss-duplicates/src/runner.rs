@@ -22,10 +22,9 @@ use std::collections::HashSet;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use tracing::warn;
@@ -73,15 +72,32 @@ struct Control {
     paused: AtomicBool,
     stopped: AtomicBool,
     read: AtomicU64,
+    /// Held to change either of the first two, and to wait for it.
+    changing: Mutex<()>,
+    changed: Condvar,
 }
 
 impl Control {
     /// Waits while paused; false once stopped.
     fn go(&self) -> bool {
-        while self.paused.load(Ordering::Acquire) && !self.stopped.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(50));
+        let waits = || self.paused.load(Ordering::Acquire) && !self.stopped.load(Ordering::Acquire);
+        if waits() {
+            let held = self.changing.lock().expect("no thread panics holding it");
+            drop(
+                self.changed
+                    .wait_while(held, |()| waits())
+                    .expect("no thread panics holding it"),
+            );
         }
         !self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Sets `flag`, one of its own, and wakes the readers waiting on it.
+    fn set(&self, flag: &AtomicBool, to: bool) {
+        let held = self.changing.lock().expect("no thread panics holding it");
+        flag.store(to, Ordering::Release);
+        drop(held);
+        self.changed.notify_all();
     }
 }
 
@@ -383,7 +399,7 @@ impl Finder {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.control.paused.store(paused, Ordering::Release);
+        self.control.set(&self.control.paused, paused);
     }
 
     pub fn paused(&self) -> bool {
@@ -437,7 +453,7 @@ impl Drop for Finder {
     /// had a file in hand, the whole cache was written twice, half a
     /// gigabyte each time, and quitting could cut the second off.
     fn drop(&mut self) {
-        self.control.stopped.store(true, Ordering::Release);
+        self.control.set(&self.control.stopped, true);
         let Some(cache) = self.cache.take() else {
             return;
         };

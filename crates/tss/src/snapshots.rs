@@ -24,7 +24,7 @@ mod imp {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    use tracing::{info, warn};
+    use tracing::{debug, info, warn};
     use tss_config::settings::CACHE_MAX;
     use tss_config::{Locations, Settings};
     use tss_scan::{DirId, names};
@@ -109,7 +109,12 @@ mod imp {
                 if !self.cache.has(&root, self.options) {
                     return None;
                 }
-                info!(above = %above.display(), "the scan of a folder above this one is kept");
+                info!("the scan of a folder above this one is kept");
+                debug!(above = %above.display(), "the scan of a folder above this one is kept");
+                if !one_history(above, folder) {
+                    info!("not opened from it: this folder is on another disk, which may have been changed elsewhere");
+                    return None;
+                }
                 let header = self.cache.load_header(&root, self.options)?;
                 self.catch_up(path, &root, &header, tss_watch::volume_id(above).as_deref(), outline)
             })
@@ -229,6 +234,11 @@ mod imp {
         pub fn saver(self, started: i64, saves: Saves) -> Finished {
             let mut last = None;
             Box::new(move |tree: Tree, settled: Settled| {
+                // Not taken for saved, so the next it is told of is.
+                if !tree.is_whole() {
+                    info!("the scan isn't saved now: a folder of it is still being put in");
+                    return;
+                }
                 let state = (tree.version(DirId::ROOT), tree.dir_capacity());
                 if last == Some(state) {
                     return;
@@ -247,6 +257,24 @@ mod imp {
                 save(&self.cache, header, tree, &saves);
             })
         }
+    }
+
+    /// The volume of a Mac's own files, which its system volume, `/`, shows
+    /// as if they were in it: the two are kept, and their changes told, as
+    /// one.
+    const DATA_VOLUME: &str = "/System/Volumes/Data";
+
+    /// Whether what changes in `folder` is told in the change history of the
+    /// disk that `above`, a folder it is in, is on. Another disk mounted
+    /// there has a history of its own: unplugged and changed on another
+    /// computer, that of `above` says nothing of it.
+    fn one_history(above: &Path, folder: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let disk = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+        let Some(own) = disk(folder) else {
+            return false;
+        };
+        disk(above) == Some(own) || (above == Path::new("/") && disk(Path::new(DATA_VOLUME)) == Some(own))
     }
 
     /// Saves `tree`, a clone the interface no longer writes to, to the
@@ -300,6 +328,44 @@ mod imp {
                 volume_id: volume.map(Into::into),
                 allocated: Some(1),
             }
+        }
+
+        #[test]
+        fn a_folder_opens_from_the_scan_of_one_above_it_only_on_the_same_disk() {
+            // Arrange: a small disk image, mounted in a folder.
+            let dir = tempfile::tempdir().expect("a temporary folder");
+            let (image, at) = (dir.path().join("disk.dmg"), dir.path().join("mnt"));
+            std::fs::create_dir_all(dir.path().join("beside")).expect("a folder");
+            std::fs::create_dir(&at).expect("a folder to mount it at");
+            let hdiutil = |args: &[&str]| {
+                std::process::Command::new("hdiutil")
+                    .args(args)
+                    .stdout(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            };
+            let (image, mounted) = (image.to_string_lossy(), at.to_string_lossy());
+            assert!(hdiutil(&[
+                "create", "-size", "4m", "-fs", "HFS+", "-layout", "NONE", &image
+            ]));
+            assert!(hdiutil(&["attach", "-nobrowse", "-mountpoint", &mounted, &image]));
+            std::fs::create_dir(at.join("sub")).expect("a folder on it");
+
+            // Act
+            let home = std::env::home_dir().expect("a home folder");
+            let found = [
+                (Path::new("/"), home.as_path()),
+                (dir.path(), &dir.path().join("beside")),
+                (Path::new("/"), &at.join("sub")),
+                (dir.path(), &at.join("sub")),
+                (at.as_path(), &at.join("sub")),
+            ]
+            .map(|(above, folder)| one_history(above, folder));
+            hdiutil(&["detach", "-force", &mounted]);
+
+            // Assert: the home folder from a scan of `/`, though on another
+            // volume of the same disk; what is on the image, from its own.
+            assert_eq!(found, [true, true, false, false, true]);
         }
 
         #[test]

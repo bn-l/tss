@@ -34,7 +34,7 @@ pub fn readers() -> usize {
 pub fn spinning(path: &Path) -> bool {
     let spins = tss_os::disk::is_rotational(path);
     if spins {
-        tracing::info!(?path, "the disk spins: one reader, in the order the data lies on it");
+        tracing::info!("the disk spins: one reader, in the order the data lies on it");
     }
     spins
 }

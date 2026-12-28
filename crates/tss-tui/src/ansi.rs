@@ -6,6 +6,7 @@
 //! 7.4).
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -29,6 +30,8 @@ fn rgb(c: Color) -> Option<Rgb> {
 
 /// The 256-colour palette's fixed colours, 16 to 255, as xterm defines them:
 /// a 6×6×6 cube, then 24 greys. Entries 0 to 15 are the terminal theme's own.
+///
+/// Each as [`Lab`] once ([`FIXED`]), not for every frame.
 fn fixed256() -> impl Iterator<Item = (u8, Rgb)> {
     const LEVEL: [u8; 6] = [0, 95, 135, 175, 215, 255];
     let cube = (0..216usize).map(|i| (16 + i as u8, Rgb(LEVEL[i / 36], LEVEL[i / 6 % 6], LEVEL[i % 6])));
@@ -36,14 +39,15 @@ fn fixed256() -> impl Iterator<Item = (u8, Rgb)> {
     cube.chain(greys)
 }
 
+static FIXED: LazyLock<Vec<(u8, Lab)>> = LazyLock::new(|| fixed256().map(|(i, c)| (i, Lab::from_rgb(c))).collect());
+
 /// Sends every colour in `area` as the nearest of the 256-colour palette's
 /// fixed colours. Where a block character's two colours differ but land on
 /// one entry, the one further from that entry takes the nearest entry on
 /// its own side, lighter or darker, so the edge between them still shows.
 pub fn quantise_256(buf: &mut Buffer, area: Rect) {
-    let palette: Vec<(u8, Lab)> = fixed256().map(|(i, c)| (i, Lab::from_rgb(c))).collect();
     let closest = |c: Lab, keep: &dyn Fn(&(u8, Lab)) -> bool| {
-        palette
+        FIXED
             .iter()
             .filter(|p| keep(p))
             .min_by(|x, y| distance(c, x.1).total_cmp(&distance(c, y.1)))
@@ -131,12 +135,15 @@ const PALETTE: [(Ansi, Rgb); 10] = [
     (Ansi::Index(8), GREY),
 ];
 
-fn nearest(c: Rgb, palette: &[(Ansi, Rgb)], cache: &mut HashMap<Rgb, Ansi>) -> Ansi {
+/// [`PALETTE`], each colour as [`Lab`].
+static PALETTE_LABS: LazyLock<[(Ansi, Lab); 10]> = LazyLock::new(|| PALETTE.map(|(a, c)| (a, Lab::from_rgb(c))));
+
+fn nearest(c: Rgb, cache: &mut HashMap<Rgb, Ansi>) -> Ansi {
     *cache.entry(c).or_insert_with(|| {
         let a = Lab::from_rgb(c);
-        palette
+        PALETTE_LABS
             .iter()
-            .min_by(|x, y| distance(a, Lab::from_rgb(x.1)).total_cmp(&distance(a, Lab::from_rgb(y.1))))
+            .min_by(|x, y| distance(a, x.1).total_cmp(&distance(a, y.1)))
             .map_or(Ansi::DefaultBg, |p| p.0)
     })
 }
@@ -159,19 +166,18 @@ fn as_fg(a: Ansi) -> Color {
 /// Replaces every RGB colour in `area` with the nearest of the terminal's 16.
 pub fn quantise(buf: &mut Buffer, area: Rect) {
     let mut cache = HashMap::new();
-    let palette: &[(Ansi, Rgb)] = &PALETTE;
     let area = area.intersection(buf.area);
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             let cell = &mut buf[(x, y)];
-            let fg = rgb(cell.fg).map(|c| nearest(c, palette, &mut cache));
-            let bg = rgb(cell.bg).map(|c| nearest(c, palette, &mut cache));
+            let fg = rgb(cell.fg).map(|c| nearest(c, &mut cache));
+            let bg = rgb(cell.bg).map(|c| nearest(c, &mut cache));
             let mask = quadrant_mask(cell.symbol());
             // Text that lands on its background's colour would vanish: black
             // or white, whichever shows on it.
             let fg = match (fg, bg) {
                 (Some(f), Some(b)) if mask.is_none() && f == b => {
-                    let light = palette.iter().any(|p| p.0 == b && p.1.lightness() > 0.55);
+                    let light = PALETTE.iter().any(|p| p.0 == b && p.1.lightness() > 0.55);
                     Some(if light { Ansi::Index(0) } else { Ansi::Index(7) })
                 }
                 _ => fg,

@@ -92,7 +92,8 @@ fn walk(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The built-in rules, any size worth suggesting, for a home at `home`. On
+/// The built-in rules, any size worth suggesting, for a home at `home`, the
+/// system's folder of caches taken for safe, as its own rules' are. On
 /// Windows, those not yet checked there too, which are off in tss: these
 /// tests are of the tab, not of which rules are on.
 fn rules(home: &Path) -> Arc<Rules> {
@@ -100,6 +101,11 @@ fn rules(home: &Path) -> Arc<Rules> {
         .iter()
         .map(|r| Rule {
             min_size: 0,
+            safety: if r.id == "sys.user-caches" {
+                Safety::Safe
+            } else {
+                r.safety
+            },
             verified: if cfg!(windows) { r.platforms } else { r.verified },
             ..*r
         })
@@ -253,6 +259,102 @@ fn capital_s_ticks_exactly_the_suggested_items_and_the_label_shows_what_they_fre
         app.smart.found.waiting_for()
     );
     assert_eq!(app.smart.matches().map(|m| m.suggested), Some(frees));
+}
+
+#[cfg(unix)]
+#[test]
+fn capital_s_counts_a_suggested_item_inside_another_with_it_as_the_dialog_does() {
+    // Arrange: pip's cache in the system's folder of caches, both safe.
+    let home = home();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 86_400);
+    put(&home.root, &format!("{CACHES}/pip/http/a"), &[5; 9_000]);
+    for e in walk(&home.root) {
+        tss_os::fs::set_modified(&e, old).expect("two months back");
+    }
+    let mut app = app(&home, Options::default());
+    let suggested = app.smart.items().iter().filter(|m| m.suggested()).count();
+
+    // Act
+    press(&mut app, KeyCode::Char('S'));
+    let said = app.message().unwrap_or_default().to_owned();
+    press(&mut app, KeyCode::Char('d'));
+    let asked = crate::testing::asked_about(&mut app).expect("the dialog").len();
+
+    // Assert
+    assert_eq!((suggested, asked), (3, 2), "pip's goes with the folder holding it");
+    let (before, _) = STRINGS.smart.ticked.split_once("{count}").expect("a count");
+    assert!(
+        said.starts_with(&format!("{before}{asked} ")),
+        "{said:?}, asked about {asked}"
+    );
+}
+
+#[test]
+fn the_info_panel_tells_of_the_match_chosen_here_not_of_what_is_chosen_on_another_tab() {
+    // Arrange: a file chosen on the ncdu tab.
+    let home = home();
+    let mut app = app(&home, Options::default());
+    app.selected = Some(Item::file(DirId::ROOT, b"keep.txt"));
+    app.info = true;
+
+    // Act
+    choose_item(&mut app, &home, "proj/node_modules");
+    let shown = screen_rows(&frame(&mut app));
+
+    // Assert: in the panel, the right of the screen, 44 columns wide.
+    let panel: Vec<String> = shown
+        .iter()
+        .map(|row| row.chars().skip(row.chars().count() - 44).collect())
+        .collect();
+    let has = |name: &str| panel.iter().any(|row| row.contains(name));
+    assert!(has("node_modules") && !has("keep.txt"), "{}", panel.join("\n"));
+}
+
+#[test]
+fn the_scanned_folder_itself_a_match_is_shown_by_its_whole_path_not_as_a_blank_row() {
+    // Arrange: tss opened on the system's folder of caches.
+    let home = home();
+    let caches = home.root.join(CACHES);
+    let (engine, _) = on_disk(&caches);
+    let mut app = App::new(
+        engine,
+        Options {
+            tab: Tab::Smart,
+            smart: Some(rules(&home.root)),
+            ..Options::default()
+        },
+    );
+    until(&mut app, |a| a.smart.found.settled());
+
+    // Act
+    choose_item(&mut app, &home, CACHES);
+    let buf = frame(&mut app);
+
+    // Assert: on the line chosen, whose ground says so, its last folders at
+    // least, however short the rest is cut.
+    let chosen = app.theme.chrome_hi.to_color();
+    let line: String = (0..AREA.height)
+        .find(|&y| buf[(AREA.width - 2, y)].bg == chosen)
+        .map(|y| (0..AREA.width).map(|x| buf[(x, y)].symbol()).collect())
+        .expect("a line chosen");
+    let name = shown_end(&caches);
+    assert!(
+        line.contains(&name),
+        "{name:?} not in {line:?}:\n{}",
+        screen_rows(&buf).join("\n")
+    );
+}
+
+/// The last folder of `path` as the list shows it, with the one above.
+fn shown_end(path: &Path) -> String {
+    let mut last: Vec<String> = path
+        .components()
+        .rev()
+        .take(2)
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    last.reverse();
+    last.join(std::path::MAIN_SEPARATOR_STR)
 }
 
 #[test]
@@ -747,7 +849,7 @@ fn a_match_inside_another_is_counted_once_in_each_sum_and_taking_both_out_leaves
     // Arrange: the caches folder, a cache in it, a node_modules in it, and
     // a node_modules elsewhere.
     let mut m = Matches::new(vec![
-        a_match("sys.user-caches", "/h/Library/Caches", 100, true),
+        a_match("sys.logs", "/h/Library/Caches", 100, true),
         a_match("pip.cache", "/h/Library/Caches/pip", 30, true),
         a_match("node.node_modules", "/h/Library/Caches/x/node_modules", 10, true),
         a_match("node.node_modules", "/h/proj/node_modules", 50, true),
@@ -1572,23 +1674,15 @@ fn as_a_fresh_scan_takes_the_trees_place_the_list_stays_where_it_was_until_it_is
     assert_eq!(kept, fresh);
 }
 
-#[cfg(unix)]
 #[test]
 fn passes_of_the_loop_while_the_first_match_runs_queue_no_second_one_behind_it() {
-    // Arrange: a home holding a tagged cache whose tag is a pipe, so the
-    // first match waits reading it, as a slow one does (on Windows each
-    // takes long enough for the loop to pass while it runs), until the
-    // test writes the tag.
+    // Arrange: every thread the matching may run on kept busy until the
+    // test lets go, so the first match waits, as a slow one does (on Windows
+    // each takes long enough for the loop to pass while it runs).
     let dir = tempfile::tempdir().expect("a temporary folder");
     let root = dir.path().join("home");
     put(&root, "proj/package.json", b"{}");
-    std::fs::create_dir_all(root.join("slow")).expect("a folder");
-    let tag = root.join("slow/CACHEDIR.TAG");
-    let made = std::process::Command::new("mkfifo")
-        .arg(&tag)
-        .status()
-        .expect("mkfifo runs");
-    assert!(made.success(), "a pipe");
+    put(&root, "slow/CACHEDIR.TAG", TAG);
     let root = its_path(&root);
     let (engine, _) = on_disk(&root);
     let mut app = App::new(
@@ -1599,8 +1693,17 @@ fn passes_of_the_loop_while_the_first_match_runs_queue_no_second_one_behind_it()
             ..Options::default()
         },
     );
+    let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    for _ in 0..rayon::current_num_threads() {
+        let held = Arc::clone(&hold);
+        rayon::spawn(move || {
+            while held.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+    }
 
-    // Act: passes while the match waits; then the tag written, and passes
+    // Act: passes while the match waits; then the threads let go, and passes
     // until the match is in.
     for _ in 0..5 {
         frame(&mut app);
@@ -1608,16 +1711,12 @@ fn passes_of_the_loop_while_the_first_match_runs_queue_no_second_one_behind_it()
         app.now += 1.0;
     }
     let waited = app.smart.matches().is_none();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&tag)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, TAG))
-        .expect("the tag written");
+    hold.store(false, std::sync::atomic::Ordering::Relaxed);
     until(&mut app, |a| a.smart.matches().is_some());
 
     // Assert: the match it waited for is the tree's whole: the tab is done,
     // nothing more queued to work out.
-    assert!(waited, "the match waited for the tag");
+    assert!(waited, "the match waited for a thread");
     assert!(app.smart.found.done(), "{}", app.smart.found.waiting_for());
 }
 

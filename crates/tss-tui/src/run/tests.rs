@@ -516,3 +516,68 @@ fn q_during_a_delete_asks_first_then_stops_after_the_item_in_hand_and_leaves_the
     assert!(unfinished.is_empty(), "{unfinished:?}");
     assert_eq!(std::fs::metadata(&journal).expect("the journal").len(), 0);
 }
+
+#[test]
+fn what_is_copied_goes_to_tmux_anywhere_and_to_the_desktop_only_where_the_user_sits() {
+    // Arrange
+    let programs = |over_ssh, shown: &[&str], there: &[&str]| {
+        copiers(true, over_ssh, |name| shown.contains(&name), |p| there.contains(&p))
+            .into_iter()
+            .map(|(program, _)| program)
+            .collect::<Vec<_>>()
+    };
+    let (both, all) = (["WAYLAND_DISPLAY", "DISPLAY"], ["wl-copy", "xclip", "xsel"]);
+
+    // Act
+    let remote = programs(true, &both, &all);
+    let here = [
+        programs(false, &both, &all),
+        programs(false, &both, &["xclip", "xsel"]),
+        programs(false, &["DISPLAY"], &all),
+        programs(false, &["DISPLAY"], &["xsel"]),
+        programs(false, &[], &all),
+        programs(false, &both, &[]),
+    ];
+
+    // Assert: over SSH, the desktop is somebody else's.
+    assert_eq!(remote, ["tmux"]);
+    let expected: [&[&str]; 6] = if cfg!(target_os = "macos") {
+        [&["tmux", "pbcopy"]; 6]
+    } else if cfg!(windows) {
+        [&["tmux"]; 6]
+    } else {
+        [
+            &["tmux", "wl-copy"],
+            &["tmux", "xclip"],
+            &["tmux", "xclip"],
+            &["tmux", "xsel"],
+            &["tmux"],
+            &["tmux"],
+        ]
+    };
+    assert_eq!(here, expected);
+}
+
+#[test]
+fn the_shell_opened_is_the_user_s_or_the_system_s_where_none_is_named() {
+    // Arrange
+    let shell = |set: &[(&str, &str)]| {
+        let found = shell_of(|name| set.iter().find(|(n, _)| *n == name).map(|(_, v)| v.into()));
+        found.to_string_lossy().into_owned()
+    };
+
+    // Act
+    let got = [
+        shell(&[("SHELL", "/opt/fish"), ("COMSPEC", r"C:\cmd.exe")]),
+        shell(&[("SHELL", ""), ("COMSPEC", r"C:\cmd.exe")]),
+        shell(&[]),
+    ];
+
+    // Assert
+    let expected = if cfg!(windows) {
+        ["/opt/fish", r"C:\cmd.exe", "cmd.exe"]
+    } else {
+        ["/opt/fish", "/bin/sh", "/bin/sh"]
+    };
+    assert_eq!(got, expected);
+}

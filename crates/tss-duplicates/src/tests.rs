@@ -426,11 +426,12 @@ fn the_original_is_in_a_reference_folder_then_as_the_leading_criterion_says() {
     ];
 
     // Act
+    let pick = |references: &[PathBuf], first| Choosing::new(references, first).choose(&members, false).original;
     let picks = [
-        original(&members, &[], First::Oldest),
-        original(&members, &[], First::Shallowest),
-        original(&members, &[], First::ShortestName),
-        original(&members, &[PathBuf::from("a/b")], First::Shallowest),
+        pick(&[], First::Oldest),
+        pick(&[], First::Shallowest),
+        pick(&[], First::ShortestName),
+        pick(&[PathBuf::from("a/b")], First::Shallowest),
     ];
 
     // Assert
@@ -1801,6 +1802,46 @@ mod linux {
     }
 
     #[test]
+    fn copies_made_to_share_in_place_are_each_waited_before_and_none_is_begun_once_told_to_stop() {
+        // Arrange: three copies of a file, on a disk that shares data in
+        // place, and whoever waits saying stop before the third.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("mnt");
+        let Some(_mounted) = Mounted::new("xfs", &dir.path().join("image"), &root) else {
+            return;
+        };
+        let bytes: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 241) as u8).collect();
+        let at = |n: &str| root.join(n);
+        let copies = ["b.bin", "c.bin", "d.bin"];
+        for n in ["a.bin"].iter().chain(&copies) {
+            fs::write(at(n), &bytes).expect("a file");
+        }
+        Command::new("sync").status().expect("sync runs");
+        let pairs = copies.map(|n| (seen(&at(n)), seen(&at("a.bin"))));
+        let replacer = Replacer::new(Protect::new(None, &root, &[]), Journal::at(dir.path().join("journal")));
+        let (told, waits) = (std::cell::RefCell::default(), std::cell::RefCell::default());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut wait = || {
+            let mut waits: std::cell::RefMut<'_, Vec<usize>> = waits.borrow_mut();
+            let told: std::cell::Ref<'_, Vec<(usize, bool)>> = told.borrow();
+            waits.push(told.len());
+            stop.store(waits.len() == 3, std::sync::atomic::Ordering::Relaxed);
+        };
+
+        // Act
+        replacer.replace_all(&pairs, How::Clone, &stop, Some(&mut wait), |i, result| {
+            told.borrow_mut().push((i, result.is_ok()));
+        });
+
+        // Assert: before each, what came of those before was told already.
+        assert_eq!(*waits.borrow(), [0, 1, 2]);
+        assert_eq!(*told.borrow(), [(0, true), (1, true)]);
+        Command::new("sync").status().expect("sync runs");
+        let shares = copies.map(|n| data(&at(n)) == data(&at("a.bin")));
+        assert_eq!(shares, [true, true, false]);
+    }
+
+    #[test]
     fn on_btrfs_and_xfs_a_clone_written_to_and_not_yet_written_out_is_never_taken_for_its_original() {
         use std::os::unix::fs::FileExt;
 
@@ -2004,6 +2045,46 @@ fn with_the_same_layout_asked_for_folders_match_only_with_the_same_names_and_a_m
         same,
         strings(&[&["p/inner", "q/inner"], &["x", "y"], &["x/sub", "y/sub", "z/sub"]])
     );
+}
+
+/// On Linux, whose disks leave a hole where a file is made longer; a Mac's
+/// writes the zeros out.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_group_is_as_big_as_the_biggest_of_its_folders_whichever_of_them_leaves_holes_in_its_file() {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    for holed in ["x", "y"] {
+        // Arrange: two copies of a folder, the zeros its file ends in kept
+        // as a hole in one of them, which so takes less.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("home");
+        let mut whole: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 251) as u8).collect();
+        let written = whole.clone();
+        whole.resize(8 << 20, 0);
+        for d in ["x", "y"] {
+            std::fs::create_dir_all(root.join(d)).expect("a folder");
+            let file = std::fs::File::create(root.join(d).join("a.dat")).expect("a file");
+            let bytes = if d == holed { &written } else { &whole };
+            file.write_all_at(bytes, 0).expect("written");
+            file.set_len(whole.len() as u64).expect("its length");
+            file.sync_all().expect("on the disk");
+        }
+        let on_disk = |d: &str| std::fs::metadata(root.join(d).join("a.dat")).expect("there").blocks() * 512;
+        let (x, y) = (on_disk("x"), on_disk("y"));
+        assert!(x.abs_diff(y) > 1 << 20, "no holes here: {x} and {y}");
+        let scan = Scan::new(native(), root.clone(), ScanOptions::default());
+        let mut engine = Engine::new(&names::to_bytes(root.as_os_str()), Keep::Tree);
+        tss_fakefs::run_scan(&scan, 1, 1, |m| engine.apply(m));
+        engine.wait_sorted();
+
+        // Act
+        let (_, folders, _) = find(engine.tree().expect("a tree"), &Disk, MIN_SIZE);
+
+        // Assert
+        let sizes: Vec<u64> = folders.iter().map(|g| g.allocated).collect();
+        assert_eq!(sizes.len(), 1, "{folders:?}");
+        assert!(sizes[0] >= x.max(y), "{holed} holed: {sizes:?}, files of {x} and {y}");
+    }
 }
 
 /// Files of zeros, as many and as long as asked, reading none of it from
@@ -2929,16 +3010,89 @@ fn original_and_removable_protect_all_copies_inside_reference_folders_across_pat
     let canon_ref = std::fs::canonicalize(&ref_dir).expect("canon");
 
     // Act
-    let keep = original(&members, std::slice::from_ref(&canon_ref), First::Oldest);
-    let to_remove = removable(&members, std::slice::from_ref(&canon_ref), First::Oldest);
+    let choosing = Choosing::new(&[canon_ref], First::Oldest);
+    let chosen = choosing.choose(&members, false);
 
     // Assert: kept original is inside refs, AND NEITHER copy inside refs is removable!
-    assert_eq!(keep, 1);
-    assert_eq!(to_remove, vec![0]);
+    assert_eq!(chosen.original, 1);
+    assert_eq!(chosen.removable, vec![0]);
 
     // When ALL copies are inside reference folders, nothing is proposed for removal.
     let all_ref = [members[1].clone(), members[2].clone()];
-    assert!(removable(&all_ref, &[canon_ref], First::Oldest).is_empty());
+    assert!(choosing.choose(&all_ref, false).removable.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_kept_by_hand_is_the_original_unless_a_reference_folder_holds_another_and_links_are_seen_through() {
+    // Arrange: a reference folder, reached by `alias` too; copies there and
+    // elsewhere, the one elsewhere oldest.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = dir.path().canonicalize().expect("its path");
+    for d in ["photos/trip", "other"] {
+        std::fs::create_dir_all(base.join(d)).expect("a folder");
+    }
+    std::os::unix::fs::symlink(base.join("photos"), base.join("alias")).expect("a link");
+    std::os::unix::fs::symlink(base.join("photos/trip"), base.join("other/trip")).expect("a link");
+    let mk = |path: &str, mtime: i64| Candidate {
+        path: base.join(path),
+        mtime,
+        ..candidate("x", 10)
+    };
+    let kept = |path: &str| std::collections::HashSet::from([base.join(path)]);
+    let photos = [base.join("photos")];
+    let files = [
+        mk("other/a", 1),
+        mk("other/b", 2),
+        mk("alias/trip/c", 3),
+        mk("photos/d", 4),
+    ];
+    // A folder that is a link followed is where it leads.
+    let folders = [mk("other", 1), mk("other/trip", 2)];
+
+    // Act
+    let choose = |references: &[PathBuf], by_hand: &str, copies: &[Candidate], folders: bool| {
+        let chosen = Choosing::new(references, First::Oldest)
+            .keeping(kept(by_hand))
+            .choose(copies, folders);
+        (chosen.original, chosen.removable)
+    };
+
+    // Assert
+    assert_eq!(choose(&[], "none", &files, false), (0, vec![1, 2, 3]));
+    assert_eq!(choose(&[], "other/b", &files, false), (1, vec![0, 2, 3]));
+    assert_eq!(choose(&photos, "other/b", &files, false), (2, vec![0, 1]));
+    assert_eq!(choose(&photos, "photos/d", &files, false), (3, vec![0, 1]));
+    assert_eq!(choose(&photos, "none", &folders, true), (1, vec![0]));
+}
+
+#[cfg(unix)]
+#[test]
+fn choosing_among_copies_again_asks_nothing_of_the_disk() {
+    // Arrange: a copy known to be in a reference folder by a link only,
+    // chosen among once; then the link gone, as a disk not answering is.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = dir.path().canonicalize().expect("its path");
+    for d in ["photos", "other"] {
+        std::fs::create_dir_all(base.join(d)).expect("a folder");
+    }
+    std::os::unix::fs::symlink(base.join("photos"), base.join("alias")).expect("a link");
+    let mk = |path: &str, mtime: i64| Candidate {
+        path: base.join(path),
+        mtime,
+        ..candidate("x", 10)
+    };
+    let copies = [mk("other/a", 1), mk("alias/b", 2)];
+    let choosing = Choosing::new(&[base.join("photos")], First::Oldest);
+    let first = choosing.choose(&copies, false);
+
+    // Act
+    std::fs::remove_file(base.join("alias")).expect("the link gone");
+    let again = choosing.choose(&copies, false);
+
+    // Assert
+    assert_eq!((first.original, &first.removable), (1, &vec![0]));
+    assert_eq!(again, first);
 }
 
 #[test]
@@ -3246,6 +3400,71 @@ fn reading_ahead_reads_each_block_of_a_big_file_once_in_order() {
         }
         assert_eq!((at, reads.last().copied()), (size as u64, Some((size as u64, 1))));
     }
+}
+
+#[test]
+fn a_size_group_of_more_big_files_than_may_be_open_is_read_with_only_a_few_open_at_once() {
+    // Arrange: 60 copies of a file big enough to be read ahead, through a
+    // source counting the files open.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Count {
+        now: AtomicUsize,
+        most: AtomicUsize,
+    }
+    struct Open(Arc<Count>);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            self.0.now.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    struct Alike {
+        size: u64,
+        open: Arc<Count>,
+    }
+    impl Source for Alike {
+        type File = Open;
+        fn open(&self, path: &Path) -> io::Result<Opened<Open>> {
+            let now = self.open.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.open.most.fetch_max(now, Ordering::SeqCst);
+            let inode = path.to_string_lossy().parse().expect("a number for a name");
+            Ok(Opened {
+                file: Open(Arc::clone(&self.open)),
+                identity: Identity { device: 1, inode },
+                len: Some(self.size),
+                stamp: None,
+            })
+        }
+        fn read_at(&self, _: &mut Open, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.size.saturating_sub(offset) as usize);
+            buf[..n].fill(7);
+            Ok(n)
+        }
+    }
+    let source = Alike {
+        size: 5 << 20,
+        open: Arc::default(),
+    };
+    let files = (0..60).map(|i| candidate(&i.to_string(), source.size)).collect();
+
+    // Act
+    let l = lockstep(
+        &source,
+        files,
+        &mut Vec::new(),
+        &AtomicU64::new(0),
+        &|| true,
+        None,
+        Compare::default(),
+    );
+
+    // Assert: all found, none left open, and never more open than a group
+    // may have.
+    let sizes: Vec<usize> = l.groups.iter().map(|g| g.members.len()).collect();
+    assert_eq!((sizes, l.failed.len()), (vec![60], 0));
+    assert_eq!(source.open.now.load(Ordering::SeqCst), 0);
+    let most = source.open.most.load(Ordering::SeqCst);
+    assert!(most <= crate::lockstep::MAX_OPEN_PER_GROUP, "{most} open at once");
 }
 
 #[test]

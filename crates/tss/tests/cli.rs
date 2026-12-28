@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use serde_json::Value as Json;
+use tss_strings::STRINGS;
 
 /// A temporary folder for one test: the tree to scan in `tree/`, and tss's
 /// own files beside it, so a test never touches the user's.
@@ -857,6 +858,86 @@ fn a_filter_given_as_flags_sizes_every_folder_by_the_files_it_keeps_and_leaves_o
 }
 
 #[test]
+fn with_a_filter_a_folder_s_newest_is_of_the_files_kept_and_what_links_share_isnt_given() {
+    // Arrange: an old video beside a new text file, a folder of text alone,
+    // and one whose only video is deeper down.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    for dir in ["films/deep", "text"] {
+        fs::create_dir_all(tree.join(dir)).expect("a folder");
+    }
+    let file = |name: &str, modified: u64| {
+        let path = tree.join(name);
+        fs::write(&path, b"some bytes").expect("a file");
+        File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified)))
+            .expect("modified then");
+    };
+    file("films/deep/old.mkv", 1_000_000);
+    file("films/notes.txt", 1_700_000_000);
+    file("text/a.txt", 1_700_000_001);
+    let run = |flags: &[&str]| {
+        let mut args: Vec<&OsStr> = ["-d2", "--format=json"].map(OsStr::new).to_vec();
+        args.extend(flags.iter().map(OsStr::new));
+        args.push(tree.as_os_str());
+        let out = s.tss(args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        json(&out)[0].clone()
+    };
+
+    // Act
+    let (all, videos, none) = (run(&[]), run(&["--type", "video"]), run(&["--type", "images"]));
+
+    // Assert: unfiltered, the newest of all there, folders too; filtered,
+    // the newest file kept, at every level, and none where none is.
+    assert!(all["newest"].as_i64().is_some_and(|t| t >= 1_700_000_001), "{all}");
+    assert!(all["shared"].is_u64(), "{all}");
+    let mut folder = &videos;
+    for _ in 0..3 {
+        assert_eq!(folder["newest"], 1_000_000, "{folder}");
+        assert!(folder.get("shared").is_none(), "{folder}");
+        folder = &folder["folders"][0];
+    }
+    assert!(none["newest"].is_null() && none["items"] == 0, "{none}");
+}
+
+#[test]
+fn a_filter_with_duplicates_or_a_file_to_write_is_refused_and_nothing_is_written() {
+    // Arrange: neither takes a filter into account, so what they gave would
+    // be of every file.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    fs::write(tree.join("a.mkv"), b"some bytes").expect("a file");
+    let to = s.state("scan.tss");
+    let runs: [(&[&OsStr], &str); 2] = [
+        (&[OsStr::new("--duplicates")], STRINGS.cli.duplicates_unfiltered),
+        (&[OsStr::new("--output"), to.as_os_str()], STRINGS.cli.output_unfiltered),
+    ];
+
+    for (what, why) in runs {
+        for filter in [
+            "--type=video",
+            "--include=*.mkv",
+            "--exclude=*.mkv",
+            "--larger-than=1K",
+            "--older-than=1d",
+        ] {
+            // Act
+            let mut args = what.to_vec();
+            args.extend([OsStr::new(filter), tree.as_os_str()]);
+            let out = s.tss(&args);
+
+            // Assert
+            assert!(!out.status.success(), "{what:?} {filter}");
+            assert!(stderr(&out).contains(why), "{what:?} {filter}: {}", stderr(&out));
+            assert!(out.stdout.is_empty() && !to.exists(), "{what:?} {filter}");
+        }
+    }
+}
+
+#[test]
 fn a_filter_pattern_that_doesnt_compile_is_refused_before_anything_is_read() {
     // Arrange
     let s = Sandbox::new();
@@ -972,6 +1053,72 @@ fn duplicates_prints_copied_folders_then_files_each_original_first() {
         "{files:?}"
     );
     assert!(report["read"].as_u64().expect("bytes read") >= 4 << 20);
+}
+
+#[test]
+fn duplicates_prints_each_group_s_original_first_whatever_the_folders_are_called() {
+    // Arrange: three copies of a file and of a folder, the oldest, which is
+    // the original, neither the first nor the last by name.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    let content = |seed: u32| {
+        (0..1u32 << 20)
+            .flat_map(|i| (i * 7 + seed).to_le_bytes())
+            .take(3 << 20)
+            .collect::<Vec<u8>>()
+    };
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    for (name, seed) in [
+        ("a/x", 1),
+        ("m/x", 1),
+        ("z/x", 1),
+        ("one.iso", 2),
+        ("two.iso", 2),
+        ("zed.iso", 2),
+    ] {
+        let path = tree.join(name);
+        fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+        fs::write(&path, content(seed)).expect("a file");
+        if ["m/x", "two.iso"].contains(&name) {
+            let file = File::options().write(true).open(&path).expect("the file");
+            file.set_modified(old).expect("made old");
+        }
+    }
+    let folder = File::open(tree.join("m")).expect("the folder");
+    folder.set_modified(old).expect("made old");
+
+    // Act
+    let as_json = s.tss([
+        OsStr::new("--duplicates"),
+        OsStr::new("--format=json"),
+        tree.as_os_str(),
+    ]);
+    let as_text = s.tss([OsStr::new("--duplicates"), tree.as_os_str()]);
+
+    // Assert
+    let report = &json(&as_json)[0];
+    let groups = report["groups"].as_array().expect("groups");
+    let firsts: Vec<(&str, bool, bool)> = groups
+        .iter()
+        .map(|g| {
+            let first = &g["copies"][0];
+            let path = first["path"].as_str().expect("a path");
+            let name = path.rsplit('/').next().expect("a name");
+            (name, first["original"] == true, first["kept"] == true)
+        })
+        .collect();
+    assert_eq!(firsts, [("m", true, true), ("two.iso", true, true)]);
+    for g in groups {
+        let rest = &g["copies"].as_array().expect("copies")[1..];
+        assert!(rest.iter().all(|c| c["original"] == false && c["kept"] == false), "{g}");
+    }
+    let text = stdout(&as_text);
+    let starred: Vec<bool> = text
+        .lines()
+        .filter(|l| l.starts_with("    ") && l.contains("/tree/"))
+        .map(|l| l.contains('★'))
+        .collect();
+    assert_eq!(starred, [true, false, false, true, false, false], "{text}");
 }
 
 #[test]
@@ -1806,6 +1953,67 @@ fn the_log_says_how_tss_was_started_each_flag_and_setting_and_names_no_folder() 
         "{line}"
     );
     assert!(!line.contains("Cli="), "only arguments, not their groups: {line}");
+}
+
+#[test]
+fn the_log_names_no_file_or_folder_however_it_was_given_and_does_at_debug() {
+    // Arrange: every name holds `secret`, given on the command line from
+    // the folder tss runs in, so without a slash, and whole in the config
+    // file.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    fs::create_dir(tree.join("secret-folder")).expect("a folder");
+    for name in ["secret-a.bin", "secret-b.bin", "secret-folder/secret-c.bin"] {
+        fs::write(tree.join(name), vec![7u8; 2 << 20]).expect("a file");
+    }
+    let folder = tree.join("secret-folder");
+    let config = serde_json::json!({
+        "duplicates": { "reference": [folder] },
+        "changes": { "protect": [folder] },
+    });
+    fs::write(s.state("config.json"), config.to_string()).expect("a config file");
+    let run = |level: &str, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_tss"))
+            .current_dir(&tree)
+            .args(["--progress", "none", "--no-watch", "--log-level", level])
+            .args(args)
+            .env("TSS_CONFIG_PATH", s.state("config.json"))
+            .env("TSS_CACHE_DIR", s.state("cache"))
+            .env("TSS_LOG", s.state("tss.log"))
+            .env("TSS_TRASH_DIR", s.state("trash"))
+            .output()
+            .expect("tss runs");
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    };
+    let runs: [&[&str]; 6] = [
+        &["-n", "secret-folder"],
+        &["-n", "--include", "secret*.bin", "--exclude", "secret-b*"],
+        &["--duplicates", "--duplicates-reference", "secret-folder"],
+        &["--output", "secret.tss"],
+        &["-n", "--input", "secret.tss"],
+        &["-n", "secret-folder", "secret-folder"],
+    ];
+
+    // Act
+    for args in runs {
+        run("info", args);
+    }
+    let log = s.log();
+    run("debug", runs[0]);
+
+    // Assert: the flags are told of all the same, and a user looking into
+    // something can have the names.
+    let named: Vec<&str> = log.lines().filter(|l| l.contains("secret")).collect();
+    assert!(named.is_empty(), "{}", named.join("\n"));
+    for want in [
+        "paths=(a path)",
+        "include=(a path)",
+        "duplicates-reference=(a path)",
+        "input=(a path)",
+    ] {
+        assert!(log.contains(want), "{want} missing from {log}");
+    }
+    assert!(s.log()[log.len()..].contains("secret-folder"), "nor at debug");
 }
 
 #[test]

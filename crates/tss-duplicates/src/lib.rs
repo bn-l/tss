@@ -13,7 +13,7 @@
 //! 3. [`folders`]: folders whose files are all duplicates of another
 //!    folder's, found from the files' hashes.
 //!
-//! [`original`] chooses which copy of each group is the one to keep.
+//! [`Choosing`] chooses which copy of each group is the one to keep.
 
 pub mod cache;
 #[cfg(any(test, feature = "fakefs"))]
@@ -33,7 +33,7 @@ use std::path::PathBuf;
 pub use cache::{HashCache, HashStore};
 pub use folders::{FolderGroup, StoredAs, folder_groups};
 pub use lockstep::{Compare, END, Lockstep, PARANOID_MEMORY, lockstep, whole};
-pub use original::{First, is_referenced, is_referenced_path, original, removable};
+pub use original::{Choice, Choosing, First};
 pub use runner::{Finder, Found, Job, Reading};
 pub use source::{Disk, Identity, Looked, Opened, Source};
 pub use stats::{Mix, Stats};
@@ -95,7 +95,7 @@ impl Group {
 /// What removing every copy but one of `copies` frees: each stored copy of
 /// their bytes on disk once, clones sharing one, less the largest, which
 /// stays. One with other names frees nothing, so where there is such a one
-/// it is what stays ([`original`]), and all the rest is freed.
+/// it is what stays ([`Choosing`]), and all the rest is freed.
 pub fn waste(copies: &[Candidate]) -> u64 {
     waste_held(copies, |_| None)
 }

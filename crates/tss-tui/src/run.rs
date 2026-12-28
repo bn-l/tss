@@ -680,25 +680,56 @@ fn aside<E: std::fmt::Display>(
 /// The programs that put what they are given on the clipboard, besides the
 /// terminal, and what to run them with. tmux keeps to itself what a program
 /// in it sends the terminal (OSC 52), unless set not to, but passes on what
-/// it is handed. macOS's pasteboard is the user's only at this machine.
-fn copiers(in_tmux: bool, over_ssh: bool) -> Vec<(&'static str, &'static [&'static str])> {
+/// it is handed. The desktop's own clipboard is the user's only at this
+/// machine: macOS's pasteboard; elsewhere that of Wayland or X11, whichever
+/// `env` says runs, through the first of its programs that `there` finds.
+fn copiers(
+    in_tmux: bool,
+    over_ssh: bool,
+    env: impl Fn(&str) -> bool,
+    there: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, &'static [&'static str])> {
     let mut out: Vec<(&str, &[&str])> = Vec::new();
     if in_tmux {
         out.push(("tmux", &["load-buffer", "-w", "-"]));
     }
-    if cfg!(target_os = "macos") && !over_ssh {
+    if over_ssh {
+        return out;
+    }
+    if cfg!(target_os = "macos") {
         out.push(("pbcopy", &[]));
+    } else if cfg!(unix) {
+        let wayland: &[(&str, &[&str])] = &[("wl-copy", &[])];
+        let x11: &[(&str, &[&str])] = &[
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+        let desktop = [("WAYLAND_DISPLAY", wayland), ("DISPLAY", x11)];
+        let programs = desktop
+            .iter()
+            .filter(|(shown, _)| env(shown))
+            .flat_map(|(_, programs)| *programs);
+        out.extend(programs.copied().find(|(program, _)| there(program)));
     }
     out
 }
 
+/// Whether a program named `program` is on the `PATH`.
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(program).is_file()))
+}
+
 /// Runs `program` with `args`, `text` its input, to its end.
 fn give(program: &str, args: &[&str], text: &str) -> io::Result<()> {
-    let mut child = std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    // macOS's takes its input's encoding from the locale: UTF-8, whatever
+    // tss was started with. Elsewhere bytes are bytes, and the locale named
+    // here may not be there.
+    if cfg!(target_os = "macos") {
+        command.env("LC_ALL", "en_US.UTF-8");
+    }
+    let mut child = command
         .args(args)
-        // Its input's encoding comes from the locale: UTF-8, whatever tss
-        // was started with.
-        .env("LC_ALL", "en_US.UTF-8")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -717,8 +748,8 @@ fn give(program: &str, args: &[&str], text: &str) -> io::Result<()> {
 /// terminal does with OSC 52, the paths are there to paste. It is said to
 /// have failed only if none took it.
 fn clipboard(text: String, app: &App) {
-    let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
-    let copiers = copiers(in_tmux, app.over_ssh);
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let copiers = copiers(set("TMUX"), app.over_ssh, set, on_path);
     if copiers.is_empty() {
         return;
     }
@@ -750,13 +781,28 @@ enum Shell {
 /// How long a shell told to end has to, before tss ends without it.
 const SHELL_ENDS_IN: Duration = Duration::from_secs(3);
 
+/// The user's shell, as the environment `var` has it, else the system's.
+/// `SHELL` is set on Windows only in a shell brought there from Unix, such
+/// as Git's, whose user means it.
+fn shell_of(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let set = |name: &str| var(name).filter(|v| !v.is_empty());
+    if cfg!(windows) {
+        set("SHELL")
+            .or_else(|| set("COMSPEC"))
+            .unwrap_or_else(|| "cmd.exe".into())
+    } else {
+        set("SHELL").unwrap_or_else(|| "/bin/sh".into())
+    }
+}
+
 /// Runs the user's shell in `dir` until it ends, or tss is `told` to. The
 /// shell is told then too, as its terminal closing tells it, so whatever
 /// runs in it is, another tss perhaps, and the terminal is tss's to give
 /// back.
 fn shell_in(dir: &std::path::Path, told: &AtomicBool) -> io::Result<Shell> {
-    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-    info!(shell = %shell.to_string_lossy(), "a shell opened");
+    let shell = shell_of(|name| std::env::var_os(name));
+    info!("a shell opened");
+    debug!(shell = %shell.to_string_lossy(), "a shell opened");
     let mut child = std::process::Command::new(&shell).current_dir(dir).spawn()?;
     while !told.load(Ordering::Relaxed) {
         if child.try_wait()?.is_some() {

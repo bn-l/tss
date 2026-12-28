@@ -45,7 +45,17 @@ fn main() {
     }
     out.push_str("}\n\n");
     for (name, ascii) in [("STRINGS", false), ("STRINGS_ASCII", true)] {
-        let text = |s: &str| if ascii { ascii_words::words(s) } else { s.to_owned() };
+        let text = |s: &str| {
+            if !ascii {
+                return s.to_owned();
+            }
+            let words = ascii_words::words(s);
+            assert!(
+                words.is_ascii(),
+                "strings.toml: {words:?} has a symbol src/ascii_words.rs has no word for"
+            );
+            words
+        };
         writeln!(out, "pub static {name}: Strings = Strings {{").unwrap();
         for (section, keys) in &table {
             writeln!(out, "    {section}: {} {{", camel(section)).unwrap();

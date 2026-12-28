@@ -350,7 +350,7 @@ impl HashCache {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Store::default(),
             Err(e) => {
-                warn!(path = %self.path.display(), "can't read the hash cache, so starting without it: {e}");
+                warn!("can't read the hash cache, so starting without it: {e}");
                 return Store::default();
             }
         };
@@ -358,7 +358,7 @@ impl HashCache {
         let mut r = io::BufReader::with_capacity(1 << 16, file);
         let mut magic = [0u8; MAGIC.len()];
         if r.read_exact(&mut magic).is_err() || (magic != *MAGIC && magic != *BEFORE_ENDS) {
-            warn!(path = %self.path.display(), "the hash cache isn't one tss wrote, so starting without it");
+            warn!("the hash cache isn't one tss wrote, so starting without it");
             return Store::default();
         }
         // Most entries hold a whole hash and no prefixes: room for that
@@ -373,7 +373,7 @@ impl HashCache {
                 Ok(Some((key, learned, used))) => store.put_read(key, learned, used),
                 Ok(None) => break,
                 Err(e) => {
-                    warn!(path = %self.path.display(), "the hash cache ends part way through an entry; keeping those before it: {e}");
+                    warn!("the hash cache ends part way through an entry; keeping those before it: {e}");
                     break;
                 }
             }
@@ -593,7 +593,7 @@ impl Store {
 impl Drop for HashCache {
     fn drop(&mut self) {
         if let Err(e) = self.save() {
-            warn!(path = %self.path.display(), "can't save the hash cache: {e}");
+            warn!("can't save the hash cache: {e}");
         }
         *self.alive.count() -= 1;
         self.alive.changed.notify_all();

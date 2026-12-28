@@ -297,6 +297,69 @@ fn a_copy_replaced_is_looked_at_a_last_time_before_a_big_one_after_it_is_begun_n
     assert_eq!(told, [(0, true, true), (1, true, false)]);
 }
 
+#[test]
+fn a_file_another_program_puts_at_the_copys_path_before_the_last_look_is_never_removed() {
+    for how in [How::Clone, How::Link] {
+        if in_place(how) {
+            continue;
+        }
+        // Arrange: a small copy, then one that takes a while to compare: the
+        // last look at the first comes after it.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let mut pairs = pairs_of(dir.path(), 1, 100_000);
+        pairs.extend(pairs_of(dir.path(), 1, 60 << 20));
+        let copy = pairs[0].0.path.clone();
+        let (was, own) = (inode(&copy), fs::read(&copy).expect("the copy"));
+        let theirs = dir.path().join("theirs");
+        fs::write(&theirs, b"another program's new file").expect("a file");
+
+        // Act: once the copy is replaced, a program that had it open saves
+        // to it, and another puts a file of its own at its path, as an
+        // editor saves.
+        let folder = dir.path().to_owned();
+        let at = copy.clone();
+        let others = std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            while began.elapsed().as_secs() < 20 {
+                if fs::symlink_metadata(&at).is_ok_and(|m| m.ino() != was) {
+                    let old = fs::read_dir(&folder)
+                        .expect("the folder")
+                        .flatten()
+                        .map(|e| e.path())
+                        .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.ino() == was));
+                    let saved = old.is_some_and(|old| {
+                        let file = OpenOptions::new().write(true).open(old).expect("the old copy");
+                        file.write_all_at(SAVED, 100).is_ok()
+                    });
+                    fs::rename(&theirs, &at).expect("put in its place");
+                    return saved;
+                }
+            }
+            false
+        });
+        let mut results = Vec::new();
+        replacer(dir.path()).replace_all(&pairs, how, &AtomicBool::new(false), None, |i, r| results.push((i, r)));
+        let saved = others.join().expect("the other programs");
+
+        // Assert: both files are there, theirs at the path, and what the
+        // copy held kept beside it, its save too.
+        assert!(saved, "{how:?}: the save came too late to test anything: {results:?}");
+        assert!(matches!(&results[0], (0, Err(_))), "{how:?}: {results:?}");
+        assert_eq!(
+            fs::read(&copy).expect("a file at the path"),
+            b"another program's new file",
+            "{how:?}"
+        );
+        let mut with_save = own;
+        with_save[100..100 + SAVED.len()].copy_from_slice(SAVED);
+        let kept = replace::recover(&dir.path().join("journal.jsonl")).expect("the journal");
+        let Some(Ended::Kept(kept)) = kept.first().map(|r| &r.ended) else {
+            panic!("{how:?}: the old copy isn't kept: {kept:?}");
+        };
+        assert!(fs::read(kept).expect("the old copy") == with_save, "{how:?}");
+    }
+}
+
 /// What a file is besides its bytes, as the system's own tools show it.
 #[cfg(target_os = "macos")]
 #[derive(Debug, PartialEq)]
@@ -639,7 +702,7 @@ fn what_removing_the_copies_is_said_to_free_is_what_it_frees_whichever_of_them_h
         let mut said = 0;
         for g in &report.files {
             said += g.waste();
-            for i in crate::removable(&g.members, &[], crate::First::Oldest) {
+            for i in crate::Choosing::default().choose(&g.members, false).removable {
                 fs::remove_file(&g.members[i].path).expect("removed");
             }
         }

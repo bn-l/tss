@@ -442,6 +442,14 @@ impl Smart {
         }
     }
 
+    /// The match on the chosen line; none on a group's.
+    pub fn chosen_item(&self) -> Option<Item> {
+        match &self.chosen {
+            Some(Chosen::Item(path)) => self.items().iter().find(|m| m.found.path == *path).map(Match::item),
+            _ => None,
+        }
+    }
+
     /// Whether the marked items are being checked again before a delete
     /// asks about them: its dialog is still to open.
     pub fn rechecking(&self) -> bool {
@@ -730,13 +738,18 @@ fn cannot_tick(w: &'static Strings, m: &Match) -> String {
     let rule = m.found.rule;
     match m.protected {
         Some(p) => tss_strings::fill(w.smart.protected_because, &[("why", &protected_why(w, p))]),
-        None => match rule.native {
-            Some(n) if rule.safety == Safety::Manual => {
-                tss_strings::fill(w.smart.manual_only, &[("command", &n.command.join(" "))])
+        None => match command(&m.found) {
+            Some(command) if rule.safety == Safety::Manual => {
+                tss_strings::fill(w.smart.manual_only, &[("command", &command)])
             }
             _ => w.smart.report_only.to_owned(),
         },
     }
+}
+
+/// The owning tool's command to clean `found`, made safe to show.
+fn command(found: &Found) -> Option<String> {
+    Some(names::escape(found.command()?.as_bytes()).into_owned())
 }
 
 fn protected_why(w: &'static Strings, p: Protected) -> &'static str {
@@ -808,11 +821,12 @@ fn tick_suggested(app: &mut App) {
         return;
     }
     let (items, _) = app.untaken(items);
-    let Some(size) = crate::delete::summarise(app, items.clone()).map(|s| s.size) else {
+    // Counted as the dialog counts them: one inside another goes with it.
+    let Some((count, size)) = crate::delete::summarise(app, items.clone()).map(|s| (s.items.len(), s.size)) else {
         app.say(w.queue.taken);
         return;
     };
-    let said = tss_strings::fill(w.smart.ticked, &[("count", &items.len()), ("size", &text::size(size))]);
+    let said = tss_strings::fill(w.smart.ticked, &[("count", &count), ("size", &text::size(size))]);
     app.mark(items);
     app.say(said);
 }
@@ -1159,9 +1173,9 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             Ink::new(th.dim, th.panel),
         ),
     ];
-    let third = match (it.found.degraded, rule.native) {
+    let third = match (it.found.degraded, command(&it.found)) {
         (Some(reason), _) => Some(reason.to_owned()),
-        (None, Some(n)) => Some(tss_strings::fill(w.smart.native, &[("command", &n.command.join(" "))])),
+        (None, Some(command)) => Some(tss_strings::fill(w.smart.native, &[("command", &command)])),
         (None, None) => None,
     };
     lines.extend(third.map(|t| (t, Ink::new(th.faint, th.panel))));
@@ -1195,12 +1209,14 @@ fn scan_root(tree: &Tree) -> PathBuf {
     real.or_else(|_| std::path::absolute(&root)).unwrap_or(root)
 }
 
-/// `path` below the folder at `top`, made safe to print.
+/// `path` below the folder at `top`, made safe to print: whole, if it is
+/// that folder.
 fn relative(top: &[u8], path: &Path) -> String {
     let bytes = names::to_bytes(path.as_os_str());
     let inside = bytes
         .strip_prefix(top)
         .map(|rest| rest.strip_prefix(names::SEPARATOR).unwrap_or(rest))
+        .filter(|inside| !inside.is_empty())
         .unwrap_or(&bytes);
     names::escape(inside).into_owned()
 }

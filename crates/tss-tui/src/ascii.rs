@@ -2,7 +2,10 @@
 //! look-alikes. The words in `strings.toml` have their own ASCII copies
 //! (`STRINGS_ASCII`); anything drawn a character at a time gets a
 //! one-character look-alike here. The half and full blocks and the shades
-//! stay: every console font has them. Names keep their own characters.
+//! stay: every console font has them. Letters are never changed, whatever
+//! their alphabet, but a symbol listed here is swapped wherever it is
+//! drawn, a file's name too: the font would show nothing in its place. What
+//! is copied, printed or acted on is the name itself.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;

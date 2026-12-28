@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tss_duplicates::replace::How;
 use tss_scan::{DirId, names};
 use tss_strings::Strings;
@@ -147,6 +147,8 @@ pub struct Claims {
     items: HashMap<Item, Option<Fate>>,
     /// Every folder that holds one of them.
     above: HashSet<DirId>,
+    /// Every folder that holds one of which something becomes.
+    changing: HashSet<DirId>,
 }
 
 impl Claims {
@@ -181,7 +183,7 @@ impl Claims {
                 Item::File { dir, .. } => Some(dir),
             };
             while let Some(d) = above
-                && self.above.insert(d)
+                && (self.above.insert(d) | (fate.is_some() && self.changing.insert(d)))
             {
                 above = tree.parent(d);
             }
@@ -203,6 +205,12 @@ impl Claims {
     /// What becomes of `item`: with a folder it is in, too.
     pub fn fate(&self, tree: &Tree, item: Item) -> Option<Fate> {
         self.on(tree, item).flatten()
+    }
+
+    /// Whether anything becomes of `item`, of a folder it is in, or of
+    /// something in it: then it won't stay as it is.
+    pub fn changes(&self, tree: &Tree, item: Item) -> bool {
+        self.fate(tree, item).is_some() || matches!(item, Item::Dir(d) if self.changing.contains(&d))
     }
 
     /// Whether `item` is acted on, or is in, or holds, what is.
@@ -261,7 +269,8 @@ pub fn next(app: &mut App) {
         };
         if !job.still_there(app) {
             let what = job.describe(app);
-            warn!(what, "called off: what it acts on left the tree while it waited");
+            warn!("called off: what it acts on left the tree while it waited");
+            debug!(what, "called off");
             app.say(tss_strings::fill(app.words.queue.gone_meanwhile, &[("job", &what)]));
             continue;
         }
@@ -312,7 +321,8 @@ pub fn key(app: &mut App, row: usize, taken: bool, action: Option<Action>) {
         Some(Action::CallOff) => {
             if let Some(job) = app.queued.remove(row) {
                 let what = job.describe(app);
-                info!(what, "called off before it began");
+                info!("called off before it began");
+                debug!(what, "called off");
                 app.say(tss_strings::fill(app.words.queue.called_off, &[("job", &what)]));
                 row = row.min(app.queued.len().saturating_sub(1));
             }

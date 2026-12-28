@@ -2,7 +2,7 @@
 //! deleting it would free, its dates and flags in words, and for a folder,
 //! its bytes and files by type and by extension.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -36,27 +36,31 @@ pub struct Breakdown {
     pub partial: bool,
 }
 
-/// The folder whose breakdown the panel shows, while it is `open`: the
-/// one `selected`, or else the one on screen, `cwd`.
-pub fn by_type_of(selected: Option<Item>, cwd: DirId, open: bool) -> Option<DirId> {
-    match selected.unwrap_or(Item::Dir(cwd)) {
+/// The folder whose breakdown the panel shows, while it is `open`: `item`,
+/// what it tells of, if that is one.
+pub fn by_type_of(item: Item, open: bool) -> Option<DirId> {
+    match item {
         Item::Dir(d) if open => Some(d),
         _ => None,
     }
 }
 
 /// `dir`'s breakdown, from up to `most` of the files below it: worked out
-/// on a worker ([`crate::below`]).
+/// on a worker ([`crate::below`]). Like the panel's other figures it is of
+/// all the folder holds, whatever the filter shows, as that is what deleting
+/// it takes; and a file with several names there counts its bytes once.
 pub fn breakdown(tree: &Tree, dir: DirId, most: usize, cancel: &Cancel) -> Option<Breakdown> {
     let mut types: Vec<(FileClass, u64, u64)> = FileClass::FILES.iter().map(|&c| (c, 0, 0)).collect();
     let mut extensions: HashMap<Vec<u8>, (u64, u64)> = HashMap::new();
     let (mut files, mut partial) = (0u64, false);
+    let mut counted = HashSet::new();
     let mut stack = vec![dir];
     'walk: while let Some(d) = stack.pop() {
         if cancel.is_cancelled() {
             return None;
         }
         stack.extend(tree.children(d));
+        let links = tree.links_in(d);
         for place in 0..tree.file_count(d) as u32 {
             if files >= most as u64 {
                 partial = true;
@@ -64,13 +68,18 @@ pub fn breakdown(tree: &Tree, dir: DirId, most: usize, cancel: &Cancel) -> Optio
             }
             files += 1;
             let f = model::file_entry(d, &tree.file(d, place));
+            let again = f.flags.contains(Flags::HARD_LINKED)
+                && links
+                    .get(&model::name_hash(&f.name))
+                    .is_some_and(|&file| !counted.insert(file));
+            let bytes = if again { 0 } else { f.allocated };
             if let Some(slot) = types.iter_mut().find(|s| s.0 == f.class()) {
-                slot.1 += f.allocated;
+                slot.1 += bytes;
                 slot.2 += 1;
             }
             if let Some(ext) = extension(&f.name) {
                 let slot = extensions.entry(ext.to_ascii_lowercase()).or_default();
-                slot.0 += f.allocated;
+                slot.0 += bytes;
                 slot.1 += 1;
             }
         }
@@ -111,7 +120,7 @@ pub fn draw(app: &App, buf: &mut Buffer, r: Rect) {
     let Some(tree) = app.tree() else {
         return;
     };
-    let item = app.selected.unwrap_or(Item::Dir(app.cwd));
+    let item = app.info_item();
     let Some(e) = model::entry(tree, item) else {
         return;
     };

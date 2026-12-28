@@ -301,9 +301,8 @@ impl Watch {
                 fire_wake(&waking);
             },
         )?;
+        tracing::debug!(root = %root.display(), canonical = %canonical_root.display(), "watching");
         info!(
-            root = %root.display(),
-            canonical = %canonical_root.display(),
             since,
             reach = ?Reach::Whole,
             "watching for changes via FSEvents"
@@ -360,12 +359,8 @@ impl Watch {
                 .watch(&canonical_root, RecursiveMode::Recursive)
                 .map_err(io::Error::other)?;
         }
-        info!(
-            root = %root.display(),
-            canonical = %canonical_root.display(),
-            ?reach,
-            "watching for changes"
-        );
+        tracing::debug!(root = %root.display(), canonical = %canonical_root.display(), "watching");
+        info!(?reach, "watching for changes");
         Ok(Watch {
             backend: Backend::Notify {
                 watcher,

@@ -3,7 +3,7 @@
 //! ASCII copy of every string, and the interface.
 
 /// Symbols in `strings.toml` and the words that replace them, pairs first.
-pub const WORDS: [(&str, &str); 21] = [
+pub const WORDS: [(&str, &str); 29] = [
     ("↑↓", "up/down"),
     ("←→", "left/right"),
     ("↑ ↓", "up down"),
@@ -20,6 +20,14 @@ pub const WORDS: [(&str, &str); 21] = [
     ("≥", ">="),
     ("⟳", "*"),
     ("★", "*"),
+    ("◆", "*"),
+    ("●", "*"),
+    ("○", "o"),
+    ("ⓘ", "i"),
+    ("“", "\""),
+    ("”", "\""),
+    ("…", "..."),
+    ("×", "x"),
     ("›", ">"),
     ("▾", "v"),
     ("▴", "^"),

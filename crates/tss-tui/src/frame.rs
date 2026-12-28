@@ -290,7 +290,7 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
             }
             None => "…".to_owned(),
         };
-        let rate = text::count((p.entries as f64 / app.now.max(0.1)) as u64);
+        let rate = text::count(app.scan_rate(p.entries) as u64);
         let items = text::count(p.entries);
         let s = tss_strings::fill(
             words.status.scanning,

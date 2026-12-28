@@ -58,8 +58,12 @@ pub struct ListOptions {
 /// How many files the largest-files list holds (section 7.5).
 const LARGEST: usize = 1_000;
 
-/// Rows are sorted again at most this often while the scan changes them.
+/// Rows are sorted again at most this often while the scan changes them, or
+/// rested for [`RESORT_REST`] times as long as sorting them took, if that is
+/// longer: a million files take a quarter of a second by size and more by
+/// name (measured 29 Dec 2026), all of it the interface's time.
 const RESORT_SECS: f64 = 0.5;
+const RESORT_REST: f64 = 10.0;
 
 /// One row: a folder, or a file by its folder and place there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +101,10 @@ struct RowsKey {
 #[derive(Debug, Default)]
 struct Rows {
     key: Option<RowsKey>,
+    /// When they were sorted, in the interface's seconds, and how many
+    /// seconds that took.
     at: f64,
+    took: f64,
     listed: Listed,
     /// Where in the engine's feed the rows were last checked against.
     seen: Option<Cursor>,
@@ -109,6 +116,7 @@ struct Rows {
 static NOTHING: Listed = Listed {
     rows: Vec::new(),
     items: Vec::new(),
+    largest: 0,
 };
 
 /// A folder's rows that show, sorted, each with its item: worked out once
@@ -118,6 +126,9 @@ static NOTHING: Listed = Listed {
 pub struct Listed {
     pub rows: Vec<Row>,
     pub items: Vec<Item>,
+    /// The most any row takes on disk: what the bars are drawn against,
+    /// whatever the rows are sorted by.
+    largest: u64,
 }
 
 impl ListState {
@@ -172,7 +183,7 @@ impl ListState {
     }
 
     /// The same, each with its item. While the folder is scanned they are
-    /// sorted again at most every [`RESORT_SECS`]; otherwise as soon as it
+    /// sorted again only now and then ([`RESORT_SECS`]); otherwise as soon as it
     /// changes, as deleting from it or reading it again does, so no row
     /// outlives the file it names. The largest files below it are as last
     /// worked out ([`ListState::refresh_largest`]).
@@ -206,12 +217,15 @@ impl ListState {
                     key.dirs_first,
                     key.hide_hidden,
                 );
-                let throttled = key.scanning && now - cache.at < RESORT_SECS;
+                let rest = RESORT_SECS.max(cache.took * RESORT_REST);
+                let throttled = key.scanning && now - cache.at < rest;
                 !same_place || (k.version != key.version && !throttled)
             }
         };
         if stale {
+            let began = std::time::Instant::now();
             cache.listed = self.sorted(view, dir);
+            cache.took = began.elapsed().as_secs_f64();
             cache.key = Some(key);
             cache.at = now;
         }
@@ -239,8 +253,9 @@ impl ListState {
                 o
             }
         });
+        let largest = rows.iter().map(|(_, e)| e.allocated).max().unwrap_or(0);
         let (rows, items) = rows.into_iter().map(|(r, e)| (r, e.item)).unzip();
-        Listed { rows, items }
+        Listed { rows, items, largest }
     }
 }
 
@@ -308,6 +323,7 @@ fn largest(tree: &Tree, matcher: Option<&Matcher>, dir: DirId, cancel: &Cancel) 
             0
         };
         let test = matcher.map(|m| m.in_dir(tree, d));
+        let before = found.len();
         for place in model::largest_files(tree, test.as_ref(), d, LARGEST) {
             let size = tree.file(d, place).allocated;
             if found.len() >= LARGEST && size <= floor {
@@ -315,9 +331,13 @@ fn largest(tree: &Tree, matcher: Option<&Matcher>, dir: DirId, cancel: &Cancel) 
             }
             found.push((size, Row::File { dir: d, place }));
         }
-        found.sort_by_key(|f| std::cmp::Reverse(f.0));
-        found.truncate(LARGEST);
+        // Most folders hold none that big: nothing to put in order.
+        if found.len() > before {
+            found.sort_by_key(|f| std::cmp::Reverse(f.0));
+            found.truncate(LARGEST);
+        }
     }
+    let largest = found.first().map_or(0, |f| f.0);
     let rows: Vec<Row> = found.into_iter().map(|(_, r)| r).collect();
     let items = rows
         .iter()
@@ -326,7 +346,7 @@ fn largest(tree: &Tree, matcher: Option<&Matcher>, dir: DirId, cancel: &Cancel) 
             Row::Dir(d) => Item::Dir(d),
         })
         .collect();
-    Some(Listed { rows, items })
+    Some(Listed { rows, items, largest })
 }
 
 /// Drops the rows `change` may have left naming files that moved or went:
@@ -521,7 +541,12 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     // Only the rows on screen are read whole.
     let shown = scroll.min(rows.len())..(scroll + body).min(rows.len());
     let entries: Vec<(usize, Entry<'_>)> = shown.map(|i| (i, rows[i].entry(view))).collect();
-    let largest = rows.first().map_or(1, |r| r.entry(view).allocated).max(1);
+    // Sizes on screen may have grown since the rows were sorted.
+    let largest = entries
+        .iter()
+        .map(|(_, e)| e.allocated)
+        .fold(listed.largest, u64::max)
+        .max(1);
     let here = view.dir_entry(app.cwd);
     let total = here.allocated.max(1);
 
@@ -656,7 +681,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             );
         }
         if e.is_dir() && e.flags.contains(Flags::SCANNING) {
-            let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(app.now * 12.0) as usize % 10];
+            let spin = ui::spinner(app.now, th.ascii);
             let ink = if look.inverted { look.text } else { th.warn };
             ui::put(buf, r.right() - 2, y, spin, 1, Ink::new(ink, bg));
         }

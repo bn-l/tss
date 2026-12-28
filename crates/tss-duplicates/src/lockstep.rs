@@ -596,12 +596,8 @@ pub fn lockstep<S: Source>(
                                 .min(usize::try_from(size - at).unwrap_or(usize::MAX)),
                         )
                     });
-                    let got = ahead.round(source, &mut to_read, offset, len, then, size, read);
-                    for (mut m, got) in to_read.drain(..).zip(got) {
-                        // A block read ahead keeps its file till its turn.
-                        if !keep_open {
-                            m.file = None;
-                        }
+                    let got = ahead.round(source, &mut to_read, offset, len, then, size, keep_open, read);
+                    for (m, got) in to_read.drain(..).zip(got) {
                         let Some(mut m) = read_all(m, got, len, &mut out.failed) else {
                             continue;
                         };
@@ -902,6 +898,8 @@ impl<'scope, 'env, S: Source> Ahead<'scope, 'env, S> {
     /// adds it to its hash: the next member's read while one's is hashed,
     /// and while the last's is, the first's block `then`, where the next
     /// round's starts and how long it is. Each member's result, in order.
+    /// Unless files are to be kept open (`keep_open`), each is closed once
+    /// its block is read, so only that one and the next are open at once.
     #[expect(
         clippy::too_many_arguments,
         reason = "one round of lockstep's reading, as the loop has it"
@@ -914,6 +912,7 @@ impl<'scope, 'env, S: Source> Ahead<'scope, 'env, S> {
         len: usize,
         then: Option<(u64, usize)>,
         size: u64,
+        keep_open: bool,
         read: &AtomicU64,
     ) -> Vec<io::Result<usize>> {
         let mut out: Vec<io::Result<usize>> = Vec::with_capacity(members.len());
@@ -937,12 +936,14 @@ impl<'scope, 'env, S: Source> Ahead<'scope, 'env, S> {
                     continue;
                 }
             };
-            members[i].file = Some(g.file);
-            // The next block asked for before this one is hashed.
+            members[i].file = keep_open.then_some(g.file);
+            // The next block asked for before this one is hashed: not the
+            // first's, if it failed its turn, as it is read no further.
             let next = if i + 1 < members.len() {
                 Some((i + 1, offset, len))
             } else {
-                then.map(|(at, next_len)| (0, at, next_len))
+                then.filter(|_| out.first().unwrap_or(&g.read).is_ok())
+                    .map(|(at, next_len)| (0, at, next_len))
             };
             // One that can't be asked for is asked again, and the error
             // kept, in its turn.

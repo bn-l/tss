@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use clap::ArgMatches;
 use eyre::WrapErr;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tss_config::settings::{
     BACKGROUND, COLOR, COLOR_MODE, DUPLICATES_MIN_SIZE, DUPLICATES_ORIGINAL, DUPLICATES_PARANOID, DUPLICATES_REFERENCE,
     DUPLICATES_SAME_LAYOUT, EXCLUSIVE_SIZE, FOLLOW_SYMLINKS, GLYPHS, MEMORY_LIMIT, MOUSE, NCDU_BARS,
@@ -536,7 +536,8 @@ fn write_output(file: &Path, path: &Path, settings: &Settings, tree: &tss_tree::
             say_folded(tree);
         }
     }
-    info!(path = %file.display(), "the scan written");
+    info!("the scan written");
+    debug!(path = %file.display(), "the scan written");
     Ok(())
 }
 
@@ -586,8 +587,10 @@ fn check_flags(cli: &Cli, filtered: bool) -> eyre::Result<()> {
     if let Some(file) = &cli.output {
         eyre::ensure!(cli.paths().len() == 1, STRINGS.cli.output_one);
         Written::of(file)?;
+        eyre::ensure!(!filtered, STRINGS.cli.output_unfiltered);
     }
     if cli.duplicates {
+        eyre::ensure!(!filtered, STRINGS.cli.duplicates_unfiltered);
         eyre::ensure!(
             matches!(cli.format, Format::Text | Format::Json),
             STRINGS.cli.duplicates_formats
@@ -618,7 +621,12 @@ fn open_input(
 ) -> eyre::Result<ExitCode> {
     let (tree, opened) =
         tss_snapshot::open(file).wrap_err_with(|| fill(STRINGS.cli.opening, &[("path", &file.display())]))?;
-    info!(path = %file.display(), ?opened, "opened a saved scan");
+    let kind = match &opened {
+        tss_snapshot::Opened::Snapshot(_) => "a snapshot",
+        tss_snapshot::Opened::Ncdu => "an ncdu export",
+    };
+    info!(kind, "opened a saved scan");
+    debug!(path = %file.display(), ?opened, "opened a saved scan");
     let root = tree.path(DirId::ROOT);
     let engine = tss_ingest::Engine::loaded(&root, tree);
     if shown {
@@ -963,8 +971,8 @@ fn scan(
     progress.clear();
     let elapsed = start.elapsed();
     let p = engine.progress();
+    debug!(path = %names::escape(root), "scanned");
     info!(
-        path = %names::escape(root),
         entries = p.entries,
         folders = scan.dirs(),
         unreadable = p.unreadable,

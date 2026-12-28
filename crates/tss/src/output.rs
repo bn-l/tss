@@ -25,6 +25,20 @@ pub struct Rank {
     pub first: tss_duplicates::First,
 }
 
+/// A group of copies as printed, folders or files.
+struct Listed {
+    folders: bool,
+    /// What removing those that may go frees.
+    waste: u64,
+    /// The size of one.
+    each: u64,
+    /// They share their data already.
+    clones: bool,
+    /// The original, then the others; and whether each stays, as the
+    /// original does and any copy in a reference folder.
+    copies: Vec<(Candidate, bool)>,
+}
+
 /// Writes each scan's results as soon as it finishes, so only one tree is
 /// held at a time.
 pub struct Printer<W: Write> {
@@ -94,21 +108,34 @@ impl<W: Write> Printer<W> {
     pub fn duplicates(&mut self, root: &[u8], tree: &Tree, report: &Report, rank: &Rank) -> io::Result<()> {
         let first = std::mem::replace(&mut self.first, false);
         let held = tss_duplicates::Held::new(tree, &report.folders);
-        let groups: Vec<(&str, u64, u64, Vec<Candidate>)> = report
-            .folders
+        let choosing = tss_duplicates::Choosing::new(&rank.references, rank.first);
+        let group = |folders: bool, waste: u64, each: u64, copies: Vec<Candidate>| {
+            let chosen = choosing.choose(&copies, folders);
+            let clones = tss_duplicates::clones(&copies);
+            // The original, then the rest as they come.
+            let rest = (0..copies.len()).filter(|&i| i != chosen.original);
+            let copies = std::iter::once(chosen.original)
+                .chain(rest)
+                .map(|i| (copies[i].clone(), chosen.removable.binary_search(&i).is_err()))
+                .collect();
+            Listed {
+                folders,
+                waste,
+                each,
+                clones,
+                copies,
+            }
+        };
+        let folders = report.folders.iter().map(|g| {
+            let copies = g.copies(tree, &report.stored);
+            group(true, held.folders(&copies), g.allocated, copies)
+        });
+        let files = report
+            .files
             .iter()
-            .map(|g| {
-                let copies = g.copies(tree, &report.stored);
-                ("folder", held.folders(&copies), g.allocated, copies)
-            })
-            .chain(
-                report
-                    .files
-                    .iter()
-                    .map(|g| ("file", held.files(&g.members), g.size, g.members.clone())),
-            )
-            .collect();
-        let total: u64 = groups.iter().map(|g| g.1).sum();
+            .map(|g| group(false, held.files(&g.members), g.size, g.members.clone()));
+        let groups: Vec<Listed> = folders.chain(files).collect();
+        let total: u64 = groups.iter().map(|g| g.waste).sum();
         match self.format {
             Format::Text => {
                 if !first {
@@ -128,22 +155,20 @@ impl<W: Write> Printer<W> {
                     let folded = fill(STRINGS.cli.folded_left_out, &[("count", &count(report.folded as u64))]);
                     writeln!(self.out, "{folded}")?;
                 }
-                for (kind, waste, _, copies) in &groups {
-                    // Kept: the original, and any copy in a reference folder.
-                    let removable = tss_duplicates::removable(copies, &rank.references, rank.first);
-                    let clones = if tss_duplicates::clones(copies) {
+                for g in &groups {
+                    let clones = if g.clones {
                         format!("  {}", STRINGS.duplicates.clones)
                     } else {
                         String::new()
                     };
-                    let kind = if *kind == "folder" {
+                    let kind = if g.folders {
                         STRINGS.duplicates.folder
                     } else {
                         STRINGS.duplicates.file
                     };
-                    writeln!(self.out, "{:>11}  {kind} ×{}{clones}", size(*waste), copies.len())?;
-                    for (i, c) in copies.iter().enumerate() {
-                        let star = if removable.contains(&i) { " " } else { "★" };
+                    writeln!(self.out, "{:>11}  {kind} ×{}{clones}", size(g.waste), g.copies.len())?;
+                    for (c, stays) in &g.copies {
+                        let star = if *stays { "★" } else { " " };
                         writeln!(
                             self.out,
                             "    {star} {}",
@@ -160,19 +185,16 @@ impl<W: Write> Printer<W> {
                 }
                 let groups: Vec<Json> = groups
                     .iter()
-                    .map(|(kind, waste, each, copies)| {
-                        let original = tss_duplicates::original(copies, &rank.references, rank.first);
-                        let removable = tss_duplicates::removable(copies, &rank.references, rank.first);
+                    .map(|g| {
                         json!({
-                            "kind": kind,
-                            "waste": waste,
-                            "size": each,
-                            "clones": tss_duplicates::clones(copies),
-                            "copies": copies.iter().enumerate().map(|(i, c)| json!({
+                            "kind": if g.folders { "folder" } else { "file" },
+                            "waste": g.waste,
+                            "size": g.each,
+                            "clones": g.clones,
+                            "copies": g.copies.iter().enumerate().map(|(i, (c, stays))| json!({
                                 "path": names::escape(&names::to_bytes(c.path.as_os_str())),
-                                "original": i == original,
-                                // The original, or in a reference folder.
-                                "kept": !removable.contains(&i),
+                                "original": i == 0,
+                                "kept": stays,
                                 "modified": c.mtime,
                             })).collect::<Vec<_>>(),
                         })
@@ -274,6 +296,25 @@ impl<'a> Measure<'a> {
 
     fn allocated(&self, dir: DirId) -> u64 {
         self.totals(dir).0
+    }
+
+    /// When the newest file kept at or below `top`, and each folder there
+    /// that keeps one, was modified.
+    fn newest_kept(&self, top: DirId) -> HashMap<DirId, i64> {
+        let mut newest: HashMap<DirId, i64> = HashMap::new();
+        // Each folder after those in it.
+        for dir in self.tree.top_down(top).into_iter().rev() {
+            let own = self.files(dir).iter().map(|f| f.mtime).max();
+            let Some(here) = own.max(newest.get(&dir).copied()) else {
+                continue;
+            };
+            newest.insert(dir, here);
+            if let Some(up) = self.tree.parent(dir).filter(|_| dir != top) {
+                let above = newest.entry(up).or_insert(here);
+                *above = here.max(*above);
+            }
+        }
+        newest
     }
 
     /// `dir`'s folders that hold something kept.
@@ -549,6 +590,10 @@ fn json_scan(view: View, root: &[u8], finished: &Finished, filtered: Option<&Fil
 /// Folder `top`'s totals, and its folders' to `depth` levels below it.
 /// Built with a stack of its own, not by recursion, so a tree thousands of
 /// folders deep, asked for with `-d`, can't run out of stack.
+///
+/// Filtered, its newest file is the newest of those kept, none if none is,
+/// and what other names of its files keep isn't given: that is told of the
+/// folder whole.
 fn json_folder(m: Measure<'_>, top: DirId, depth: usize) -> Json {
     /// A folder being built: its fields, its folders still to build, and
     /// those built.
@@ -558,6 +603,7 @@ fn json_folder(m: Measure<'_>, top: DirId, depth: usize) -> Json {
         kids: std::vec::IntoIter<DirId>,
         built: Vec<Json>,
     }
+    let newest = m.filtered.map(|_| m.newest_kept(top));
     let open = |dir: DirId, depth: usize| {
         let tree = m.tree;
         let (allocated, apparent, items) = m.totals(dir);
@@ -566,12 +612,13 @@ fn json_folder(m: Measure<'_>, top: DirId, depth: usize) -> Json {
             "allocated": allocated,
             "apparent": apparent,
             "items": items,
-            "newest": tree.totals(dir).newest,
-            "shared": tree.shared(dir),
+            "newest": newest.as_ref().map_or(Some(tree.totals(dir).newest), |n| n.get(&dir).copied()),
             "complete": !partial(tree, dir),
         });
         if m.filtered.is_some() {
             json["filtered"] = Json::Bool(true);
+        } else {
+            json["shared"] = tree.shared(dir).into();
         }
         let mut kids = if depth > 0 { m.children(dir) } else { Vec::new() };
         kids.sort_by(|&a, &b| {

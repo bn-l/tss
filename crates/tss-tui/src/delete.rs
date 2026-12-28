@@ -8,7 +8,7 @@
 //! and the tree drops it as its result comes in. In demo mode nothing on
 //! disk is touched: the items only leave the tree.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tss_delete::{Backing, Deleter, Expect, Kind, Place, Progress, Refused, Target, Way};
 use tss_scan::{DirId, names};
 use tss_strings::STRINGS;
@@ -553,10 +553,12 @@ pub fn take_captured(app: &mut App) {
     app.overlay = Some(Overlay::Delete { summary, asking });
 }
 
-/// Whether all that is in folder `item` is in the tree by name.
+/// Whether all that is in folder `item` is in the tree by name: not in one
+/// folded, or never gone into, as one on another disk isn't with `-x`.
 fn known_whole(tree: &Tree, item: Item) -> bool {
-    let unknown = [DirFlags::FOLDED, DirFlags::UNREADABLE];
-    matches!(item, Item::Dir(d) if !unknown.iter().any(|&f| tree.flags(d).contains(f)))
+    let unknown =
+        DirFlags::FOLDED | DirFlags::UNREADABLE | DirFlags::OTHER_FS | DirFlags::EXCLUDED | DirFlags::FIRMLINK;
+    matches!(item, Item::Dir(d) if tree.flags(d).contains(DirFlags::LISTED) && !tree.flags(d).intersects(unknown))
 }
 
 /// Asks again, about what is in the Trash folders `trashes` in their place:
@@ -613,78 +615,86 @@ pub fn poll(app: &mut App) -> bool {
     };
     let mut gone_files: BTreeMap<DirId, Vec<u32>> = BTreeMap::new();
     let mut resized = Vec::new();
+    let mut came = Vec::new();
     loop {
         match d.results.try_recv() {
             Ok(Deleted::Holders(holders)) => resized = holders,
-            Ok(Deleted::Item(item, result)) => {
-                d.left -= 1;
-                app.dirty = true;
-                match result {
-                    Ok(()) => {
-                        app.deleted_behind(item);
-                        let size = app
-                            .tree()
-                            .and_then(|t| model::entry(t, item))
-                            .map_or(0, |e| e.allocated);
-                        d.done += 1;
-                        d.size += size;
-                        if !d.for_good.contains(&item) {
-                            d.moved = (d.moved.0 + 1, d.moved.1 + size);
-                        }
-                        app.marks.remove(&item);
-                        app.space.refresh();
-                        if let (Some(dupes), Some(tree)) = (app.dupes.as_mut(), app.engine.tree())
-                            && !dupes.forget(tree, item)
-                        {
-                            app.dupes = None;
-                        }
-                        match item {
-                            Item::Dir(dir) => {
-                                if let Err(e) = app.engine.forget(dir) {
-                                    warn!("deleted, but can't take it out of the tree: {e}");
-                                }
-                            }
-                            Item::File { dir, name } => {
-                                if let Some(place) = app.tree().and_then(|t| place_of(t, dir, name)) {
-                                    gone_files.entry(dir).or_default().push(place);
-                                }
-                            }
-                        }
-                    }
-                    // A folder deleted for good in part: what is left of
-                    // it is read again.
-                    Err(Refused::Partly { freed, why }) => {
-                        d.partly = (d.partly.0 + 1, d.partly.1 + freed);
-                        let name = name_of(app, item);
-                        warn!(name, mb = freed / 1_000_000, "partly deleted: {why}");
-                        let said = tss_strings::fill(
-                            app.words.delete.partly,
-                            &[("name", &name), ("why", &why), ("size", &text::size(freed))],
-                        );
-                        app.say(said);
-                        if let Item::Dir(dir) = item {
-                            d.rescan.push(dir);
-                        }
-                    }
-                    Err(why) => {
-                        d.refused += 1;
-                        if matches!(why, Refused::Gone) {
-                            d.behind.extend(app.tree().and_then(|t| match item {
-                                Item::Dir(dir) => t.parent(dir),
-                                Item::File { dir, .. } => Some(dir),
-                            }));
-                        }
-                        let name = name_of(app, item);
-                        warn!(name, "not deleted: {why}");
-                        let said = tss_strings::fill(app.words.delete.refused, &[("name", &name), ("why", &why)]);
-                        app.say(said);
-                    }
-                }
-            }
+            Ok(Deleted::Item(item, result)) => came.push((item, result)),
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => {
                 d.ended = true;
                 break;
+            }
+        }
+    }
+    let files = files_gone(app, &came);
+    for (item, result) in came {
+        d.left -= 1;
+        app.dirty = true;
+        match result {
+            Ok(()) => {
+                app.deleted_behind(item);
+                let size = match item {
+                    Item::Dir(_) => app
+                        .tree()
+                        .and_then(|t| model::entry(t, item))
+                        .map_or(0, |e| e.allocated),
+                    Item::File { .. } => files.get(&item).map_or(0, |f| f.1),
+                };
+                d.done += 1;
+                d.size += size;
+                if !d.for_good.contains(&item) {
+                    d.moved = (d.moved.0 + 1, d.moved.1 + size);
+                }
+                app.marks.remove(&item);
+                app.space.refresh();
+                if let (Some(dupes), Some(tree)) = (app.dupes.as_mut(), app.engine.tree())
+                    && !dupes.forget(tree, item)
+                {
+                    app.dupes = None;
+                }
+                match item {
+                    Item::Dir(dir) => {
+                        if let Err(e) = app.engine.forget(dir) {
+                            warn!("deleted, but can't take it out of the tree: {e}");
+                        }
+                    }
+                    Item::File { dir, .. } => {
+                        if let Some(&(place, _)) = files.get(&item) {
+                            gone_files.entry(dir).or_default().push(place);
+                        }
+                    }
+                }
+            }
+            // A folder deleted for good in part: what is left of
+            // it is read again.
+            Err(Refused::Partly { freed, why }) => {
+                d.partly = (d.partly.0 + 1, d.partly.1 + freed);
+                let name = name_of(app, item);
+                warn!(mb = freed / 1_000_000, "partly deleted: {}", tss_delete::logged(&why));
+                debug!(name, "partly deleted: {why}");
+                let said = tss_strings::fill(
+                    app.words.delete.partly,
+                    &[("name", &name), ("why", &why), ("size", &text::size(freed))],
+                );
+                app.say(said);
+                if let Item::Dir(dir) = item {
+                    d.rescan.push(dir);
+                }
+            }
+            Err(why) => {
+                d.refused += 1;
+                if matches!(why, Refused::Gone) {
+                    d.behind.extend(app.tree().and_then(|t| match item {
+                        Item::Dir(dir) => t.parent(dir),
+                        Item::File { dir, .. } => Some(dir),
+                    }));
+                }
+                let name = name_of(app, item);
+                warn!("not deleted: {}", why.logged());
+                debug!(name, "not deleted: {why}");
+                let said = tss_strings::fill(app.words.delete.refused, &[("name", &name), ("why", &why)]);
+                app.say(said);
             }
         }
     }
@@ -772,11 +782,33 @@ pub(crate) fn own_sizes(path: &std::path::Path) -> Option<((u64, u64), i64)> {
     Some((own, modified))
 }
 
-/// Where the file named by `name` is among `dir`'s files.
-fn place_of(tree: &tss_tree::Tree, dir: DirId, name: u64) -> Option<u32> {
-    tree.files_at(dir, 0..tree.file_count(dir) as u32)
-        .position(|f| model::name_hash(&f.name) == name)
-        .map(|p| p as u32)
+/// Where each file that `came` deleted is among its folder's files, and its
+/// size. A folder is looked through once, however many of its files went;
+/// one whose files are being sorted aside is waited for, as sorting moves
+/// them.
+fn files_gone(app: &mut App, came: &[(Item, Result<(), Refused>)]) -> HashMap<Item, (u32, u64)> {
+    let mut names: HashMap<DirId, HashSet<u64>> = HashMap::new();
+    for (item, result) in came {
+        if let (Item::File { dir, name }, Ok(())) = (*item, result) {
+            names.entry(dir).or_default().insert(name);
+        }
+    }
+    for &dir in names.keys() {
+        app.engine.wait_sorted_in(dir);
+    }
+    let mut out = HashMap::new();
+    let Some(tree) = app.engine.tree() else {
+        return out;
+    };
+    for (dir, names) in names.into_iter().filter(|(d, _)| tree.is_live(*d)) {
+        for (place, f) in (0..).zip(tree.files_at(dir, 0..tree.file_count(dir) as u32)) {
+            let name = model::name_hash(&f.name);
+            if names.contains(&name) {
+                out.entry(Item::File { dir, name }).or_insert((place, f.allocated));
+            }
+        }
+    }
+    out
 }
 
 /// The items the dialog lists by name, at most; the rest it counts.

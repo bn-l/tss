@@ -532,9 +532,11 @@ pub fn folder_groups(
             one_place_each(tree, &mut members);
             (members.len() >= 2).then(|| {
                 members.sort_unstable();
-                let first = members[0].0;
+                // The most any takes: one that shares its files with names
+                // outside it, or stores them with holes, takes less.
+                let alone = |&(d, _): &(DirId, u64)| tree.totals(d).allocated.saturating_sub(tree.shared(d));
                 FolderGroup {
-                    allocated: tree.totals(first).allocated.saturating_sub(tree.shared(first)),
+                    allocated: members.iter().map(alone).max().unwrap_or(0),
                     files: members[0].1,
                     dirs: members.into_iter().map(|m| m.0).collect(),
                 }

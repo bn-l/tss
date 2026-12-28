@@ -5,6 +5,9 @@
 //! shallowest and the one with the shortest name, in the order the user
 //! chose which leads.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -128,60 +131,89 @@ fn comp_eq_ci(a: Component<'_>, b: Component<'_>) -> bool {
     }
 }
 
-/// True when `path` lies inside any of `references` (folders whose contents
-/// are protected originals and must never be proposed for removal).
-pub fn is_referenced_path(path: &Path, references: &[PathBuf]) -> bool {
-    if references.is_empty() {
-        return false;
+/// Which copy of a group stays, and which may go: places in the group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// The copy to keep.
+    pub original: usize,
+    /// The copies that may be proposed for deletion or replacement: all but
+    /// the original, and but any inside a reference folder.
+    pub removable: Vec<usize>,
+}
+
+/// How originals are chosen: the reference folders, what leads after them,
+/// and the copies kept by hand. Made once for many groups: where a folder
+/// really is gets asked of the disk once, not for each copy in it.
+#[derive(Debug, Default)]
+pub struct Choosing {
+    /// The folders holding originals, as [`normalize`] gives them.
+    references: Vec<PathBuf>,
+    first: First,
+    /// Copies chosen by hand to be their group's original, by path.
+    kept: HashSet<PathBuf>,
+    /// Each folder looked up so far, and where it really is.
+    real: RefCell<HashMap<PathBuf, PathBuf>>,
+}
+
+impl Choosing {
+    pub fn new(references: &[PathBuf], first: First) -> Choosing {
+        Choosing {
+            references: references.iter().map(|r| normalize(r)).collect(),
+            first,
+            ..Choosing::default()
+        }
     }
-    let norm = normalize(path);
-    references.iter().any(|r| starts_with_norm(&norm, &normalize(r)))
-}
 
-/// True when `candidate` lies inside any of `references`.
-pub fn is_referenced(candidate: &Candidate, references: &[PathBuf]) -> bool {
-    is_referenced_path(&candidate.path, references)
-}
+    /// The same, but a copy in `kept` is its group's original unless a
+    /// reference folder holds another.
+    #[must_use]
+    pub fn keeping(self, kept: HashSet<PathBuf>) -> Choosing {
+        Choosing { kept, ..self }
+    }
 
-/// The place in `members` of the copy to keep. `references` are folders
-/// holding originals.
-pub fn original(members: &[Candidate], references: &[PathBuf], first: First) -> usize {
-    let lead = First::ALL.iter().position(|&f| f == first).unwrap_or(0);
-    // The criteria in order: the one that leads, then the others as listed.
-    let order: Vec<usize> = std::iter::once(lead).chain((0..3).filter(|&i| i != lead)).collect();
-    let norm_refs: Vec<PathBuf> = references.iter().map(|r| normalize(r)).collect();
-    let rank = |c: &Candidate| {
-        let all = [c.mtime, c.path.components().count() as i64, c.name.len() as i64];
-        let referenced = if norm_refs.is_empty() {
-            false
-        } else {
-            let cp = normalize(&c.path);
-            norm_refs.iter().any(|r| starts_with_norm(&cp, r))
+    /// Whether a reference folder holds `copy`, a folder itself or a file.
+    /// A file is where its folder is; a folder may be a link followed.
+    pub fn holds(&self, copy: &Candidate, folder: bool) -> bool {
+        if self.references.is_empty() {
+            return false;
+        }
+        let real = |dir: &Path, name: Option<&OsStr>| {
+            let mut known = self.real.borrow_mut();
+            if !known.contains_key(dir) {
+                known.insert(dir.to_owned(), normalize(dir));
+            }
+            let dir = &known[dir];
+            name.map_or_else(|| dir.clone(), |n| dir.join(n))
         };
-        (
-            !referenced,
-            !c.other_names,
-            order.iter().map(|&i| all[i]).collect::<Vec<_>>(),
-            c.path.clone(),
-        )
-    };
-    (0..members.len()).min_by_key(|&i| rank(&members[i])).unwrap_or(0)
-}
+        let at = match (copy.path.parent(), copy.path.file_name()) {
+            (Some(dir), Some(name)) if !folder => real(dir, Some(name)),
+            _ => real(&copy.path, None),
+        };
+        self.references.iter().any(|r| starts_with_norm(&at, r))
+    }
 
-/// Indices in `members` that may be proposed for deletion or replacement:
-/// excludes the kept [`original`] AND every copy inside any reference folder
-/// (`--duplicates-reference` guarantees nothing inside a reference folder is
-/// proposed for removal).
-pub fn removable(members: &[Candidate], references: &[PathBuf], first: First) -> Vec<usize> {
-    let keep = original(members, references, first);
-    let norm_refs: Vec<PathBuf> = references.iter().map(|r| normalize(r)).collect();
-    (0..members.len())
-        .filter(|&i| {
-            i != keep
-                && (norm_refs.is_empty() || {
-                    let cp = normalize(&members[i].path);
-                    !norm_refs.iter().any(|r| starts_with_norm(&cp, r))
-                })
-        })
-        .collect()
+    /// The original among `copies`, folders themselves or files, and those
+    /// that may go.
+    pub fn choose(&self, copies: &[Candidate], folders: bool) -> Choice {
+        let lead = First::ALL.iter().position(|&f| f == self.first).unwrap_or(0);
+        let referenced: Vec<bool> = copies.iter().map(|c| self.holds(c, folders)).collect();
+        let rank = |&i: &usize| {
+            let c = &copies[i];
+            // The criterion that leads, then the others as listed.
+            let mut order = [c.mtime, c.path.components().count() as i64, c.name.len() as i64];
+            order[..=lead].rotate_right(1);
+            (
+                !referenced[i],
+                !self.kept.contains(&c.path),
+                !c.other_names,
+                order,
+                &c.path,
+            )
+        };
+        let original = (0..copies.len()).min_by_key(rank).unwrap_or(0);
+        Choice {
+            original,
+            removable: (0..copies.len()).filter(|&i| i != original && !referenced[i]).collect(),
+        }
+    }
 }

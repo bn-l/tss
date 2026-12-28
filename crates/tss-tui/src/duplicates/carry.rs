@@ -10,7 +10,7 @@ use tss_scan::DirId;
 use tss_tree::Tree;
 
 use super::results::Results;
-use super::{Lines, ListInput, Listed, build};
+use super::{Built, ListInput, build};
 use crate::background::{Cancel, free};
 
 /// What the last search found, listed while the search is run again: until
@@ -64,7 +64,7 @@ pub struct Carry {
 /// the list built from it, of the folder shown.
 pub struct Carried {
     pub results: Results,
-    pub(super) list: (Vec<Listed>, Lines),
+    pub(super) list: Built,
     pub view: DirId,
     pub taken: u64,
 }

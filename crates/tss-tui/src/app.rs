@@ -533,7 +533,7 @@ pub struct App {
     /// The step the tab bar's spinners were last drawn at.
     spun: u64,
     /// When the scan running began, in the interface's seconds.
-    scanning_since: Option<f64>,
+    scanning_since: Option<(f64, u64)>,
     /// Where in the engine's feed the changes were last asked about
     /// ([`App::changes_shown`]).
     shown: Option<tss_ingest::Cursor>,
@@ -1660,6 +1660,17 @@ impl App {
         self.reading.clear();
         // The fresh scan's folders are matched to the view's below.
         self.returning = None;
+        // Marks waiting for a folder being scanned again: the fresh scan has
+        // read it, so they are looked for in what it found.
+        self.carried = std::mem::take(&mut self.carried)
+            .into_iter()
+            .filter_map(|c| {
+                Some(Carried {
+                    parent: *to.get(&c.parent)?,
+                    ..c
+                })
+            })
+            .collect();
         crate::background::free(old);
         self.cursor = self.incoming_cursor.take().or(self.cursor);
         self.untold = true;
@@ -2130,7 +2141,30 @@ impl App {
         self.scanning()
             && self
                 .scanning_since
-                .is_some_and(|at| self.now - at >= SCANNING_SHOWN_AFTER)
+                .is_some_and(|(at, _)| self.now - at >= SCANNING_SHOWN_AFTER)
+    }
+
+    /// Entries a second the scan under way reads, `read` so far: since that
+    /// scan began, not since tss did, and without those the tree held
+    /// before.
+    pub fn scan_rate(&self, read: u64) -> f64 {
+        let (since, before) = match (&self.incoming, self.whole_began, self.scanning_since) {
+            (Some(_), Some(began), _) => (began, 0),
+            (_, _, Some(since)) => since,
+            _ => (0.0, 0),
+        };
+        read.saturating_sub(before) as f64 / (self.now - since).max(0.1)
+    }
+
+    /// The item the info panel tells of: the one chosen on the tab shown,
+    /// or else the folder on screen.
+    pub fn info_item(&self) -> Item {
+        let chosen = match self.tab {
+            Tab::Ncdu => self.selected,
+            Tab::Smart => self.smart.chosen_item(),
+            Tab::Duplicates => self.dupes.as_ref().and_then(crate::duplicates::Dupes::chosen_item),
+        };
+        chosen.unwrap_or(Item::Dir(self.cwd))
     }
 
     /// Whether something shown is still being worked out, a spinner
@@ -2153,7 +2187,12 @@ impl App {
     /// what they bring is drawn, as the tab bar shows it on every tab.
     pub fn tick(&mut self) {
         crate::jobs::timed("tick: opening", || self.open_once_drawn());
-        self.scanning_since = self.scanning().then(|| self.scanning_since.unwrap_or(self.now));
+        if self.scanning() {
+            let read = self.engine.progress().entries;
+            self.scanning_since.get_or_insert((self.now, read));
+        } else {
+            self.scanning_since = None;
+        }
         self.telemetry.read(self.now, || crate::telemetry::Doing {
             tree: self.engine.tree().map_or(0, |t| t.memory() as u64),
             fresh: self.incoming.as_ref().and_then(Engine::tree).map(|t| t.memory() as u64),
@@ -2220,6 +2259,7 @@ impl App {
     /// Brings the figures worked out from everything below a folder up to
     /// date, while they show: the largest files, and the bytes by type.
     fn refresh_below(&mut self) {
+        let of = crate::info::by_type_of(self.info_item(), self.info).map(|d| (d, 0));
         let mut pass = Pass {
             scanning: self.engine.scanning_everything(),
             engine: &mut self.engine,
@@ -2234,7 +2274,6 @@ impl App {
             || filter.filtered().map(|f| f.matcher().clone()),
             filter.stamp(),
         );
-        let of = crate::info::by_type_of(self.selected, self.cwd, self.info).map(|d| (d, 0));
         let types = self.info_breakdown.refresh(
             &mut pass,
             "info: by type",
@@ -2484,7 +2523,7 @@ impl App {
             due(at, "other names");
         }
         // A scan running long enough for the status bar to say so.
-        if let Some(at) = self.scanning_since.filter(|_| self.scanning())
+        if let Some((at, _)) = self.scanning_since.filter(|_| self.scanning())
             && !self.scanning_shown()
         {
             due((at + SCANNING_SHOWN_AFTER - self.now).max(0.0), "the scan shown");
@@ -3099,6 +3138,10 @@ fn find_carried(tree: &Tree, c: &Carried, scanning: bool) -> Found {
             Found::Gone
         }
     };
+    // Deleted meanwhile, or scanned again itself.
+    if !tree.is_live(c.parent) {
+        return Found::Gone;
+    }
     let Some(mut at) = child(c.parent, &c.name) else {
         return if scanning { Found::NotYet } else { Found::Gone };
     };

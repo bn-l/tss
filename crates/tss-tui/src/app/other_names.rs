@@ -21,6 +21,9 @@ use crate::background::{Pace, Polled, Running};
 #[derive(Debug, Default)]
 pub struct OtherNames {
     running: Option<Running<Vec<DirId>>>,
+    /// The files it looks for the names of: looked for again if it gives
+    /// up.
+    asked: tss_tree::Met,
     pace: Pace,
 }
 
@@ -33,7 +36,10 @@ impl App {
             let dirs = match running.poll() {
                 Polled::Running => return,
                 Polled::Done(dirs) => dirs,
-                Polled::GaveUp => Vec::new(),
+                Polled::GaveUp => {
+                    self.engine.give_back_met(std::mem::take(&mut self.other_names.asked));
+                    Vec::new()
+                }
             };
             self.other_names.running = None;
             self.other_names.pace.ended(self.now);
@@ -51,6 +57,7 @@ impl App {
             return;
         }
         let met = self.engine.take_met();
+        self.other_names.asked = met.clone();
         self.other_names.pace.started(self.now);
         self.other_names.running = crate::background::start_on(
             "other names",
@@ -72,6 +79,9 @@ impl App {
                 Some(dirs)
             },
         );
+        if self.other_names.running.is_none() {
+            self.engine.give_back_met(std::mem::take(&mut self.other_names.asked));
+        }
     }
 
     /// Files of several names were met, and the tree is still: nothing is
