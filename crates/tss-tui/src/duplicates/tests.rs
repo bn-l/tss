@@ -196,6 +196,8 @@ fn once_the_search_is_done_its_hash_cache_is_saved_and_let_go_not_kept_in_memory
     assert!(app.dupes.as_ref().is_some_and(Dupes::settled));
     assert!(held_while_searching);
     assert!(!store.held(), "the cache is still held after the search");
+    // Saved as it is let go: waited for as tss does before it exits.
+    store.settle(Duration::from_secs(5));
     assert!(std::fs::metadata(&file).is_ok_and(|m| m.len() > 8), "saved");
 }
 
@@ -1794,6 +1796,39 @@ fn left_and_h_close_a_group_from_its_line_or_a_copys_and_right_and_l_only_open_i
         seen,
         [(2, true), (2, true), (2, false), (0, true), (2, true), (0, true)]
     );
+}
+
+#[test]
+fn right_and_l_on_a_copy_show_it_in_its_folder_on_the_ncdu_tab_and_the_list_is_as_it_was_on_going_back() {
+    for key in [KeyCode::Right, KeyCode::Char('l')] {
+        // Arrange: two copies, in two folders; the cursor on the second.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("home");
+        for name in ["one/a.bin", "two/a.bin"] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("folders");
+            std::fs::write(path, bytes(1, 2 << 20)).expect("a file");
+        }
+        std::fs::write(root.join("two/other.bin"), bytes(2, 1 << 20)).expect("another file");
+        let mut app = settled(&root, &dir.path().join("trash"));
+        choose(&mut app, |r, _| *r == Row::Group(0));
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        let copy = under_cursor(&app);
+        let row = |app: &App| app.dupes.as_ref().map(|d| (d.cursor, copies_shown(app)));
+        let before = row(&app);
+
+        // Act
+        press(&mut app, key);
+        let shown = (app.tab, app.cwd, app.selected);
+        press(&mut app, KeyCode::Char('3'));
+
+        // Assert
+        assert_eq!(copy.len(), 1, "one copy under the cursor");
+        assert_eq!(shown, (Tab::Ncdu, copy[0].folder(), Some(copy[0])), "{key:?}");
+        assert_eq!((app.tab, row(&app)), (Tab::Duplicates, before), "{key:?}");
+    }
 }
 
 #[test]

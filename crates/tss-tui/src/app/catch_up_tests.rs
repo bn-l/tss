@@ -361,6 +361,35 @@ fn a_replay_cut_short_for_a_scan_of_everything_leaves_nothing_due_below_the_fold
     s.caught_up();
 }
 
+#[test]
+fn after_a_replay_cut_short_whose_end_the_os_never_says_what_changes_later_is_still_read() {
+    // Arrange: a replay of more folders than reading each is worth, so
+    // everything is scanned again and the rest of it dropped; that it ended
+    // is lost, as anything the OS says may be.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    write(&root.join("a/b/one.bin"), 3_000);
+    let mut s = saved(&root, || write(&root.join("a/late.bin"), 8_000));
+    let many: Vec<String> = (0..REPLAY_MOST + 10).map(|i| format!("a/gone{i}")).collect();
+    s.replayed(&many.iter().map(String::as_str).collect::<Vec<_>>());
+    for _ in 0..10 {
+        s.pass();
+    }
+    s.scanned_afresh();
+    let live = (right(&s, ""), s.app.catch_up().is_none());
+
+    // Act: a file is written, and its folder named.
+    write(&root.join("a/b/two.bin"), 20_000);
+    s.replayed(&["a/b"]);
+    for _ in 0..40 {
+        s.pass();
+    }
+
+    // Assert
+    assert_eq!(live, (true, true), "scanned again, and following changes from there");
+    assert!(right(&s, ""), "a change made since is never read");
+}
+
 /// The folders of the tree on screen, but the top, in the order of their
 /// paths: the same on every OS, whatever order it lists a folder in, so a
 /// walk that fails on one can be walked again on another.

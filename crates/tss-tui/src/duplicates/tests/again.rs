@@ -151,6 +151,11 @@ impl Home {
     /// The tab over a folder [`fill`]ed, its search not yet begun, holding
     /// the file named `held` part way.
     fn new(held: Option<&'static str>) -> Home {
+        Home::over(held, fill)
+    }
+
+    /// The same, over what `fill` makes.
+    fn over(held: Option<&'static str>, fill: impl Fn(&Path)) -> Home {
         let dir = tempfile::tempdir().expect("a temporary folder");
         let root = dir.path().join("home");
         fill(&root);
@@ -596,4 +601,160 @@ fn when_more_changes_than_are_kept_come_at_once_the_search_is_run_again_reading_
     // Assert
     assert_eq!(home.groups(), all_groups());
     assert_eq!(home.source.read(), read);
+}
+
+/// - `trip` and `trip copy`: two photos and a small note in `day`, an empty
+///   file and a small list beside it, the same;
+/// - `loose.jpg`, the same as one of those photos;
+/// - `a.bin`, `kept/a two.bin` and `kept/a three.bin`, 3 MiB, the same;
+/// - `c.bin` and `kept/c two.bin`, 2 MiB, the same.
+fn fill_to_link(root: &Path) {
+    let put = |rel: &str, bytes: Vec<u8>| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("folders");
+        std::fs::write(path, bytes).expect("a file");
+    };
+    for trip in ["trip", "trip copy"] {
+        put(&format!("{trip}/day/p1.jpg"), bytes(4, (1 << 20) + 10));
+        put(&format!("{trip}/day/p2.jpg"), bytes(5, (4 << 20) + 20));
+        put(&format!("{trip}/day/note.txt"), bytes(6, 40_000));
+        put(&format!("{trip}/list.txt"), bytes(7, 30_000));
+        put(&format!("{trip}/empty"), Vec::new());
+    }
+    put("loose.jpg", bytes(4, (1 << 20) + 10));
+    for name in ["a.bin", "kept/a two.bin", "kept/a three.bin"] {
+        put(name, bytes(2, 3 << 20));
+    }
+    for name in ["c.bin", "kept/c two.bin"] {
+        put(name, bytes(3, 2 << 20));
+    }
+    older(root, &["a.bin", "c.bin", "trip/day/p1.jpg", "trip/day/p2.jpg"]);
+}
+
+#[test]
+fn copies_linked_take_what_they_wasted_off_the_tabs_total_at_once_and_it_never_comes_back() {
+    // What is linked, by a name in its group, and whether only that copy.
+    let cases: [(&str, &[(&str, bool)]); 6] = [
+        ("a group of two files", &[("c.bin", false)]),
+        ("a group of three", &[("a.bin", false)]),
+        ("one copy of three", &[("a three.bin", true)]),
+        ("a folder", &[("trip copy", false)]),
+        ("a folder, then files", &[("trip copy", false), ("a.bin", false)]),
+        ("files, then a folder", &[("c.bin", false), ("trip copy", false)]),
+    ];
+    // Side by side: each waits on its own clock.
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let running = cases.map(|(case, links)| s.spawn(move || linked(case, links)));
+        running
+            .into_iter()
+            .flat_map(|r| r.join().expect("a case run"))
+            .collect()
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Links each of `links` in turn, a group's copies by a name in it or only
+/// the copy of that name: what the tab, or the folder, then shows that a
+/// fresh look at the disk doesn't.
+fn linked(case: &str, links: &[(&str, bool)]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    // With the OS saying nothing of it, saying which folders changed,
+    // and with everything being scanned again since before.
+    for (told, behind) in [(false, false), (true, false), (true, true)] {
+        // Arrange: the search done.
+        let mut home = Home::over(None, fill_to_link);
+        home.until(Home::settled, |_, _| {});
+        if behind {
+            home.feed.send(tss_watch::Changes {
+                rescan_all: true,
+                ..tss_watch::Changes::default()
+            });
+            home.app.watch_tick();
+            assert!(home.app.incoming.is_some(), "everything being scanned again");
+        }
+        let low = |h: &Home| h.app.dupes.as_ref().map_or(0, |d| d.low);
+        let mut seen = vec![("before".to_owned(), low(&home), String::new())];
+        for &(name, alone) in links {
+            // Act: L, then y; the job runs to its end.
+            if alone {
+                home.choose_copy(name);
+            } else {
+                let holds = |g: &Listed| g.copies.iter().any(|c| c.name == name.as_bytes());
+                choose(&mut home.app, |r, l| matches!(r, Row::Group(g) if holds(&l[*g])));
+            }
+            home.said(KeyCode::Char('L'));
+            home.said(KeyCode::Char('y'));
+            assert!(home.app.job_running(), "{case}: linking {name}");
+            while replacing::poll(&mut home.app) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // The OS says which folders it changed.
+            if told {
+                home.feed.send(tss_watch::Changes {
+                    dirs: ["", "kept", "trip copy", "trip copy/day"]
+                        .map(|d| home.root.join(d))
+                        .into(),
+                    ..tss_watch::Changes::default()
+                });
+            }
+            // Every frame from then on, for some seconds of its clock
+            // and until all is still.
+            let until = home.app.now + 4.0;
+            let start = Instant::now();
+            loop {
+                home.app.watch_tick();
+                let sent: Vec<_> = home.sent.lock().expect("the messages").drain(..).collect();
+                for m in sent {
+                    home.app.scanning_engine().apply(m);
+                }
+                if home.app.scanning_engine().take_finish().is_some() {
+                    home.app.scan_finished();
+                }
+                let screen = home.pass();
+                let head = screen
+                    .iter()
+                    .find(|l| l.contains("in duplicates") || l.contains("could be duplicates"));
+                let now = (
+                    name.to_owned(),
+                    low(&home),
+                    head.map(|h| h.trim().to_owned()).unwrap_or_default(),
+                );
+                if seen.last() != Some(&now) {
+                    seen.push(now);
+                }
+                if home.app.now >= until && home.settled() && !home.app.scanning() {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "{case}: never still: {seen:#?}"
+                );
+            }
+        }
+
+        // Assert: what a search of the disk as it is now finds.
+        let fresh = settled(&home.root, &home.dir.path().join("trash 2"));
+        let right = fresh.dupes.as_ref().map_or(0, |d| d.low);
+        let last = links.last().expect("a link").0;
+        let after: Vec<_> = seen.iter().filter(|(name, _, _)| name == last).collect();
+        let scanned = crate::testing::on_disk(&home.root).0;
+        let totals = |a: &tss_tree::Tree| a.totals(tss_scan::DirId::ROOT).allocated;
+        let (shown, disk) = (
+            totals(home.app.tree().expect("a tree")),
+            totals(scanned.tree().expect("a tree")),
+        );
+        // While it says it searches again, the total may leave out what is
+        // yet to be found again; it never counts what was linked.
+        let off = |(_, low, head): &(String, u64, String)| {
+            *low > right || (*low < right && !(behind && !head.contains("done")))
+        };
+        let ended = after.last().is_some_and(|(_, low, _)| *low == right);
+        if seen[0].1 <= right || after.iter().copied().any(off) || !ended || shown != disk {
+            wrong.push(format!(
+                "{case}, told {told}, behind {behind}: the disk has {right} in duplicates; seen {seen:#?}; the folder \
+                     {shown}, the disk {disk}"
+            ));
+        }
+    }
+    wrong
 }

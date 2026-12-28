@@ -155,6 +155,10 @@ impl Stream {
         let (ready_tx, ready_rx) = mpsc::channel::<io::Result<SendRunLoop>>();
 
         let spawned = thread::Builder::new().name("tss-fsevents".into()).spawn(move || {
+            // Ahead of the threads scanning: left waiting behind them, the
+            // system's service drops events, and everything must be scanned
+            // again. It only ever notes names, briefly.
+            crate::priority::set_this_thread(crate::priority::Priority::Interactive);
             let send_stream = send_stream;
             let stream = send_stream.0;
             let Some(runloop) = cf::CFRunLoop::current() else {

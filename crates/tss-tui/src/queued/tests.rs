@@ -126,6 +126,7 @@ impl Held {
 
     /// One pass of the loop, as far as deleting and scanning go.
     fn pass(&mut self) {
+        self.app.watch_tick();
         crate::delete::poll(&mut self.app);
         crate::duplicates::replacing::poll(&mut self.app);
         let sent: Vec<tss_scan::Message> = self.sent.lock().expect("the messages").drain(..).collect();
@@ -482,8 +483,7 @@ fn one_waiting_whose_folder_went_meanwhile_is_refused_as_gone_and_the_tree_follo
 #[test]
 fn one_waiting_inside_a_folder_the_one_before_needs_scanned_again_still_goes_and_the_tree_ends_as_the_disk_is() {
     // Arrange: linked/a.bin, a file of two names, being deleted, held:
-    // taking it out has linked/ scanned again, which numbers its folders
-    // anew. linked/sib waiting its turn.
+    // taking it out has linked/ read again. linked/sib waiting its turn.
     let mut h = held();
     let file = {
         let Item::Dir(d) = h.item("linked") else { unreachable!() };
@@ -502,8 +502,7 @@ fn one_waiting_inside_a_folder_the_one_before_needs_scanned_again_still_goes_and
         h.pass();
     }
 
-    // Assert: linked/ was scanned again only once sib had gone, so sib
-    // went by its own number; and the tree is as the disk is.
+    // Assert: sib went, by its own number; and the tree is as the disk is.
     assert!(!h.there("linked/a.bin") && h.there("twin.bin"));
     assert!(!said.contains("called off"), "{said}");
     assert!(!h.there("linked/sib") && h.in_trash("sib"));
@@ -513,9 +512,8 @@ fn one_waiting_inside_a_folder_the_one_before_needs_scanned_again_still_goes_and
 #[test]
 fn two_files_of_several_names_deleted_together_from_one_folder_both_leave_the_tree_however_slow_the_delete() {
     // Arrange: linked/a.bin and linked/b.bin, each a file of two names, in
-    // one delete: taking such a file out of the tree has its folder scanned
-    // again, so what holds the other must not by then name it by a number
-    // no longer its folder's.
+    // one delete: taking such a file out of the tree has its folder read
+    // again, and what holds the other must still name it.
     let mut h = held();
     let Item::Dir(linked) = h.item("linked") else {
         unreachable!()

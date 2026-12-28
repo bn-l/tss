@@ -115,13 +115,13 @@ pub struct Deleting {
     size: u64,
     /// Those of them moved to the Trash, and how big.
     moved: (usize, u64),
-    /// The folders of those refused as gone already: the tree is behind
-    /// the disk there, so they are read again once it ends.
+    /// Folders the tree is behind the disk in, read again once it ends:
+    /// those of items refused as gone already, and of deleted files with
+    /// other names ([`App::forget_files`]).
     behind: Vec<DirId>,
-    /// Folders to scan again once it ends: one deleted for good in part,
-    /// and one that held a file with other names, which only a scan counts
-    /// right. Scanned at once, a folder is numbered anew, and an item still
-    /// to go in it would name it by a number no longer its own.
+    /// Folders to scan again once it ends: those deleted for good in part.
+    /// Scanned at once, a folder is numbered anew, and an item still to go
+    /// in it would name it by a number no longer its own.
     rescan: Vec<DirId>,
     /// Folders deleted for good only in part, and what of them went.
     partly: (usize, u64),
@@ -621,13 +621,7 @@ pub fn poll(app: &mut App) -> bool {
                 app.dirty = true;
                 match result {
                     Ok(()) => {
-                        let holder = app.tree().and_then(|t| match item {
-                            Item::Dir(d) => t.parent(d),
-                            Item::File { dir, .. } => Some(dir),
-                        });
-                        if let Some(holder) = holder {
-                            app.changed_behind(holder);
-                        }
+                        app.deleted_behind(item);
                         let size = app
                             .tree()
                             .and_then(|t| model::entry(t, item))
@@ -695,9 +689,8 @@ pub fn poll(app: &mut App) -> bool {
         }
     }
     for (dir, places) in gone_files {
-        // A file with other names: what still counts it takes a scan.
-        if !app.engine.forget_files(dir, &places) {
-            d.rescan.push(dir);
+        if app.forget_files(dir, places) {
+            d.behind.push(dir);
         }
     }
     for (dir, now, modified) in resized {
@@ -712,8 +705,10 @@ pub fn poll(app: &mut App) -> bool {
         app.deleting = Some(d);
         return true;
     }
+    d.behind.sort_unstable();
+    d.behind.dedup();
     for dir in std::mem::take(&mut d.behind) {
-        app.read_again(dir);
+        app.read_after_change(dir);
     }
     crate::queued::rescan_once_done(app, std::mem::take(&mut d.rescan));
     let (moved, size) = d.moved;

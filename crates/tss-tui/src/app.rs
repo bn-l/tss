@@ -282,6 +282,23 @@ pub enum Shown {
 /// How long a message stays in the status bar, in seconds.
 const MESSAGE_SECS: f64 = 3.0;
 
+/// What a delete or replace did stays on the status bar this long, in
+/// seconds, whatever is pressed but Esc.
+const OUTCOME_SECS: f64 = 5.0;
+
+/// After a scan of everything, tss rests this many times as long as it took
+/// before it scans everything again by itself, the OS having lost track of
+/// changes once more: at most a quarter of the time goes on it. `r` on the
+/// top folder doesn't wait.
+const REST: f64 = 3.0;
+
+/// Something deleted, by its name's hash, as [`Item::File`] has a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Gone {
+    Dir(u64),
+    File(u64),
+}
+
 /// Told of the tree once a scan of everything or catching up has finished,
 /// and a last time as tss quits: to save a snapshot. It's given a cheap
 /// clone ([`Tree::share`]), so the snapshot is taken off the interface
@@ -384,6 +401,18 @@ pub struct App {
     /// The fresh scan of everything has finished, and takes the tree's
     /// place once nothing acts on the tree's folders by their ids.
     incoming_done: bool,
+    /// What tss deleted while a fresh scan of everything ran, by the folder
+    /// that held it: that scan may have read it before, so it is taken out
+    /// of the fresh tree as that takes the tree's place.
+    gone_behind: HashMap<PathBuf, std::collections::HashSet<Gone>>,
+    /// Folders tss itself changed while one ran, until each has been read
+    /// again in the fresh tree ([`App::changed_behind`]).
+    own_changes: std::collections::HashSet<PathBuf>,
+    /// When the scan of everything under way began.
+    whole_began: Option<f64>,
+    /// Until when nothing scans everything again by itself: an OS that goes
+    /// on losing track of changes would have it scanned back to back.
+    rest_until: f64,
     /// The fresh scan of everything, finished, has its folders matched to
     /// the tree's on a worker before it takes the tree's place.
     adopting: Option<Running<Matched>>,
@@ -477,9 +506,12 @@ pub struct App {
     /// manager hands back, the loop's clock still where it was before, is
     /// seen for all of them.
     message: Option<(String, Option<f64>)>,
-    /// What a delete or replace ended with, on the status bar until the
-    /// next key: after minutes of it, a few seconds is easily missed.
-    outcome: Option<String>,
+    /// What a delete or replace ended with, and when it was first drawn: on
+    /// the status bar until a key is pressed, as after minutes of it a few
+    /// seconds is easily missed; and for [`OUTCOME_SECS`] whatever is
+    /// pressed, as the keys of someone moving about would have put it away
+    /// unseen.
+    outcome: Option<(String, Option<f64>)>,
     pub quit: bool,
     /// Told to end by a signal (SIGTERM, or SIGHUP as the terminal
     /// closes): tss quits as `q` confirmed does, a delete or replace under
@@ -571,6 +603,10 @@ impl App {
             incoming: None,
             incoming_cursor: None,
             incoming_done: false,
+            gone_behind: HashMap::new(),
+            own_changes: std::collections::HashSet::new(),
+            whole_began: None,
+            rest_until: 0.0,
             adopting: None,
             catch_up: None,
             cursor: None,
@@ -806,6 +842,7 @@ impl App {
             // Numbered afresh: nothing shown or marked of a saved scan's
             // folders, if they were, is the same folder in it.
             Origin::Scan { cursor } => {
+                self.whole_began = (!self.engine.is_finished()).then_some(self.now);
                 self.cursor = cursor;
                 self.cwd = DirId::ROOT;
                 self.selected = None;
@@ -866,6 +903,9 @@ impl App {
     /// of everything takes the tree's place, and whoever asked is told of
     /// the tree once a scan of everything, or catching up, has finished.
     pub fn scan_finished(&mut self) {
+        if let Some(began) = self.whole_began.take() {
+            self.rest_until = self.now + REST * (self.now - began);
+        }
         if self.incoming.is_some() {
             self.incoming_done = true;
             if self.acting() {
@@ -903,23 +943,28 @@ impl App {
         if let Some(applied) = self.applying.take() {
             self.cursor = self.cursor.max(Some(applied));
         }
-        if let Some(c) = self.catch_up
-            && c.history_done
-        {
-            self.catch_up = None;
-            self.replay_read.clear();
-            self.verify = Default::default();
-            self.priority_for = None;
-            info!(
-                folders = c.folders,
-                cursor = self.cursor,
-                "caught up with the changes since the snapshot"
-            );
-            if self.watch_to_catch_up {
-                self.watch = None;
-            }
-            self.dirty = true;
+        if self.catch_up.is_some_and(|c| c.history_done) {
+            self.caught_up();
         }
+    }
+
+    /// The tree is no longer behind the snapshot it was opened from.
+    fn caught_up(&mut self) {
+        let Some(c) = self.catch_up.take() else {
+            return;
+        };
+        self.replay_read.clear();
+        self.verify = Default::default();
+        self.priority_for = None;
+        info!(
+            folders = c.folders,
+            cursor = self.cursor,
+            "caught up with the changes since the snapshot"
+        );
+        if self.watch_to_catch_up {
+            self.watch = None;
+        }
+        self.dirty = true;
     }
 
     /// A fresh scan of everything is done, and takes the tree's place once
@@ -1041,7 +1086,12 @@ impl App {
         }
         if changes.rescan_all {
             if !self.rescan_all {
-                warn!("the OS lost track of changes; everything is scanned again");
+                let rest = (self.rest_until - self.now).max(0.0);
+                warn!(
+                    in_seconds = rest,
+                    "the OS lost track of changes; everything is to be scanned again"
+                );
+                self.dirty = true;
             }
             self.rescan_all = true;
         }
@@ -1079,10 +1129,7 @@ impl App {
             }
             return read_in;
         }
-        if std::mem::take(&mut self.rescan_all) {
-            // A fresh scan of everything covers whatever else was waiting.
-            self.changed.clear();
-            self.subtrees.clear();
+        if self.everything_in() == Some(0.0) {
             self.scan_everything_again();
             self.dirty = true;
             return true;
@@ -1163,15 +1210,12 @@ impl App {
                 self.engine.apply(tss_scan::Message::Resumed { dir });
             }
             let changed = asked.is_none_or(|r| r.changed);
-            // A scan of everything reads the folder again itself, later; and
-            // a folder new in this listing would be scanned with the fresh
-            // scan's ids, into the fresh scan's tree.
-            if self.incoming.is_some() {
-                debug!(?dir, "a listing come while everything is scanned again, dropped");
-                continue;
-            }
             crate::jobs::timed("watch: read in", || self.read_in(dir, listing, changed));
             any = true;
+        }
+        let waiting = |p: &PathBuf| self.changed.contains_key(p);
+        if self.incoming.is_none() && self.reading.is_empty() && !self.own_changes.iter().any(waiting) {
+            self.own_changes.clear();
         }
         let now = self.now;
         for (&dir, r) in &mut self.reading {
@@ -1198,6 +1242,34 @@ impl App {
     /// inside (another file system, excluded) is left.
     pub(crate) fn read_again(&mut self, dir: DirId) {
         self.read_again_as(dir, true);
+    }
+
+    /// Reads folder `dir` again, tss itself having just changed it: that it
+    /// was read while a replay runs, as each folder is once, says nothing.
+    pub(crate) fn read_after_change(&mut self, dir: DirId) {
+        self.replay_read.remove(&dir);
+        self.read_again(dir);
+    }
+
+    /// Takes the files at `places` of folder `dir`, deleted, out of the
+    /// tree. True if some have other names, so the folder is to be read
+    /// again to take those out ([`App::read_after_change`]): what counts
+    /// them now takes its listing to tell.
+    #[must_use]
+    pub(crate) fn forget_files(&mut self, dir: DirId, places: Vec<u32>) -> bool {
+        let Some(tree) = self.engine.tree() else {
+            return false;
+        };
+        let (linked, alone): (Vec<u32>, Vec<u32>) = places
+            .into_iter()
+            .partition(|&p| tree.file(dir, p).flags.contains(tss_tree::FileFlags::HARD_LINKED));
+        (!alone.is_empty() && !self.engine.forget_files(dir, &alone)) || !linked.is_empty()
+    }
+
+    /// Whether a folder is being read again, its listing yet to come.
+    #[cfg(all(test, unix))]
+    pub(crate) fn reading_again(&self) -> bool {
+        !self.reading.is_empty()
     }
 
     /// As [`App::read_again`]; `changed` false, to check it, counted only
@@ -1412,7 +1484,15 @@ impl App {
                         self.selected = None;
                     }
                 }
-                for (name, _) in relisted.new {
+                // While everything is scanned again, that scan brings the
+                // folders new here: scanned now, they would be numbered by
+                // it, and go into its tree.
+                let new = if self.incoming.is_some() {
+                    Vec::new()
+                } else {
+                    relisted.new
+                };
+                for (name, _) in new {
                     let fresh = rescanner.fresh();
                     match self.engine.graft(dir, &name, fresh) {
                         Ok(at) => {
@@ -1437,10 +1517,12 @@ impl App {
 
     /// Scans `dir` and everything below it again; the top folder's is a
     /// fresh scan of everything, started next time round, once nothing
-    /// else is being scanned.
+    /// else is being scanned. It is for something known to be wrong there,
+    /// so it doesn't rest first ([`REST`]).
     pub(crate) fn rescan_subtree(&mut self, dir: DirId) {
         if dir == DirId::ROOT {
             self.rescan_all = true;
+            self.rest_until = self.now;
         } else if self.incoming.is_some() {
             // What a scan reads goes to the fresh scan of everything, by its
             // own ids: this folder is read once that takes the tree's place.
@@ -1521,7 +1603,48 @@ impl App {
             return;
         }
         self.adopt(matched);
+        self.take_out_gone();
         self.scan_finished();
+    }
+
+    /// Takes what tss deleted while the fresh scan ran out of its tree, now
+    /// on screen, before anyone sees it: that scan may have read it first.
+    /// Something made in its place since comes back as its folder is read
+    /// again ([`App::changed_behind`]).
+    fn take_out_gone(&mut self) {
+        let mut taken = 0;
+        for (holder, gone) in std::mem::take(&mut self.gone_behind) {
+            let Some(tree) = self.engine.tree() else {
+                return;
+            };
+            let Some(holder) = model::dir_at(tree, &holder) else {
+                continue;
+            };
+            let folders: Vec<DirId> = tree
+                .children(holder)
+                .filter(|&d| gone.contains(&Gone::Dir(model::name_hash(tree.name(d)))))
+                .collect();
+            let files: Vec<u32> = (0..)
+                .zip(tree.files_at(holder, 0..tree.file_count(holder) as u32))
+                .filter(|(_, f)| gone.contains(&Gone::File(model::name_hash(&f.name))))
+                .map(|(place, _)| place)
+                .collect();
+            taken += folders.len() + files.len();
+            for d in folders {
+                if let Err(e) = self.engine.forget(d) {
+                    warn!("deleted while everything was scanned again, but can't take it out of the fresh tree: {e}");
+                }
+            }
+            if !files.is_empty() && self.forget_files(holder, files) {
+                self.read_after_change(holder);
+            }
+        }
+        if taken > 0 {
+            info!(
+                items = taken,
+                "deleted while everything was scanned again, so taken out of the fresh tree"
+            );
+        }
     }
 
     /// The fresh scan of everything takes the tree's place, what was on
@@ -1541,6 +1664,12 @@ impl App {
         self.cursor = self.incoming_cursor.take().or(self.cursor);
         self.untold = true;
         self.dirty = true;
+        // Whatever the snapshot was behind on, the fresh scan has read. What
+        // a replay still names is told to be older by its number from here
+        // on ([`tss_watch::Watch::read_to`]): waiting for its end, which may
+        // itself be lost, would drop every change since.
+        self.caught_up();
+        self.replay_dropped = false;
         // Both tabs' lists stay on screen, worked out again behind them.
         let seen = self.engine.feed_now();
         if let Some(d) = &mut self.dupes
@@ -1701,12 +1830,18 @@ impl App {
     /// takes its place once it finishes (plan, section 10.4). The tree's
     /// total is the scan's estimate.
     fn scan_everything_again(&mut self) {
-        let Some(rescanner) = &self.rescanner else {
-            return;
-        };
         if self.incoming.is_some() {
             return;
         }
+        // It covers whatever was waiting to be read again.
+        self.changed.clear();
+        self.subtrees.clear();
+        self.rescan_all = false;
+        self.gone_behind.clear();
+        self.own_changes.clear();
+        let Some(rescanner) = &self.rescanner else {
+            return;
+        };
         let estimate = self.tree().map(|t| t.totals(DirId::ROOT).allocated);
         let cursor = tss_watch::current_cursor();
         match rescanner.everything(estimate) {
@@ -1717,6 +1852,10 @@ impl App {
                 info!("scanning everything again behind the tree on screen");
                 self.incoming = Some(fresh);
                 self.incoming_cursor = cursor;
+                self.whole_began = Some(self.now);
+                if let (Some(watch), Some(cursor)) = (&self.watch, cursor) {
+                    watch.read_to(cursor);
+                }
                 // The fresh scan reads whatever was still to be replayed.
                 if let Some(c) = &mut self.catch_up {
                     c.history_done = true;
@@ -2034,6 +2173,9 @@ impl App {
         while let Ok(note) = self.notes.1.try_recv() {
             self.say(note);
         }
+        if let Some((_, at @ None)) = &mut self.outcome {
+            *at = Some(self.now);
+        }
         match &mut self.message {
             Some((_, at @ None)) => *at = Some(self.now),
             Some((_, Some(at))) if self.now - *at >= MESSAGE_SECS => {
@@ -2120,16 +2262,16 @@ impl App {
         self.dirty = true;
     }
 
-    /// What a delete or replace did, marked done, on the status bar until
-    /// the next key.
+    /// What a delete or replace did, marked done, on the status bar until a
+    /// key is pressed, and for a few seconds whatever is.
     pub fn say_done(&mut self, outcome: impl Into<String>) {
         self.say_until_key(format!("{} {}", self.words.status.done_mark, outcome.into()));
     }
 
-    /// `said` on the status bar, where a delete's progress goes, until the
-    /// next key.
+    /// `said` on the status bar, where a delete's progress goes, until a key
+    /// is pressed once it has been there for [`OUTCOME_SECS`].
     pub fn say_until_key(&mut self, said: impl Into<String>) {
-        self.outcome = Some(said.into());
+        self.outcome = Some((said.into(), None));
         self.dirty = true;
     }
 
@@ -2187,11 +2329,28 @@ impl App {
     /// [`GATHER_SECS`] old; at once if a replay has ended, as it arrives
     /// all at once and says when it is over. None with none gathered.
     fn gathered_in(&self) -> Option<f64> {
-        if self.changed.is_empty() && self.subtrees.is_empty() && !self.rescan_all {
-            return None;
-        }
+        let folders = (!self.changed.is_empty() || !self.subtrees.is_empty()).then(|| self.settled_in());
+        folders.into_iter().chain(self.everything_in()).reduce(f64::min)
+    }
+
+    /// In how many seconds everything is to be scanned again, the OS having
+    /// lost track of changes: once they have stopped coming, and tss has
+    /// rested since the last such scan ([`REST`]). None if it hasn't.
+    fn everything_in(&self) -> Option<f64> {
+        self.rescan_all
+            .then(|| self.settled_in().max(self.rest_until - self.now).max(0.0))
+    }
+
+    /// Whether changes went by that neither the OS named nor a scan has yet
+    /// read: the tree isn't live until everything is scanned again.
+    pub fn missed_changes(&self) -> bool {
+        self.rescan_all && self.incoming.is_none()
+    }
+
+    /// In how many seconds the changes gathered will have stopped coming.
+    fn settled_in(&self) -> f64 {
         if self.catch_up.is_some_and(|c| c.history_done) {
-            return Some(0.0);
+            return 0.0;
         }
         let newest = self
             .changed
@@ -2199,7 +2358,7 @@ impl App {
             .chain(self.subtrees.values())
             .copied()
             .reduce(f64::max);
-        Some(newest.map_or(0.0, |at| (GATHER_SECS - (self.now - at)).max(0.0)))
+        newest.map_or(0.0, |at| (GATHER_SECS - (self.now - at)).max(0.0))
     }
 
     /// The fresh scan of everything, finished, takes the tree's place once
@@ -2219,13 +2378,41 @@ impl App {
             return;
         }
         if let Some(path) = self.os_path(Item::Dir(dir)) {
+            self.own_changes.insert(path.clone());
             self.changed.insert(path, self.now);
         }
     }
 
+    /// The fresh tree has yet to learn of changes tss itself made while it
+    /// was scanned: a search of it for duplicates would find copies that are
+    /// links by now, and lose others with them as their folders are read.
+    pub(crate) fn behind_own_changes(&self) -> bool {
+        self.incoming.is_none() && !self.own_changes.is_empty()
+    }
+
+    /// `item` was deleted by tss: if a fresh scan of everything runs behind
+    /// the tree, it is taken out of that one's too, and its folder read
+    /// again after ([`App::changed_behind`]).
+    pub(crate) fn deleted_behind(&mut self, item: Item) {
+        let Some(tree) = self.tree().filter(|_| self.incoming.is_some()) else {
+            return;
+        };
+        let (holder, gone) = match item {
+            Item::Dir(d) => (tree.parent(d), Gone::Dir(model::name_hash(tree.name(d)))),
+            Item::File { dir, name } => (Some(dir), Gone::File(name)),
+        };
+        let Some(holder) = holder else {
+            return;
+        };
+        if let Some(path) = self.os_path(Item::Dir(holder)) {
+            self.gone_behind.entry(path).or_default().insert(gone);
+        }
+        self.changed_behind(holder);
+    }
+
     /// What the status bar says of a delete or replace: under way, how far
-    /// it has got, and that it is stopping, if asked to; ended, what it did,
-    /// until a key is pressed.
+    /// it has got, and that it is stopping, if asked to; ended, what it did
+    /// ([`App::say_done`]).
     pub fn job(&self) -> Option<String> {
         crate::delete::progress(self)
             .or_else(|| crate::duplicates::replacing::progress(self))
@@ -2238,7 +2425,7 @@ impl App {
                 n => format!("{p} {}", tss_strings::fill(self.words.status.waiting, &[("count", &n)])),
             })
             .map(|p| format!("{} {p}", crate::ui::spinner(self.now, self.theme.ascii)))
-            .or_else(|| self.outcome.clone())
+            .or_else(|| self.outcome.as_ref().map(|(said, _)| said.clone()))
     }
 
     /// The status bar's message, while it lasts.
@@ -2487,7 +2674,10 @@ impl App {
     /// whatever is open over the tabs, then on the tab, then on every tab.
     fn key(&mut self, k: KeyEvent) {
         self.dirty = true;
-        self.outcome = None;
+        let read = |at: Option<f64>| at.is_some_and(|at| self.now - at >= OUTCOME_SECS);
+        if k.code == KeyCode::Esc || self.outcome.as_ref().is_some_and(|&(_, at)| read(at)) {
+            self.outcome = None;
+        }
         self.message = None;
         // Ctrl-c quits whatever is open, asking first while a delete or
         // replace runs; asked, it answers.

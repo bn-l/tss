@@ -243,6 +243,10 @@ pub struct Dupes {
     /// The filter in force when the list was last asked for, by the
     /// number that changes with it ([`crate::filter::FilterState::in_force`]).
     filter_seen: u64,
+    /// The folder on screen as → left the tab for a copy, and the one it
+    /// went to: back from there, the tab is on the first again, not on the
+    /// copy's folder alone.
+    went: Option<(DirId, DirId)>,
 }
 
 /// The line chosen, to find it again once the list is built anew: its
@@ -273,6 +277,7 @@ impl Dupes {
         Dupes {
             top,
             view: top,
+            went: None,
             min_size: settings.min_size.max(1),
             same_layout: settings.same_layout,
             search: Search::default(),
@@ -525,6 +530,7 @@ impl Dupes {
         let chosen = self.chosen().and_then(|c| c.moved(to));
         self.open = self.open.drain().filter_map(|k| k.moved(to)).collect();
         (self.top, self.view) = (top, to(self.view).unwrap_or(top));
+        self.went = self.went.and_then(|(from, at)| Some((to(from)?, to(at)?)));
         self.seen = seen;
         self.before = None;
         self.listing = None;
@@ -646,6 +652,11 @@ impl Dupes {
             folders: folders.collect(),
         };
         self.take(tree, edit);
+    }
+
+    /// What the tab says is in duplicates, in bytes: for the log.
+    pub fn total(&self) -> u64 {
+        self.low
     }
 
     /// What the list is built from as it stands: `filter`, the one in force.
@@ -795,6 +806,12 @@ fn take_off(list: &mut [Listed], lines: &Lines, taken: &Taken, choosing: Choosin
 pub fn poll(app: &mut App) -> bool {
     let opened_here = app.tab == crate::app::Tab::Duplicates;
     if opened_here {
+        if let Some((from, to)) = app.dupes.as_mut().and_then(|d| d.went.take())
+            && to == app.cwd
+            && app.tree().is_some_and(|t| t.is_live(from))
+        {
+            app.open(from, None);
+        }
         let cwd = app.cwd;
         let within = app.dupes.as_ref().is_some_and(|d| d.before.is_none())
             && app
@@ -1359,6 +1376,16 @@ pub fn act(app: &mut App, action: Action) {
         return;
     }
     match action {
+        // On a copy, → and l go to it on the ncdu tab, as on the Smart tab.
+        Action::Expand if matches!(d.rows.get(d.cursor), Some(Row::Copy(..))) => {
+            if let Some(&copy) = under_cursor(app).first() {
+                let from = app.cwd;
+                crate::smart::show(app, copy);
+                if let Some(d) = app.dupes.as_mut().filter(|_| app.tab != crate::app::Tab::Duplicates) {
+                    d.went = Some((from, app.cwd));
+                }
+            }
+        }
         // Enter opens or closes the chosen group, → and l only open it, ←
         // and h only close it: as on the Smart tab.
         Action::Open | Action::Expand | Action::Parent => {

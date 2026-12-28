@@ -20,6 +20,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -79,21 +80,33 @@ impl Changes {
 struct Gathered(Arc<Mutex<Changes>>);
 
 impl Gathered {
-    /// Notes what `note` adds. Past [`MOST_FOLDERS`], or once everything is
-    /// to be read again anyway, the folders are dropped.
+    /// Notes what `note` adds. Past [`MOST_FOLDERS`] the folders are dropped,
+    /// for everything to be read again. Those named beside a loss are kept:
+    /// everything may be read again only a while later.
     fn note(&self, note: impl FnOnce(&mut Changes)) {
         let mut c = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         note(&mut c);
-        if !c.rescan_all && c.dirs.len() + c.subtrees.len() > MOST_FOLDERS {
-            warn!(
-                folders = MOST_FOLDERS,
-                "more folders changed than the watch keeps; the whole tree will be read again"
-            );
+        if c.dirs.len() + c.subtrees.len() > MOST_FOLDERS {
+            if !c.rescan_all {
+                warn!(
+                    folders = MOST_FOLDERS,
+                    "more folders changed than the watch keeps; the whole tree will be read again"
+                );
+            }
             c.rescan_all = true;
-        }
-        if c.rescan_all {
             c.dirs.clear();
             c.subtrees.clear();
+        }
+    }
+
+    /// Drops what is gathered if all of it is from before `cursor`.
+    #[cfg(target_os = "macos")]
+    fn read_to(&self, cursor: u64) {
+        let mut c = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if c.cursor.is_some_and(|newest| newest <= cursor) {
+            c.dirs.clear();
+            c.subtrees.clear();
+            c.rescan_all = false;
         }
     }
 
@@ -176,6 +189,9 @@ pub struct Watch {
     display_root: PathBuf,
     canonical_root: PathBuf,
     reach: Reach,
+    /// The OS's change cursor everything has been read since
+    /// ([`Watch::read_to`]).
+    read_to: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for Watch {
@@ -214,12 +230,16 @@ impl Watch {
     /// If the FSEvents stream cannot be started.
     #[cfg(target_os = "macos")]
     pub fn start_from(root: &Path, since: Option<u64>) -> io::Result<Watch> {
-        use tss_os::fsevents::Event;
+        use tss_os::fsevents::{Event, Lost};
 
         let canonical_root = canonical_or_abs(root);
         let gathered = Gathered::default();
         let wake: Wake = Arc::default();
         let (waking, gathering) = (Arc::clone(&wake), gathered.clone());
+        let read_to = Arc::new(AtomicU64::new(0));
+        let read = Arc::clone(&read_to);
+        // Whether what comes is of now: with nothing to replay, from the start.
+        let live = std::cell::Cell::new(since.is_none());
         // What was last lost, and when: a burst of the same is logged once.
         let said = std::cell::Cell::new(None);
 
@@ -228,6 +248,30 @@ impl Watch {
             since,
             std::time::Duration::from_millis(200),
             move |event| {
+                // Older than everything was read, as most of a long replay
+                // is: it says nothing new. An event without a number, or
+                // numbers starting over, says so of now; and so does a loss
+                // once the replay has ended, whatever its number: what was
+                // lost may be newer.
+                let old = match event {
+                    Event::RescanAll {
+                        lost: Lost::IdsWrapped, ..
+                    } => {
+                        read.store(0, Ordering::Relaxed);
+                        false
+                    }
+                    Event::RescanAll { .. } if live.get() => false,
+                    Event::Dir { id, .. } | Event::Subtree { id, .. } | Event::RescanAll { id, .. } => {
+                        id != 0 && id <= read.load(Ordering::Relaxed)
+                    }
+                    Event::HistoryDone { .. } => {
+                        live.set(true);
+                        false
+                    }
+                };
+                if old {
+                    return;
+                }
                 gathering.note(|c| match event {
                     Event::Dir { path, id } => {
                         bump_cursor(&mut c.cursor, id);
@@ -273,6 +317,7 @@ impl Watch {
             display_root: root.to_owned(),
             canonical_root,
             reach: Reach::Whole,
+            read_to,
         })
     }
 
@@ -331,6 +376,7 @@ impl Watch {
             display_root: root.to_owned(),
             canonical_root,
             reach,
+            read_to: Arc::default(),
         })
     }
 
@@ -348,8 +394,21 @@ impl Watch {
             display_root: root.to_owned(),
             canonical_root: root.to_owned(),
             reach,
+            read_to: Arc::default(),
         };
         (watch, feed)
+    }
+
+    /// Everything has been read since the OS's change cursor `cursor`, taken
+    /// before the reading began ([`current_cursor`]): what the OS still says
+    /// of before then, as a replay of a day's changes goes on doing for
+    /// minutes, that it lost track of some included, is dropped.
+    pub fn read_to(&self, cursor: u64) {
+        self.read_to.fetch_max(cursor, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        if let Backend::Mac { gathered, .. } = &self.backend {
+            gathered.read_to(cursor);
+        }
     }
 
     pub fn reach(&self) -> Reach {
@@ -444,10 +503,13 @@ impl Watch {
                 );
             }
             Backend::Manual { events } => {
+                let read_to = self.read_to.load(Ordering::Relaxed);
                 for batch in events.try_iter() {
-                    out.dirs.extend(batch.dirs);
-                    out.subtrees.extend(batch.subtrees);
-                    out.rescan_all |= batch.rescan_all;
+                    if batch.cursor.is_none_or(|newest| newest > read_to) {
+                        out.dirs.extend(batch.dirs);
+                        out.subtrees.extend(batch.subtrees);
+                        out.rescan_all |= batch.rescan_all;
+                    }
                     out.history_done |= batch.history_done;
                     if let Some(id) = batch.cursor {
                         bump_cursor(&mut out.cursor, id);
@@ -679,6 +741,97 @@ mod tests {
         assert_eq!(first.cursor, Some(MOST_FOLDERS as u64 + 1));
         assert!(!second.rescan_all);
         assert_eq!(second.dirs, HashSet::from([PathBuf::from("/after")]));
+    }
+
+    #[test]
+    fn folders_named_beside_a_loss_are_kept_as_everything_may_be_read_again_only_later() {
+        // Arrange
+        let gathered = Gathered::default();
+
+        // Act: a folder, a loss, another folder.
+        let folder = |name: &str| {
+            gathered.note(|c| {
+                c.dirs.insert(PathBuf::from(name));
+            });
+        };
+        folder("/before");
+        gathered.note(|c| c.rescan_all = true);
+        folder("/after");
+        let got = gathered.take();
+
+        // Assert
+        assert!(got.rescan_all);
+        assert_eq!(got.dirs, HashSet::from(["/before", "/after"].map(PathBuf::from)));
+    }
+
+    #[test]
+    fn what_the_os_says_of_before_everything_was_read_is_dropped_but_that_its_replay_ended() {
+        // Arrange: everything read since cursor 50.
+        let (watch, feed) = Watch::manual(Path::new("/virtual"), Reach::Whole);
+        let said = |cursor: Option<u64>, name: &str| Changes {
+            dirs: [PathBuf::from(name)].into(),
+            rescan_all: true,
+            history_done: true,
+            cursor,
+            ..Changes::default()
+        };
+        watch.read_to(50);
+
+        // Act: a loss and a folder of before, of just then, of after, and
+        // of an OS that numbers nothing.
+        let mut got = Vec::new();
+        for (cursor, name) in [(Some(40), "/a"), (Some(50), "/b"), (Some(51), "/c"), (None, "/d")] {
+            feed.send(said(cursor, name));
+            let c = watch.changed();
+            got.push((c.rescan_all, c.dirs.len(), c.history_done, c.cursor));
+        }
+
+        // Assert
+        assert_eq!(
+            got,
+            [
+                (false, 0, true, Some(40)),
+                (false, 0, true, Some(50)),
+                (true, 1, true, Some(51)),
+                (true, 1, true, None)
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_replay_says_nothing_of_changes_made_before_everything_was_read_and_all_of_those_since() {
+        // Arrange: a folder changed since the cursor replayed from, then
+        // everything read, then another folder changed.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        for name in ["before", "after"] {
+            std::fs::create_dir(root.join(name)).expect("a folder");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let since = current_cursor();
+        std::fs::write(root.join("before/f"), b"x").expect("a change");
+        // Numbered once the OS has taken it in.
+        std::thread::sleep(Duration::from_millis(1_500));
+        let read = current_cursor().expect("a cursor");
+        std::fs::write(root.join("after/f"), b"x").expect("a change");
+
+        // Act
+        let watch = Watch::start_from(&root, since).expect("watching");
+        watch.read_to(read);
+        let (mut dirs, mut done) = (HashSet::new(), false);
+        let start = Instant::now();
+        while !(done && dirs.contains(&root.join("after"))) && start.elapsed() < Duration::from_secs(10) {
+            let c = watch.changed();
+            dirs.extend(c.dirs);
+            done |= c.history_done;
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        // Assert
+        assert!(done, "the replay's end is still said");
+        assert!(dirs.contains(&root.join("after")), "{dirs:?}");
+        assert!(!dirs.contains(&root.join("before")), "{dirs:?}");
     }
 
     #[test]

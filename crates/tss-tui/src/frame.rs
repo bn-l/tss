@@ -343,11 +343,12 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
         );
     }
     if let Some(watch) = &app.watch {
-        let live = match watch.reach() {
-            tss_watch::Reach::Whole => words.status.live,
-            tss_watch::Reach::Followed => words.status.live_here,
+        let (live, ink) = match watch.reach() {
+            _ if app.missed_changes() => (words.status.behind, th.warn),
+            tss_watch::Reach::Whole => (words.status.live, th.good),
+            tss_watch::Reach::Followed => (words.status.live_here, th.good),
         };
-        x = ui::put(buf, x + 2, r.y, live, 30, Ink::new(th.good, th.chrome));
+        x = ui::put(buf, x + 2, r.y, live, 36, Ink::new(ink, th.chrome));
     }
     let unread = app.engine.progress().unreadable;
     if unread > 0 {

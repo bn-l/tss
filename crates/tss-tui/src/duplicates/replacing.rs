@@ -400,6 +400,8 @@ fn finish(app: &mut App, r: &Replacing) {
                 .all(|((copy, _), ok)| *ok || !copy.path.starts_with(&f.path))
         })
         .collect();
+    let total = |app: &App| app.dupes.as_ref().map(|d| d.total() / 1_000_000);
+    let before = total(app);
     if let (Some(d), Some(tree)) = (app.dupes.as_mut(), app.engine.tree()) {
         match r.plan.how {
             How::Link => {
@@ -415,6 +417,11 @@ fn finish(app: &mut App, r: &Replacing) {
             }
         }
     }
+    info!(
+        before_mb = before,
+        after_mb = total(app),
+        "in duplicates, as the tab says: links are off it at once, clones once its list is built again"
+    );
     let template = match r.plan.how {
         How::Clone => app.words.replace.cloned,
         How::Link => app.words.replace.linked,

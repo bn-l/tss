@@ -685,10 +685,17 @@ fn what_an_earlier_run_left_unfinished_is_on_the_status_bar_until_a_key() {
     .with_changes(changes);
     let at_start = text(&frame(&mut app));
     press(&mut app, KeyCode::Down);
+    let after_a_key_at_once = text(&frame(&mut app));
+    app.now += 60.0;
+    let unread = text(&frame(&mut app));
+    press(&mut app, KeyCode::Down);
     let after_a_key = text(&frame(&mut app));
 
-    // Assert
-    assert!(at_start.contains("left 1 item unfinished: tss --recover"), "{at_start}");
+    // Assert: until a key, but not one pressed before it could be read.
+    let said = "left 1 item unfinished: tss --recover";
+    assert!(at_start.contains(said), "{at_start}");
+    assert!(after_a_key_at_once.contains(said), "{after_a_key_at_once}");
+    assert!(unread.contains(said), "{unread}");
     assert!(!after_a_key.contains("tss --recover"), "{after_a_key}");
 }
 
@@ -2242,6 +2249,295 @@ fn while_everything_is_scanned_again_behind_the_tree_a_file_is_deleted_and_stays
         folders_of(fresh.tree().expect("a tree"))
     );
     assert!(!app.scanning() && app.catch_up().is_none());
+}
+
+/// What tells a watch nothing but that the OS lost track of changes.
+fn lost_track() -> tss_watch::Changes {
+    tss_watch::Changes {
+        rescan_all: true,
+        ..tss_watch::Changes::default()
+    }
+}
+
+#[test]
+fn what_was_deleted_never_comes_back_when_a_scan_that_had_read_it_takes_the_trees_place() {
+    // Arrange (the user's 29 Dec run: 108 items of the Trash deleted for
+    // good came back on screen for 39 seconds): everything scanned again
+    // behind the tree, done, having read what is then deleted; and the OS
+    // losing track of changes once more meanwhile.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (app, feed, _, sent) = watched_on_disk(dir.path());
+    let root = dir.path().join("home");
+    let mut app = into_trash(app, dir.path());
+    told(&mut app, &feed, lost_track());
+    assert!(app.incoming.is_some(), "everything being scanned again");
+    let a = app
+        .tree()
+        .and_then(|t| t.children(DirId::ROOT).find(|&d| t.name(d) == b"a"))
+        .expect("the folder a");
+    app.marks.extend([Item::Dir(a), Item::file(DirId::ROOT, b"top.bin")]);
+    let hold = crate::testing::hold_jobs(&mut app);
+    crate::testing::delete_for_good(&mut app);
+    assert!(app.job_running(), "deleting");
+    app.scan_finished();
+    feed.send(lost_track());
+    app.watch_tick();
+    let before = app.replaced;
+
+    // Act: the delete ends, and the fresh scan takes the tree's place;
+    // every frame from then on looked at, until all of it is over.
+    hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    while crate::delete::poll(&mut app) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let gone = !root.join("a").exists() && !root.join("top.bin").exists();
+    let mut back = Vec::new();
+    let start = std::time::Instant::now();
+    while app.replaced == before || app.scanning() {
+        app.watch_tick();
+        let rows = crate::testing::screen_rows(&frame(&mut app));
+        back.extend(rows.into_iter().filter(|r| r.contains("top.bin") || r.contains(" a/")));
+        for m in sent.lock().expect("the messages").drain(..) {
+            app.scanning_engine().apply(m);
+        }
+        if app.incoming.is_some() && !app.incoming_done && app.adopting.is_none() {
+            app.scan_finished();
+        }
+        app.now += 0.05;
+        assert!(start.elapsed().as_secs() < 30, "the fresh scan took the tree's place");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // Assert
+    assert!(gone, "both deleted from the disk");
+    assert!(back.is_empty(), "deleted, yet back on screen: {back:?}");
+    let tree = app.tree().expect("a tree");
+    assert_eq!(
+        (tree.children(DirId::ROOT).count(), tree.file_count(DirId::ROOT)),
+        (0, 0)
+    );
+}
+
+#[test]
+fn a_file_with_another_name_deleted_behind_a_fresh_scan_stays_gone_and_its_other_name_stays() {
+    // Arrange: two names of one file in a folder, one of them deleted once
+    // a scan of everything has read both.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (app, feed, file, sent) = watched_on_disk(dir.path());
+    let folder = file.parent().expect("its folder").to_owned();
+    std::fs::hard_link(&file, folder.join("other name.bin")).expect("another name");
+    let mut app = into_trash(app, dir.path());
+    told(
+        &mut app,
+        &feed,
+        tss_watch::Changes {
+            dirs: [folder.clone()].into(),
+            ..tss_watch::Changes::default()
+        },
+    );
+    settle_changes(&mut app, &sent);
+    told(&mut app, &feed, lost_track());
+    assert!(app.incoming.is_some(), "everything being scanned again");
+    let c = model::dir_at(app.tree().expect("a tree"), &folder).expect("the folder");
+    app.marks.insert(Item::file(c, b"f.bin"));
+
+    // Act
+    crate::testing::delete_for_good(&mut app);
+    while crate::delete::poll(&mut app) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.scan_finished();
+    until(&mut app, |a| a.incoming.is_none());
+    settle_changes(&mut app, &sent);
+
+    // Assert
+    assert!(!file.exists() && folder.join("other name.bin").exists());
+    let (fresh, _) = crate::testing::on_disk(&dir.path().join("home"));
+    assert_eq!(
+        folders_of(app.tree().expect("a tree")),
+        folders_of(fresh.tree().expect("a tree"))
+    );
+}
+
+#[test]
+fn a_file_with_another_name_deleted_leaves_the_top_folder_at_once_with_no_scan_of_everything() {
+    // Arrange: a file in the top folder, another name of it below, chosen;
+    // with and without a scan of everything running behind the tree.
+    for behind in [false, true] {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (app, feed, _, sent) = watched_on_disk(dir.path());
+        let root = dir.path().join("home");
+        std::fs::hard_link(root.join("top.bin"), root.join("a/twin.bin")).expect("another name");
+        let mut app = into_trash(app, dir.path());
+        told(&mut app, &feed, lost_track());
+        settle_changes(&mut app, &sent);
+        if behind {
+            app.now += 1_000.0;
+            told(&mut app, &feed, lost_track());
+        }
+        assert_eq!(app.incoming.is_some(), behind);
+        app.marks.insert(Item::file(DirId::ROOT, b"top.bin"));
+
+        // Act: deleted; then two passes of the loop.
+        crate::testing::delete_for_good(&mut app);
+        while crate::delete::poll(&mut app) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let gone = !root.join("top.bin").exists();
+        app.watch_tick();
+        let shown = text(&frame(&mut app));
+        app.watch_tick();
+        let scanning = app.incoming.is_some();
+
+        // Assert
+        assert!(gone, "behind {behind}: deleted from the disk");
+        assert!(!shown.contains("top.bin"), "behind {behind}: still listed");
+        assert_eq!(
+            scanning, behind,
+            "behind {behind}: everything scanned again for one file"
+        );
+        let (fresh, _) = crate::testing::on_disk(&root);
+        assert_eq!(
+            folders_of(app.tree().expect("a tree")),
+            folders_of(fresh.tree().expect("a tree")),
+            "behind {behind}"
+        );
+    }
+}
+
+#[test]
+fn an_os_that_goes_on_losing_track_has_everything_scanned_again_now_and_then_not_back_to_back() {
+    // Arrange (the user's 29 Dec run: five scans of the whole disk one
+    // after the other, each about 40 s on every core).
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, feed, file, sent) = watched_on_disk(dir.path());
+    frame(&mut app);
+    let deep = file.parent().expect("its folder").to_owned();
+
+    // Act: for 200 seconds the OS says every second that it lost track;
+    // each scan of everything takes 10; half way, a file grows.
+    let (mut began, mut spinning, mut grew_by) = (Vec::new(), 0, None);
+    let size = |app: &App| app.tree().expect("a tree").totals(DirId::ROOT).apparent;
+    let before = size(&app);
+    for second in 0..200u32 {
+        let was = app.incoming.is_some();
+        feed.send(lost_track());
+        if second == 105 {
+            std::fs::write(&file, vec![1u8; 50_000]).expect("grown");
+            feed.send(tss_watch::Changes {
+                dirs: [deep.clone()].into(),
+                ..tss_watch::Changes::default()
+            });
+        }
+        app.watch_tick();
+        frame(&mut app);
+        for m in sent.lock().expect("the messages").drain(..) {
+            app.scanning_engine().apply(m);
+        }
+        if !was && app.incoming.is_some() {
+            began.push(second);
+        }
+        if !app.scanning()
+            && app
+                .wakes()
+                .iter()
+                .any(|&(at, why)| at <= 0.0 && why == "changes gathered")
+        {
+            spinning += 1;
+        }
+        if began.last().is_some_and(|&at| second == at + 10) {
+            app.scan_finished();
+            until(&mut app, |a| a.incoming.is_none());
+        }
+        if grew_by.is_none() && size(&app) > before {
+            grew_by = Some(second);
+        }
+        app.now = f64::from(second) + 1.0;
+    }
+
+    // Assert: scanned at once the first time, then after a rest several
+    // times as long as a scan; what the OS did name was read all the same.
+    assert_eq!(began.first(), Some(&0), "{began:?}");
+    assert!((2..=6).contains(&began.len()), "scans of everything began at {began:?}");
+    assert_eq!(spinning, 0, "woken at once, again and again, with nothing to do");
+    assert!(
+        grew_by.is_some_and(|at| at <= 125),
+        "the file grew at 105, seen at {grew_by:?}"
+    );
+}
+
+/// Only macOS numbers its changes, so only there can one be told to be
+/// older than a scan.
+#[cfg(target_os = "macos")]
+#[test]
+fn changes_the_os_lost_track_of_before_a_scan_of_everything_began_start_no_other() {
+    // Arrange: everything being scanned again.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (mut app, feed, _, sent) = watched_on_disk(dir.path());
+    let older = tss_watch::current_cursor();
+    told(&mut app, &feed, lost_track());
+    assert!(app.incoming.is_some(), "everything being scanned again");
+
+    // Act: the OS, replaying a day's changes, says it lost track of some of
+    // before the scan, while it runs and after.
+    let replayed = || tss_watch::Changes {
+        dirs: [dir.path().join("home/a")].into(),
+        cursor: older,
+        ..lost_track()
+    };
+    feed.send(replayed());
+    app.watch_tick();
+    settle_changes(&mut app, &sent);
+    feed.send(replayed());
+    app.watch_tick();
+    app.now += 10_000.0;
+    app.watch_tick();
+
+    // Assert
+    assert!(app.incoming.is_none(), "scanned again for changes that scan had read");
+}
+
+#[test]
+fn what_a_delete_did_stays_on_the_status_bar_while_keys_are_pressed_right_after_it() {
+    // Arrange: a file deleted while the cursor is moved about.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (app, _, _, _) = watched_on_disk(dir.path());
+    let mut app = into_trash(app, dir.path());
+    frame(&mut app);
+    app.marks.insert(Item::file(DirId::ROOT, b"top.bin"));
+    crate::testing::delete_for_good(&mut app);
+    while crate::delete::poll(&mut app) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let bar = |app: &mut App| {
+        crate::testing::screen_rows(&frame(app))
+            .last()
+            .expect("a status bar")
+            .clone()
+    };
+
+    // Act: arrows at once, and later; then Esc, after another.
+    let at_first = bar(&mut app);
+    press(&mut app, KeyCode::Down);
+    app.now += 1.0;
+    press(&mut app, KeyCode::Up);
+    let keys_after = bar(&mut app);
+    app.now += 60.0;
+    let unread = bar(&mut app);
+    press(&mut app, KeyCode::Down);
+    let long_after = bar(&mut app);
+    app.say_done("deleted 9 items");
+    frame(&mut app);
+    press(&mut app, KeyCode::Esc);
+    let dismissed = bar(&mut app);
+
+    // Assert: seen for some seconds whatever is pressed, and until a key
+    // is, for someone who was away; Esc puts it away at once.
+    assert!(at_first.contains("✔ deleted 1 item"), "{at_first}");
+    assert!(keys_after.contains("✔ deleted 1 item"), "{keys_after}");
+    assert!(unread.contains("✔ deleted 1 item"), "{unread}");
+    assert!(!long_after.contains('✔'), "{long_after}");
+    assert!(!dismissed.contains('✔'), "{dismissed}");
 }
 
 #[test]

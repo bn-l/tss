@@ -826,6 +826,7 @@ fn quiet(app: &App) -> bool {
         && app.capturing.is_none()
         && !app.smart.rechecking()
         && !app.job_running()
+        && (!app.missed_changes() || asking(app))
         && !app.finding_other_names()
         && app.queued.is_empty()
         && (!app.scanning() || (app.fresh_tree_ready() && asking(app)))
@@ -835,6 +836,25 @@ fn quiet(app: &App) -> bool {
             .wakes()
             .into_iter()
             .all(|(at, why)| at > 0.5 || (replaying && why == "a spinner"))
+}
+
+/// Whether anything is at `path` on the disk.
+fn there(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Whether `tree` lists a file or folder at `path`.
+fn listed(tree: &tss_tree::Tree, path: &Path) -> bool {
+    let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let name = names::to_bytes(name);
+    crate::model::dir_at(tree, above).is_some_and(|dir| {
+        tree.children(dir).any(|c| tree.name(c) == &*name)
+            || tree
+                .files_at(dir, 0..tree.file_count(dir) as u32)
+                .any(|f| *f.name == *name)
+    })
 }
 
 /// A dialog that a key could confirm is open.
@@ -884,6 +904,10 @@ struct Script {
     /// tab used.
     held_then: BTreeSet<Vec<u8>>,
     left_duplicates: bool,
+    /// What the delete under way deletes; and what earlier ones did that
+    /// nothing has made again since.
+    going: BTreeSet<PathBuf>,
+    gone: BTreeSet<PathBuf>,
     /// Since when tss has been asked to settle.
     since: Instant,
     /// Steps given so far, for the report.
@@ -964,6 +988,8 @@ impl Script {
             }
             Step::Change { at, twinned, how } => {
                 self.world.change(at, twinned, &how);
+                self.going.clear();
+                self.gone.retain(|p| !there(p));
                 self.held_then = self.world.contents(false);
             }
             Step::Replay => {
@@ -1033,6 +1059,23 @@ impl Surface for Script {
         }
         if !app.queued.is_empty() {
             self.reached.queued = 1;
+        }
+        // What tss deleted never comes back on screen, a scan that had
+        // read it before taking the tree's place included.
+        if let Some(d) = &app.deleting {
+            self.going.extend(d.items().into_iter().filter_map(|i| app.os_path(i)));
+        } else {
+            let deleted = std::mem::take(&mut self.going).into_iter().filter(|p| !there(p));
+            self.gone.extend(deleted);
+        }
+        // One with other names goes as its folder's listing comes.
+        let back = app
+            .tree()
+            .filter(|_| !app.reading_again())
+            .and_then(|t| self.gone.iter().find(|p| listed(t, p)).cloned());
+        if let Some(back) = back {
+            self.fail(app, format!("{back:?}, deleted by tss, is listed again"));
+            return Ok(());
         }
         // One job at a time, and none waits with none under way.
         if app.deleting.is_some() && app.replacing.is_some() {
@@ -1288,6 +1331,8 @@ fn play(only_duplicates: bool, changes: bool, saved: Option<Vec<Step>>, steps: V
         guarded: None,
         unchecked: false,
         held_then,
+        going: BTreeSet::new(),
+        gone: BTreeSet::new(),
         left_duplicates: false,
         since: Instant::now(),
         given: 0,

@@ -135,7 +135,7 @@ pub fn advance(app: &mut App) -> bool {
     let waker = app.waker();
     // A saved scan opened names files as they were when it was saved: it is
     // searched once caught up with what changed since, as a scan once done.
-    let catching_up = app.catch_up().is_some();
+    let behind = app.catch_up().is_some() || app.behind_own_changes();
     let (Some(d), engine) = (app.dupes.as_mut(), &mut app.engine) else {
         return false;
     };
@@ -148,7 +148,7 @@ pub fn advance(app: &mut App) -> bool {
                 Some(_) => !engine.is_finished(),
                 None => true,
             };
-            if catching_up || scanning {
+            if behind || scanning {
                 return false;
             }
             let (top, min) = (d.top, d.min_size);
