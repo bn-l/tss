@@ -14,18 +14,28 @@ use crate::{Matcher, Within};
 /// shared out across the cores like many folders.
 const CHUNK: u32 = 16_384;
 
-/// The size and count of the files a filter keeps at and below a folder.
+/// The size and count of the files a filter keeps at and below a folder,
+/// and when the newest of them was modified.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sums {
     pub allocated: u64,
     pub apparent: u64,
     pub files: u64,
+    /// 0 while there are no files ([`Sums::newest`]).
+    newest: i64,
     /// Folded folders at or below this folder (not excluded by a folder pattern).
     pub folded: u32,
 }
 
 impl Sums {
+    /// When the newest of the files was modified, in seconds since 1970:
+    /// none if there are none.
+    pub fn newest(&self) -> Option<i64> {
+        (self.files > 0).then_some(self.newest)
+    }
+
     pub(crate) fn add(&mut self, other: Sums) {
+        self.newest = self.newest().max(other.newest()).unwrap_or_default();
         self.allocated = self.allocated.saturating_add(other.allocated);
         self.apparent = self.apparent.saturating_add(other.apparent);
         self.files += other.files;
@@ -37,18 +47,28 @@ impl Sums {
             allocated: f.allocated,
             apparent: f.apparent,
             files: 1,
+            newest: f.mtime,
             folded: 0,
         });
     }
 
     /// `self` with `then` taken out and `now` put in: a folder's sums
     /// changing, felt by every folder above it. Exact, as every sum above
-    /// holds the one taken out.
-    fn moved(self, then: Sums, now: Sums) -> Sums {
+    /// holds the one taken out. But which file is the newest once that one
+    /// was taken out they can't say: `again` works it out.
+    fn moved(self, then: Sums, now: Sums, again: impl FnOnce() -> Option<i64>) -> Sums {
+        let newest = if now.newest() >= self.newest() {
+            now.newest()
+        } else if now.newest() < then.newest() && then.newest() == self.newest() {
+            again()
+        } else {
+            self.newest()
+        };
         Sums {
             allocated: self.allocated.wrapping_sub(then.allocated).wrapping_add(now.allocated),
             apparent: self.apparent.wrapping_sub(then.apparent).wrapping_add(now.apparent),
             files: self.files.wrapping_sub(then.files).wrapping_add(now.files),
+            newest: newest.unwrap_or_default(),
             folded: self.folded.wrapping_sub(then.folded).wrapping_add(now.folded),
         }
     }
@@ -254,18 +274,25 @@ impl Filtered {
                     own.folded = 1;
                 }
                 self.own[d.index()] = own;
-                self.sums[d.index()] = tree.children(d).fold(own, |mut s, c| {
-                    s.add(self.sums.get(c.index()).copied().unwrap_or_default());
-                    s
-                });
+                self.sums[d.index()] = self.with_folders(tree, d);
                 self.worked_out += 1;
             }
             let now = self.sums[d.index()];
             for a in ancestors(tree, d).skip(1) {
-                self.sums[a.index()] = self.sums[a.index()].moved(then, now);
+                let above = self.sums[a.index()].moved(then, now, || self.with_folders(tree, a).newest());
+                self.sums[a.index()] = above;
             }
         }
         true
+    }
+
+    /// `dir`'s own files' sums and those of its folders, as they stand, added
+    /// up.
+    fn with_folders(&self, tree: &Tree, dir: DirId) -> Sums {
+        tree.children(dir).fold(self.own[dir.index()], |mut s, c| {
+            s.add(self.sums(c));
+            s
+        })
     }
 
     /// What the folders above `dir`, and `dir` itself, say of its files.

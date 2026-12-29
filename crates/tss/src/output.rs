@@ -298,23 +298,13 @@ impl<'a> Measure<'a> {
         self.totals(dir).0
     }
 
-    /// When the newest file kept at or below `top`, and each folder there
-    /// that keeps one, was modified.
-    fn newest_kept(&self, top: DirId) -> HashMap<DirId, i64> {
-        let mut newest: HashMap<DirId, i64> = HashMap::new();
-        // Each folder after those in it.
-        for dir in self.tree.top_down(top).into_iter().rev() {
-            let own = self.files(dir).iter().map(|f| f.mtime).max();
-            let Some(here) = own.max(newest.get(&dir).copied()) else {
-                continue;
-            };
-            newest.insert(dir, here);
-            if let Some(up) = self.tree.parent(dir).filter(|_| dir != top) {
-                let above = newest.entry(up).or_insert(here);
-                *above = here.max(*above);
-            }
+    /// When the newest of what is at and below `dir` was modified; filtered,
+    /// the newest file kept, none if none is.
+    fn newest(&self, dir: DirId) -> Option<i64> {
+        match self.filtered {
+            None => Some(self.tree.totals(dir).newest),
+            Some(f) => f.sums(dir).newest(),
         }
-        newest
     }
 
     /// `dir`'s folders that hold something kept.
@@ -603,7 +593,6 @@ fn json_folder(m: Measure<'_>, top: DirId, depth: usize) -> Json {
         kids: std::vec::IntoIter<DirId>,
         built: Vec<Json>,
     }
-    let newest = m.filtered.map(|_| m.newest_kept(top));
     let open = |dir: DirId, depth: usize| {
         let tree = m.tree;
         let (allocated, apparent, items) = m.totals(dir);
@@ -612,7 +601,7 @@ fn json_folder(m: Measure<'_>, top: DirId, depth: usize) -> Json {
             "allocated": allocated,
             "apparent": apparent,
             "items": items,
-            "newest": newest.as_ref().map_or(Some(tree.totals(dir).newest), |n| n.get(&dir).copied()),
+            "newest": m.newest(dir),
             "complete": !partial(tree, dir),
         });
         if m.filtered.is_some() {

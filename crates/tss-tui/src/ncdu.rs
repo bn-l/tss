@@ -325,7 +325,7 @@ fn largest(tree: &Tree, matcher: Option<&Matcher>, dir: DirId, cancel: &Cancel) 
         let test = matcher.map(|m| m.in_dir(tree, d));
         let before = found.len();
         for place in model::largest_files(tree, test.as_ref(), d, LARGEST) {
-            let size = tree.file(d, place).allocated;
+            let size: u64 = tree.stats_at(d, place..place + 1).map(|f| f.allocated).sum();
             if found.len() >= LARGEST && size <= floor {
                 break;
             }

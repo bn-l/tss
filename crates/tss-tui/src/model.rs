@@ -105,6 +105,28 @@ pub enum Kind {
     Other,
 }
 
+impl From<FileKind> for Kind {
+    fn from(kind: FileKind) -> Kind {
+        match kind {
+            FileKind::File => Kind::File,
+            FileKind::Symlink => Kind::Symlink,
+            FileKind::Other => Kind::Other,
+        }
+    }
+}
+
+impl Kind {
+    /// The class that colours an entry of this kind named `name`: a folder's
+    /// own, a file's by its name.
+    pub fn class(self, name: &[u8]) -> FileClass {
+        match self {
+            Kind::Dir => FileClass::Folder,
+            Kind::File => FileClass::from_name(name),
+            Kind::Symlink | Kind::Other => FileClass::Other,
+        }
+    }
+}
+
 /// Facts about an entry that change how it is drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Flags(u16);
@@ -196,13 +218,9 @@ impl Entry<'_> {
         self.kind == Kind::Dir
     }
 
-    /// The class that colours it: a folder's own, a file's by its name.
+    /// The class that colours it.
     pub fn class(&self) -> FileClass {
-        match self.kind {
-            Kind::Dir => FileClass::Folder,
-            Kind::File => FileClass::from_name(&self.name),
-            Kind::Symlink | Kind::Other => FileClass::Other,
-        }
+        self.kind.class(&self.name)
     }
 }
 
@@ -226,11 +244,7 @@ pub fn file_entry<'t>(dir: DirId, f: &File<'t>) -> Entry<'t> {
     Entry {
         item: Item::file(dir, &f.name),
         name: f.name.clone(),
-        kind: match f.kind {
-            FileKind::File => Kind::File,
-            FileKind::Symlink => Kind::Symlink,
-            FileKind::Other => Kind::Other,
-        },
+        kind: f.kind.into(),
         allocated: f.allocated,
         apparent: f.apparent,
         items: 1,
@@ -264,9 +278,9 @@ pub struct Rest {
 const STAGED_LOOK: usize = 8_192;
 
 /// The tree as the tabs show it: all of it, or what the filter keeps (plan,
-/// section 5.7). Filtered, a folder's sizes and count are what the filter
-/// keeps below it, a folder it keeps nothing of isn't shown, and nor is a
-/// file it doesn't keep.
+/// section 5.7). Filtered, a folder's sizes, count and newest change are of
+/// what the filter keeps below it, a folder it keeps nothing of isn't shown,
+/// and nor is a file it doesn't keep.
 #[derive(Clone, Copy)]
 pub struct View<'t> {
     pub tree: &'t Tree,
@@ -310,6 +324,9 @@ impl<'t> View<'t> {
         if let Some(f) = self.filter {
             let s = f.sums(dir);
             (e.allocated, e.apparent, e.items) = (s.allocated, s.apparent, s.files);
+            // It keeps nothing of one that still shows only because it is
+            // folded, and what it might isn't known: the newest there then.
+            e.mtime = s.newest().unwrap_or(e.mtime);
         }
         e
     }
@@ -423,7 +440,9 @@ pub fn largest_files(tree: &Tree, test: Option<&InDir<'_>>, dir: DirId, k: usize
     let Some(test) = test else {
         return tree.largest_files(dir, k);
     };
-    if tree.flags(dir).contains(DirFlags::LISTED) {
+    // A big folder read again keeps its flag while its files are sorted
+    // anew: they are in the order they were read until then.
+    if !tree.being_listed(dir) {
         // Largest first already: the first k it keeps.
         let all = 0..tree.file_count(dir) as u32;
         all.clone()

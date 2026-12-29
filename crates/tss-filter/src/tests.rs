@@ -260,12 +260,16 @@ fn expected(sim: &tss_fakefs::Tree, filter: &Filter) -> HashMap<Vec<u8>, Sums> {
         if !passes {
             continue;
         }
+        let kept = tss_tree::Stats {
+            kind,
+            flags: tss_tree::FileFlags::default(),
+            allocated,
+            apparent,
+            mtime,
+        };
         let mut at = e.parent;
         while let Some(p) = at {
-            let s = out.entry(sim.path(p)).or_default();
-            s.allocated += allocated;
-            s.apparent += apparent;
-            s.files += 1;
+            out.entry(sim.path(p)).or_default().count(&kept);
             at = sim.entry(p).parent;
         }
     }
@@ -524,6 +528,71 @@ fn take_out(engine: &mut Engine, steps: &[(bool, u32)]) -> Vec<Changed> {
         }
     }
     out
+}
+
+#[test]
+fn a_folder_s_newest_file_is_of_those_kept_and_follows_one_taken_out_all_the_way_up() {
+    // Arrange: root/a/b, each folder with an old file, `b` with the newest
+    // too; and one newer still that the filter leaves out, in `a`.
+    let entry = |kind, inode, mtime| tss_scan::RawEntry {
+        kind,
+        flags: tss_scan::EntryFlags::STATTED,
+        inode,
+        mtime,
+        links: 1,
+        device: 1,
+        ..tss_scan::RawEntry::default()
+    };
+    let (dir, file) = (tss_scan::EntryKind::Dir, tss_scan::EntryKind::File);
+    let (a, b) = (DirId(1), DirId(2));
+    let mut tree = Tree::new(b"root", &entry(dir, 1, 900));
+    for (holder, files, folder) in [
+        (DirId::ROOT, &[("x.rs", 100)][..], Some(("a", a))),
+        (a, &[("y.rs", 200), ("newest.txt", 800)][..], Some(("b", b))),
+        (b, &[("new.rs", 500), ("z.rs", 300)][..], None),
+    ] {
+        let mut batch = tss_scan::EntryBatch::default();
+        for &(name, mtime) in files {
+            batch.push(name.as_bytes(), entry(file, 10 + mtime as u64, mtime));
+        }
+        if let Some((name, _)) = folder {
+            batch.push(name.as_bytes(), entry(dir, 2, 900));
+        }
+        let ids: Vec<DirId> = folder.iter().map(|f| f.1).collect();
+        tree.apply_chunk(holder, &batch, &ids);
+    }
+    for d in [b, a, DirId::ROOT] {
+        tree.close_dir(d, tss_scan::DirStatus::Listed);
+    }
+    let matcher = |include: &str| {
+        let filter = Filter {
+            include: include.into(),
+            ..Filter::default()
+        };
+        filter.compile(NOW).expect("valid")
+    };
+    let newest = |f: &Filtered| [DirId::ROOT, a, b].map(|d| f.sums(d).newest());
+    let mut filtered = Filtered::new(&tree, matcher("*.rs"));
+    let none = Filtered::new(&tree, matcher("*.mp4"));
+
+    // Act: the newest file kept taken out, then all of them there.
+    let before = newest(&filtered);
+    let changed = Changed {
+        folders: vec![b],
+        below: Vec::new(),
+    };
+    let mut after = Vec::new();
+    for name in [&b"new.rs"[..], b"z.rs"] {
+        let place = tree.files(b).iter().position(|f| *f.name == *name).expect("there");
+        assert!(tree.remove_files(b, &[place as u32]));
+        assert!(filtered.follow(&tree, &changed, u64::MAX));
+        after.push(newest(&filtered));
+    }
+
+    // Assert
+    assert_eq!(newest(&none), [None; 3]);
+    assert_eq!(before, [Some(500); 3]);
+    assert_eq!(after, [[Some(300); 3], [Some(200), Some(200), None]]);
 }
 
 proptest! {

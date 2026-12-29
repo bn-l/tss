@@ -128,3 +128,69 @@ fn the_resolver_finds_what_walking_from_the_top_finds_for_every_folder_new_paths
     assert!(want.iter().filter(|w| w.is_some()).count() > 300, "folders to find");
     assert_eq!(found, want);
 }
+
+/// What a filter of `include` keeps of `tree`.
+fn only(tree: &Tree, include: &str) -> Filtered {
+    let filter = tss_filter::Filter {
+        include: include.into(),
+        ..tss_filter::Filter::default()
+    };
+    Filtered::new(tree, filter.compile(0).expect("a pattern"))
+}
+
+#[test]
+fn filtered_a_big_folder_s_largest_files_are_its_largest_while_it_is_sorted_again() {
+    // Arrange: a folder read again, its files smallest first, not sorted
+    // yet: listed all the same.
+    let mut tree = tree(true);
+    let mut again = EntryBatch::default();
+    again.push(b"sub", entry(EntryKind::Dir, 0));
+    for n in 0..20 {
+        again.push(format!("f{n}").as_bytes(), entry(EntryKind::File, n * 512));
+    }
+    let own = entry(EntryKind::Dir, 0);
+    let (_, sorting) = tree
+        .relist_aside(DirId::ROOT, &own, tss_tree::Staged::of(&again), 1)
+        .expect("read again");
+    assert!(sorting.is_some() && tree.flags(DirId::ROOT).contains(DirFlags::LISTED));
+    let kept = only(&tree, "f?");
+
+    // Act
+    let places = View::new(&tree, Some(&kept), 1).largest_files(DirId::ROOT, 3);
+
+    // Assert
+    let names: Vec<Vec<u8>> = places
+        .iter()
+        .map(|&p| tree.file(DirId::ROOT, p).name.to_vec())
+        .collect();
+    assert_eq!(names, [b"f9", b"f8", b"f7"]);
+}
+
+#[test]
+fn filtered_a_folder_s_date_is_that_of_the_newest_file_kept_in_it() {
+    // Arrange: an old photo beside a new log.
+    let at = |kind, mtime| RawEntry {
+        mtime,
+        ..entry(kind, 512)
+    };
+    let mut tree = Tree::new(b"root", &at(EntryKind::Dir, 1));
+    let sub = DirId(1);
+    let mut batch = EntryBatch::default();
+    batch.push(b"sub", at(EntryKind::Dir, 1));
+    tree.apply_chunk(DirId::ROOT, &batch, &[sub]);
+    let mut inside = EntryBatch::default();
+    inside.push(b"old.jpg", at(EntryKind::File, 1_000));
+    inside.push(b"new.log", at(EntryKind::File, 9_000));
+    tree.apply_chunk(sub, &inside, &[]);
+    for d in [sub, DirId::ROOT] {
+        tree.close_dir(d, DirStatus::Listed);
+    }
+    let kept = only(&tree, "*.jpg");
+
+    // Act
+    let all = View::new(&tree, None, 0).dir_entry(sub).mtime;
+    let photos = View::new(&tree, Some(&kept), 1).dir_entry(sub).mtime;
+
+    // Assert
+    assert_eq!((all, photos), (9_000, 1_000));
+}

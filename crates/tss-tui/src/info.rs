@@ -8,7 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tss_filter::FileClass;
 use tss_scan::{DirId, names};
-use tss_tree::Tree;
+use tss_tree::{FileFlags, Tree};
 
 use crate::app::App;
 use crate::background::Cancel;
@@ -55,33 +55,35 @@ pub fn breakdown(tree: &Tree, dir: DirId, most: usize, cancel: &Cancel) -> Optio
     let (mut files, mut partial) = (0u64, false);
     let mut counted = HashSet::new();
     let mut stack = vec![dir];
-    'walk: while let Some(d) = stack.pop() {
+    while let Some(d) = stack.pop() {
         if cancel.is_cancelled() {
             return None;
         }
         stack.extend(tree.children(d));
         let links = tree.links_in(d);
-        for place in 0..tree.file_count(d) as u32 {
-            if files >= most as u64 {
-                partial = true;
-                break 'walk;
-            }
-            files += 1;
-            let f = model::file_entry(d, &tree.file(d, place));
-            let again = f.flags.contains(Flags::HARD_LINKED)
+        let count = tree.file_count(d);
+        let read = count.min(most - files as usize);
+        tree.for_each_file(d, 0..read as u32, |f, name| {
+            let again = f.flags.contains(FileFlags::HARD_LINKED)
                 && links
-                    .get(&model::name_hash(&f.name))
+                    .get(&model::name_hash(name))
                     .is_some_and(|&file| !counted.insert(file));
             let bytes = if again { 0 } else { f.allocated };
-            if let Some(slot) = types.iter_mut().find(|s| s.0 == f.class()) {
+            let class = model::Kind::from(f.kind).class(name);
+            if let Some(slot) = types.iter_mut().find(|s| s.0 == class) {
                 slot.1 += bytes;
                 slot.2 += 1;
             }
-            if let Some(ext) = extension(&f.name) {
+            if let Some(ext) = extension(name) {
                 let slot = extensions.entry(ext.to_ascii_lowercase()).or_default();
                 slot.0 += bytes;
                 slot.1 += 1;
             }
+        });
+        files += read as u64;
+        if read < count {
+            partial = true;
+            break;
         }
     }
     types.sort_by_key(|t| std::cmp::Reverse(t.1));
