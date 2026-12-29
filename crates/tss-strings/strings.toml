@@ -693,7 +693,7 @@ done = "✔ done · {head}"
 matching = "matching as the scan goes"
 matching_all = "matching the whole tree"
 # The line under it once done.
-keys = "Space mark · s mark suggested · ↵ show in ncdu · d delete"
+keys = "Space mark · S mark suggested · ↵ show in ncdu · d delete"
 # In place of the list: nothing found, still looking, or in --demo.
 none = "Nothing found to clean up."
 waiting = "Looking for what can go…"
