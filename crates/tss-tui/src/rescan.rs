@@ -181,22 +181,23 @@ where
 
     fn join_or_begin(&mut self, Asked { path, root, ids }: Asked) -> io::Result<()> {
         let s = &self.shared.setup;
-        let backend = (s.backends)(&path)?;
+        let mut backend = (s.backends)(&path)?;
         // One begun before a fresh scan of everything numbers its folders as
         // the tree before did: a folder of the tree after can't join it.
         if let Some(scan) = self.scan.as_ref().filter(|scan| Arc::ptr_eq(&scan.ids(), &ids)) {
             if self.held.is_none() {
                 self.held = scan.hold();
             }
-            if scan.add(backend, path.clone(), root) {
-                return Ok(());
+            match scan.add(backend, path.clone(), root) {
+                Ok(()) => return Ok(()),
+                Err(refused) => backend = refused,
             }
         }
         let options = ScanOptions {
             stay_on: self.shared.stay_on(),
             ..s.options.clone()
         };
-        let scan = Arc::new(Scan::under((s.backends)(&path)?, path, options, ids, root));
+        let scan = Arc::new(Scan::under(backend, path, options, ids, root));
         // Before its threads start, which may read the folder at once.
         let held = scan.hold();
         tss_scan::start(Arc::clone(&scan), s.threads, s.stall, self.shared.send.clone())?;
@@ -423,6 +424,35 @@ mod tests {
         assert!(!done_before, "the scan ended with more to come");
         assert!(used[0].is_done(), "the scan never ended");
         assert_eq!(status, vec![DirStatus::Listed; folders.len()]);
+    }
+
+    #[test]
+    fn each_folder_scanned_again_is_opened_once_whether_it_starts_a_scan_or_joins_one() {
+        // Arrange
+        let (sim, folders) = folders(3);
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let before = {
+            let opened = Arc::clone(&opened);
+            move |i| {
+                opened.lock().expect("no panic").push(i);
+                Ok(())
+            }
+        };
+        let (send, receive) = queue::bounded(1 << 20);
+        let rescanner = ScanRescanner::loaded(DirId(1_000_000), send, setup(&sim, &folders, before));
+
+        // Act
+        let roots: Vec<DirId> = (0..folders.len())
+            .map(|i| {
+                let root = rescanner.fresh();
+                rescanner.start(PathBuf::from(i.to_string()), root).expect("asked");
+                root
+            })
+            .collect();
+        closes(&receive, &roots);
+
+        // Assert
+        assert_eq!(*opened.lock().expect("no panic"), [0, 1, 2]);
     }
 
     #[test]

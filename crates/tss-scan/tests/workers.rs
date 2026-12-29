@@ -638,7 +638,7 @@ fn joined(
             for &e in &roots[1..] {
                 let id = ids.next();
                 assert!(
-                    scan.add(fs.clone().rooted_at(e), path(e), id),
+                    scan.add(fs.clone().rooted_at(e), path(e), id).is_ok(),
                     "a scan under way takes more"
                 );
                 ided.push((id, e));
@@ -646,7 +646,9 @@ fn joined(
         }
         log.push(m);
     });
-    let late = scan.add(fs.clone().rooted_at(roots[0]), path(roots[0]), ids.next());
+    let late = scan
+        .add(fs.clone().rooted_at(roots[0]), path(roots[0]), ids.next())
+        .is_ok();
     (log, ided, late)
 }
 
@@ -1039,10 +1041,29 @@ fn stuck_stat_task_is_abandoned_and_scan_finishes_cleanly() {
     assert!(timed_out >= 1);
 }
 
-/// [`MemFs`], counting the batches read.
+/// [`MemFs`], counting the batches read, and the calls that ask for sizes
+/// or follow a link.
 struct Reads {
     fs: MemFs,
     batches: Arc<AtomicUsize>,
+    asked: Arc<AtomicUsize>,
+    /// Every entry is told as a link whose sizes are known.
+    links: bool,
+    /// Called as a listing comes to its end, before the end is told.
+    at_end: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Reads {
+    /// `sim`'s widest folder, its names listed before their sizes.
+    fn of_widest(sim: &Arc<Tree>) -> Reads {
+        Reads {
+            fs: MemFs::new(Arc::clone(sim)).names_first().rooted_at(widest(sim)),
+            batches: Arc::default(),
+            asked: Arc::default(),
+            links: false,
+            at_end: Arc::new(|| {}),
+        }
+    }
 }
 
 impl Backend for Reads {
@@ -1056,6 +1077,7 @@ impl Backend for Reads {
         self.fs.open_child(parent, child)
     }
     fn follow(&self, dir: &MemDir, name: &[u8]) -> io::Result<RawEntry> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
         self.fs.follow(dir, name)
     }
     fn list(&self, dir: &MemDir) -> io::Result<MemListing> {
@@ -1063,9 +1085,19 @@ impl Backend for Reads {
     }
     fn read_batch(&self, dir: &MemDir, l: &mut MemListing, out: &mut EntryBatch) -> io::Result<bool> {
         self.batches.fetch_add(1, Ordering::Relaxed);
-        self.fs.read_batch(dir, l, out)
+        let more = self.fs.read_batch(dir, l, out)?;
+        if self.links {
+            for e in out.entries_mut() {
+                (e.kind, e.flags) = (EntryKind::Symlink, EntryFlags::STATTED);
+            }
+        }
+        if !more {
+            (self.at_end)();
+        }
+        Ok(more)
     }
     fn stat_batch(&self, dir: &MemDir, batch: &mut EntryBatch) -> io::Result<()> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
         self.fs.stat_batch(dir, batch)
     }
 }
@@ -1076,23 +1108,19 @@ fn a_folder_given_up_on_while_it_is_still_being_listed_is_read_no_further_and_th
     // listing, blocks of it handed off, when it is given up on, as when
     // another worker is stuck on one of those blocks.
     let sim = wide_tree(11, 60_000);
-    let batches = Arc::new(AtomicUsize::new(0));
-    let scan = Scan::new(
-        Reads {
-            fs: MemFs::new(Arc::clone(&sim)).names_first().rooted_at(widest(&sim)),
-            batches: Arc::clone(&batches),
-        },
-        PathBuf::from("/"),
-        ScanOptions::default(),
-    );
+    let fs = Reads::of_widest(&sim);
+    let (batches, asked) = (Arc::clone(&fs.batches), Arc::clone(&fs.asked));
+    let scan = Scan::new(fs, PathBuf::from("/"), ScanOptions::default());
     let read = || batches.load(Ordering::Relaxed);
     let mut worker = scan.worker(1);
     let mut log = Vec::new();
     while read() < 4 {
         assert_ne!(worker.step(&scan, &mut |m| log.push(m)), tss_scan::Step::Done);
     }
-    let before = read();
+    let before = (read(), asked.load(Ordering::Relaxed));
+    assert!(!scan.is_done(), "blocks wait for their sizes");
     assert!(scan.skip(DirId::ROOT, Operation::Stat, &mut |m| log.push(m)));
+    assert!(!scan.is_done(), "none was handed off, so this tests nothing");
 
     // Act
     let mut steps = 0;
@@ -1101,9 +1129,9 @@ fn a_folder_given_up_on_while_it_is_still_being_listed_is_read_no_further_and_th
         assert!(steps < 10_000, "the scan ends");
     }
 
-    // Assert: nothing more was read of it, and nothing said of it after the
-    // close that gave it up.
-    assert_eq!(read(), before);
+    // Assert: nothing more was read of it, not a size either, and nothing
+    // said of it after the close that gave it up.
+    assert_eq!((read(), asked.load(Ordering::Relaxed)), before);
     assert!(scan.is_done());
     assert!(
         matches!(log.last(), Some(Message::Close { dir: DirId::ROOT, .. })),
@@ -1112,6 +1140,54 @@ fn a_folder_given_up_on_while_it_is_still_being_listed_is_read_no_further_and_th
     );
     let closes = log.iter().filter(|m| matches!(m, Message::Close { .. })).count();
     assert_eq!(closes, 1);
+}
+
+#[test]
+fn a_folder_given_up_on_as_its_listing_ends_is_asked_nothing_more_once_the_scan_is_done() {
+    for links in [false, true] {
+        // Arrange: a folder too small to be handed off in blocks, of files
+        // whose sizes are to be asked for, or of links to follow; one worker
+        // reading it. It is given up on while its last call is under way,
+        // which ends the scan, and its watchdog.
+        let sim = wide_tree(11, 900);
+        let given_up = Arc::new(std::sync::OnceLock::<std::sync::Weak<Scan<Reads>>>::new());
+        let (asked, before) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(usize::MAX)));
+        let at_end = {
+            let (given_up, asked, before) = (Arc::clone(&given_up), Arc::clone(&asked), Arc::clone(&before));
+            move || {
+                let scan = given_up.get().and_then(std::sync::Weak::upgrade).expect("the scan");
+                assert!(scan.skip(DirId::ROOT, Operation::List, &mut |_| ()));
+                assert!(scan.is_done());
+                before.store(asked.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        };
+        let fs = Reads {
+            asked: Arc::clone(&asked),
+            links,
+            at_end: Arc::new(at_end),
+            ..Reads::of_widest(&sim)
+        };
+        let options = ScanOptions {
+            follow_symlinks: links,
+            ..ScanOptions::default()
+        };
+        let scan = Arc::new(Scan::new(fs, PathBuf::from("/"), options));
+        given_up.set(Arc::downgrade(&scan)).expect("set once");
+        let mut worker = scan.worker(1);
+
+        // Act
+        let mut said = Vec::new();
+        let mut steps = 0;
+        while worker.step(&scan, &mut |m| said.push(m)) != tss_scan::Step::Done {
+            steps += 1;
+            assert!(steps < 10_000, "the scan ends");
+        }
+
+        // Assert: nothing more was asked, nor said.
+        let asked = asked.load(Ordering::Relaxed);
+        assert_eq!(asked, before.load(Ordering::Relaxed), "links {links}");
+        assert!(!said.iter().any(|m| matches!(m, Message::Close { .. })));
+    }
 }
 
 #[test]

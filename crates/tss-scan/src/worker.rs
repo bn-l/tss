@@ -448,23 +448,24 @@ impl<B: Backend> Scan<B> {
     /// Adds `path`, its root given `root`, to the scan under way, opened
     /// with `opener`: a rescan joining another, read by its workers, so
     /// however many folders are scanned again at once they share its
-    /// threads. False, and nothing added, once the scan is done, its
+    /// threads.
+    ///
+    /// # Errors
+    ///
+    /// The `opener` back, and nothing added, once the scan is done, its
     /// workers gone; or while a call of it is stuck, as on a hung mount,
     /// which would hold the new one up.
-    pub fn add(&self, opener: B, path: PathBuf, root: DirId) -> bool {
-        if self.stuck.load(Ordering::Acquire) > 0 {
-            return false;
-        }
-        // The folder's own task, finished once it is read.
-        if !self.one_more() {
-            return false;
+    pub fn add(&self, opener: B, path: PathBuf, root: DirId) -> Result<(), B> {
+        // The folder's own task, if counted, is finished once it is read.
+        if self.stuck.load(Ordering::Acquire) > 0 || !self.one_more() {
+            return Err(opener);
         }
         self.openers
             .lock()
             .expect("no worker panics holding the openers")
             .insert(root, opener);
         self.shared.push(Task::Open(self.waiting(root, 0, From::Root(path), 0)));
-        true
+        Ok(())
     }
 
     /// Keeps the scan going, its workers waiting, though all it was given
@@ -1017,9 +1018,15 @@ impl<B: Backend> Worker<B> {
     }
 
     /// Fills in the sizes of the batch's entries. If that fails, the
-    /// entries go as they are and the directory is marked unreadable.
+    /// entries go as they are and the directory is marked unreadable. For a
+    /// directory given up on, as while its listing was read, nothing is
+    /// asked: nobody is told, its disk may hang on each call, and the scan
+    /// may be done, with no watchdog left to notice.
     /// Returns `true` if the watchdog abandoned this call while it ran.
     fn stat_batch(&mut self, scan: &Scan<B>, dir: &Opened<B::Dir>, in_stat_task: bool) -> bool {
+        if scan.is_skipped(dir.id) {
+            return false;
+        }
         let batch = &mut self.batch;
         let (res, abandoned) = call(&self.slot, dir.id, Operation::Stat, in_stat_task, || {
             scan.backend.stat_batch(&dir.handle, batch)
@@ -1118,8 +1125,9 @@ impl<B: Backend> Worker<B> {
 
 impl<B: Backend> Worker<B> {
     /// With `-L`: turns each link in the batch that leads to a folder into
-    /// that folder, unless the folder is `dir` or one above it. Returns `true`
-    /// if a `follow` call was abandoned by the watchdog.
+    /// that folder, unless the folder is `dir` or one above it; none once
+    /// `dir` is given up on, as [`Worker::stat_batch`]. Returns `true` if a
+    /// `follow` call was abandoned by the watchdog.
     fn follow_symlinks(&mut self, scan: &Scan<B>, dir: &Opened<B::Dir>, in_stat_task: bool) -> bool {
         let links: Vec<usize> = (0..self.batch.len())
             .filter(|&i| {
@@ -1128,6 +1136,9 @@ impl<B: Backend> Worker<B> {
             })
             .collect();
         for i in links {
+            if scan.is_skipped(dir.id) {
+                return false;
+            }
             let name = self.batch.name(i);
             let (res, abandoned) = call(&self.slot, dir.id, Operation::Stat, in_stat_task, || {
                 scan.backend.follow(&dir.handle, name)
