@@ -7,7 +7,9 @@
 //!   process answers for any number of files, so threads asking at once
 //!   share it. Another user's processes aren't seen, unless tss is root.
 //! - Linux is asked of each file: a read lease is refused while anyone at
-//!   all has it open for writing, or mapped so.
+//!   all has it open for writing, or mapped so. Where its disk has no leases
+//!   (a network's, FUSE's), this user's own programs are looked through, for
+//!   what they have open and mapped.
 //! - Windows refuses to rename over a file open for writing itself.
 
 use std::path::Path;
@@ -258,17 +260,76 @@ mod linux {
                     writing.insert(id);
                 }
             }
+            writing.extend(mapped(&process.path()));
         }
         writing
     }
 
+    /// The files the process whose folder in the system's list is `process`
+    /// has mapped shared, to write to: its descriptors may be closed since.
+    /// Each by the device its mapping names, and as its path there has it
+    /// too, as some disks (btrfs, overlays) name another in a mapping.
+    fn mapped(process: &Path) -> Vec<FileIdentity> {
+        use std::os::unix::ffi::OsStrExt;
+        let maps = std::fs::read(process.join("maps")).unwrap_or_default();
+        maps.split(|&b| b == b'\n')
+            .filter_map(Mapping::read)
+            .flat_map(|m| {
+                // Its root may be another than tss's.
+                let path = process.join("root").join(std::ffi::OsStr::from_bytes(m.below_root));
+                let by_path = std::fs::metadata(path)
+                    .ok()
+                    .and_then(|meta| crate::identity::from_metadata(&meta))
+                    .filter(|id| id.inode == m.file.inode);
+                [Some(m.file), by_path]
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// A file mapped shared, to write to, as a line of a process's `maps`
+    /// tells of it.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct Mapping<'a> {
+        pub file: FileIdentity,
+        /// Its path, but for the `/` it begins with.
+        pub below_root: &'a [u8],
+    }
+
+    impl Mapping<'_> {
+        /// The mapping `line` tells of: addresses, permissions, offset,
+        /// device, inode, then, after spaces, the path. None if it is of no
+        /// file, private, or only read.
+        pub(super) fn read(line: &[u8]) -> Option<Mapping<'_>> {
+            let mut fields = line.splitn(6, |&b| b == b' ');
+            let mut text = || std::str::from_utf8(fields.next()?).ok();
+            let (_, permissions, _, device, inode) = (text()?, text()?, text()?, text()?, text()?);
+            if !permissions.contains('w') || !permissions.ends_with('s') {
+                return None;
+            }
+            let (major, minor) = device.split_once(':')?;
+            let part = |hex| u32::from_str_radix(hex, 16).ok();
+            let inode: u128 = inode.parse().ok().filter(|&i| i != 0)?;
+            let path = fields.next().unwrap_or_default().trim_ascii_start();
+            Some(Mapping {
+                file: FileIdentity {
+                    device: rustix::fs::makedev(part(major)?, part(minor)?),
+                    inode,
+                },
+                below_root: path.strip_prefix(b"/").unwrap_or(path),
+            })
+        }
+    }
+
     /// Whether anyone has the file at `path` open or mapped to write to it.
     /// Asked by taking a read lease and giving it straight back. None if it
-    /// can't be told so: the file is another user's, or its disk, or this
-    /// system, has no leases.
+    /// can't be told so: the file can't be opened or is another user's, or
+    /// its disk, or this system, has no leases.
     pub fn held(path: &Path) -> Option<bool> {
-        let Ok(file) = crate::fs::open_read_nofollow_nonblock(path) else {
-            return Some(false);
+        let file = match crate::fs::open_read_nofollow_nonblock(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(false),
+            Err(_) => return None,
         };
         let fd = file.as_raw_fd();
         // SAFETY: `fd` is open for all three calls. Someone opening the file
@@ -361,5 +422,75 @@ mod tests {
 
         // Assert
         assert_eq!(ids.map(|id| writing.contains(&id)), [false, true, true, false]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_mapped_to_write_to_is_told_of_without_a_lease_though_its_descriptor_is_closed() {
+        // Arrange: one mapped shared, one mapped for the process alone,
+        // which writes nothing to it, both descriptors closed. Its name has
+        // a space.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let paths = ["mapped shared", "mapped alone"].map(|n| dir.path().join(n));
+        let maps = paths.each_ref().map(|p| {
+            std::fs::write(p, vec![1u8; LEN]).expect("a file");
+            let file = OpenOptions::new().read(true).write(true).open(p).expect("open");
+            map(&file, p.ends_with("mapped shared"))
+        });
+        let ids = paths
+            .each_ref()
+            .map(|p| crate::identity::from_path_nofollow(p).expect("its identity"));
+
+        // Act
+        let writing = linux::open_for_writing();
+
+        // Assert
+        for at in maps {
+            // SAFETY: a map made above, not used again.
+            unsafe { libc::munmap(at, LEN) };
+        }
+        assert_eq!(ids.map(|id| writing.contains(&id)), [true, false]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_line_of_a_process_s_maps_names_the_file_only_where_it_is_shared_and_written() {
+        // Arrange
+        let line = |permissions: &str, rest: &str| format!("7f1c2000-7f1c3000 {permissions} 00000000 {rest}");
+        let read = |line: String| linux::Mapping::read(line.as_bytes()).map(|m| (m.file, m.below_root.to_vec()));
+
+        // Act
+        let shared = read(line("rw-s", "fd:01 1234                       /home/me/a b (deleted)"));
+        let not = [
+            line("rw-p", "fd:01 1234                       /home/me/alone"),
+            line("r--s", "fd:01 1234                       /home/me/read"),
+            line("rw-s", "00:00 0"),
+            String::new(),
+            "what is this".to_owned(),
+        ]
+        .map(read);
+
+        // Assert
+        let file = FileIdentity {
+            device: rustix::fs::makedev(0xfd, 1),
+            inode: 1234,
+        };
+        assert_eq!(shared, Some((file, b"home/me/a b (deleted)".to_vec())));
+        assert_eq!(not, [None, None, None, None, None]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_cant_be_opened_isnt_said_to_be_held_by_no_one_but_one_gone_is() {
+        // Arrange: a link, which is never opened, by root either.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        std::fs::write(dir.path().join("file"), b"bytes").expect("a file");
+        std::os::unix::fs::symlink("file", dir.path().join("link")).expect("a link");
+
+        // Act
+        let told = ["link", "nothing"].map(|n| linux::held(&dir.path().join(n)));
+
+        // Assert
+        assert_eq!(told, [None, Some(false)]);
     }
 }

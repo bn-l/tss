@@ -69,26 +69,35 @@ const CUT_OFF_AFTER: std::time::Duration = std::time::Duration::from_secs(3_600)
 /// Removes from folder `dir` the files `torn` says by name are parts of
 /// writes, once they have been left alone for an hour: a crash, or a
 /// process ended part way, cut them off, and nothing else removes them.
-/// How many bytes they held.
+/// How many bytes they held. One that can't be removed keeps none of the
+/// others, and one gone meanwhile, as another tss removes them too, is gone.
 ///
 /// # Errors
 ///
-/// If `dir` can't be read, or one of them removed.
+/// If `dir` can't be read, or some of them couldn't be removed: the first
+/// one's reason.
 pub fn remove_cut_off(dir: &Path, torn: impl Fn(&str) -> bool) -> io::Result<u64> {
-    let mut removed = 0;
+    let (mut removed, mut failed) = (0, None);
     for e in fs::read_dir(dir)?.filter_map(Result::ok) {
+        if !torn(&e.file_name().to_string_lossy()) {
+            continue;
+        }
         let Ok(meta) = e.metadata() else {
             continue;
         };
         let left_alone = meta
             .modified()
             .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > CUT_OFF_AFTER));
-        if meta.is_file() && left_alone && torn(&e.file_name().to_string_lossy()) {
-            fs::remove_file(e.path())?;
-            removed += meta.len();
+        if !meta.is_file() || !left_alone {
+            continue;
+        }
+        match fs::remove_file(e.path()) {
+            Ok(()) => removed += meta.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => failed = failed.or(Some(e)),
         }
     }
-    Ok(removed)
+    failed.map_or(Ok(removed), Err)
 }
 
 /// Sets the time `path`, a file or a folder, was last modified. Windows
@@ -119,6 +128,16 @@ pub fn set_modified(path: &Path, at: std::time::SystemTime) -> io::Result<()> {
 #[cfg(unix)]
 pub fn may_write(path: &Path) -> bool {
     rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_ok()
+}
+
+/// Whether the file at `path` is a program this process may run. Windows
+/// tells by a file's name alone, which is left to whoever asks.
+pub fn may_run(path: &Path) -> bool {
+    #[cfg(unix)]
+    let allowed = rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok();
+    #[cfg(not(unix))]
+    let allowed = true;
+    allowed && path.is_file()
 }
 
 /// A folder's mode before [`open_up`] changed it, to put back with
@@ -453,6 +472,90 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    /// Files `names` in `dir`, last written two hours ago.
+    fn left_alone(dir: &Path, names: &[&str]) {
+        let then = std::time::SystemTime::now() - 2 * CUT_OFF_AFTER;
+        for name in names {
+            fs::write(dir.join(name), b"torn").expect("a file");
+            set_modified(&dir.join(name), then).expect("its time");
+        }
+    }
+
+    #[test]
+    fn what_writes_cut_off_left_is_all_removed_though_another_tss_removes_some_of_it_first() {
+        // Arrange: three torn files, and one that isn't; the first come to
+        // is removed by another tss once it was listed.
+        let dir = tempfile::tempdir().expect("tempdir");
+        left_alone(dir.path(), &["a.torn", "b.torn", "c.torn", "kept"]);
+        let first = std::cell::Cell::new(true);
+        let torn = |name: &str| {
+            let torn = name.ends_with(".torn");
+            if torn && first.replace(false) {
+                fs::remove_file(dir.path().join(name)).expect("the other tss removes it");
+            }
+            torn
+        };
+
+        // Act
+        let removed = remove_cut_off(dir.path(), torn);
+
+        // Assert
+        assert_eq!(removed.expect("nothing went wrong"), 8);
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .expect("the folder")
+            .map(|e| e.expect("an entry").file_name())
+            .collect();
+        assert_eq!(left, ["kept"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_torn_file_that_cant_be_removed_is_told_of_and_keeps_none_of_the_others() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        // Arrange: of three, the first and the last held open, nobody else
+        // let near them.
+        let dir = tempfile::tempdir().expect("tempdir");
+        left_alone(dir.path(), &["a.torn", "b.torn", "c.torn"]);
+        let hold = |name: &str| {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(dir.path().join(name))
+                .expect("held")
+        };
+        let held = [hold("a.torn"), hold("c.torn")];
+
+        // Act
+        let removed = remove_cut_off(dir.path(), |name| name.ends_with(".torn"));
+
+        // Assert
+        assert!(removed.is_err(), "{removed:?}");
+        drop(held);
+        let there = ["a.torn", "b.torn", "c.torn"].map(|n| dir.path().join(n).exists());
+        assert_eq!(there, [true, false, true]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_may_be_run_only_if_it_is_a_file_marked_so() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Arrange: a file marked as a program, one not, and a folder.
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, mode) in [("program", 0o755), ("text", 0o644)] {
+            fs::write(dir.path().join(name), b"#!/bin/sh\n").expect("a file");
+            fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(mode)).expect("its mode");
+        }
+        fs::create_dir(dir.path().join("folder")).expect("a folder");
+
+        // Act
+        let may = ["program", "text", "folder", "nothing"].map(|n| may_run(&dir.path().join(n)));
+
+        // Assert
+        assert_eq!(may, [true, false, false, false]);
+    }
 
     #[test]
     fn ensure_parent_dir_handles_bare_filename() {
