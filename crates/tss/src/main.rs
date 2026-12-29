@@ -66,7 +66,7 @@ fn main() -> ExitCode {
     match run(&cli, &matches, &mut log) {
         Ok(code) => code,
         Err(e) => {
-            error!("{e:#}");
+            error!("{}", logging::nameless(&format!("{e:#}"), &cli));
             logging::complain(&fill(STRINGS.cli.error, &[("error", &format!("{e:#}"))]));
             ExitCode::from(2)
         }
@@ -108,10 +108,17 @@ fn run(
         settings.set(&SHOW_ONLY, ShowOnly::All);
     }
     for w in &problems.warnings {
-        warn!("{w}");
-        logging::complain(&fill(STRINGS.cli.error, &[("error", w)]));
+        warn!("{}", w.logged);
+        logging::complain(&fill(STRINGS.cli.error, &[("error", &w.said)]));
     }
-    eyre::ensure!(problems.errors.is_empty(), problems.errors.join("\n"));
+    if !problems.errors.is_empty() {
+        for e in &problems.errors {
+            error!("{}", e.logged);
+        }
+        let said: Vec<&str> = problems.errors.iter().map(|e| e.said.as_str()).collect();
+        logging::complain(&fill(STRINGS.cli.error, &[("error", &said.join("\n"))]));
+        return Ok(ExitCode::from(2));
+    }
     logging::started(matches, &settings);
     // Settings tss once had: logged, never reported as a mistake.
     for note in file.as_ref().map(ConfigFile::retired_keys).unwrap_or_default() {
@@ -220,7 +227,7 @@ fn run(
                 say_unreadable(&finished.unreadable);
             }
             Err(e) => {
-                error!("{e}");
+                error!("{}", logging::nameless(&e.to_string(), cli));
                 logging::complain(&fill(STRINGS.cli.error, &[("error", &e)]));
                 code = 2;
             }

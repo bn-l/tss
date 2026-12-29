@@ -13,8 +13,11 @@ use serde_json::Value as Json;
 use tracing::info;
 use tracing::level_filters::LevelFilter;
 use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
-use tss_config::Settings;
+use tss_config::{Locations, Settings};
+use tss_scan::names;
 use tss_strings::{STRINGS, fill};
+
+use crate::cli::Cli;
 
 /// Log lines that may wait for the log's writer thread.
 const LOG_QUEUE: usize = 1_024;
@@ -181,6 +184,55 @@ pub fn started(matches: &ArgMatches, settings: &Settings) {
 
 /// What stands in the log for a file or folder.
 const A_PATH: &str = "(a path)";
+
+/// `text`, an error said to the user, for the log: each file or folder this
+/// run names, on the command line or for its own, put as `(a path)`, and each
+/// pattern of its filter.
+pub fn nameless(text: &str, cli: &Cli) -> String {
+    let own = Locations::from_env()
+        .map(|l| [Some(l.config), Some(l.cache), Some(l.log), l.trash])
+        .unwrap_or_default();
+    let given = [&cli.config, &cli.output, &cli.input, &cli.log_file];
+    let named = own
+        .into_iter()
+        .chain(given.map(Clone::clone))
+        .flatten()
+        .chain(cli.paths())
+        .flat_map(|p| [std::path::absolute(&p).unwrap_or_default(), p])
+        // `.`, `..` and `/` name nothing.
+        .filter(|p| p.file_name().is_some())
+        .flat_map(|p| {
+            let escaped = names::escape(&names::to_bytes(p.as_os_str())).into_owned();
+            [p.display().to_string(), escaped]
+        });
+    let patterns = [&cli.include, &cli.exclude]
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p.split(',').chain([p.as_str()]))
+        .map(|p| p.trim().to_owned());
+    let mut named: Vec<String> = named.chain(patterns).filter(|n| !n.is_empty()).collect();
+    // One in another's path would leave the rest of that.
+    named.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    named.iter().fold(text.to_owned(), |text, name| unnamed(&text, name))
+}
+
+/// `text` with `name` put as `(a path)` wherever it is: one that is a single
+/// word only where it stands as one, so a folder named `a` costs no word its
+/// letters.
+fn unnamed(text: &str, name: &str) -> String {
+    let word = !name.contains(['/', '\\']);
+    let goes_on = |c: Option<char>| word && c.is_some_and(|c| c.is_alphanumeric() || "/\\._-".contains(c));
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(name) {
+        let (before, after) = (&rest[..at], &rest[at + name.len()..]);
+        out.push_str(before);
+        let part = goes_on(out.chars().next_back()) || goes_on(after.chars().next());
+        out.push_str(if part { name } else { A_PATH });
+        rest = after;
+    }
+    out + rest
+}
 
 /// Whether the value of flag `id` names files or folders, however it is
 /// written: `notes`, a folder beside the one tss runs in, no less than

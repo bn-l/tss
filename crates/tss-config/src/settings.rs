@@ -8,6 +8,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::time::Duration;
 
 use clap::parser::ValueSource;
@@ -366,11 +367,24 @@ pub static PROTECT: Setting<Paths> = Setting {
 #[derive(Debug, Default)]
 pub struct Problems {
     /// Unknown keys, and values that can't be read, the default used.
-    pub warnings: Vec<String>,
+    pub warnings: Vec<Problem>,
     /// Values that can't be read of settings that guard what may be
     /// deleted, which tss doesn't start without.
-    pub errors: Vec<String>,
+    pub errors: Vec<Problem>,
 }
+
+/// Something wrong in the config file, in words.
+#[derive(Debug)]
+pub struct Problem {
+    /// For the user: which file, and what it says there.
+    pub said: String,
+    /// For the log, which names no file or folder: neither the config file
+    /// nor what a setting, which may be one, was given.
+    pub logged: String,
+}
+
+/// What the log calls the config file.
+pub(crate) const THE_FILE: &str = "the config file";
 
 /// The settings that guard what may be deleted, by group and key: one
 /// written wrong in the config file stops tss rather than leave it at its
@@ -555,15 +569,17 @@ impl<T: Value> Defined for Setting<T> {
                     } else {
                         (STRINGS.config.bad_value, &mut problems.warnings)
                     };
-                    into.push(fill(
-                        words,
-                        &[
-                            ("at", &file.expect("read from it").path().display()),
-                            ("key", &self.key),
-                            ("group", &self.group.key()),
-                            ("error", &e),
-                        ],
-                    ));
+                    let says = |at: &dyn Display, error: &str| {
+                        let (key, group) = (self.key, self.group.key());
+                        fill(
+                            words,
+                            &[("at", at), ("key", &key), ("group", &group), ("error", &error)],
+                        )
+                    };
+                    into.push(Problem {
+                        said: says(&file.expect("read from it").path().display(), &e),
+                        logged: says(&THE_FILE, "its value can't be used"),
+                    });
                 }
             }
         }

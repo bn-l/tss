@@ -681,6 +681,14 @@ fn a_setting_that_guards_what_may_go_written_wrong_in_the_config_file_stops_tss_
         (r#"{ "protected": ["~/work"] }"#, "protected"),
         (r#"{ "scan": { "protected": ["~/work"] } }"#, "protected"),
         (r#"{ "chnages": { "protected": ["~/work"] } }"#, "chnages"),
+        (r#"{ "CHANGES": { "PROTECT": ["~/work"] } }"#, "CHANGES"),
+        // Not a group of settings at all: what it was to guard is lost.
+        (r#"{ "changes": true }"#, "changes"),
+        (r#"{ "changes": ["~/work"] }"#, "changes"),
+        (r#"{ "changes": null }"#, "changes"),
+        (r#"{ "duplicates": "paranoid" }"#, "duplicates"),
+        (r#"{ "chnages": ["~/work"] }"#, "chnages"),
+        (r#"{ "Changes": true }"#, "Changes"),
     ];
 
     for (config, key) in wrong {
@@ -2014,6 +2022,68 @@ fn the_log_names_no_file_or_folder_however_it_was_given_and_does_at_debug() {
         assert!(log.contains(want), "{want} missing from {log}");
     }
     assert!(s.log()[log.len()..].contains("secret-folder"), "nor at debug");
+}
+
+#[test]
+fn what_goes_wrong_is_logged_without_naming_a_file_or_folder_though_the_user_is_told_which() {
+    // Arrange: errors of each kind that name one, every one of them holding
+    // `secret`: a folder that isn't there, a scan that can't be read or
+    // written, patterns, and a config file with things wrong in it.
+    let s = Sandbox::new();
+    let state = s.state("secret-state");
+    fs::create_dir(&state).expect("a folder");
+    fs::write(state.join("secret-file"), b"no folder").expect("a file");
+    let config = state.join("config.json");
+    let run = |written: &str, args: &[&str]| {
+        fs::write(&config, written).expect("a config file");
+        let out = Command::new(env!("CARGO_BIN_EXE_tss"))
+            .current_dir(&state)
+            .args(["--progress", "none", "--no-watch"])
+            .args(args)
+            .env("TSS_CONFIG_PATH", &config)
+            .env("TSS_CACHE_DIR", state.join("cache"))
+            .env("TSS_LOG", s.state("tss.log"))
+            .env("TSS_TRASH_DIR", state.join("trash"))
+            .output()
+            .expect("tss runs");
+        let said = stderr(&out);
+        assert!(said.contains("secret"), "{written} {args:?} says which: {said}");
+        said
+    };
+    let whole = state.join("secret-nothing");
+    let whole = whole.to_str().expect("text");
+
+    // Act
+    for args in [
+        &["-n", "secret-nothing"][..],
+        &["-n", whole],
+        &["-n", "--input", "secret.tss"],
+        &["--output", "secret-file/secret.tss", "."],
+        &["-n", "--include", "secret[", "."],
+    ] {
+        run("{}", args);
+    }
+    for written in [
+        r#"{ "scan": { "threads": "secret" } }"#,
+        r#"{ "skan": {} }"#,
+        r#"{ "changes": { "protect": ["secret"] } }"#,
+        r#"{ "changes": { "protect": "secret" } }"#,
+        r#"{ "duplicates": { "reference": ["~/secret", 3] } }"#,
+        r#"{ "changes": true }"#,
+        r#"{ "ui": { "fps": 3 }, "skan": {} }"#,
+        "{ not json",
+    ] {
+        run(written, &["-n", "."]);
+    }
+
+    // Assert: each is logged all the same.
+    let log = s.log();
+    let named: Vec<&str> = log.lines().filter(|l| l.contains("secret")).collect();
+    assert!(named.is_empty(), "{}", named.join("\n"));
+    for want in ["\"protect\"", "no group \"skan\"", "isn't valid JSON", "\"fps\""] {
+        assert!(log.contains(want), "{want} missing from {log}");
+    }
+    assert!(log.lines().filter(|l| l.contains(" ERROR ")).count() >= 7, "{log}");
 }
 
 #[test]

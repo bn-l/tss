@@ -1,6 +1,7 @@
 //! The config file (plan, section 11.2): JSON, holding one object for each
 //! group of settings.
 
+use std::fmt::Display;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use serde_json::{Map, Value as Json};
 
 use tss_strings::{STRINGS, fill};
 
-use crate::settings::{ALL, Problems, RETIRED, Setting, guard_keys, guards};
+use crate::settings::{ALL, Problem, Problems, RETIRED, Setting, THE_FILE, guard_keys, guards};
 use crate::value::Value;
 
 /// What went wrong with the config file. Each says what caused it itself,
@@ -25,6 +26,18 @@ pub enum ConfigError {
     NotAnObject { path: PathBuf },
     #[error("{}", fill(STRINGS.config.write, &[("path", &.path.display()), ("error", .error)]))]
     Write { path: PathBuf, error: io::Error },
+}
+
+impl ConfigError {
+    /// What went wrong, for the log, which names no file.
+    pub fn logged(&self) -> String {
+        match self {
+            ConfigError::Read { error, .. } => format!("can't read {THE_FILE}: {error}"),
+            ConfigError::Json { error, .. } => format!("{THE_FILE} isn't valid JSON: {error}"),
+            ConfigError::NotAnObject { .. } => format!("{THE_FILE}, or a group in it, isn't an object"),
+            ConfigError::Write { error, .. } => format!("can't write {THE_FILE}: {error}"),
+        }
+    }
 }
 
 /// A config file, as read.
@@ -79,35 +92,51 @@ impl ConfigFile {
     /// What the file names that tss has no setting for: warned of; but
     /// one that looks meant for a setting that guards what may be deleted,
     /// put in the wrong group or misspelt, which then guards nothing, is an
-    /// error, as one of those written wrong is.
+    /// error, as one of those written wrong is; and so is a group of theirs
+    /// that is no object, whatever it was to set being lost.
     pub fn unknown_keys(&self) -> Problems {
-        let at = self.path.display();
         let mut groups: Vec<&str> = ALL.iter().map(|s| s.group().key()).collect();
         groups.dedup();
+        let holds_guards = |group: &str| {
+            ALL.iter()
+                .any(|s| s.group().key() == group && guards(s.group(), s.key()))
+        };
         let mut out = Problems::default();
-        let mut say = |said: String, guard: bool| {
-            if guard {
-                out.errors
-                    .push(fill(STRINGS.config.misplaced_guard, &[("problem", &said)]));
-            } else {
-                out.warnings.push(said);
+        // `guard`: what tss says besides, where it stops for it.
+        let mut say = |problem: &str, with: &[(&str, &dyn Display)], guard: Option<&str>| {
+            let says = |at: &dyn Display| {
+                let problem = fill(problem, &[with, &[("at", at)]].concat());
+                guard.map_or_else(|| problem.clone(), |g| fill(g, &[("problem", &problem)]))
+            };
+            let problem = Problem {
+                said: says(&self.path.display()),
+                logged: says(&THE_FILE),
+            };
+            match guard {
+                Some(_) => out.errors.push(problem),
+                None => out.warnings.push(problem),
             }
         };
+        let (misplaced, lost) = (STRINGS.config.misplaced_guard, STRINGS.config.lost_guards);
         for (group, keys) in &self.groups {
             let retired_group = RETIRED.iter().any(|(g, _)| g == group);
             if !groups.contains(&group.as_str()) && !retired_group {
-                let holds_guard = matches!(keys, Json::Object(k) if k.keys().any(|k| meant_guard(k, &[])));
+                let guard = match keys {
+                    _ if meant_guard(group, &groups) => Some(misplaced),
+                    Json::Object(k) if k.keys().any(|k| meant_guard(k, &[])) => Some(misplaced),
+                    Json::Object(_) => None,
+                    _ => closest(group, &groups).filter(|g| holds_guards(g)).map(|_| lost),
+                };
                 say(
-                    fill(
-                        STRINGS.config.no_group,
-                        &[("at", &at), ("group", group), ("nearest", &nearest(group, &groups))],
-                    ),
-                    meant_guard(group, &groups) || holds_guard,
+                    STRINGS.config.no_group,
+                    &[("group", group), ("nearest", &nearest(group, &groups))],
+                    guard,
                 );
                 continue;
             }
             let Json::Object(keys) = keys else {
-                say(fill(STRINGS.config.not_object, &[("at", &at), ("group", group)]), false);
+                let guard = holds_guards(group).then_some(lost);
+                say(STRINGS.config.not_object, &[("group", group)], guard);
                 continue;
             };
             let known: Vec<&str> = ALL
@@ -123,30 +152,23 @@ impl ConfigFile {
                         .any(|s| s.key() == c && s.group().key() == group && guards(s.group(), c))
                 }) || meant_guard(key, &known);
                 say(
-                    fill(
-                        STRINGS.config.no_setting,
-                        &[
-                            ("at", &at),
-                            ("group", group),
-                            ("key", key),
-                            ("nearest", &nearest(key, &known)),
-                        ],
-                    ),
-                    meant,
+                    STRINGS.config.no_setting,
+                    &[("group", group), ("key", key), ("nearest", &nearest(key, &known))],
+                    meant.then_some(misplaced),
                 );
             }
         }
         out
     }
 
-    /// A note for every setting the file names that tss no longer has.
+    /// A note for every setting the file names that tss no longer has, for
+    /// the log.
     pub fn retired_keys(&self) -> Vec<String> {
-        let at = self.path.display();
         RETIRED
             .iter()
             .filter(|&&(group, key)| self.value(group, key).is_some())
             .map(|(group, key)| {
-                format!("{at}: \"{key}\" in \"{group}\" is a setting tss no longer has, so it's ignored")
+                format!("{THE_FILE}: \"{key}\" in \"{group}\" is a setting tss no longer has, so it's ignored")
             })
             .collect()
     }
@@ -169,11 +191,13 @@ fn meant_guard(word: &str, names: &[&str]) -> bool {
     closest(word, &all).is_some_and(|c| guards.contains(&c))
 }
 
-/// Of `among`, the name nearest `word`, if any is near.
+/// Of `among`, the name nearest `word`, in whatever letter case, if any is
+/// near.
 fn closest<'a>(word: &str, among: &[&'a str]) -> Option<&'a str> {
+    let word = word.to_lowercase();
     among
         .iter()
-        .map(|c| (strsim::levenshtein(word, c), *c))
+        .map(|c| (strsim::levenshtein(&word, c), *c))
         .filter(|&(d, _)| d <= 3)
         .min()
         .map(|(_, c)| c)
