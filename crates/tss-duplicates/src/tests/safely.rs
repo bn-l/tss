@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::replacing::{left, pair, replacer, seen};
 use crate::Candidate;
-use crate::replace::{self, Ended, How, Refused};
+use crate::replace::{self, Ended, How, Moment, Refused};
 
 const SAVED: &[u8] = b"SAVED BY A PROGRAM";
 
@@ -148,6 +148,63 @@ fn a_program_that_opens_the_copy_just_before_it_is_replaced_still_saves_to_the_c
         );
         assert_eq!(left(dir.path()), ["copy", "original"], "{how:?}");
     }
+}
+
+#[test]
+fn what_a_program_saves_to_the_new_clone_as_the_old_copy_is_put_back_is_never_lost() {
+    for saved_after in [false, true] {
+        // Arrange
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (original, copy) = pair(dir.path());
+        let open = || OpenOptions::new().write(true).open(&copy.path).expect("open");
+        let save = |file: &File| file.write_all_at(SAVED, 100).expect("saved");
+        let (mut holds_it, mut opened) = (None, None);
+
+        // Act: one program opens the copy just before it is replaced, so
+        // it is put back; as it is, another opens the new file there, and
+        // saves to it at once, or once tss is done.
+        let result = replacer(dir.path()).replace_stepping_in(&copy, &original, How::Clone, |moment| match moment {
+            Moment::Swap => holds_it = Some(open()),
+            Moment::SwapBack => {
+                let file = open();
+                if saved_after {
+                    opened = Some(file);
+                } else {
+                    save(&file);
+                }
+            }
+        });
+        if in_place(How::Clone) || no_clones(&result) {
+            return;
+        }
+        opened.iter().for_each(save);
+
+        // Assert
+        let case = format!("saved after {saved_after}: {result:?}");
+        assert!(holds_it.is_some() && matches!(result, Err(Refused::InUse)), "{case}");
+        assert!(holds_at(&copy.path, 100, SAVED), "{case}: its save is lost");
+        assert!(!holds_at(&original.path, 100, SAVED), "{case}");
+    }
+}
+
+#[test]
+fn why_a_copy_wasnt_replaced_is_logged_without_naming_it() {
+    // Arrange: refusals whose words name a file, and others.
+    let refused = [
+        Refused::Changed("/home/me/secret".into()),
+        Refused::Failed(std::io::Error::other("can't read /home/me/secret")),
+        Refused::Failed(std::io::Error::from_raw_os_error(13)),
+        Refused::InUse,
+        Refused::NoClones,
+    ];
+
+    // Act
+    let logged = refused.each_ref().map(Refused::logged);
+
+    // Assert
+    assert!(!logged.iter().any(|l| l.contains("secret")), "{logged:?}");
+    assert!(logged[2].contains("os error 13"), "{logged:?}");
+    assert_eq!(logged[3], Refused::InUse.to_string());
 }
 
 #[test]

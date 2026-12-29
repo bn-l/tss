@@ -38,13 +38,13 @@
 
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tracing::{debug, info, warn};
-use tss_delete::{Journal, Protect, hex, unhex};
+use tss_delete::{Journal, Protect, hex, journal_path, unhex};
 use tss_os::errno::unsupported;
 use tss_os::identity::FileIdentity;
 use tss_os::snapshot::{Compared, Snapshot, same_bytes};
@@ -110,6 +110,27 @@ pub enum Refused {
     Failed(#[from] io::Error),
 }
 
+impl Refused {
+    /// Why, for the log, which names no file or folder, as
+    /// [`tss_delete::Refused::logged`] says it.
+    pub fn logged(&self) -> String {
+        match self {
+            Refused::Changed(_) => "one of the two has changed since it was read".to_owned(),
+            Refused::Failed(e) => tss_delete::logged(&e.to_string()).to_owned(),
+            why => why.to_string(),
+        }
+    }
+}
+
+/// When a test may step in, as another program would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Moment {
+    /// The new file made and compared, about to take the copy's place.
+    Swap,
+    /// The two about to be swapped back.
+    SwapBack,
+}
+
 /// Replaces copies, safely: the replacing counterpart of
 /// [`tss_delete::Deleter`].
 #[derive(Debug)]
@@ -141,18 +162,30 @@ impl Replacer {
         how: How,
         before_swap: impl FnOnce(),
     ) -> Result<(), Refused> {
-        let mut result = Err(Refused::Failed(io::Error::other("not replaced")));
         let mut before_swap = Some(before_swap);
+        self.replace_stepping_in(copy, original, how, |moment| {
+            if moment == Moment::Swap
+                && let Some(f) = before_swap.take()
+            {
+                f();
+            }
+        })
+    }
+
+    pub(crate) fn replace_stepping_in(
+        &self,
+        copy: &Candidate,
+        original: &Candidate,
+        how: How,
+        mut step_in: impl FnMut(Moment),
+    ) -> Result<(), Refused> {
+        let mut result = Err(Refused::Failed(io::Error::other("not replaced")));
         self.replace_each(
             &[(copy.clone(), original.clone())],
             how,
             &AtomicBool::new(false),
             None,
-            &mut || {
-                if let Some(f) = before_swap.take() {
-                    f();
-                }
-            },
+            &mut step_in,
             &mut |_, r| result = r,
         );
         result
@@ -176,7 +209,7 @@ impl Replacer {
         before_each: Option<&mut dyn FnMut()>,
         mut each: impl FnMut(usize, Result<(), Refused>),
     ) {
-        self.replace_each(pairs, how, stop, before_each, &mut || {}, &mut each);
+        self.replace_each(pairs, how, stop, before_each, &mut |_| {}, &mut each);
     }
 
     /// How many replacements its journal holds unfinished: cut off by a
@@ -194,10 +227,10 @@ impl Replacer {
         how: How,
         stop: &AtomicBool,
         before_each: Option<&mut dyn FnMut()>,
-        before_swap: &mut impl FnMut(),
+        step_in: &mut impl FnMut(Moment),
         each: &mut impl FnMut(usize, Result<(), Refused>),
     ) {
-        self.replace_batch(pairs, how, stop, before_each, before_swap, each);
+        self.replace_batch(pairs, how, stop, before_each, step_in, each);
         // Nothing left unfinished, most often: the journal needn't keep it.
         if let Err(e) = self.journal.tidy() {
             warn!("can't empty the journal of replaced duplicates: {e}");
@@ -210,7 +243,7 @@ impl Replacer {
         how: How,
         stop: &AtomicBool,
         mut before_each: Option<&mut dyn FnMut()>,
-        before_swap: &mut impl FnMut(),
+        step_in: &mut impl FnMut(Moment),
         each: &mut impl FnMut(usize, Result<(), Refused>),
     ) {
         // What can be refused without reading is, then the rest are written
@@ -280,13 +313,13 @@ impl Replacer {
             // Those before don't wait on what takes a while: until each is
             // looked at a last time, a program may yet open its new file.
             if before_each.is_some() || r.snap_c.len >= SETTLE_BEFORE {
-                self.settle(&mut swapped, each);
+                self.settle(&mut swapped, step_in, each);
             }
             if let Some(wait) = before_each.as_mut() {
                 wait();
             }
             if stop.load(Ordering::Relaxed) {
-                self.settle(&mut swapped, each);
+                self.settle(&mut swapped, step_in, each);
                 let called_off: Vec<u64> = std::iter::once(id).chain(pending.map(|(_, id)| id)).collect();
                 info!(files = called_off.len(), "replacing stopped: the rest left alone");
                 if let Err(e) = self.journal.cancelled(&called_off) {
@@ -294,16 +327,16 @@ impl Replacer {
                 }
                 return;
             }
-            match self.act(r, id, how, before_swap) {
+            match self.act(r, id, how, step_in) {
                 Ok(Some(s)) => swapped.push((i, s)),
                 Ok(None) => each(i, Ok(())),
                 Err(why) => each(i, Err(why)),
             }
             if swapped.first().is_some_and(|(_, s)| s.at.elapsed() >= SETTLE_EVERY) {
-                self.settle(&mut swapped, each);
+                self.settle(&mut swapped, step_in, each);
             }
         }
-        self.settle(&mut swapped, each);
+        self.settle(&mut swapped, step_in, each);
     }
 
     /// Checks what can be of `copy` and `original` without reading them:
@@ -356,7 +389,7 @@ impl Replacer {
         mut r: Ready,
         mut id: u64,
         how: How,
-        before_swap: &mut impl FnMut(),
+        step_in: &mut impl FnMut(Moment),
     ) -> Result<Option<Swapped>, Refused> {
         let mut tries = 0;
         while let Err(e) = make_raw(&r.temp, &r.original, how) {
@@ -370,7 +403,7 @@ impl Replacer {
                 .journal
                 .intend(intent_paths(&r.copy, &r.original, &r.temp, how, r.snap_c.identity))?;
         }
-        match r.put(how, before_swap) {
+        match r.put(how, step_in) {
             Ok(Put::Swapped { made, at }) => Ok(Some(Swapped {
                 copy: r.copy,
                 temp: r.temp,
@@ -394,8 +427,15 @@ impl Replacer {
     /// Ends each of `swapped`, its new file in its place and the old copy
     /// under the temporary name. Nothing can open the old copy by its path
     /// any more, so who may write to it now is all who ever will: held by no
-    /// one, and as it was compared, it is removed. Else it is put back.
-    fn settle(&self, swapped: &mut Vec<(usize, Swapped)>, each: &mut impl FnMut(usize, Result<(), Refused>)) {
+    /// one, and as it was compared, it is removed. Else it is put back, and
+    /// the new file is looked at the same way in its turn: a program may have
+    /// opened it while it was at the copy's path.
+    fn settle(
+        &self,
+        swapped: &mut Vec<(usize, Swapped)>,
+        step_in: &mut impl FnMut(Moment),
+        each: &mut impl FnMut(usize, Result<(), Refused>),
+    ) {
         let Some(since) = swapped.iter().map(|(_, s)| s.at).max() else {
             return;
         };
@@ -404,6 +444,8 @@ impl Replacer {
             .flat_map(|(_, s)| [(&*s.temp, s.was.identity), (&*s.copy, s.made.identity)])
             .collect();
         let held = writers::held(&asked, since);
+        // What came of each is told at the end, in their order.
+        let (mut ended, mut put_back) = (Vec::with_capacity(swapped.len()), Vec::new());
         for ((i, s), held) in swapped.drain(..).zip(held.chunks(2)) {
             // Linked to an original in use, the next change to that would be
             // the copy's too.
@@ -416,24 +458,37 @@ impl Replacer {
             };
             let Some(why) = why else {
                 self.done(s.id, s.how, &s.copy);
-                each(i, Ok(()));
+                ended.push((i, Ok(())));
                 continue;
             };
-            // The new file is put aside only while it is the one tss made and
-            // holds nothing of its own; a link's writes are its original's,
-            // which stays.
-            let made = |path: &Path| tss_os::identity::from_path_nofollow(path).is_ok_and(|id| id == s.made.identity);
-            let own = match s.how {
-                How::Clone => held[1] || !as_compared(&s.copy, s.made),
-                How::Link => !made(&s.copy),
-            };
+            ended.push((i, Err(why)));
+            let own = held[1] && s.how == How::Clone || !s.as_made(&s.copy);
+            step_in(Moment::SwapBack);
             let back = (!own).then(|| tss_os::fs::swap(&s.temp, &s.copy));
-            if matches!(back, Some(Ok(true))) && made(&s.temp) {
+            put_back.push((s, back));
+        }
+        // Nothing can open a new file put aside by its path any more either.
+        let aside: Vec<(&Path, FileIdentity)> = put_back
+            .iter()
+            .filter(|(s, _)| s.how == How::Clone)
+            .map(|(s, _)| (&*s.temp, s.made.identity))
+            .collect();
+        let held = if aside.is_empty() {
+            Vec::new()
+        } else {
+            writers::held(&aside, Instant::now())
+        };
+        let mut held = held.into_iter();
+        for (s, back) in &put_back {
+            let held = s.how == How::Clone && held.next() == Some(true);
+            let swapped_back = matches!(back, Some(Ok(true)));
+            if swapped_back && !held && s.as_made(&s.temp) {
                 self.undo(&s.temp, s.id);
             } else {
-                // Another program put a file of its own at the path as the
-                // two were swapped back: it goes back there.
-                let theirs = matches!(back, Some(Ok(true))).then(|| tss_os::fs::swap(&s.temp, &s.copy));
+                // Another program put a file of its own at the path, or
+                // wrote to the new one, as the two were swapped back: that
+                // goes back there.
+                let theirs = swapped_back.then(|| tss_os::fs::swap(&s.temp, &s.copy));
                 warn!(
                     ?back,
                     ?theirs,
@@ -441,7 +496,9 @@ impl Replacer {
                 );
                 debug!(kept = %s.temp.display(), "a copy in use was replaced");
             }
-            each(i, Err(why));
+        }
+        for (i, result) in ended {
+            each(i, result);
         }
     }
 
@@ -511,10 +568,22 @@ struct Swapped {
     at: Instant,
 }
 
+impl Swapped {
+    /// Whether the file at `path` is the new one tss made, and holds nothing
+    /// of its own: a clone is as it was compared. What is written to a link
+    /// is its original's, which stays.
+    fn as_made(&self, path: &Path) -> bool {
+        match self.how {
+            How::Clone => as_compared(path, self.made),
+            How::Link => tss_os::identity::from_path_nofollow(path).is_ok_and(|id| id == self.made.identity),
+        }
+    }
+}
+
 impl Ready {
     /// Has the new file, just made, carry what the copy does, compares the
     /// two, and puts it in the copy's place.
-    fn put(&self, how: How, before_swap: &mut impl FnMut()) -> Result<Put, Refused> {
+    fn put(&self, how: How, step_in: &mut impl FnMut(Moment)) -> Result<Put, Refused> {
         let Ready {
             copy, original, temp, ..
         } = self;
@@ -532,7 +601,7 @@ impl Ready {
             Compared::Changed(path) if path == temp => return Err(changed(original)),
             Compared::Differ | Compared::Changed(_) => return Err(changed(copy)),
         }
-        before_swap();
+        step_in(Moment::Swap);
         let still_alike = || {
             if Snapshot::at(copy)? != Some(self.snap_c) {
                 return Err(changed(copy));
@@ -671,17 +740,6 @@ fn was(r: &serde_json::Value) -> Option<FileIdentity> {
         device: r["was"]["device"].as_u64()?,
         inode: r["was"]["inode"].as_str()?.parse().ok()?,
     })
-}
-
-fn journal_path(path: &Path) -> PathBuf {
-    let has_dots = path
-        .components()
-        .any(|c| matches!(c, Component::CurDir | Component::ParentDir));
-    if path.is_absolute() && !has_dots {
-        path.to_owned()
-    } else {
-        std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
-    }
 }
 
 /// Creates the raw clone or hard link at `temp` (without yet applying metadata).

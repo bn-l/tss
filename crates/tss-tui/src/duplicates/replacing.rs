@@ -323,8 +323,8 @@ pub fn poll(app: &mut App) -> bool {
                     Err(why) => {
                         r.refused += 1;
                         let name = names::escape(&r.plan.pairs[i].0.name).into_owned();
-                        warn!("not replaced: {why}");
-                        debug!(path = %r.plan.pairs[i].0.path.display(), "not replaced");
+                        warn!("not replaced: {}", why.logged());
+                        debug!(path = %r.plan.pairs[i].0.path.display(), "not replaced: {why}");
                         let said = tss_strings::fill(app.words.replace.refused, &[("name", &name), ("why", &why)]);
                         app.say(said);
                     }
