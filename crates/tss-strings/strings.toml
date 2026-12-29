@@ -155,6 +155,9 @@ rescanning_many = "scanning {count} folders again"
 nothing_to_rescan = "nothing chosen to scan again"
 # `i` in a window too narrow for the panel beside the list.
 info_narrow = "the info panel needs a window more than 80 columns wide"
+# `[` and `]` with it closed; and with nothing more that way.
+info_closed = "[ and ] scroll the info panel: i opens it"
+info_end = "nothing more that way"
 # `Esc` with nothing open: the marks it cleared, or that there were none.
 marks_cleared = "cleared {count} mark{s}"
 no_marks = "nothing is marked"
@@ -200,6 +203,15 @@ no_match = "No key matches “{query}”."
 # Along the bottom, when the list is longer than the box.
 position = "lines {from}–{to} of {total}, ↑↓ to scroll"
 
+# What a window can't hold scrolls. After an arrow up or down: how many
+# lines more there are that way. In the dialogs, after that, what scrolls
+# them; and in a window too small for the whole question, where the first
+# key would be, until its end has been shown.
+[scroll]
+more = "{count} more"
+keys = "↑↓ or j k to scroll"
+read_on = "scroll down to answer"
+
 # What each key does: the help lists these, and `cargo xtask hotkeys`
 # writes them into hotkeys.md.
 [keys]
@@ -230,6 +242,7 @@ clear_filter = "Clear the filter."
 errors_open = "Show errors and warnings."
 queue_open = "Show the delete or replace under way and those waiting their turn."
 info = "Show or hide the info panel, in a window more than 80 columns wide."
+info_scroll = "Scroll the info panel half a page, when it holds more than fits. In Smart, with the panel closed, scroll the text under the list."
 dismiss = "Close the info panel. If it isn't open, clear all marks across all tabs."
 rescan = "Rescan the selected folder, or the folder of the selected item. On a group's line in Smart or Duplicates, rescan the folders of all its items."
 shell = "Open a shell in the current folder."
@@ -245,6 +258,8 @@ click_tab_does = "Switch to it."
 click_path = "click a folder in the path"
 click_path_does = "Go to that folder."
 click_unreadable = "click the unreadable count"
+wheel = "the wheel"
+wheel_does = "Move up or down the list, or scroll what is open over it. Over the info panel, scroll that."
 click = "click"
 double_click = "double-click"
 # The ncdu tab; `copy` and `copy_folder` are for every tab, and
@@ -317,6 +332,7 @@ keep_copy = "Keep the selected copy as the original for this session. Reference 
 # The help itself.
 scroll_line = "Scroll a line."
 scroll_page = "Scroll a page."
+scroll_half_page = "Scroll half a page."
 top_bottom = "Go to the top or bottom."
 help_esc = "Clear the search. If the search is empty, close help."
 help_note = "Type to filter shortcuts by key or description. `Backspace` deletes one character. `Ctrl-Backspace`, `⌘Backspace` or `Ctrl-u` clears the search."
@@ -368,6 +384,9 @@ compressed = "stored compressed: uses less disk"
 dataless = "in iCloud only: uses no disk here"
 folded = "folded by the memory limit: open to rescan"
 scanning = "still being scanned"
+# On its bottom edge, and over the text under Smart's list, after how many
+# more lines there are: what scrolls it.
+scroll = "[ ] to scroll"
 
 # Deleting: the dialog `d` (to the Trash) and `D` (for good) open, and what
 # the status bar says once it's done.
@@ -400,8 +419,6 @@ keys_permanent = [
     "`D` again",
     "`esc` keep",
 ]
-# After the names listed, when there are more than fit.
-more = "and {count} more"
 # Under the names: what it frees, and what to know.
 frees = "This frees {size}"
 frees_later = "This frees {size} once the Trash is emptied"
@@ -430,12 +447,11 @@ cant_check = "can't check what to delete: {error}"
 cant_start = "can't start deleting: {error}"
 
 # The delete and replace dialogs, where their first key would be while
-# they can't take it yet: the items still being checked on disk, the
-# folders they're in changing, or the window too short to show all of it.
+# they can't take it yet: the items still being checked on disk, or the
+# folders they're in changing.
 [dialog]
 checking = "checking them on disk…"
 settling = "waiting for the folders to settle…"
-too_short = "make the window taller to answer"
 
 # The dialog `q` opens while a delete or replace runs.
 [quit]

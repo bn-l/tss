@@ -151,8 +151,7 @@ pub fn ask(app: &mut App, plan: Option<Plan>) {
     }
     match plan {
         Some(plan) if !plan.pairs.is_empty() => {
-            app.dialog_seen.set(false);
-            app.overlay = Some(Overlay::Replace(plan));
+            app.open_dialog(Overlay::Replace(plan));
         }
         _ => app.say(w.nothing),
     }
@@ -170,7 +169,10 @@ pub fn key(app: &mut App, k: KeyEvent) {
             app.overlay = None;
             crate::queued::start_or_queue(app, crate::queued::Queued::Replace(plan));
         }
-        _ => {}
+        Some(action) => {
+            app.scroll.act(action);
+        }
+        None => {}
     }
 }
 
@@ -467,14 +469,13 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, plan: &Plan) {
     let th = &app.theme;
     let w = &app.words.replace;
     let outer = 66.min(area.width.saturating_sub(4));
-    let width = outer.saturating_sub(6);
+    let width = panes::Dialog::inside(outer);
+    let ink = |colour| Ink::new(colour, th.panel);
     let demo = app.changes.as_ref().is_some_and(|c| c.replacer.is_none());
     let (title, about) = match plan.how {
         How::Clone => (w.title_clone, w.about_clone),
         How::Link => (w.title_link, w.about_link),
     };
-    let folders = where_(plan).len();
-    let mut lines: Vec<(String, Ink)> = Vec::new();
     let question = match plan.how {
         How::Clone => w.question_clone,
         How::Link => w.question_link,
@@ -485,35 +486,29 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, plan: &Plan) {
         &[
             ("count", &plan.pairs.len()),
             ("size", &text::size(size)),
-            ("folders", &folders),
+            ("folders", &where_(plan).len()),
         ],
     );
-    for l in text::wrap(&question, usize::from(width)) {
-        lines.push((l, Ink::new(th.text, th.panel).bold()));
-    }
     let frees = tss_strings::fill(w.frees, &[("size", &text::size(plan.frees))]);
-    lines.push((frees, Ink::new(th.dim, th.panel)));
-    lines.push((String::new(), Ink::new(th.dim, th.panel)));
-    for para in [about, w.checked] {
-        for l in text::wrap(para, usize::from(width)) {
-            lines.push((l, Ink::new(th.text, th.panel)));
-        }
-    }
+    let mut asks: panes::Lines = panes::lines(&question, width, ink(th.text).bold()).collect();
+    asks.extend(panes::lines(&frees, width, ink(th.dim)));
+    let mut about: panes::Lines = [about, w.checked]
+        .into_iter()
+        .flat_map(|para| panes::lines(para, width, ink(th.text)))
+        .collect();
     if demo {
-        for l in text::wrap(app.words.delete.demo, usize::from(width)) {
-            lines.push((l, Ink::new(th.warn, th.panel)));
-        }
+        about.extend(panes::lines(app.words.delete.demo, width, ink(th.warn)));
     }
-    let whole = panes::Dialog {
+    panes::Dialog {
         title,
         width: outer,
         border: th.accent,
-        lines: &lines,
+        asks,
+        about: about.len(),
+        line: &|i| about[i].clone(),
+        step: Vec::new(),
         keys: w.keys,
         waiting: app.mutating_at(&plan.items()).then_some(app.words.dialog.settling),
-        too_short: app.words.dialog.too_short,
     }
-    .draw(th, buf, area);
-    // Drawn whole: what it asks is on screen, so a key may confirm it.
-    app.dialog_seen.set(whole);
+    .draw(app, buf, area);
 }

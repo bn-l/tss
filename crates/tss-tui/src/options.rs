@@ -10,9 +10,9 @@ use tss_config::settings::{NCDU_BARS, THEME};
 use tss_config::{ColourScheme, NcduBars};
 
 use crate::app::{App, Overlay};
-use crate::color::Rgb;
 use crate::keys::Action;
 use crate::panes;
+use crate::text;
 use crate::theme::{Look, Palette};
 use crate::ui::{self, Ink};
 
@@ -133,83 +133,89 @@ pub fn key(app: &mut App, row: usize, action: Option<Action>) {
     app.overlay = Some(Overlay::Options { row });
 }
 
+/// One line of the drawer.
+#[derive(Clone, Copy)]
+enum Line {
+    Gap,
+    Section(&'static str),
+    /// The name, then the choices, of this one of the settings shown.
+    Name(usize),
+    Choices(usize),
+}
+
 /// Draws the options over `area`, the cursor on `row`.
 pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
     let th = &app.theme;
     let shown = Choice::shown(app);
-    let Some(&chosen) = shown.get(row.min(shown.len().saturating_sub(1))) else {
+    let cursor = row.min(shown.len().saturating_sub(1));
+    let Some(&chosen) = shown.get(cursor) else {
         return;
     };
-    let cursor = row.min(shown.len() - 1);
-    let inner = panes::drawer(th, buf, area, WIDTH, app.words.options.title);
-    let x0 = inner.x + panes::INDENT;
-    let limit = panes::foot_top(inner, chosen.about(app));
-    // Each setting takes its name, its choices and a gap.
-    const ROWS: u16 = 3;
-    let first = first_shown(app, &shown, cursor, limit.saturating_sub(inner.y) + 1);
-    let mut y = inner.y;
-    let mut section = "";
-    for (i, &c) in shown.iter().enumerate().skip(first) {
-        let heading = if c.section(app) != section { 2 } else { 0 };
-        if y + heading + ROWS - 1 > limit {
-            break;
-        }
-        if c.section(app) != section {
-            section = c.section(app);
-            y += 1;
-            panes::section(th, buf, inner.x, y, section, inner.width);
-            y += 1;
-        }
-        let on = i == cursor;
-        let bg = if on {
-            panes::pointer(th, buf, inner, y)
-        } else {
-            th.panel
-        };
-        let label = if on {
-            Ink::new(th.text, bg).bold()
-        } else {
-            Ink::new(th.text, bg)
-        };
-        ui::put(buf, x0, y, c.label(app), inner.right().saturating_sub(x0), label);
-        y += 1;
-        pills(
-            app,
-            buf,
-            Rect::new(x0, y, inner.right().saturating_sub(x0), 1),
-            c,
-            on,
-            bg,
-        );
-        y += 2;
-    }
-    panes::foot(th, buf, inner, chosen.about(app), app.words.options.keys);
-}
-
-/// The first of `shown` to draw, so the cursor's fits in `room` rows.
-fn first_shown(app: &App, shown: &[Choice], cursor: usize, room: u16) -> usize {
-    let height = |first: usize| -> u16 {
-        (first..=cursor)
-            .map(|i| {
-                let new_section = i == first || shown[i - 1].section(app) != shown[i].section(app);
-                3 + if new_section { 2 } else { 0 }
-            })
-            .sum()
+    let (inner, edge) = panes::drawer(th, buf, area, WIDTH, app.words.options.title);
+    let foot = panes::Foot {
+        about: chosen.about(app),
+        keys: app.words.options.keys,
+        ..panes::Foot::default()
     };
-    (0..=cursor).find(|&f| height(f) <= room).unwrap_or(cursor)
+    let space = foot.draw(th, buf, inner, 2);
+    let rows = panes::rows_in(space);
+    let mut lines = Vec::new();
+    // The chosen one's, with its section's name where that is just above.
+    let mut kept = 0..0;
+    for (i, c) in shown.iter().enumerate() {
+        if i > 0 {
+            lines.push(Line::Gap);
+        }
+        let mut from = lines.len();
+        if i == 0 || shown[i - 1].section(app) != c.section(app) {
+            lines.push(Line::Section(c.section(app)));
+        }
+        if usize::from(rows.height) < lines.len() + 2 - from {
+            from = lines.len();
+        }
+        lines.extend([Line::Name(i), Line::Choices(i)]);
+        if i == cursor {
+            kept = from..lines.len();
+        }
+    }
+    let seen = app.scroll.following(kept, lines.len(), usize::from(rows.height));
+    let x = inner.x + panes::INDENT;
+    let room = inner.right().saturating_sub(x);
+    for (y, &line) in (rows.y..).zip(&lines[seen.clone()]) {
+        match line {
+            Line::Gap => {}
+            Line::Section(name) => panes::section(th, buf, inner.x, y, name, inner.width),
+            Line::Name(i) if i == cursor => {
+                let ink = Ink::new(th.text, panes::pointer(th, buf, inner, y)).bold();
+                ui::put(buf, x, y, shown[i].label(app), room, ink);
+            }
+            Line::Name(i) => {
+                ui::put(buf, x, y, shown[i].label(app), room, Ink::new(th.text, th.panel));
+            }
+            Line::Choices(i) => pills(app, buf, Rect::new(x, y, room, 1), shown[i], i == cursor),
+        }
+    }
+    panes::more(app, buf, space, edge, &seen, lines.len(), "");
 }
 
-/// A setting's choices on pills along `r`, the one in force lit.
-fn pills(app: &App, buf: &mut Buffer, r: Rect, c: Choice, on: bool, bg: Rgb) {
+/// A setting's choices on pills along `r`, the one in force lit; where they
+/// don't all fit, that one alone.
+fn pills(app: &App, buf: &mut Buffer, r: Rect, c: Choice, on: bool) {
     let th = &app.theme;
-    let current = c.current(app);
+    let (choices, current) = (c.choices(app), c.current(app));
+    let lit = if on {
+        Ink::new(th.accent_text, th.accent).bold()
+    } else {
+        Ink::new(th.text, th.chrome_hi)
+    };
+    let wide = choices.iter().map(|c| text::width(c) + 3).sum::<usize>() - 1;
+    if wide > usize::from(r.width) {
+        ui::put(buf, r.x, r.y, &format!("‹ {} ›", choices[current]), r.width, lit);
+        return;
+    }
     let mut x = r.x;
-    for (j, choice) in c.choices(app).iter().enumerate() {
-        let ink = match (j == current, on) {
-            (true, true) => Ink::new(th.accent_text, th.accent).bold(),
-            (true, false) => Ink::new(th.text, th.chrome_hi),
-            (false, _) => Ink::new(th.dim, bg),
-        };
+    for (j, choice) in choices.iter().enumerate() {
+        let ink = if j == current { lit } else { Ink::new(th.dim, th.panel) };
         x = ui::put(buf, x, r.y, &format!(" {choice} "), r.right().saturating_sub(x), ink) + 1;
     }
 }

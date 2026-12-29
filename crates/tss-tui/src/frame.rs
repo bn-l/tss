@@ -50,14 +50,15 @@ fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
         return;
     }
     app.regions.list = None;
+    app.regions.info = None;
     jobs::timed("frame: tab bar", || {
         tab_bar(app, buf, Rect::new(area.x, area.y, area.width, 1))
     });
     let crumbs = jobs::timed("frame: breadcrumb", || {
         breadcrumb(app, buf, Rect::new(area.x, area.y + 1, area.width, 2))
     });
-    jobs::timed("frame: status bar", || {
-        status_bar(app, buf, Rect::new(area.x, area.bottom() - 1, area.width, 1));
+    let unsaid = jobs::timed("frame: status bar", || {
+        status_bar(app, buf, Rect::new(area.x, area.bottom() - 1, area.width, 1))
     });
     let top = 1 + crumbs;
     let mut body = Rect::new(area.x, area.y + top, area.width, area.height.saturating_sub(top + 1));
@@ -65,6 +66,7 @@ fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
         let w = 44.min(body.width / 3);
         let panel = Rect::new(body.right() - w, body.y, w, body.height);
         body.width -= w;
+        app.regions.info = Some(panel);
         jobs::timed("frame: info", || info::draw(app, buf, panel));
     }
     match app.tab {
@@ -76,6 +78,17 @@ fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
         // Every overlay dims the tab behind it, so it stands forward.
         let tab = Rect::new(area.x, area.y + 1, area.width, area.height.saturating_sub(2));
         panes::dim(buf, tab, th.bg, 0.5);
+    }
+    // A message the status bar has no room for, whole, just above it.
+    if let Some(said) = unsaid {
+        let lines = text::wrap(&said, usize::from(area.width - 2));
+        let lines = text::cut(lines, usize::from(area.height / 2));
+        let top = area.bottom() - 1 - lines.len() as u16;
+        ui::fill(buf, Rect::new(area.x, top, area.width, lines.len() as u16), th.chrome);
+        for (y, line) in (top..).zip(&lines) {
+            let ink = Ink::new(th.accent, th.chrome).bold();
+            ui::put(buf, area.x + 1, y, line, area.width - 2, ink);
+        }
     }
     match app.overlay.clone() {
         Some(Overlay::Help { scroll, search }) => help::draw(app, buf, area, scroll, &search),
@@ -142,8 +155,9 @@ fn tab_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
 /// The path to the folder on screen, each folder clickable, and at the
 /// right the folder's size, with the filter on. On one of `r`'s two lines
 /// while both fit, the size shortened if it must be; else the size goes on
-/// the second, so the path is never cut short or drawn over. Returns how
-/// many lines it took.
+/// the second, so the path is never drawn over; one too long for its line
+/// leaves out folders near the top ([`crumbs`]). Returns how many lines it
+/// took.
 fn breadcrumb(app: &mut App, buf: &mut Buffer, r: Rect) -> u16 {
     let th = app.theme.clone();
     let words = app.words;
@@ -163,13 +177,16 @@ fn breadcrumb(app: &mut App, buf: &mut Buffer, r: Rect) -> u16 {
         (full, 1)
     } else if fits(&tight) {
         (tight, 1)
-    } else {
+    } else if text::width(&full) + 2 <= usize::from(r.width) {
         (full, 2)
+    } else {
+        (tight, 2)
     };
     ui::fill(buf, Rect { height: rows, ..r }, th.bg);
     let mut x = r.x + 1;
-    for (i, (&d, name)) in path.iter().zip(&names).enumerate() {
-        let last = i + 1 == path.len();
+    let shown = crumbs(&names, usize::from(r.width.saturating_sub(2)));
+    for (i, (at, name)) in shown.iter().enumerate() {
+        let last = i + 1 == shown.len();
         let ink = if last {
             Ink::new(th.text, th.bg).bold()
         } else {
@@ -177,7 +194,7 @@ fn breadcrumb(app: &mut App, buf: &mut Buffer, r: Rect) -> u16 {
         };
         let start = x;
         x = ui::put(buf, x, r.y, name, r.right().saturating_sub(x + 1), ink);
-        app.regions.crumbs.push((start, x, d));
+        app.regions.crumbs.push((start, x, path[*at]));
         if !last {
             x = ui::put(buf, x, r.y, " › ", 3, Ink::new(th.faint, th.bg));
         }
@@ -201,6 +218,38 @@ fn breadcrumb(app: &mut App, buf: &mut Buffer, r: Rect) -> u16 {
         ui::put_right(buf, start.saturating_sub(3), y, &what, Ink::new(th.accent, th.bg));
     }
     rows
+}
+
+/// The folders of a path to show in `room` columns: where each is among
+/// `names`, and what it is called. All of them, where they fit; else those
+/// after the top one give way to a `…`, which stands for the last of them;
+/// then the top one too. The last keeps its name, cut in its middle only
+/// where there is no room for it alone.
+fn crumbs(names: &[impl AsRef<str>], room: usize) -> Vec<(usize, String)> {
+    let named = |i: usize| (i, names[i].as_ref().to_owned());
+    let left_out = |i: usize| (i, "…".to_owned());
+    let fits = |shown: &[(usize, String)]| {
+        let wide: usize = shown.iter().map(|(_, name)| text::width(name) + 3).sum();
+        wide <= room + 3
+    };
+    let all: Vec<_> = (0..names.len()).map(named).collect();
+    let Some(last) = names.len().checked_sub(1).filter(|_| !fits(&all)) else {
+        return all;
+    };
+    for top in [vec![named(0)], Vec::new()] {
+        for from in top.len() + 1..=last {
+            let mut shown = top.clone();
+            shown.push(left_out(from - 1));
+            shown.extend((from..=last).map(named));
+            if fits(&shown) {
+                return shown;
+            }
+        }
+    }
+    let above = last.checked_sub(1).map(left_out);
+    let room = if above.is_some() { room.saturating_sub(4) } else { room };
+    let name = text::truncate_middle(names[last].as_ref(), room);
+    above.into_iter().chain([(last, name)]).collect()
 }
 
 /// What the folder on screen holds, and its share of the folder scanned,
@@ -243,33 +292,49 @@ fn folder_size(app: &App, tree: &Tree, tight: bool) -> String {
 
 /// A delete's or replace's progress or outcome, else the scan's progress
 /// or the item count; then a passing message, what couldn't be read, and
-/// the tab's main keys.
-fn status_bar(app: &mut App, buf: &mut Buffer, r: Rect) {
+/// the tab's main keys. Returns the message, if there was no room for it.
+fn status_bar(app: &mut App, buf: &mut Buffer, r: Rect) -> Option<String> {
     let mut unreadable = None;
-    status_bar_text(app, buf, r, &mut unreadable);
+    let unsaid = status_bar_text(app, buf, r, &mut unreadable);
     app.regions.unreadable = unreadable.map(|(a, b)| (a, b, r.y));
+    unsaid
 }
 
-fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option<(u16, u16)>) {
+fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option<(u16, u16)>) -> Option<String> {
     let th = &app.theme;
     let words = app.words;
     ui::fill(buf, r, th.chrome);
     let mut x = r.x + 1;
+    // What is under way or done may have the whole bar, with nothing to say
+    // beside it.
+    let first = match app.message() {
+        Some(_) => r.width / 2,
+        None => r.width - 2,
+    };
+    // A figure is shown whole or not at all.
+    let also = |buf: &mut Buffer, x: u16, said: &str, ink: Ink| {
+        let room = r.right().saturating_sub(x + 2);
+        if text::width(said) > usize::from(room) {
+            return x;
+        }
+        ui::put(buf, x + 2, r.y, said, room, ink)
+    };
+    let mut unsaid = None;
     if let Some(job) = app.job() {
         // A delete or replace: how far it has got, or what it did.
-        x = ui::put(buf, x, r.y, &job, r.width / 2, Ink::new(th.accent, th.chrome).bold());
+        x = ui::put(buf, x, r.y, &job, first, Ink::new(th.accent, th.chrome).bold());
     } else if app.smart.rechecking() {
         // The marked items checked again before the dialog opens: as long
         // as git and the process list take.
         let s = format!("{} {}", ui::spinner(app.now, th.ascii), words.smart.checking);
-        x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.accent, th.chrome).bold());
+        x = ui::put(buf, x, r.y, &s, first, Ink::new(th.accent, th.chrome).bold());
     } else if let Some(opening) = app.still_opening() {
         let s = match opening {
             crate::app::Opening::Scan => words.status.opening,
             crate::app::Opening::Saved => words.status.opening_saved,
             crate::app::Opening::Folders => words.status.opening_files,
         };
-        x = ui::put(buf, x, r.y, s, r.width / 2, Ink::new(th.warn, th.chrome).bold());
+        x = ui::put(buf, x, r.y, s, first, Ink::new(th.warn, th.chrome).bold());
     } else if let Some(catch_up) = app.catch_up() {
         let age = text::ago(tss_os::time::unix_now() - catch_up.since);
         let s = if catch_up.folders == 0 {
@@ -280,7 +345,7 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
                 &[("age", &age), ("count", &text::count(catch_up.folders as u64))],
             )
         };
-        x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.warn, th.chrome).bold());
+        x = ui::put(buf, x, r.y, &s, first, Ink::new(th.warn, th.chrome).bold());
     } else if app.scanning_shown() {
         // Behind the tree on screen, the fresh scan of everything's progress.
         let p = app.incoming.as_ref().unwrap_or(&app.engine).progress();
@@ -296,23 +361,20 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
             words.status.scanning,
             &[("percent", &percent), ("rate", &rate), ("items", &items)],
         );
-        x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.warn, th.chrome).bold());
+        x = ui::put(buf, x, r.y, &s, first, Ink::new(th.warn, th.chrome).bold());
     } else {
         let items = app.engine.tree().map_or(0, |t| t.totals(DirId::ROOT).items);
         let s = tss_strings::fill(words.status.items, &[("count", &text::count(items))]);
-        x = ui::put(buf, x, r.y, &s, r.width / 2, Ink::new(th.dim, th.chrome));
+        x = ui::put(buf, x, r.y, &s, first, Ink::new(th.dim, th.chrome));
     }
     // What a key did, or why it couldn't: where the eye starts, not after
     // every figure.
     if let Some(m) = app.message() {
-        x = ui::put(
-            buf,
-            x + 2,
-            r.y,
-            m,
-            r.right().saturating_sub(x + 2),
-            Ink::new(th.accent, th.chrome).bold(),
-        );
+        let after = also(buf, x, m, Ink::new(th.accent, th.chrome).bold());
+        if after == x {
+            unsaid = Some(m.to_owned());
+        }
+        x = after;
     }
     // What is marked, on every tab: what `d` would take.
     if let Some((count, size)) = app.marked() {
@@ -325,11 +387,11 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
     let free = app.tree().and_then(|t| app.space.free(t.dir_device(app.cwd)));
     if let Some(bytes) = free {
         let s = tss_strings::fill(words.status.available, &[("size", &text::size(bytes))]);
-        x = ui::put(buf, x + 2, r.y, &s, 20, Ink::new(th.dim, th.chrome));
+        x = also(buf, x, &s, Ink::new(th.dim, th.chrome));
     }
     if let Some(usage) = app.telemetry.usage() {
         let s = tss_strings::fill(words.status.memory, &[("size", &text::size(usage.footprint))]);
-        x = ui::put(buf, x + 2, r.y, &s, 20, Ink::new(th.faint, th.chrome));
+        x = also(buf, x, &s, Ink::new(th.faint, th.chrome));
     }
     // The engine scanning: behind a cached tree, the fresh scan's.
     if app.incoming.as_ref().unwrap_or(&app.engine).over_limit() {
@@ -348,7 +410,7 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
             tss_watch::Reach::Whole => (words.status.live, th.good),
             tss_watch::Reach::Followed => (words.status.live_here, th.good),
         };
-        x = ui::put(buf, x + 2, r.y, live, 36, Ink::new(ink, th.chrome));
+        x = also(buf, x, live, Ink::new(ink, th.chrome));
     }
     let unread = app.engine.progress().unreadable;
     if unread > 0 {
@@ -390,4 +452,5 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
             hx = ui::put(buf, hx, r.y, &format!(" {v}  "), 12, Ink::new(th.faint, th.chrome));
         }
     }
+    unsaid
 }

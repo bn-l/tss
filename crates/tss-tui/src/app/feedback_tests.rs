@@ -393,7 +393,7 @@ fn a_dialog_that_cant_take_y_yet_says_why_where_y_would_be_and_y_does_nothing() 
     app.selected = Some(Item::file(DirId::ROOT, b"old.bin"));
 
     // Act: d, and the dialog drawn before the pass that takes in what was
-    // checked on disk; y then; and the dialog in a window too short for it.
+    // checked on disk; y then; and once it can take it, in a short window.
     app.handle(&Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)));
     let mut buf = Buffer::empty(AREA);
     crate::frame::render(&mut app, &mut buf, AREA);
@@ -413,7 +413,7 @@ fn a_dialog_that_cant_take_y_yet_says_why_where_y_would_be_and_y_does_nothing() 
     assert!(still_asking, "y answered a dialog still checking");
     assert!(!ready.contains(words.checking) && ready.contains(" y "), "{ready}");
     assert!(
-        cut.contains(words.too_short),
+        cut.contains(" y ") && app.dialog_seen.get(),
         "{}",
         crate::testing::screen_rows(&buf).join("\n")
     );

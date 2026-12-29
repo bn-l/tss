@@ -496,27 +496,68 @@ pub fn paste(app: &mut App, row: usize, text: &str) -> bool {
     true
 }
 
+/// One line of the drawer.
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Gap,
+    Row(Row),
+    /// How much the filter lets through.
+    Passing,
+}
+
+/// The drawer's lines: a gap before the names, before the size, and before
+/// what passes.
+const LINES: [Line; 9] = [
+    Line::Row(Row::Type),
+    Line::Gap,
+    Line::Row(Row::Include),
+    Line::Row(Row::Exclude),
+    Line::Gap,
+    Line::Row(Row::Larger),
+    Line::Row(Row::Older),
+    Line::Gap,
+    Line::Passing,
+];
+
 /// Draws the drawer over `area`, the cursor on `row`.
 pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
     let th = &app.theme;
     let w = &app.words.filter;
     let row = row.min(ROWS.len() - 1);
-    let inner = panes::drawer(th, buf, area, WIDTH, w.title);
-    let x0 = inner.x + panes::INDENT;
-    let vx = x0 + LABELS;
+    let (inner, edge) = panes::drawer(th, buf, area, WIDTH, w.title);
+    let foot = panes::Foot {
+        about: if ROWS[row] == Row::Include { w.include_about } else { "" },
+        keys: if typing(row) { w.keys_typing } else { w.keys },
+        ..panes::Foot::default()
+    };
+    let space = foot.draw(th, buf, inner, 2);
+    let rows = panes::rows_in(space);
+    let at = LINES.iter().position(|&l| l == Line::Row(ROWS[row])).unwrap_or(0);
+    // What passes is with the last row, so `↓` reaches it.
+    let to = if row + 1 == ROWS.len() { LINES.len() } else { at + 1 };
+    let shown = app.scroll.following(at..to, LINES.len(), usize::from(rows.height));
+    let x = inner.x + panes::INDENT;
+    let labels = if inner.width < 32 { LABELS - 2 } else { LABELS };
+    let vx = x + labels;
     let vw = inner.right().saturating_sub(vx);
-    let about = if ROWS[row] == Row::Include { w.include_about } else { "" };
-    let limit = panes::foot_top(inner, about);
-    let mut y = inner.y + 1;
-    for (i, &r) in ROWS.iter().enumerate() {
-        // A gap before the names and before the size.
-        if matches!(r, Row::Include | Row::Larger) {
-            y += 1;
-        }
-        if y > limit {
-            break;
-        }
-        let on = i == row;
+    for (y, &line) in (rows.y..).zip(&LINES[shown.clone()]) {
+        let r = match line {
+            Line::Gap => continue,
+            Line::Row(r) => r,
+            Line::Passing => {
+                let passes = match app.filter.passing() {
+                    None => w.nothing_set.to_owned(),
+                    Some(s) => tss_strings::fill(
+                        w.passing,
+                        &[("count", &text::count(s.files)), ("size", &text::size(s.allocated))],
+                    ),
+                };
+                let room = inner.right().saturating_sub(x);
+                ui::put(buf, x, y, &passes, room, Ink::new(th.dim, th.panel));
+                continue;
+            }
+        };
+        let on = r == ROWS[row];
         let bg = if on {
             panes::pointer(th, buf, inner, y)
         } else {
@@ -527,41 +568,24 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
         } else {
             Ink::new(th.text, bg)
         };
-        ui::put(buf, x0, y, r.label(app.words), LABELS - 1, label);
-        match r.field() {
-            Some(field) => typed(app, buf, Rect::new(vx, y, vw, 1), field, on),
-            None => {
-                let (all, at) = choices(app, r);
-                let v = all.get(at).map_or("", String::as_str);
-                if on {
-                    ui::put(buf, vx, y, &format!("‹ {v} ›"), vw, Ink::new(th.accent, bg).bold());
-                } else {
-                    let ink = if at == 0 { th.faint } else { th.text };
-                    ui::put(buf, vx + 2, y, v, vw.saturating_sub(2), Ink::new(ink, bg));
-                }
+        ui::put(buf, x, y, r.label(app.words), labels - 1, label);
+        let Some(field) = r.field() else {
+            let (all, at) = choices(app, r);
+            let v = all.get(at).map_or("", String::as_str);
+            let arrowed = format!("‹ {v} ›");
+            if on {
+                let fits = text::width(&arrowed) <= usize::from(vw);
+                let v = if fits { &arrowed } else { v };
+                ui::put(buf, vx, y, v, vw, Ink::new(th.accent, bg).bold());
+            } else {
+                let ink = if at == 0 { th.faint } else { th.text };
+                ui::put(buf, vx + 2, y, v, vw.saturating_sub(2), Ink::new(ink, bg));
             }
-        }
-        y += 1;
-    }
-    if y < limit {
-        let passes = match app.filter.passing() {
-            None => w.nothing_set.to_owned(),
-            Some(s) => tss_strings::fill(
-                w.passing,
-                &[("count", &text::count(s.files)), ("size", &text::size(s.allocated))],
-            ),
+            continue;
         };
-        ui::put(
-            buf,
-            x0,
-            y + 1,
-            &passes,
-            inner.right().saturating_sub(x0),
-            Ink::new(th.dim, th.panel),
-        );
+        typed(app, buf, Rect::new(vx, y, vw, 1), field, on);
     }
-    let keys = if typing(row) { w.keys_typing } else { w.keys };
-    panes::foot(th, buf, inner, about, keys);
+    panes::more(app, buf, space, edge, &shown, LINES.len(), "");
 }
 
 /// A typed row's patterns with a cursor, or a faint example when empty;

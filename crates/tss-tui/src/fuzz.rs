@@ -309,7 +309,7 @@ fn known(only_duplicates: bool) -> Vec<Input> {
 /// confirming, moving about, and the list of what waits its turn.
 fn acting(only_duplicates: bool) -> Vec<Input> {
     let tabs: &[char] = if only_duplicates { &[] } else { &['1', '2', '3'] };
-    "dDyYcLK sQx"
+    "dDyYcLK sQxjkGi[]"
         .chars()
         .chain(tabs.iter().copied())
         .map(|c| Input::Key(KeyCode::Char(c), KeyModifiers::NONE))
@@ -437,6 +437,17 @@ fn acts() -> impl Strategy<Value = Vec<Step>> {
         vec![c('d'), c('y')],
         vec![c('d'), key(KeyCode::Enter)],
         vec![c('D'), c('D'), c('D')],
+        // Read down and up before each answer.
+        typed(&[
+            KeyCode::Char('D'),
+            KeyCode::Char('j'),
+            KeyCode::PageDown,
+            KeyCode::Char('D'),
+            KeyCode::Char('G'),
+            KeyCode::Up,
+            KeyCode::Char('g'),
+            KeyCode::Char('D'),
+        ]),
         vec![c('c'), c('y')],
         vec![c('L'), c('y')],
         // Another copy kept, and the one tss would have kept replaced.

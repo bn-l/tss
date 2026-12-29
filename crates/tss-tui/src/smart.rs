@@ -32,7 +32,9 @@ use crate::app::{App, Tab};
 use crate::background::{Cancel, Pass, Polled, Running};
 use crate::keys::Action;
 use crate::model::{self, Item};
+use crate::panes;
 use crate::text;
+use crate::theme::Theme;
 use crate::ui::{self, Ink};
 use tss_strings::Strings;
 
@@ -982,37 +984,31 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let th = app.theme.clone();
     let w = app.words;
     ui::fill(buf, r, th.bg);
-    // Too small to hold a row, it shows nothing.
-    if r.height < 8 || r.width < ui::MIN_WIDTH {
+    if r.height == 0 || r.width < ui::MIN_WIDTH {
         return;
     }
     let scanning = app.scanning();
     let spin = ui::spinner(app.now, th.ascii);
     let marks = app.marks.clone();
     let claims = crate::queued::Claims::of(app);
+    let info_shown = app.info_shown();
     let (Some(tree), s) = (app.engine.tree(), &mut app.smart) else {
         return;
     };
-    let say = |buf: &mut Buffer, text: &str| {
-        ui::put(
-            buf,
-            r.x + 4,
-            r.y + 1,
-            text,
-            r.width.saturating_sub(8),
-            Ink::new(th.dim, th.bg),
-        );
+    let say = |buf: &mut Buffer, r: Rect, text: &str| {
+        let below = u16::from(r.height > 1);
+        let area = Rect::new(r.x + 4, r.y + below, r.width - 8, r.height - below);
+        ui::put_wrapped(buf, area, text, Ink::new(th.dim, th.bg));
     };
     if s.rules.is_none() {
-        say(buf, w.smart.off);
+        say(buf, r, w.smart.off);
         return;
     }
     let Some(m) = s.found.get() else {
-        say(buf, w.smart.waiting);
+        say(buf, r, w.smart.waiting);
         return;
     };
-    // The header: what the suggestions free, and the keys.
-    ui::fill(buf, Rect::new(r.x, r.y, r.width, 2), th.panel);
+    // The heading: what the suggestions free, and the keys.
     let mut head = tss_strings::fill(
         w.smart.head,
         &[
@@ -1035,33 +1031,43 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         head = format!("{spin} {head} · {doing}");
         Ink::new(th.text, th.panel).bold()
     };
-    ui::put(buf, r.x + 2, r.y, &head, r.width.saturating_sub(4), ink);
-    ui::put(
-        buf,
-        r.x + 2,
-        r.y + 1,
-        w.smart.keys,
-        r.width.saturating_sub(4),
-        Ink::new(th.faint, th.panel),
-    );
+    let (left, _) = panes::heading(&th, buf, r, (&head, ink), (w.smart.keys, 2));
     if m.items.is_empty() {
-        ui::put(
-            buf,
-            r.x + 4,
-            r.y + 3,
-            w.smart.none,
-            r.width.saturating_sub(8),
-            Ink::new(th.dim, th.bg),
-        );
+        say(buf, left, w.smart.none);
         return;
     }
-    // The list, and under it what the chosen item is.
-    const DETAIL: u16 = 3;
-    let body = Rect::new(r.x, r.y + 3, r.width, r.height.saturating_sub(3 + DETAIL + 1));
-    let h = usize::from(body.height).max(1);
-    s.page = h;
     s.rows();
     let cursor = s.cursor;
+    let Some(m) = s.found.get() else {
+        return;
+    };
+    // The list, and under it what the chosen item is, whole wherever that
+    // leaves the list a few rows; elsewhere it scrolls, as the info panel
+    // does while that is closed.
+    let about = match s.rows.get(cursor) {
+        Some(&Row::Item(n)) => {
+            let item = m.items[n].item();
+            if !info_shown && app.info_of.replace(Some(item)) != Some(item) {
+                app.info_scroll.top();
+            }
+            describe(&th, w, &m.items[n], usize::from(r.width.saturating_sub(4)))
+        }
+        _ => Vec::new(),
+    };
+    let most = usize::from(left.height.saturating_sub(5));
+    // As tall for a group as for most items, so the list stays put.
+    let detail = about.len().max(3).min(most) as u16;
+    let seen = if info_shown {
+        0..about.len().min(usize::from(detail))
+    } else {
+        app.info_scroll.window(about.len(), usize::from(detail))
+    };
+    let body = Rect {
+        height: left.height - detail - u16::from(detail > 0),
+        ..left
+    };
+    let h = usize::from(body.height).max(1);
+    s.page = h;
     if cursor < s.scroll {
         s.scroll = cursor;
     } else if cursor >= s.scroll + h {
@@ -1138,8 +1144,14 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 let status = fate.map_or_else(|| why_words(w, it), |f| f.word(w).to_owned());
                 let days = now.saturating_sub(it.found.newest) / 86_400;
                 let modified = tss_strings::fill(w.smart.modified, &[("age", &text::age(days))]);
-                let right = format!("{modified}  {status}");
-                let room = r.right().saturating_sub(x + text::width(&right) as u16 + 4);
+                // The name first, then what there is room for beside it.
+                let left = (r.right() - 2).saturating_sub(x);
+                let both = ui::beside(left, &format!("{modified}  {status}"));
+                let (room, dated, told) = match (both, ui::beside(left, &status)) {
+                    (Some(room), _) => (room, true, true),
+                    (None, Some(room)) => (room, false, true),
+                    (None, None) => (left, false, false),
+                };
                 let path = relative(&top, &it.found.path);
                 let ink = Ink::new(if it.tickable() { look.text } else { look.dim }, bg);
                 ui::put(buf, x, y, &text::truncate_middle(&path, usize::from(room)), room, ink);
@@ -1149,46 +1161,51 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                     _ if it.suggested() => Ink::new(th.good, bg),
                     _ => Ink::new(look.faint, bg),
                 };
-                let sx = ui::put_right(buf, r.right() - 2, y, &status, status_ink);
-                ui::put_right(buf, sx.saturating_sub(2), y, &modified, Ink::new(look.faint, bg));
+                if told {
+                    let sx = ui::put_right(buf, r.right() - 2, y, &status, status_ink);
+                    if dated {
+                        ui::put_right(buf, sx.saturating_sub(2), y, &modified, Ink::new(look.faint, bg));
+                    }
+                }
             }
         }
     }
-    // What the chosen item is, and what deleting it loses.
-    let detail = Rect::new(r.x, r.bottom().saturating_sub(DETAIL), r.width, DETAIL);
-    ui::fill(buf, detail, th.panel);
-    let Some(Row::Item(n)) = s.rows.get(cursor).copied() else {
-        return;
-    };
-    let it = &m.items[n];
-    let rule = it.found.rule;
-    let width = r.width.saturating_sub(4);
-    let mut lines = vec![
-        (
-            format!("{} — {}", rule.name, rule.explanation),
-            Ink::new(th.text, th.panel),
-        ),
-        (
-            tss_strings::fill(w.smart.lost, &[("lost", &rule.lost)]),
-            Ink::new(th.dim, th.panel),
-        ),
-    ];
-    let third = match (it.found.degraded, command(&it.found)) {
+    let shown = s.scroll..(s.scroll + h).min(s.rows.len());
+    panes::edge(buf, r.right() - 1, (body.y, h as u16), &shown, s.rows.len(), th.dim);
+    let area = Rect::new(r.x, r.bottom() - detail, r.width, detail);
+    ui::fill(buf, area, th.panel);
+    for (y, (line, ink)) in (area.y..).zip(&about[seen.clone()]) {
+        ui::put(buf, r.x + 2, y, line, r.width.saturating_sub(4), *ink);
+    }
+    if detail > 0 && seen.len() < about.len() {
+        // How much more of it there is, in the gap above it.
+        let keys = (!info_shown).then(|| w.info.scroll.to_owned());
+        let more = [panes::above(w, &seen), panes::below(w, &seen, about.len()), keys];
+        let more = more.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let ink = Ink::new(th.accent, th.bg).bold();
+        ui::put_right(buf, r.right() - 2, area.y - 1, &more, ink);
+        panes::edge(buf, r.right() - 1, (area.y, detail), &seen, about.len(), th.accent);
+    }
+}
+
+/// What `m` is, what deleting it loses, and what cleans it or why it is less
+/// safe than its rule says: in lines `width` columns wide.
+fn describe(th: &Theme, w: &Strings, m: &Match, width: usize) -> panes::Lines {
+    let rule = m.found.rule;
+    let third = match (m.found.degraded, command(&m.found)) {
         (Some(reason), _) => Some(reason.to_owned()),
         (None, Some(command)) => Some(tss_strings::fill(w.smart.native, &[("command", &command)])),
         (None, None) => None,
     };
-    lines.extend(third.map(|t| (t, Ink::new(th.faint, th.panel))));
-    for (k, (line, ink)) in lines.iter().enumerate() {
-        ui::put(
-            buf,
-            r.x + 2,
-            detail.y + k as u16,
-            &text::truncate_end(line, usize::from(width)),
-            width,
-            *ink,
-        );
-    }
+    let said = [
+        (Some(format!("{} — {}", rule.name, rule.explanation)), th.text),
+        (Some(tss_strings::fill(w.smart.lost, &[("lost", &rule.lost)])), th.dim),
+        (third, th.faint),
+    ];
+    said.into_iter()
+        .filter_map(|(said, colour)| Some((said?, Ink::new(colour, th.panel))))
+        .flat_map(|(said, ink)| panes::lines(&said, width, ink).collect::<Vec<_>>())
+        .collect()
 }
 
 /// The folder the scan began at, by its real path. The rules' places, such

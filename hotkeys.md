@@ -15,6 +15,7 @@ Press `?` in tss to search these shortcuts. Unlisted keys have no effect.
 | `!` | Show errors and warnings. |
 | `Q` | Show the delete or replace under way and those waiting their turn. |
 | `i` | Show or hide the info panel, in a window more than 80 columns wide. |
+| `[` `]` | Scroll the info panel half a page, when it holds more than fits. In Smart, with the panel closed, scroll the text under the list. |
 | `Esc` | Close the info panel. If it isn't open, clear all marks across all tabs. |
 | `r` | Rescan the selected folder, or the folder of the selected item. On a group's line in Smart or Duplicates, rescan the folders of all its items. |
 | `b` | Open a shell in the current folder. |
@@ -26,6 +27,7 @@ Press `?` in tss to search these shortcuts. Unlisted keys have no effect.
 | Click a tab | Switch to it. |
 | Click a folder in the path | Go to that folder. |
 | Click the unreadable count | Show errors and warnings. |
+| The wheel | Move up or down the list, or scroll what is open over it. Over the info panel, scroll that. |
 
 ## ncdu
 
@@ -106,6 +108,10 @@ The star (★) marks the original in each group. All other files or folders in t
 |---|---|
 | `y`, `Enter` | Confirm the move to Trash, permanent deletion of items already in the Trash, or replacement. |
 | `n` `q`, `Esc` | Cancel without changing any files. |
+| `↑` `↓`, `j` `k` | Scroll a line. |
+| `Page Up` `Page Down` | Scroll a page. |
+| `Ctrl-u` `Ctrl-d` | Scroll half a page. |
+| `Home` `End`, `g` `G` | Go to the top or bottom. |
 
 If you start a permanent deletion with `D`, press `D` at each of the next two prompts. `y` and `Enter` won't work.
 
@@ -115,6 +121,10 @@ If you start a permanent deletion with `D`, press `D` at each of the next two pr
 |---|---|
 | `q` `y`, `Enter`, `Ctrl-c` | Finish the current item and quit. A permanent folder deletion can stop partway through, leaving some files in place. tss skips all remaining items and won't resume later. |
 | `n`, `Esc` | Continue the operation and keep tss open. |
+| `↑` `↓`, `j` `k` | Scroll a line. |
+| `Page Up` `Page Down` | Scroll a page. |
+| `Ctrl-u` `Ctrl-d` | Scroll half a page. |
+| `Home` `End`, `g` `G` | Go to the top or bottom. |
 
 ## Options
 
@@ -145,6 +155,9 @@ In Include and Exclude, type letters, numbers and spaces to enter a pattern. `Ba
 | Key | What it does |
 |---|---|
 | `↑` `↓`, `j` `k` | Choose a problem. |
+| `Page Up` `Page Down` | Move a page up or down. |
+| `Ctrl-u` `Ctrl-d` | Move half a page up or down. |
+| `Home` `End`, `g` `G` | Go to the first or last row. |
 | `r` | Retry the selected item. |
 | `1` `2` `3` | Switch tabs without closing this panel. |
 | `q` `!`, `Esc` | Close. |
@@ -154,6 +167,9 @@ In Include and Exclude, type letters, numbers and spaces to enter a pattern. `Ba
 | Key | What it does |
 |---|---|
 | `↑` `↓`, `j` `k` | Choose one waiting its turn. |
+| `Page Up` `Page Down` | Move a page up or down. |
+| `Ctrl-u` `Ctrl-d` | Move half a page up or down. |
+| `Home` `End`, `g` `G` | Go to the first or last row. |
 | `x` | Call off the chosen one before it starts. |
 | `1` `2` `3` | Switch tabs without closing this panel. |
 | `q` `Q`, `Esc` | Close. |

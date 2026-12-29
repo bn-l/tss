@@ -22,6 +22,7 @@ use crate::background::{Cancel, Pass};
 use crate::below::Below;
 use crate::keys::Action;
 use crate::model::{self, Entry, Flags, Item, View};
+use crate::panes;
 use crate::text;
 use crate::theme::{Bars, RowLook, Theme};
 use crate::ui::{self, Ink};
@@ -512,9 +513,12 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let Some(tree) = app.engine.tree() else {
         return;
     };
-    if r.height < 4 || r.width < 30 {
+    if r.height == 0 || r.width < 30 {
         return;
     }
+    // In the shortest windows the rows come before the headings and the
+    // totals.
+    let (above, below) = (u16::from(r.height > 2), u16::from(r.height > 3));
     let view = app.filter.view(tree);
     let (cur, chosen) = {
         let listed = app.list.listed(view, app.cwd, app.now);
@@ -528,7 +532,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     // The row the cursor shows is the one chosen, so the keys act on it;
     // with nothing showing, nothing is.
     app.selected = chosen;
-    let body = usize::from(r.height - 2);
+    let body = usize::from(r.height - above - below);
     app.list.page = body;
     if cur < app.list.scroll {
         app.list.scroll = cur;
@@ -540,7 +544,8 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let rows = &listed.rows;
     // Only the rows on screen are read whole.
     let shown = scroll.min(rows.len())..(scroll + body).min(rows.len());
-    let entries: Vec<(usize, Entry<'_>)> = shown.map(|i| (i, rows[i].entry(view))).collect();
+    let entries: Vec<(usize, Entry<'_>)> = shown.clone().map(|i| (i, rows[i].entry(view))).collect();
+    let columns = Columns::fitting(&app.list, r.width);
     // Sizes on screen may have grown since the rows were sorted.
     let largest = entries
         .iter()
@@ -550,56 +555,15 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let here = view.dir_entry(app.cwd);
     let total = here.allocated.max(1);
 
-    // The column headers, the one the list is sorted by with which way:
-    // sizes, counts and dates go down from the first row, or up; names
-    // go A to Z, up, or back.
-    let head = Ink::new(th.faint, th.bg);
-    let way = if app.list.reverse == (app.list.sort == NcduSort::Name) {
-        words.ncdu.descending
-    } else {
-        words.ncdu.ascending
-    };
-    let heading = |name: &str, by: NcduSort| match app.list.sort == by && !app.list.largest {
-        true => format!("{name} {way}"),
-        false => name.to_owned(),
-    };
-    let mut hx = r.x + 2;
-    hx = ui::put(
-        buf,
-        hx,
-        r.y,
-        &format!("{:>10}", heading(words.ncdu.size, NcduSort::Size)),
-        10,
-        head,
-    ) + 1;
-    ui::put(buf, hx, r.y, words.ncdu.graph, BAR_W, head);
-    hx += BAR_W + 1;
-    hx = ui::put(buf, hx, r.y, &format!("{:>6}", "%"), 6, head) + 1;
-    if app.list.show_count {
-        hx = ui::put(
-            buf,
-            hx,
-            r.y,
-            &format!("{:>9}", heading(words.ncdu.items, NcduSort::Items)),
-            9,
-            head,
-        ) + 1;
+    if above > 0 {
+        headings(app, buf, r, &columns);
     }
-    if app.list.show_mtime {
-        let modified = heading(words.ncdu.modified, NcduSort::Modified);
-        hx = ui::put(buf, hx, r.y, &format!("{modified:>11}"), 11, head) + 1;
-    }
-    let title = if app.list.largest {
-        words.ncdu.largest.to_owned()
-    } else {
-        heading(words.ncdu.name, NcduSort::Name)
-    };
-    ui::put(buf, hx + 2, r.y, &title, r.right().saturating_sub(hx + 2), head);
-    app.regions.list = Some((Rect::new(r.x, r.y + 1, r.width, body as u16), scroll));
+    let top = r.y + above;
+    app.regions.list = Some((Rect::new(r.x, top, r.width, body as u16), scroll));
 
     let now_secs = tss_os::time::unix_now();
     for (i, e) in entries.iter().map(|(i, e)| (*i, e)) {
-        let y = r.y + 1 + (i - scroll) as u16;
+        let y = top + (i - scroll) as u16;
         let marked = app.marks.contains(&e.item);
         let fate = claims.fate(tree, e.item);
         let look = th.row(i == cur, marked).going(fate.is_some());
@@ -617,24 +581,28 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             text::size(e.allocated)
         };
         x = ui::put(buf, x, y, &format!("{size:>10}"), 10, Ink::new(look.text, bg)) + 1;
-        let fill = match th.list_kind {
-            _ if look.inverted => look.text,
-            Some((folder, file)) => if e.is_dir() { folder } else { file }.to_rgb(),
-            None => th.class_lch(e.class()).to_rgb(),
-        };
-        bar(&th, buf, x, y, e.allocated as f64 / largest as f64, fill, look);
-        x += BAR_W + 1;
-        let pct = if unknown {
-            "?".to_owned()
-        } else {
-            format!("{:.1}%", 100.0 * e.allocated as f64 / total as f64)
-        };
-        x = ui::put(buf, x, y, &format!("{pct:>6}"), 6, Ink::new(look.dim, bg)) + 1;
-        if app.list.show_count {
+        if columns.graph {
+            let fill = match th.list_kind {
+                _ if look.inverted => look.text,
+                Some((folder, file)) => if e.is_dir() { folder } else { file }.to_rgb(),
+                None => th.class_lch(e.class()).to_rgb(),
+            };
+            bar(&th, buf, x, y, e.allocated as f64 / largest as f64, fill, look);
+            x += BAR_W + 1;
+        }
+        if columns.share {
+            let pct = if unknown {
+                "?".to_owned()
+            } else {
+                format!("{:.1}%", 100.0 * e.allocated as f64 / total as f64)
+            };
+            x = ui::put(buf, x, y, &format!("{pct:>6}"), 6, Ink::new(look.dim, bg)) + 1;
+        }
+        if columns.count {
             let items = if unknown { "?".to_owned() } else { text::count(e.items) };
             x = ui::put(buf, x, y, &format!("{items:>9}"), 9, Ink::new(look.dim, bg)) + 1;
         }
-        if app.list.show_mtime {
+        if columns.modified {
             let days = now_secs.saturating_sub(e.mtime) / 86_400;
             x = ui::put(
                 buf,
@@ -686,19 +654,23 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             ui::put(buf, r.right() - 2, y, spin, 1, Ink::new(ink, bg));
         }
     }
+    panes::edge(buf, r.right() - 1, (top, body as u16), &shown, rows.len(), th.dim);
     // The largest files being worked out, none yet: said, not an empty list.
     if app.list.largest && rows.is_empty() && app.list.working() {
         let s = format!("{} {}", ui::spinner(app.now, th.ascii), words.ncdu.largest_working);
         ui::put(
             buf,
             r.x + 2,
-            r.y + 1,
+            top,
             &s,
             r.width.saturating_sub(4),
             Ink::new(th.dim, th.bg),
         );
     }
     // The footer, as in ncdu.
+    if below == 0 {
+        return;
+    }
     let fy = r.bottom() - 1;
     ui::fill(buf, Rect::new(r.x, fy, r.width, 1), th.panel);
     let (disk, apparent, items) = (
@@ -711,6 +683,75 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         &[("disk", &disk), ("apparent", &apparent), ("items", &items)],
     );
     ui::put(buf, r.x, fy, &format!(" {totals}"), r.width, Ink::new(th.dim, th.panel));
+}
+
+/// Which columns show beside the names, in a list too narrow for all.
+struct Columns {
+    count: bool,
+    modified: bool,
+    share: bool,
+    graph: bool,
+}
+
+impl Columns {
+    /// Those a list `width` wide has room for: first what a key asked for,
+    /// then the share, and the graph last, a name keeping
+    /// [`ui::NAME_WIDTH`].
+    fn fitting(list: &ListState, width: u16) -> Columns {
+        // The margins, the size and the flag.
+        let mut left = width.saturating_sub(16 + ui::NAME_WIDTH);
+        let mut fits = |wanted: bool, wide: u16| {
+            let fits = wanted && wide <= left;
+            left -= if fits { wide } else { 0 };
+            fits
+        };
+        Columns {
+            count: fits(list.show_count, 10),
+            modified: fits(list.show_mtime, 12),
+            share: fits(true, 7),
+            graph: fits(true, BAR_W + 1),
+        }
+    }
+}
+
+/// The column headings, the one the list is sorted by with which way:
+/// sizes, counts and dates go down from the first row, or up; names go A to
+/// Z, up, or back.
+fn headings(app: &App, buf: &mut Buffer, r: Rect, columns: &Columns) {
+    let (w, list) = (&app.words.ncdu, &app.list);
+    let head = Ink::new(app.theme.faint, app.theme.bg);
+    let way = if list.reverse == (list.sort == NcduSort::Name) {
+        w.descending
+    } else {
+        w.ascending
+    };
+    let heading = |name: &str, by: NcduSort| match list.sort == by && !list.largest {
+        true => format!("{name} {way}"),
+        false => name.to_owned(),
+    };
+    let size = heading(w.size, NcduSort::Size);
+    let mut x = ui::put(buf, r.x + 2, r.y, &format!("{size:>10}"), 10, head) + 1;
+    if columns.graph {
+        ui::put(buf, x, r.y, w.graph, BAR_W, head);
+        x += BAR_W + 1;
+    }
+    if columns.share {
+        x = ui::put(buf, x, r.y, &format!("{:>6}", "%"), 6, head) + 1;
+    }
+    if columns.count {
+        let items = heading(w.items, NcduSort::Items);
+        x = ui::put(buf, x, r.y, &format!("{items:>9}"), 9, head) + 1;
+    }
+    if columns.modified {
+        let modified = heading(w.modified, NcduSort::Modified);
+        x = ui::put(buf, x, r.y, &format!("{modified:>11}"), 11, head) + 1;
+    }
+    let title = if list.largest {
+        w.largest.to_owned()
+    } else {
+        heading(w.name, NcduSort::Name)
+    };
+    ui::put(buf, x + 2, r.y, &title, r.right().saturating_sub(x + 2), head);
 }
 
 /// The flag column (section 7.2): `!` unreadable, `.` unreadable below,

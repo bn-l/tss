@@ -13,7 +13,7 @@ use tss_scan::{DirId, error_text, names};
 
 use crate::app::{App, Overlay};
 use crate::color::Rgb;
-use crate::keys::Action;
+use crate::keys::{self, Action};
 use crate::panes;
 use crate::text;
 use crate::theme::Theme;
@@ -135,15 +135,14 @@ pub fn key(app: &mut App, row: usize, action: Option<Action>) {
             app.overlay = None;
             return;
         }
-        Some(Action::Up) => row = row.saturating_sub(1),
-        Some(Action::Down) => row = (row + 1).min(last),
         // Read again: the folder goes, and comes back as the scan finds it.
         Some(Action::Retry) => {
             if let Some(dir) = all.get(row).and_then(|p| p.dir) {
                 app.rescan(dir);
             }
         }
-        _ => {}
+        Some(action) => row = keys::moved(action, row, last, app.scroll.page()).unwrap_or(row),
+        None => {}
     }
     app.overlay = Some(Overlay::Errors { row });
 }
@@ -170,27 +169,32 @@ fn lines(all: &[Problem]) -> Vec<Line> {
     out
 }
 
-/// The first line to show in `height` rows, keeping the cursor's problem
-/// in view with a little context.
-fn scroll(lines: &[Line], row: usize, height: usize) -> usize {
-    let at = lines.iter().position(|&l| l == Line::Item(row)).unwrap_or(0);
-    at.saturating_sub(height.max(1).saturating_sub(3))
-        .min(lines.len().saturating_sub(height.max(1)))
-}
-
 /// Draws the overlay over `area`, the cursor on `row`.
 pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
     let th = &app.theme;
     let all = problems(app);
     let row = row.min(all.len().saturating_sub(1));
-    let r = panes::centred(area, 104, 30);
-    let inner = panes::boxed(th, buf, r, app.words.errors.title, th.accent);
-    let list = Rect::new(inner.x, inner.y + 1, inner.width, inner.height.saturating_sub(6));
     let ls = lines(&all);
-    let first = scroll(&ls, row, usize::from(list.height));
+    // Taller, in a window that is, where that shows more of them.
+    let tall = u16::try_from(ls.len() + 12).unwrap_or(u16::MAX);
+    let r = panes::centred(area, 104, tall.min(area.height.saturating_sub(2)).max(30));
+    let inner = panes::boxed(th, buf, r, app.words.errors.title, th.accent);
+    let chosen = all.get(row);
+    let foot = panes::Foot {
+        named: &chosen.map_or_else(String::new, |p| format!("{} · {}", p.path, p.detail)),
+        about: chosen.map_or("", |p| p.group.advice(app)),
+        keys: app.words.errors.keys,
+    };
+    let space = foot.draw(th, buf, inner, 4);
+    let list = panes::rows_in(space);
+    // The chosen one's line, with its group's heading where that is just
+    // above.
+    let at = ls.iter().position(|&l| l == Line::Item(row)).unwrap_or(0);
+    let headed = list.height > 1 && at > 0 && matches!(ls[at - 1], Line::Head(..));
+    let kept = at - usize::from(headed)..at + 1;
+    let shown = app.scroll.following(kept, ls.len(), usize::from(list.height));
     let what_w = (inner.width * 11 / 20).saturating_sub(3);
-    for (i, &l) in ls.iter().skip(first).take(usize::from(list.height)).enumerate() {
-        let y = list.y + i as u16;
+    for (y, &l) in (list.y..).zip(&ls[shown.clone()]) {
         match l {
             Line::Gap => {}
             Line::Head(g, n) => {
@@ -233,6 +237,5 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize) {
             }
         }
     }
-    let about = all.get(row).map_or("", |p| p.group.advice(app));
-    panes::foot(th, buf, inner, about, app.words.errors.keys);
+    panes::more(app, buf, space, r.right() - 1, &shown, ls.len(), "");
 }

@@ -68,6 +68,7 @@ use crate::app::App;
 use crate::background::{self, Polled, Running};
 use crate::keys::Action;
 use crate::model::{self, Item};
+use crate::panes;
 use crate::text;
 use crate::ui::{self, Ink};
 
@@ -1676,8 +1677,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let (Some(tree), Some(d)) = (app.engine.tree(), app.dupes.as_mut()) else {
         return;
     };
-    // Too small to hold a row, it shows nothing.
-    if r.height < 5 || r.width < ui::MIN_WIDTH {
+    if r.height == 0 || r.width < ui::MIN_WIDTH {
         return;
     }
     let (low, high) = (d.low, d.low.saturating_add(d.search.unsettled));
@@ -1687,7 +1687,6 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         .finder
         .as_ref()
         .map_or(d.search.remembered, |f| f.stats().cache_hits);
-    ui::fill(buf, Rect::new(r.x, r.y, r.width, 2), th.panel);
     let (head, ink) = match d.search.stage {
         _ if d.search.unread.is_some() => (
             tss_strings::fill(w.sizes_only, &[("size", &text::size(d.search.bound))]),
@@ -1754,7 +1753,6 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         0 => head,
         n => format!("{head} · {}", tss_strings::fill(w.failed, &[("count", &n)])),
     };
-    ui::put(buf, r.x + 2, r.y, &head, r.width.saturating_sub(4), ink);
     // While the search runs: a spinner, how far a stage reading files has
     // got, and what it is doing; once it is done, the keys.
     let paused = d.search.finder.as_ref().is_some_and(Finder::paused);
@@ -1786,25 +1784,19 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
         Stage::Done if d.search.unread.is_some() => (None, String::new()),
         Stage::Done => (None, w.keys.to_owned()),
     };
-    let mut x = r.x + 2;
-    if !d.done() {
-        let spin = ui::spinner(app.now, th.ascii);
-        x = ui::put(buf, x, r.y + 1, spin, 2, Ink::new(th.accent, th.panel)) + 1;
+    let spun = if d.done() { 0 } else { 2 };
+    let wide = done.map_or(0, |_| (r.width / 3).min(30));
+    let indent = 2 + spun + wide + if wide > 0 { 2 } else { 0 };
+    let (body, under) = panes::heading(&th, buf, r, (&head, ink), (&note, indent));
+    if let Some(y) = under {
+        if spun > 0 {
+            let spin = ui::spinner(app.now, th.ascii);
+            ui::put(buf, r.x + 2, y, spin, 2, Ink::new(th.accent, th.panel));
+        }
+        if let Some(done) = done {
+            ui::bar(buf, r.x + 2 + spun, y, wide, done, th.accent, th.bg);
+        }
     }
-    if let Some(done) = done {
-        let width = 30.min(r.right().saturating_sub(x + 2));
-        ui::bar(buf, x, r.y + 1, width, done, th.accent, th.bg);
-        x += width + 2;
-    }
-    ui::put(
-        buf,
-        x,
-        r.y + 1,
-        &note,
-        r.right().saturating_sub(x + 2),
-        Ink::new(th.faint, th.panel),
-    );
-    let body = Rect::new(r.x, r.y + 3, r.width, r.height.saturating_sub(3));
     let h = usize::from(body.height);
     d.page = h;
     d.cursor = d.cursor.min(d.rows.len().saturating_sub(1));
@@ -1820,10 +1812,9 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
             None if d.search.stage == Stage::Done => w.none.to_owned(),
             None => w.waiting.to_owned(),
         };
-        let room = r.width.saturating_sub(8);
-        for (y, line) in (body.y + 1..body.bottom()).zip(text::wrap(&msg, usize::from(room))) {
-            ui::put(buf, r.x + 4, y, &line, room, Ink::new(th.dim, th.bg));
-        }
+        let below = u16::from(body.height > 1);
+        let area = Rect::new(r.x + 4, body.y + below, r.width - 8, body.height - below);
+        ui::put_wrapped(buf, area, &msg, Ink::new(th.dim, th.bg));
         return;
     }
     let top = tree.path(d.view);
@@ -1881,15 +1872,6 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 };
                 x = ui::put(buf, x, y, &format!("{kind:<10}"), 10, kind_ink) + 1;
                 let name = names::escape(&l.copies[l.original].name).into_owned();
-                let room = r.right().saturating_sub(x + 24);
-                ui::put(
-                    buf,
-                    x,
-                    y,
-                    &text::truncate_middle(&name, usize::from(room)),
-                    room,
-                    Ink::new(look.text, bg),
-                );
                 let each = if l.clones {
                     w.clones.to_owned()
                 } else {
@@ -1899,7 +1881,14 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                     Some(f) => (f.word(words).to_owned(), Ink::new(th.warn, bg).bold()),
                     None => (each, Ink::new(look.faint, bg)),
                 };
-                ui::put_right(buf, r.right() - 2, y, &said, ink);
+                let left = (r.right() - 2).saturating_sub(x);
+                let beside = ui::beside(left, &said);
+                let room = beside.unwrap_or(left);
+                let name = text::truncate_middle(&name, usize::from(room));
+                ui::put(buf, x, y, &name, room, Ink::new(look.text, bg));
+                if beside.is_some() {
+                    ui::put_right(buf, r.right() - 2, y, &said, ink);
+                }
             }
             Row::Copy(g, c) => {
                 let l = &d.list[g];
@@ -1916,19 +1905,26 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                     Ink::new(accent, bg),
                 );
                 let path = relative(&top, &copy.path);
-                let room = r.right().saturating_sub(x + 24);
-                let ink = Ink::new(if is_original { look.text } else { look.dim }, bg);
-                ui::put(buf, x, y, &text::truncate_middle(&path, usize::from(room)), room, ink);
                 let days = now.saturating_sub(copy.mtime) / 86_400;
                 let modified = tss_strings::fill(w.modified, &[("age", &text::age(days))]);
                 let (said, ink) = match fate {
                     Some(f) => (f.word(words).to_owned(), Ink::new(th.warn, bg).bold()),
                     None => (modified, Ink::new(look.faint, bg)),
                 };
-                ui::put_right(buf, r.right() - 2, y, &said, ink);
+                let left = (r.right() - 2).saturating_sub(x);
+                let beside = ui::beside(left, &said);
+                let room = beside.unwrap_or(left);
+                let path = text::truncate_middle(&path, usize::from(room));
+                let path_ink = Ink::new(if is_original { look.text } else { look.dim }, bg);
+                ui::put(buf, x, y, &path, room, path_ink);
+                if beside.is_some() {
+                    ui::put_right(buf, r.right() - 2, y, &said, ink);
+                }
             }
         }
     }
+    let shown = d.scroll..(d.scroll + h).min(d.rows.len());
+    panes::edge(buf, r.right() - 1, (body.y, body.height), &shown, d.rows.len(), th.dim);
 }
 
 /// `path` below the folder at `top`, made safe to print.

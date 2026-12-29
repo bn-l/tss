@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::KeyEvent;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use tracing::{debug, info, warn};
@@ -23,7 +23,7 @@ use tss_strings::STRINGS;
 use tss_tree::{DirFlags, Tree};
 
 use crate::app::{App, Overlay};
-use crate::keys::{self, Action, Scope};
+use crate::keys::{self, Action, Key, Scope};
 use crate::model::{self, Item};
 use crate::panes;
 use crate::text;
@@ -72,6 +72,9 @@ pub enum Asking {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Summary {
     pub items: Vec<Item>,
+    /// Each item's path, made safe to show, and its size, as the dialog
+    /// opened: finding one looks through its whole folder.
+    pub listed: Arc<Vec<(String, String)>>,
     pub size: u64,
     /// What deleting them frees: less what other names keep.
     pub frees: u64,
@@ -217,6 +220,7 @@ fn open(app: &mut App, items: Vec<Item>, mut backed: BTreeMap<Item, Backing>, mu
         return;
     };
     summary.notes = notes;
+    summary.listed = Arc::new(summary.items.iter().map(|&item| path_and_size(app, item)).collect());
     let targets: Vec<(Item, Target)> = summary
         .items
         .iter()
@@ -244,8 +248,7 @@ fn open(app: &mut App, items: Vec<Item>, mut backed: BTreeMap<Item, Backing>, mu
         // Demo mode's paths are made up: what the scan saw is all there is.
         summary.captured = Some(targets.into_iter().map(|(i, t)| (i, Ok(t))).collect());
     }
-    app.dialog_seen.set(false);
-    app.overlay = Some(Overlay::Delete { summary, asking });
+    app.open_dialog(Overlay::Delete { summary, asking });
 }
 
 /// Sizes and warnings for `items`, those still in the tree; one inside a
@@ -268,6 +271,7 @@ pub(crate) fn summarise(app: &App, items: Vec<Item>) -> Option<Summary> {
     };
     let mut s = Summary {
         items: Vec::new(),
+        listed: Arc::default(),
         size: 0,
         frees: 0,
         hard_links: false,
@@ -300,7 +304,7 @@ pub(crate) fn summarise(app: &App, items: Vec<Item>) -> Option<Summary> {
 
 /// The keys while the dialog is open: as `keys` says to the Trash; for
 /// good, only `D` goes on, a step at a time, and `y` and `Enter` do
-/// nothing. A step counts only once what it answers has been drawn whole.
+/// nothing. A step counts only once what it answers has been on screen.
 pub fn key(app: &mut App, k: KeyEvent) {
     let Some(Overlay::Delete { summary, asking }) = app.overlay.clone() else {
         return;
@@ -310,10 +314,13 @@ pub fn key(app: &mut App, k: KeyEvent) {
         app.overlay = None;
         return;
     }
+    if action.is_some_and(|a| app.scroll.act(a)) {
+        return;
+    }
     // Unseen, its items not yet checked on disk, or with the tree changing
     // under it, it waits.
     let ready = app.dialog_seen.get() && summary.captured.is_some() && !app.mutating_at(&summary.items);
-    let again = k.code == KeyCode::Char('D');
+    let again = Key::Char('D').matches(&k);
     match asking {
         Asking::Trash if action == Some(Action::Confirm) && ready => {
             app.overlay = None;
@@ -321,6 +328,7 @@ pub fn key(app: &mut App, k: KeyEvent) {
         }
         Asking::ForGood(1) if again && ready => {
             app.dialog_seen.set(false);
+            app.scroll.stay_at_end();
             app.overlay = Some(Overlay::Delete {
                 summary,
                 asking: Asking::ForGood(2),
@@ -811,16 +819,34 @@ fn files_gone(app: &mut App, came: &[(Item, Result<(), Refused>)]) -> HashMap<It
     out
 }
 
-/// The items the dialog lists by name, at most; the rest it counts.
-const LISTED: usize = 8;
+/// Up to this many items are listed by their whole paths, each over as many
+/// lines as it takes; more are a line each, a path too long for it cut at
+/// its start.
+const WHOLE: usize = 200;
 
-/// Draws the dialog over `area`: what it asks, the items by name, and its
-/// warnings, each wrapped to its width; for good, the step it is at.
+/// How wide the dialog is, and the widest it grows for long paths.
+const WIDTH: u16 = 72;
+const WIDEST: u16 = 110;
+
+/// Draws the dialog over `area`: what it asks; its warnings; every item;
+/// and what was left out, and why. For good, the step it is at.
 pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, asking: Asking) {
     let th = &app.theme;
     let w = &app.words.delete;
-    let outer = 72.min(area.width.saturating_sub(4));
-    let width = usize::from(outer.saturating_sub(6));
+    let paths = &summary.listed;
+    let longest = paths
+        .iter()
+        .take(WHOLE)
+        .map(|(path, size)| text::width(path) + 2 + text::width(size))
+        .chain(summary.notes.iter().map(|n| text::width(n)))
+        .max()
+        .unwrap_or(0);
+    let outer = u16::try_from(longest + 6)
+        .unwrap_or(WIDEST)
+        .clamp(WIDTH, WIDEST)
+        .min(area.width.saturating_sub(4));
+    let width = panes::Dialog::inside(outer);
+    let ink = |colour| Ink::new(colour, th.panel);
     let demo = app.changes.as_ref().is_some_and(|c| c.deleter.is_none());
     let catching_up = app.catch_up().is_some() || app.incoming.is_some();
     // A file changed since it was read is refused; a folder goes whole,
@@ -828,7 +854,9 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, asking: 
     let unwatched =
         app.watch.is_none() && !catching_up && !demo && summary.items.iter().any(|i| matches!(i, Item::Dir(_)));
     let after = app.job_running() || !app.queued.is_empty();
-    let warnings: Vec<String> = [
+    // First of what scrolls, so they show without scrolling: they may
+    // change the answer.
+    let mut warnings: panes::Lines = [
         (summary.hard_links, w.hard_links),
         (summary.hidden, w.filtered),
         (catching_up, w.catching_up),
@@ -838,10 +866,47 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, asking: 
     ]
     .into_iter()
     .filter(|&(on, _)| on)
-    .map(|(_, warning)| warning)
-    .chain(summary.notes.iter().map(String::as_str))
-    .flat_map(|warning| text::wrap(warning, width))
+    .flat_map(|(_, warning)| panes::lines(warning, width, ink(th.warn)))
     .collect();
+    let blank = (String::new(), ink(th.dim));
+    if !warnings.is_empty() {
+        warnings.push(blank.clone());
+    }
+    let whole: Vec<String> = paths
+        .iter()
+        .take(if paths.len() > WHOLE { 0 } else { WHOLE })
+        .flat_map(|(path, size)| {
+            let mut lines = text::wrap(path, width.saturating_sub(text::width(size) + 2));
+            if let Some(last) = lines.last_mut() {
+                *last = with_size(last, size, width);
+            }
+            lines
+        })
+        .collect();
+    let items = if whole.is_empty() { paths.len() } else { whole.len() };
+    let mut notes: panes::Lines = summary
+        .notes
+        .iter()
+        .flat_map(|note| panes::lines(note, width, ink(th.warn)))
+        .collect();
+    if !notes.is_empty() {
+        notes.insert(0, blank);
+    }
+    let line = |i: usize| {
+        if let Some(warning) = warnings.get(i) {
+            return warning.clone();
+        }
+        let i = i - warnings.len();
+        if i >= items {
+            return notes[i - items].clone();
+        }
+        let said = whole.get(i).cloned().unwrap_or_else(|| {
+            let (path, size) = &paths[i];
+            let room = width.saturating_sub(text::width(size) + 2);
+            with_size(&text::truncate_start(path, room), size, width)
+        });
+        (said, ink(th.text))
+    };
     let (count, size) = (summary.items.len(), text::size(summary.size));
     let good = summary.in_trash.len();
     let for_good = matches!(asking, Asking::ForGood(_)) || good == count;
@@ -851,37 +916,15 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, asking: 
         Asking::Trash if good > 0 => w.question_mixed,
         Asking::Trash => w.question,
     };
-    let frees = if for_good { w.frees } else { w.frees_later };
     let question = tss_strings::fill(question, &[("count", &count), ("size", &size), ("good", &good)]);
-    let mut lines: Vec<(String, Ink)> = text::wrap(&question, width)
-        .into_iter()
-        .map(|l| (l, Ink::new(th.text, th.panel).bold()))
-        .collect();
-    lines.push((
-        tss_strings::fill(frees, &[("size", &text::size(summary.frees))]),
-        Ink::new(th.dim, th.panel),
-    ));
-    lines.push((String::new(), Ink::new(th.dim, th.panel)));
-    lines.extend(
-        listed(app, summary, width)
-            .into_iter()
-            .map(|l| (l, Ink::new(th.text, th.panel))),
-    );
-    lines.extend(warnings.into_iter().map(|l| (l, Ink::new(th.warn, th.panel))));
-    if let Asking::ForGood(step) = asking {
-        lines.push((String::new(), Ink::new(th.dim, th.panel)));
-        let (line, ink) = if step < 2 {
-            (w.sure, Ink::new(th.text, th.panel).bold())
-        } else {
-            (w.really, Ink::new(th.warn, th.panel).bold())
-        };
-        lines.push((line.to_owned(), ink));
-    }
-    let title = if for_good { w.title_permanent } else { w.title };
-    let keys = match asking {
-        Asking::ForGood(_) => w.keys_permanent,
-        Asking::Trash if good == count => w.keys_in_trash,
-        Asking::Trash => w.keys,
+    let frees = if for_good { w.frees } else { w.frees_later };
+    let frees = tss_strings::fill(frees, &[("size", &text::size(summary.frees))]);
+    let mut asks: panes::Lines = panes::lines(&question, width, ink(th.text).bold()).collect();
+    asks.extend(panes::lines(&frees, width, ink(th.dim)));
+    let step = match asking {
+        Asking::Trash => Vec::new(),
+        Asking::ForGood(0..=1) => panes::lines(w.sure, width, ink(th.text).bold()).collect(),
+        Asking::ForGood(_) => panes::lines(w.really, width, ink(th.warn).bold()).collect(),
     };
     let waiting = if summary.captured.is_none() {
         Some(app.words.dialog.checking)
@@ -890,46 +933,40 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect, summary: &Summary, asking: 
     } else {
         None
     };
-    let whole = panes::Dialog {
-        title,
+    panes::Dialog {
+        title: if for_good { w.title_permanent } else { w.title },
         width: outer,
         border: th.warn,
-        lines: &lines,
-        keys,
+        asks,
+        about: warnings.len() + items + notes.len(),
+        line: &line,
+        step,
+        keys: match asking {
+            Asking::ForGood(_) => w.keys_permanent,
+            Asking::Trash if good == count => w.keys_in_trash,
+            Asking::Trash => w.keys,
+        },
         waiting,
-        too_short: app.words.dialog.too_short,
     }
-    .draw(th, buf, area);
-    // Drawn whole: what it asks is on screen, so a key may confirm it.
-    app.dialog_seen.set(whole);
+    .draw(app, buf, area);
 }
 
-/// The first [`LISTED`] items, a line each: its path, the end kept where it
-/// is too long, and its size; then how many more.
-fn listed(app: &App, summary: &Summary, width: usize) -> Vec<String> {
-    let Some(tree) = app.tree() else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = summary
-        .items
-        .iter()
-        .take(LISTED)
-        .filter_map(|&item| {
-            let e = model::entry(tree, item)?;
-            let path = match item {
-                Item::Dir(d) => tree.path(d),
-                Item::File { dir, .. } => names::join([tree.path(dir).as_slice(), &e.name]),
-            };
-            let size = text::size(e.allocated);
-            let room = width.saturating_sub(text::width(&size) + 2);
-            let path = text::truncate_start(&names::escape(&path), room);
-            let gap = width.saturating_sub(text::width(&path) + text::width(&size));
-            Some(format!("{path}{}{size}", " ".repeat(gap.max(1))))
-        })
-        .collect();
-    if summary.items.len() > LISTED {
-        let more = summary.items.len() - LISTED;
-        out.push(tss_strings::fill(app.words.delete.more, &[("count", &more)]));
-    }
-    out
+/// `item`'s path, made safe to show, and its size; nothing once it has left
+/// the tree.
+fn path_and_size(app: &App, item: Item) -> (String, String) {
+    let found = app.tree().and_then(|tree| {
+        let e = model::entry(tree, item)?;
+        let path = match item {
+            Item::Dir(d) => tree.path(d),
+            Item::File { dir, .. } => names::join([tree.path(dir).as_slice(), &e.name]),
+        };
+        Some((names::escape(&path).into_owned(), text::size(e.allocated)))
+    });
+    found.unwrap_or_default()
+}
+
+/// `path`, then `size` at the right end of a line `width` wide.
+fn with_size(path: &str, size: &str, width: usize) -> String {
+    let gap = width.saturating_sub(text::width(path) + text::width(size));
+    format!("{path}{}{size}", " ".repeat(gap.max(1)))
 }

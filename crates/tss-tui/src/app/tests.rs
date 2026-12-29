@@ -5,7 +5,7 @@ use tss_scan::DirId;
 use super::*;
 use crate::frame;
 use crate::ncdu::Row;
-use crate::testing::{AREA, folders_of, frame, into_trash, press, scanned, text, until, until_asking};
+use crate::testing::{AREA, boxed, folders_of, frame, into_trash, press, scanned, squashed, text, until, until_asking};
 use crate::theme::{ColourScheme, Palette};
 use tss_filter::FileClass;
 use tss_strings::STRINGS;
@@ -4485,7 +4485,6 @@ fn the_delete_dialog_on_a_short_terminal_draws_nothing_below_its_box() {
         .map(|x| buf[(x, area.bottom() - 1)].symbol().to_owned())
         .collect();
     assert!(!last.contains("note number"), "{last}");
-    assert!(!app.dialog_seen.get(), "not drawn whole, so not seen");
 }
 
 /// The interface on the ncdu tab over `root`, deleting to a stand-in Trash
@@ -4615,13 +4614,13 @@ fn d_on_what_is_in_the_trash_deletes_it_for_good_and_moves_what_is_beside_it() {
     // Act
     press(&mut app, KeyCode::Char('d'));
     until_asking(&mut app);
-    let dialog = text(&frame(&mut app));
+    let dialog = boxed(&frame(&mut app), tss_strings::STRINGS.delete.title).squashed();
     press(&mut app, KeyCode::Char('y'));
     deleted(&mut app);
 
     // Assert: the old file gone for good, the new one in the Trash.
     assert!(
-        dialog.contains("1 of them, in the Trash") && dialog.contains("will be deleted for good"),
+        dialog.contains(&squashed("1 of them, in the Trash already, will be deleted for good")),
         "{dialog}"
     );
     let left: Vec<String> = std::fs::read_dir(&trash)
@@ -4801,7 +4800,7 @@ fn a_path_is_copied_whole_when_the_folder_was_given_from_where_tss_was_started()
 }
 
 #[test]
-fn the_dialog_lists_the_first_items_by_name_and_counts_the_rest() {
+fn the_dialog_lists_every_item_marked_by_name() {
     // Arrange: ten files marked.
     let dir = tempfile::tempdir().expect("a temporary folder");
     let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
@@ -4818,11 +4817,9 @@ fn the_dialog_lists_the_first_items_by_name_and_counts_the_rest() {
     until_asking(&mut app);
     let dialog = text(&frame(&mut app));
 
-    // Assert: eight by name, then the two more; the list behind shows only
-    // the folder holding them.
+    // Assert: the list behind shows only the folder holding them.
     let named = names.iter().filter(|n| dialog.contains(n.as_str())).count();
-    assert_eq!(named, 8, "{dialog}");
-    assert!(dialog.contains("and 2 more"), "{dialog}");
+    assert_eq!(named, names.len(), "{dialog}");
 }
 
 #[test]

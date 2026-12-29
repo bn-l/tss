@@ -129,6 +129,98 @@ pub fn screen_rows(buf: &Buffer) -> Vec<String> {
         .collect()
 }
 
+/// What a window `w` columns by `h` rows shows, after a pass of the loop.
+pub fn window(app: &mut App, w: u16, h: u16) -> Buffer {
+    app.tick();
+    app.changes_shown();
+    let area = Rect::new(0, 0, w, h);
+    let mut buf = Buffer::empty(area);
+    crate::frame::render(app, &mut buf, area);
+    buf
+}
+
+/// A key pressed, and nothing drawn: [`press`] draws a tall screen.
+pub fn key(app: &mut App, code: KeyCode) {
+    app.handle(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+/// What a window `w` by `h` shows, now and each time `code` is pressed, up
+/// to where pressing it changes nothing more.
+pub fn screens(app: &mut App, w: u16, h: u16, code: KeyCode) -> Vec<Buffer> {
+    let mut seen = vec![window(app, w, h)];
+    for _ in 0..5_000 {
+        key(app, code);
+        let now = window(app, w, h);
+        if seen.last() == Some(&now) {
+            return seen;
+        }
+        seen.push(now);
+    }
+    panic!("{code:?} never came to the end");
+}
+
+/// A box on the screen.
+#[derive(Debug, PartialEq)]
+pub struct Boxed {
+    /// What is inside its borders, a string a row.
+    pub rows: Vec<String>,
+    /// An arrow in it, or on its borders, says there is more above, or below.
+    pub above: bool,
+    pub below: bool,
+}
+
+impl Boxed {
+    /// What it says, row after row, with no spaces and none of the marks
+    /// beside it: words broken over rows are whole in it.
+    pub fn squashed(&self) -> String {
+        squashed(&self.rows.concat())
+    }
+}
+
+/// The box titled `title` on each of [`screens`], each once: beside it, a
+/// figure on the status bar may change by itself.
+pub fn boxes(app: &mut App, (w, h): (u16, u16), code: KeyCode, title: &str) -> Vec<Boxed> {
+    let mut seen: Vec<Boxed> = screens(app, w, h, code).iter().map(|b| boxed(b, title)).collect();
+    seen.dedup();
+    seen
+}
+
+/// The words of `said` that none of `seen` shows.
+pub fn unshown<'a>(seen: &[Boxed], said: &'a str) -> Vec<&'a str> {
+    let seen: Vec<String> = seen.iter().map(Boxed::squashed).collect();
+    said.split_whitespace()
+        .filter(|word| !seen.iter().any(|s| s.contains(word)))
+        .collect()
+}
+
+/// `s` with no spaces in it.
+pub fn squashed(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// The box titled `title`.
+pub fn boxed(buf: &Buffer, title: &str) -> Boxed {
+    let area = buf.area;
+    let line = |y: u16, from: u16, to: u16| (from..to).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    let top = format!("╭─ {title} ");
+    let (left, y0) = (0..area.height)
+        .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+        .find(|&(x, y)| buf[(x, y)].symbol() == "╭" && line(y, x, area.width).starts_with(&top))
+        .unwrap_or_else(|| panic!("no box titled {title:?}:\n{}", screen_rows(buf).join("\n")));
+    let right = (left..area.width)
+        .find(|&x| buf[(x, y0)].symbol() == "╮")
+        .expect("its corner");
+    let y1 = (y0..area.height)
+        .find(|&y| buf[(left, y)].symbol() == "╰")
+        .expect("its foot");
+    let all: String = (y0..=y1).map(|y| line(y, left, right + 1)).collect();
+    Boxed {
+        rows: (y0 + 1..y1).map(|y| line(y, left + 1, right)).collect(),
+        above: all.contains('▲'),
+        below: all.contains('▼'),
+    }
+}
+
 /// Whether `row` shows a spinner.
 pub fn spinning(row: &str) -> bool {
     ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]

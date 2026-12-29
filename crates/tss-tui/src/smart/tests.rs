@@ -898,6 +898,62 @@ fn the_tab_draws_into_any_width_without_panicking() {
     }
 }
 
+#[test]
+fn what_the_chosen_match_is_and_loses_is_whole_in_80_columns_and_its_row_shows_in_the_shortest_window() {
+    // Arrange
+    use crate::testing::{screens, squashed, window};
+    let home = home();
+    let mut app = app(&home, Options::default());
+
+    for rel in ["proj/node_modules", "cache", "loose/node_modules", CACHES] {
+        choose_item(&mut app, &home, rel);
+        let rule = app
+            .smart
+            .items()
+            .iter()
+            .find(|m| m.found.path == home.root.join(rel))
+            .map(|m| m.found.rule)
+            .expect("matched");
+
+        // Act
+        let said = squashed(&screen_rows(&window(&mut app, 80, 24)).concat());
+        let short: Vec<(u16, Vec<String>)> = (6..=12).map(|h| (h, screen_rows(&window(&mut app, 80, h)))).collect();
+
+        // Assert
+        for whole in [
+            rule.explanation,
+            &tss_strings::fill(STRINGS.smart.lost, &[("lost", &rule.lost)]),
+        ] {
+            assert!(said.contains(&squashed(whole)), "{rel}: {whole:?} isn't whole");
+        }
+        let name = rel.rsplit('/').next().expect("a name");
+        for (h, rows) in short {
+            assert!(
+                rows.iter().any(|r| r.contains(name)),
+                "80x{h}: {rel} isn't on:\n{}",
+                rows.join("\n")
+            );
+        }
+
+        // Act: where it can't all show, scrolled to its end.
+        let small: Vec<String> = screens(&mut app, 44, 16, KeyCode::Char(']'))
+            .iter()
+            .map(|buf| squashed(&screen_rows(buf).concat()))
+            .collect();
+
+        // Assert
+        for word in [rule.explanation, rule.lost]
+            .into_iter()
+            .flat_map(str::split_whitespace)
+        {
+            assert!(
+                small.iter().any(|s| s.contains(word)),
+                "44x16: {rel}: {word:?} is never shown"
+            );
+        }
+    }
+}
+
 /// A home folder holding nested matches: projects with node_modules, some
 /// inside tagged caches, caches inside caches, and files beside them.
 fn busy_home(seed: u64) -> Home {

@@ -1,5 +1,5 @@
 //! The help (plan, section 8.8): every key, in a box as tall as the screen
-//! allows that scrolls, with a bar on its right edge and where you are on
+//! allows that scrolls, with a bar down its right edge and where you are on
 //! its bottom edge. Each key is close beside what it does, and entries are
 //! on alternate grounds, so where one ends shows when it runs over lines.
 //! What is typed searches it: only the keys whose keys or description hold
@@ -226,29 +226,15 @@ pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect, scroll: usize, search: 
             }
         }
     }
-    let hidden = lines.len().saturating_sub(usize::from(rows));
-    if hidden > 0 && rows > 0 {
-        // The bar: its length the share in view, its place how far down.
-        let track = r.height.saturating_sub(2);
-        let len = ((f64::from(rows) / lines.len() as f64) * f64::from(track))
-            .round()
-            .max(1.0) as u16;
-        let top = ((scroll as f64 / hidden as f64) * f64::from(track - len.min(track))).round() as u16;
-        for k in 0..len.min(track) {
-            ui::put(
-                buf,
-                r.right() - 1,
-                r.y + 1 + top + k,
-                "┃",
-                1,
-                Ink::new(th.accent, th.panel),
-            );
-        }
+    let shown = scroll..(scroll + usize::from(rows)).min(lines.len());
+    if shown.len() < lines.len() && rows > 0 {
+        let beside = (r.y + 1, r.height - 2);
+        panes::edge(buf, r.right() - 1, beside, &shown, lines.len(), th.accent);
         let at = tss_strings::fill(
             app.words.help.position,
             &[
-                ("from", &(scroll + 1)),
-                ("to", &(scroll + usize::from(rows))),
+                ("from", &(shown.start + 1)),
+                ("to", &shown.end),
                 ("total", &lines.len()),
             ],
         );

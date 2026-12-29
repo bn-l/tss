@@ -1,6 +1,7 @@
 //! The info panel (plan, section 7.7): the chosen item's path, sizes, what
 //! deleting it would free, its dates and flags in words, and for a folder,
-//! its bytes and files by type and by extension.
+//! its bytes and files by type and by extension. Everything it says can be
+//! read whole: names go over several lines, and it scrolls.
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,7 +13,9 @@ use tss_tree::{FileFlags, Tree};
 
 use crate::app::App;
 use crate::background::Cancel;
-use crate::model::{self, Flags, Item};
+use crate::color::Rgb;
+use crate::model::{self, Entry, Flags, Item};
+use crate::panes;
 use crate::text;
 use crate::ui::{self, Ink};
 
@@ -108,162 +111,189 @@ fn extension(name: &[u8]) -> Option<&[u8]> {
     (dot > 0 && !ext.is_empty() && ext.len() <= 10).then_some(ext)
 }
 
+/// One line of the panel.
+enum Line {
+    Text(String, Ink),
+    /// A label, and its value in a column of its own.
+    Figure(&'static str, String, Ink),
+    /// A type or an extension: its name, bytes and files, on a bar of its
+    /// share of the folder's bytes.
+    Share(String, u64, u64, Rgb),
+}
+
+/// The labels' column.
+const LABELS: usize = 15;
+
+/// Everything the panel says of `item`, in lines `w` columns wide: names,
+/// notes and values too long for one go over as many as they take.
+fn lines(app: &App, tree: &Tree, item: Item, e: &Entry<'_>, w: usize) -> Vec<Line> {
+    let th = &app.theme;
+    let words = &app.words.info;
+    let ink = |colour| Ink::new(colour, th.panel);
+    let mut out: Vec<Line> = Vec::new();
+    let over = |said: &str, ink: Ink| {
+        text::wrap(said, w)
+            .into_iter()
+            .map(move |l| Line::Text(l, ink))
+            .collect::<Vec<_>>()
+    };
+    let gap = || Line::Text(String::new(), ink(th.text));
+    out.extend(over(&names::escape(&e.name), ink(th.text).bold()));
+    let mut path = tree.path(item.folder());
+    if let Item::File { .. } = item {
+        path = names::join([path.as_slice(), &e.name]);
+    }
+    out.extend(over(&names::escape(&path), ink(th.dim)));
+    out.push(gap());
+    let mut figures = vec![
+        (words.disk, text::size(e.allocated), th.text),
+        (words.apparent, text::size(e.apparent), th.text),
+    ];
+    // What deleting it frees: a folder's data less what names outside it
+    // keep; nothing for a file whose other names keep its data.
+    match item {
+        Item::Dir(d) => {
+            let shared = tree.shared(d);
+            let frees = text::size(e.allocated.saturating_sub(shared));
+            figures.push((words.frees, frees, th.text));
+            if shared > 0 {
+                let value = app.fill(words.shared_value, &[("size", &text::size(shared))]);
+                figures.push((words.shared, value, th.warn));
+            }
+        }
+        Item::File { .. } if e.flags.contains(Flags::HARD_LINKED) => {
+            figures.push((words.frees, words.frees_nothing.to_owned(), th.warn));
+        }
+        Item::File { .. } => {}
+    }
+    if e.is_dir() {
+        figures.push((words.items, text::count(e.items), th.text));
+    }
+    let changed = if e.is_dir() { words.newest } else { words.modified };
+    let age = tss_os::time::unix_now().saturating_sub(e.mtime) / 86_400;
+    figures.push((changed, text::age(age), th.text));
+    figures.push((words.file_type, class_name(app, e.class()).to_owned(), th.text));
+    for (label, value, colour) in figures {
+        if LABELS + text::width(&value) <= w {
+            out.push(Line::Figure(label, value, ink(colour)));
+        } else {
+            // Under its label, where there is no room beside it.
+            out.push(Line::Text(label.to_owned(), ink(th.faint)));
+            let value = text::wrap(&value, w.saturating_sub(2));
+            out.extend(value.into_iter().map(|l| Line::Text(format!("  {l}"), ink(colour))));
+        }
+    }
+    let notes: Vec<Line> = [
+        (Flags::UNREADABLE, words.unreadable, th.error),
+        (Flags::ERROR_BELOW, words.error_below, th.error),
+        (Flags::HARD_LINKED, words.hardlink, th.warn),
+        (Flags::COMPRESSED, words.compressed, th.warn),
+        (Flags::DATALESS, words.dataless, th.warn),
+        (Flags::FOLDED, words.folded, th.warn),
+        (Flags::SCANNING, words.scanning, th.warn),
+    ]
+    .into_iter()
+    .filter(|&(flag, ..)| e.flags.contains(flag))
+    .flat_map(|(_, note, colour)| {
+        let lines = text::wrap(note, w.saturating_sub(2));
+        lines.into_iter().enumerate().map(move |(i, l)| {
+            let mark = if i == 0 { "•" } else { " " };
+            Line::Text(format!("{mark} {l}"), ink(colour))
+        })
+    })
+    .collect();
+    if !notes.is_empty() {
+        out.push(gap());
+        out.extend(notes);
+    }
+    let Item::Dir(d) = item else {
+        return out;
+    };
+    out.push(gap());
+    out.push(Line::Text(words.by_type.to_owned(), ink(th.faint)));
+    let Some(by) = app.info_breakdown.get((d, 0)) else {
+        return out;
+    };
+    out.extend(by.types.iter().filter(|t| t.1 > 0).map(|&(c, bytes, files)| {
+        let colour = th.class_lch(c).to_rgb();
+        Line::Share(class_name(app, c).to_owned(), bytes, files, colour)
+    }));
+    if !by.extensions.is_empty() {
+        out.push(gap());
+        out.push(Line::Text(words.by_extension.to_owned(), ink(th.faint)));
+        out.extend(by.extensions.iter().map(|(ext, bytes, files)| {
+            let name = format!(".{}", names::escape(ext));
+            let class = FileClass::from_name(format!("x{name}").as_bytes());
+            Line::Share(name, *bytes, *files, th.class_lch(class).to_rgb())
+        }));
+    }
+    if by.partial {
+        let said = app.fill(words.partial, &[("count", &text::count(by.files))]);
+        out.push(gap());
+        out.extend(over(&said, ink(th.faint)));
+    }
+    out
+}
+
+/// Draws the panel in `r`: as much of it as fits, scrolled as `[` and `]`
+/// or the wheel left it, its edges saying how much more there is.
 pub fn draw(app: &App, buf: &mut Buffer, r: Rect) {
     let th = &app.theme;
-    let w_ = &app.words.info;
-    ui::panel(
-        buf,
-        r,
-        w_.title,
-        th.chrome_hi,
-        th.panel,
-        Ink::new(th.text, th.panel).bold(),
-    );
-    let Some(tree) = app.tree() else {
+    let title = Ink::new(th.text, th.panel).bold();
+    ui::panel(buf, r, app.words.info.title, th.chrome_hi, th.panel, title);
+    let Some(tree) = app.tree().filter(|_| r.width > 4 && r.height > 2) else {
         return;
     };
     let item = app.info_item();
     let Some(e) = model::entry(tree, item) else {
         return;
     };
-    let x = r.x + 2;
-    let w = r.width.saturating_sub(4);
-    let mut y = r.y + 1;
-    let mut line = |label: &str, value: String, ink: Ink, y: &mut u16| {
-        if *y + 1 >= r.bottom() {
-            return;
-        }
-        let label = if label.is_empty() || label == "• " {
-            label.to_owned()
-        } else {
-            format!("{label:<15}")
-        };
-        let lx = ui::put(buf, x, *y, &label, w, Ink::new(th.faint, th.panel));
-        ui::put(buf, lx, *y, &value, w.saturating_sub(lx - x), ink);
-        *y += 1;
-    };
-    let name = names::escape(&e.name);
-    line(
-        "",
-        text::truncate_middle(&name, usize::from(w)),
-        Ink::new(th.text, th.panel).bold(),
-        &mut y,
-    );
-    let dir = item.folder();
-    let mut path = tree.path(dir);
-    if let Item::File { .. } = item {
-        path = names::join([path.as_slice(), &e.name]);
+    if app.info_of.replace(Some(item)) != Some(item) {
+        app.info_scroll.top();
     }
-    line(
-        "",
-        text::truncate_middle(&names::escape(&path), usize::from(w)),
-        Ink::new(th.dim, th.panel),
-        &mut y,
-    );
-    y += 1;
-    let normal = Ink::new(th.text, th.panel);
-    line(w_.disk, text::size(e.allocated), normal, &mut y);
-    line(w_.apparent, text::size(e.apparent), normal, &mut y);
-    // What deleting it frees: a folder's data less what names outside it
-    // keep; nothing for a file whose other names keep its data.
-    match item {
-        Item::Dir(d) => {
-            let shared = tree.shared(d);
-            line(w_.frees, text::size(e.allocated.saturating_sub(shared)), normal, &mut y);
-            if shared > 0 {
-                let value = app.fill(w_.shared_value, &[("size", &text::size(shared))]);
-                line(w_.shared, value, Ink::new(th.warn, th.panel), &mut y);
+    let at = Rect::new(r.x + 2, r.y + 1, r.width - 4, r.height - 2);
+    let lines = lines(app, tree, item, &e, usize::from(at.width));
+    let shown = app.info_scroll.window(lines.len(), usize::from(at.height));
+    let total = app
+        .info_breakdown
+        .get((item.folder(), 0))
+        .map_or(1, |by| by.types.iter().map(|t| t.1).sum::<u64>().max(1));
+    let faint = Ink::new(th.faint, th.panel);
+    for (y, line) in (at.y..).zip(&lines[shown.clone()]) {
+        match line {
+            Line::Text(said, ink) => {
+                ui::put(buf, at.x, y, said, at.width, *ink);
+            }
+            Line::Figure(label, value, ink) => {
+                let x = ui::put(buf, at.x, y, &format!("{label:<LABELS$}"), at.width, faint);
+                ui::put(buf, x, y, value, at.right().saturating_sub(x), *ink);
+            }
+            Line::Share(name, bytes, files, colour) => {
+                // A name, a bar, the bytes and the files; the bar, then the
+                // files, left out where there is no room.
+                let x = ui::put(buf, at.x, y, &format!("{name:<10}"), 10, Ink::new(th.dim, th.panel));
+                let wide = at.width.saturating_sub(29).min(16);
+                ui::bar(buf, x, y, wide, *bytes as f64 / total as f64, *colour, th.bg);
+                let figures = match at.width {
+                    0..28 => format!("{:>9}", text::size(*bytes)),
+                    _ => format!("{:>9} {:>7}", text::size(*bytes), text::count(*files)),
+                };
+                let x = x + wide + 1;
+                let room = at.right().saturating_sub(x);
+                ui::put(buf, x, y, &figures, room, Ink::new(th.text, th.panel));
             }
         }
-        Item::File { .. } if e.flags.contains(Flags::HARD_LINKED) => {
-            line(
-                w_.frees,
-                w_.frees_nothing.to_owned(),
-                Ink::new(th.warn, th.panel),
-                &mut y,
-            );
-        }
-        Item::File { .. } => {}
     }
-    if e.is_dir() {
-        line(w_.items, text::count(e.items), normal, &mut y);
+    let ink = Ink::new(th.accent, th.panel).bold();
+    if let Some(said) = panes::above(app.words, &shown) {
+        ui::put_right(buf, r.right() - 2, r.y, &format!(" {said} "), ink);
     }
-    let now = tss_os::time::unix_now();
-    line(
-        if e.is_dir() { w_.newest } else { w_.modified },
-        text::age(now.saturating_sub(e.mtime) / 86_400),
-        normal,
-        &mut y,
-    );
-    line(w_.file_type, class_name(app, e.class()).to_owned(), normal, &mut y);
-    let notes = [
-        (Flags::UNREADABLE, w_.unreadable),
-        (Flags::ERROR_BELOW, w_.error_below),
-        (Flags::HARD_LINKED, w_.hardlink),
-        (Flags::COMPRESSED, w_.compressed),
-        (Flags::DATALESS, w_.dataless),
-        (Flags::FOLDED, w_.folded),
-        (Flags::SCANNING, w_.scanning),
-    ];
-    let mut first = true;
-    for (flag, note) in notes {
-        if e.flags.contains(flag) {
-            if first {
-                y += 1;
-                first = false;
-            }
-            let ink = if matches!(flag, Flags::UNREADABLE | Flags::ERROR_BELOW) {
-                Ink::new(th.error, th.panel)
-            } else {
-                Ink::new(th.warn, th.panel)
-            };
-            line("• ", note.to_owned(), ink, &mut y);
-        }
+    if let Some(said) = panes::below(app.words, &shown, lines.len()) {
+        let said = format!(" {said} · {} ", app.words.info.scroll);
+        let x = (r.right() - 2).saturating_sub(text::width(&said) as u16).max(r.x + 1);
+        ui::put(buf, x, r.bottom() - 1, &said, r.right() - 1 - x, ink);
     }
-    let Item::Dir(d) = item else {
-        return;
-    };
-    if y + 4 >= r.bottom() {
-        return;
-    }
-    let Some(by) = app.info_breakdown.get((d, 0)) else {
-        y += 1;
-        ui::put(buf, x, y, w_.by_type, w, Ink::new(th.faint, th.panel));
-        return;
-    };
-    let total = by.types.iter().map(|t| t.1).sum::<u64>().max(1);
-    // A name, a bar, the bytes and the files, on one line.
-    let row = |buf: &mut Buffer, name: &str, bytes: u64, files: u64, colour: crate::color::Rgb, y: &mut u16| {
-        if *y + 1 >= r.bottom() {
-            return;
-        }
-        let lx = ui::put(buf, x, *y, &format!("{name:<10}"), 10, Ink::new(th.dim, th.panel));
-        let bw = w.saturating_sub(29).min(16);
-        ui::bar(buf, lx, *y, bw, bytes as f64 / total as f64, colour, th.bg);
-        let figures = format!("{:>9} {:>7}", text::size(bytes), text::count(files));
-        ui::put(buf, lx + bw + 1, *y, &figures, 17, Ink::new(th.text, th.panel));
-        *y += 1;
-    };
-    y += 1;
-    ui::put(buf, x, y, w_.by_type, w, Ink::new(th.faint, th.panel));
-    y += 1;
-    for &(c, bytes, files) in by.types.iter().filter(|t| t.1 > 0).take(8) {
-        row(buf, class_name(app, c), bytes, files, th.class_lch(c).to_rgb(), &mut y);
-    }
-    if !by.extensions.is_empty() && y + 3 < r.bottom() {
-        y += 1;
-        ui::put(buf, x, y, w_.by_extension, w, Ink::new(th.faint, th.panel));
-        y += 1;
-        for (ext, bytes, files) in &by.extensions {
-            let name = format!(".{}", names::escape(ext));
-            let class = FileClass::from_name(format!("x{name}").as_bytes());
-            row(buf, &name, *bytes, *files, th.class_lch(class).to_rgb(), &mut y);
-        }
-    }
-    if by.partial && y + 1 < r.bottom() {
-        let said = app.fill(w_.partial, &[("count", &text::count(by.files))]);
-        ui::put(buf, x, y + 1, &said, w, Ink::new(th.faint, th.panel));
-    }
+    panes::edge(buf, r.right() - 1, (at.y, at.height), &shown, lines.len(), th.accent);
 }
 
 /// What a file type is called.

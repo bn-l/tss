@@ -182,21 +182,74 @@ pub fn ago(secs: i64) -> String {
     }
 }
 
-/// Splits `s` into lines of at most `w` columns at spaces.
+/// Splits `s` into lines of at most `w` columns, at spaces where it can. A
+/// word wider than a line, as a path is, takes as many as it needs from a
+/// line of its own on. Nothing is left out but the space a line ends at.
 pub fn wrap(s: &str, w: usize) -> Vec<String> {
+    let w = w.max(1);
     let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in s.split_whitespace() {
-        if !line.is_empty() && width(&line) + 1 + width(word) > w {
-            lines.push(std::mem::take(&mut line));
+    let mut line: Option<String> = None;
+    for word in s.trim().split([' ', '\t', '\n']) {
+        let fits = line.as_ref().is_some_and(|l| width(l) + 1 + width(word) <= w);
+        if let Some(l) = line.as_mut().filter(|_| fits) {
+            l.push(' ');
+            l.push_str(word);
+            continue;
         }
-        if !line.is_empty() {
-            line.push(' ');
+        lines.extend(line.take());
+        let mut rest = word;
+        while width(rest) > w {
+            let (head, tail) = rest.split_at(broken_at(rest, w));
+            lines.push(head.to_owned());
+            rest = tail;
         }
-        line.push_str(word);
+        line = Some(rest.to_owned());
     }
-    if !line.is_empty() {
-        lines.push(line);
+    lines.extend(line.filter(|l| !l.is_empty()));
+    lines
+}
+
+/// Where `word`, wider than `w` columns, is broken: after the last `/` or
+/// `\` that leaves the line over half full, or where the line is full.
+fn broken_at(word: &str, w: usize) -> usize {
+    let (mut used, mut full, mut after) = (0, 0, None);
+    for (i, g) in word.grapheme_indices(true) {
+        used += width(g);
+        if used > w && i > 0 {
+            break;
+        }
+        full = i + g.len();
+        if matches!(g, "/" | "\\") && used * 2 > w {
+            after = Some(full);
+        }
+    }
+    after.unwrap_or(full)
+}
+
+/// The first `most` of `lines`, the last of them ending in `…` where that
+/// leaves any out.
+pub fn cut(mut lines: Vec<String>, most: usize) -> Vec<String> {
+    if lines.len() > most {
+        lines.truncate(most);
+        if let Some(last) = lines.last_mut() {
+            last.push_str(" …");
+        }
+    }
+    lines
+}
+
+/// `s`, keys and what each does with two spaces between them, as lines of
+/// at most `w` columns, no key parted from what it does.
+pub fn wrap_keys(s: &str, w: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for key in s.split("  ").filter(|k| !k.is_empty()) {
+        match lines.last_mut() {
+            Some(l) if width(l) + 2 + width(key) <= w => {
+                l.push_str("  ");
+                l.push_str(key);
+            }
+            _ => lines.push(key.to_owned()),
+        }
     }
     lines
 }

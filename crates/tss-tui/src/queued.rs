@@ -27,7 +27,7 @@ use tss_tree::Tree;
 use crate::app::{App, Overlay};
 use crate::delete::{Asking, Summary};
 use crate::duplicates::replacing::Plan;
-use crate::keys::Action;
+use crate::keys::{self, Action};
 use crate::model::{self, Item};
 use crate::panes;
 use crate::text;
@@ -316,8 +316,6 @@ pub fn key(app: &mut App, row: usize, taken: bool, action: Option<Action>) {
             app.overlay = None;
             return;
         }
-        Some(Action::Up) => row = row.saturating_sub(1),
-        Some(Action::Down) => row = (row + 1).min(last),
         Some(Action::CallOff) => {
             if let Some(job) = app.queued.remove(row) {
                 let what = job.describe(app);
@@ -327,7 +325,8 @@ pub fn key(app: &mut App, row: usize, taken: bool, action: Option<Action>) {
                 row = row.min(app.queued.len().saturating_sub(1));
             }
         }
-        _ => {}
+        Some(action) => row = keys::moved(action, row, last, app.scroll.page()).unwrap_or(row),
+        None => {}
     }
     app.overlay = Some(Overlay::Queue { row, taken });
 }
@@ -338,70 +337,63 @@ pub fn key(app: &mut App, row: usize, taken: bool, action: Option<Action>) {
 pub fn draw(app: &App, buf: &mut Buffer, area: Rect, row: usize, taken: bool) {
     let th = &app.theme;
     let w = &app.words.queue;
-    let r = panes::centred(area, 90, 20);
+    // Taller, in a window that is, where that shows more of them.
+    let tall = u16::try_from(app.queued.len() + 12).unwrap_or(u16::MAX);
+    let r = panes::centred(area, 90, tall.min(area.height.saturating_sub(2)).max(20));
     let inner = panes::boxed(th, buf, r, w.title, th.accent);
-    let list = Rect::new(inner.x, inner.y + 1, inner.width, inner.height.saturating_sub(4));
-    if list.height == 0 || list.width == 0 {
+    let row = row.min(app.queued.len().saturating_sub(1));
+    // The chosen one in full: its row may cut it.
+    let named = app.queued.get(row).map_or_else(String::new, |job| job.describe(app));
+    let foot = panes::Foot {
+        named: &named,
+        about: "",
+        keys: w.keys,
+    };
+    let space = foot.draw(th, buf, inner, 5);
+    if space.height == 0 || space.width == 0 {
         return;
     }
+    let mut left = panes::rows_in(space);
+    left.height = space.bottom() - left.y;
+    let mut below = |rows: u16| {
+        let rows = rows.min(left.height);
+        let at = left;
+        left = Rect::new(at.x, at.y + rows, at.width, at.height - rows);
+        at
+    };
     let under_way = crate::delete::progress(app).or_else(|| crate::duplicates::replacing::progress(app));
     if under_way.is_none() && app.queued.is_empty() {
-        ui::put(
-            buf,
-            list.x,
-            list.y,
-            w.all_done,
-            list.width,
-            Ink::new(th.text, th.panel).bold(),
-        );
-        panes::foot(th, buf, inner, "", w.keys);
+        ui::put_wrapped(buf, below(0), w.all_done, Ink::new(th.text, th.panel).bold());
         return;
     }
-    let label = 11.min(list.width / 3);
-    let mut y = list.y;
-    if taken {
-        for line in text::wrap(w.list_taken, usize::from(list.width)) {
-            if y < list.bottom() {
-                ui::put(buf, list.x, y, &line, list.width, Ink::new(th.warn, th.panel).bold());
-            }
-            y += 1;
-        }
-        y = (y + 1).min(list.bottom());
+    let label = 11.min(space.width / 3);
+    // The status bar says it too, where there is no room for it here.
+    if taken && space.height > 7 {
+        let lines = ui::put_wrapped(buf, below(0), w.list_taken, Ink::new(th.warn, th.panel).bold());
+        below(lines + 1);
     }
     if let Some(p) = under_way {
         let p = match app.stopping {
             true => tss_strings::fill(app.words.status.stopping, &[("job", &p)]),
             false => p,
         };
-        let x = ui::put(buf, list.x, y, w.under_way, label, Ink::new(th.accent, th.panel).bold());
-        let x = x.max(list.x + label + 1);
+        let at = below(1);
+        let ink = Ink::new(th.accent, th.panel).bold();
+        let x = ui::put(buf, at.x, at.y, w.under_way, label, ink).max(at.x + label + 1);
         let spun = format!("{} {p}", ui::spinner(app.now, th.ascii));
-        ui::put(
-            buf,
-            x,
-            y,
-            &spun,
-            list.right().saturating_sub(x),
-            Ink::new(th.text, th.panel),
-        );
-        y += 2;
+        let room = at.right().saturating_sub(x);
+        ui::put(buf, x, at.y, &spun, room, Ink::new(th.text, th.panel));
     }
-    let room = usize::from(list.bottom().saturating_sub(y));
-    let row = row.min(app.queued.len().saturating_sub(1));
-    let first = row.saturating_sub(room.saturating_sub(1));
-    for (i, job) in app.queued.iter().enumerate().skip(first).take(room) {
+    let space = below(0);
+    let list = panes::rows_in(space);
+    let shown = app
+        .scroll
+        .following(row..row + 1, app.queued.len(), usize::from(list.height));
+    for (y, i) in (list.y..).zip(shown.clone()) {
         let bg = panes::cursor_row(th, buf, list, y, i == row);
-        let x = ui::put(buf, list.x, y, w.waiting, label, Ink::new(th.faint, bg));
-        let x = x.max(list.x + label + 1);
-        ui::put(
-            buf,
-            x,
-            y,
-            &job.describe(app),
-            list.right().saturating_sub(x),
-            Ink::new(th.text, bg),
-        );
-        y += 1;
+        let x = ui::put(buf, list.x, y, w.waiting, label, Ink::new(th.faint, bg)).max(list.x + label + 1);
+        let room = list.right().saturating_sub(x);
+        ui::put(buf, x, y, &app.queued[i].describe(app), room, Ink::new(th.text, bg));
     }
-    panes::foot(th, buf, inner, "", w.keys);
+    panes::more(app, buf, space, r.right() - 1, &shown, app.queued.len(), "");
 }

@@ -568,3 +568,34 @@ fn the_list_draws_at_any_size_its_odd_names_made_safe() {
     let wide = &shown[4];
     assert!(wide.contains("odd") && wide.contains("move junk1"), "{wide}");
 }
+
+#[test]
+fn the_list_and_the_question_before_quitting_scroll_in_a_window_too_short_for_them() {
+    // Arrange: one under way, five waiting.
+    use crate::testing::{boxed, boxes, key, unshown, window};
+    let mut h = held();
+    h.delete("junk0", false);
+    assert!(h.under_way("junk0"));
+    for name in ["junk1", "junk2", "junk3", "junk4", ODD] {
+        h.delete(name, false);
+    }
+
+    // Act: the list, to its end; then the question `q` asks, to its end,
+    // and answered.
+    key(&mut h.app, KeyCode::Char('Q'));
+    let title = STRINGS.queue.title;
+    let first = boxed(&window(&mut h.app, 60, 12), title);
+    key(&mut h.app, KeyCode::End);
+    let end = boxed(&window(&mut h.app, 60, 12), title);
+    key(&mut h.app, KeyCode::Esc);
+    key(&mut h.app, KeyCode::Char('q'));
+    let asked = boxes(&mut h.app, (44, 11), KeyCode::Down, STRINGS.quit.title);
+    key(&mut h.app, KeyCode::Char('q'));
+
+    // Assert
+    assert_eq!((first.above, first.below), (false, true), "{first:#?}");
+    assert_eq!((end.above, end.below), (true, false), "{end:#?}");
+    assert_eq!(unshown(&asked, STRINGS.quit.explain), Vec::<&str>::new());
+    assert!(asked[0].below && !asked[asked.len() - 1].below, "{asked:#?}");
+    assert!(h.app.stopping, "q didn't answer it");
+}

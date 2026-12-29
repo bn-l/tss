@@ -13,7 +13,6 @@ use tracing::info;
 use crate::app::{App, Overlay};
 use crate::keys::{self, Action, Scope};
 use crate::panes;
-use crate::text;
 use crate::ui::Ink;
 
 /// `q` or Ctrl-c: quits, or with a delete or replace under way, asks
@@ -23,8 +22,7 @@ pub fn ask(app: &mut App) {
         app.quit = true;
         return;
     }
-    app.dialog_seen.set(false);
-    app.overlay = Some(Overlay::Quit);
+    app.open_dialog(Overlay::Quit);
 }
 
 /// The keys while the question is open: one stops the job and quits only
@@ -37,7 +35,10 @@ pub fn key(app: &mut App, k: KeyEvent) {
             stop(app);
         }
         Some(Action::Keep) => app.overlay = None,
-        _ => {}
+        Some(action) => {
+            app.scroll.act(action);
+        }
+        None => {}
     }
 }
 
@@ -67,34 +68,27 @@ pub fn draw(app: &App, buf: &mut Buffer, area: Rect) {
     let th = &app.theme;
     let w = &app.words.quit;
     let outer = 64.min(area.width.saturating_sub(4));
-    let width = usize::from(outer.saturating_sub(6));
-    let mut lines: Vec<(String, Ink)> = text::wrap(w.question, width)
-        .into_iter()
-        .map(|l| (l, Ink::new(th.text, th.panel).bold()))
-        .collect();
+    let width = panes::Dialog::inside(outer);
+    let ink = |colour| Ink::new(colour, th.panel);
+    let mut asks: panes::Lines = panes::lines(w.question, width, ink(th.text).bold()).collect();
     if let Some(job) = app.job() {
-        lines.push((job, Ink::new(th.dim, th.panel)));
+        asks.extend(panes::lines(&job, width, ink(th.dim)));
     }
     if !app.queued.is_empty() {
         let waiting = tss_strings::fill(w.waiting, &[("count", &app.queued.len())]);
-        lines.push((waiting, Ink::new(th.warn, th.panel)));
+        asks.extend(panes::lines(&waiting, width, ink(th.warn)));
     }
-    lines.push((String::new(), Ink::new(th.dim, th.panel)));
-    lines.extend(
-        text::wrap(w.explain, width)
-            .into_iter()
-            .map(|l| (l, Ink::new(th.text, th.panel))),
-    );
-    let whole = panes::Dialog {
+    let explain: panes::Lines = panes::lines(w.explain, width, ink(th.text)).collect();
+    panes::Dialog {
         title: w.title,
         width: outer,
         border: th.accent,
-        lines: &lines,
+        asks,
+        about: explain.len(),
+        line: &|i| explain[i].clone(),
+        step: Vec::new(),
         keys: w.keys,
         waiting: None,
-        too_short: app.words.dialog.too_short,
     }
-    .draw(th, buf, area);
-    // Drawn whole: what it asks is on screen, so a key may answer it.
-    app.dialog_seen.set(whole);
+    .draw(app, buf, area);
 }

@@ -11,6 +11,16 @@ use crate::text;
 /// The narrowest a tab of rows is drawn: narrower, it shows nothing.
 pub const MIN_WIDTH: u16 = 20;
 
+/// The columns a row's name keeps before anything is shown beside it.
+pub const NAME_WIDTH: u16 = 14;
+
+/// The columns a name has of `left`, with `said` at their right end and a
+/// gap between: none if that leaves the name too few, and `said` must go.
+pub fn beside(left: u16, said: &str) -> Option<u16> {
+    let room = left.checked_sub(text::width(said) as u16 + 2)?;
+    (room >= NAME_WIDTH).then_some(room)
+}
+
 /// Fills `area` with spaces on `bg`.
 pub fn fill(buf: &mut Buffer, area: Rect, bg: Rgb) {
     let area = area.intersection(buf.area);
@@ -61,7 +71,8 @@ impl Ink {
     }
 }
 
-/// Writes `s` at (x, y), at most `max` columns, by grapheme. Defensively skips
+/// Writes `s` at (x, y), at most `max` columns, by grapheme; cut short, it
+/// ends in `…`, so nothing is ever cut without a sign of it. Defensively skips
 /// control and BiDi/invisible characters so untrusted strings can never inject
 /// terminal escape sequences. Returns the column after it.
 pub fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: u16, ink: Ink) -> u16 {
@@ -69,20 +80,31 @@ pub fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: u16, ink: Ink) -> u16
     if y >= buf.area.bottom() {
         return x;
     }
-    let mut at = x;
+    // Where the next one goes, and where the last one went.
+    let (mut at, mut last) = (x, x);
     let style = ink.style();
-    for g in s.graphemes(true) {
-        if g.chars().any(tss_scan::names::is_hidden_char) {
-            continue;
-        }
+    let mut graphemes = s
+        .graphemes(true)
+        .filter(|g| !g.chars().any(tss_scan::names::is_hidden_char));
+    while let Some(g) = graphemes.next() {
         let gw = text::width(g).max(1) as u16;
         if at + gw > limit {
+            let blank = |g: &str| g.trim().is_empty();
+            if limit > x && !(blank(g) && graphemes.all(blank)) {
+                let mark = if at < limit { at } else { last };
+                buf[(mark, y)].set_symbol("…").set_style(style);
+                for k in mark + 1..limit {
+                    buf[(k, y)].set_symbol(" ").set_style(style);
+                }
+                at = limit;
+            }
             break;
         }
         buf[(at, y)].set_symbol(g).set_style(style);
         for k in 1..gw {
             buf[(at + k, y)].set_symbol("").set_style(style);
         }
+        last = at;
         at += gw;
     }
     at
@@ -90,10 +112,19 @@ pub fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: u16, ink: Ink) -> u16
 
 /// Writes `s` right-aligned so it ends at column `right` (exclusive).
 pub fn put_right(buf: &mut Buffer, right: u16, y: u16, s: &str, ink: Ink) -> u16 {
-    let w = text::width(s) as u16;
-    let x = right.saturating_sub(w);
-    put(buf, x, y, s, w, ink);
+    let x = right.saturating_sub(text::width(s) as u16);
+    put(buf, x, y, s, right - x, ink);
     x
+}
+
+/// Writes `s` over as many of `area`'s lines as it takes. Returns how many
+/// that was.
+pub fn put_wrapped(buf: &mut Buffer, area: Rect, s: &str, ink: Ink) -> u16 {
+    let lines = text::cut(text::wrap(s, usize::from(area.width)), usize::from(area.height));
+    for (y, line) in (area.y..).zip(&lines) {
+        put(buf, area.x, y, line, area.width, ink);
+    }
+    lines.len() as u16
 }
 
 /// A horizontal bar `width` cells long, filled to `frac` with eighth blocks,

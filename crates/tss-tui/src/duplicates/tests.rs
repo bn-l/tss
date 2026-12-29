@@ -1152,6 +1152,36 @@ fn the_tab_draws_into_any_width_without_panicking() {
     }
 }
 
+#[test]
+fn in_a_short_window_the_replace_dialog_scrolls_to_all_it_says_and_the_list_shows_its_chosen_row() {
+    // Arrange: a copy to replace.
+    use crate::testing::{boxes, key, unshown, window};
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    for f in ["a.bin", "b.bin"] {
+        std::fs::write(root.join(f), bytes(3, 2 << 20)).expect("a file");
+    }
+    let mut app = settled(&root, &dir.path().join("trash"));
+
+    // Act: the list in every short window; then the dialog, to its end, and
+    // answered.
+    let lists: Vec<(u16, Vec<String>)> = (6..=12).map(|h| (h, screen_rows(&window(&mut app, 80, h)))).collect();
+    key(&mut app, KeyCode::Char('L'));
+    let asked = boxes(&mut app, (50, 12), KeyCode::Down, STRINGS.replace.title_link);
+    key(&mut app, KeyCode::Char('y'));
+
+    // Assert
+    for (h, rows) in lists {
+        assert!(rows.iter().any(|r| r.contains(".bin")), "80x{h}:\n{}", rows.join("\n"));
+    }
+    for said in [STRINGS.replace.about_link, STRINGS.replace.checked] {
+        assert_eq!(unshown(&asked, said), Vec::<&str>::new());
+    }
+    assert!(asked[0].below && !asked[asked.len() - 1].below, "{asked:#?}");
+    assert!(app.replacing.is_some(), "y didn't answer it");
+}
+
 #[cfg(unix)]
 #[test]
 fn the_header_says_how_many_files_could_not_be_read() {

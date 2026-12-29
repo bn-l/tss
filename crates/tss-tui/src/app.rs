@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use tracing::{debug, info, warn};
 use tss_config::settings::{NCDU_REVERSE, NCDU_SORT};
 use tss_config::{NcduSort, Setting, Value};
@@ -23,7 +23,7 @@ use crate::model::{self, Item};
 use crate::ncdu::{self, ListOptions, ListState};
 use crate::queued::Claims;
 use crate::theme::{Look, Terminal, Theme};
-use crate::{delete, errors, options};
+use crate::{delete, errors, options, panes};
 use tss_strings::Strings;
 
 /// The tabs.
@@ -197,9 +197,14 @@ pub struct Regions {
     /// The status bar's unreadable count: its first and last column, and
     /// its row.
     pub unreadable: Option<(u16, u16, u16)>,
+    /// The info panel, while it shows.
+    pub info: Option<Rect>,
     /// How wide the last frame was.
     pub width: u16,
 }
+
+/// How many rows a notch of the wheel moves by.
+const WHEEL_ROWS: usize = 3;
 
 /// What the interface starts with.
 #[derive(Clone, Debug, Default)]
@@ -492,11 +497,16 @@ pub struct App {
     pub list: ListState,
     pub info: bool,
     pub overlay: Option<Overlay>,
-    /// The delete or replace dialog open has been drawn whole, so what it
-    /// asks has been seen: only then does a key confirm it. Keys typed
-    /// ahead, `d` then `y` before any frame, or a window too small to show
-    /// it, confirm nothing.
+    /// What the dialog open asks has been on screen: only then does a key
+    /// confirm it. Keys typed ahead, `d` then `y` before any frame, confirm
+    /// nothing.
     pub dialog_seen: Cell<bool>,
+    /// How far what is open over the tabs is scrolled, the help apart.
+    pub scroll: panes::Scroll,
+    /// How far the info panel is, and the item that is for: another's
+    /// starts at its top.
+    pub info_scroll: panes::Scroll,
+    pub(crate) info_of: Cell<Option<Item>>,
     /// Seconds since the interface started.
     pub now: f64,
     /// The process's memory, read once a second, for the status bar and
@@ -646,6 +656,9 @@ impl App {
             info: false,
             overlay: None,
             dialog_seen: Cell::new(false),
+            scroll: panes::Scroll::default(),
+            info_scroll: panes::Scroll::default(),
+            info_of: Cell::new(None),
             now: 0.0,
             telemetry: crate::telemetry::Telemetry::default(),
             space: crate::space::Space::default(),
@@ -2795,6 +2808,13 @@ impl App {
                 self.say(self.words.message.info_narrow);
             }
             Action::Info => self.info = !self.info,
+            // With it closed, Smart scrolls what it says under its list.
+            Action::InfoUp | Action::InfoDown if !self.info_shown() && self.tab != Tab::Smart => {
+                self.say(self.words.message.info_closed);
+            }
+            Action::InfoUp if self.info_scroll.act(Action::HalfPageUp) => {}
+            Action::InfoDown if self.info_scroll.act(Action::HalfPageDown) => {}
+            Action::InfoUp | Action::InfoDown => self.say(self.words.message.info_end),
             Action::Dismiss if self.info_shown() => self.info = false,
             Action::Dismiss if self.marks.is_empty() => self.say(self.words.message.no_marks),
             Action::Dismiss => {
@@ -2925,7 +2945,39 @@ impl App {
         self.overlay = Some(Overlay::Help { scroll, search });
     }
 
+    /// Opens `dialog`, at its top and not yet seen.
+    pub(crate) fn open_dialog(&mut self, dialog: Overlay) {
+        self.dialog_seen.set(false);
+        self.scroll.top();
+        self.overlay = Some(dialog);
+    }
+
+    /// The wheel turned a notch at `at`: over the info panel, that scrolls;
+    /// else it does what the arrow keys do, in whatever they move.
+    fn wheel(&mut self, down: bool, at: Position) {
+        if self.overlay.is_none() && self.regions.info.is_some_and(|r| r.contains(at)) {
+            let way = if down { Action::Down } else { Action::Up };
+            for _ in 0..WHEEL_ROWS {
+                self.dirty |= self.info_scroll.act(way);
+            }
+            return;
+        }
+        // A drawer has a few rows, each to stop at.
+        let rows = match self.overlay {
+            Some(Overlay::Options { .. } | Overlay::Filter { .. }) => 1,
+            _ => WHEEL_ROWS,
+        };
+        let code = if down { KeyCode::Down } else { KeyCode::Up };
+        for _ in 0..rows {
+            self.key(KeyEvent::from(code));
+        }
+    }
+
     fn mouse(&mut self, m: MouseEvent) {
+        if let MouseEventKind::ScrollDown | MouseEventKind::ScrollUp = m.kind {
+            self.wheel(m.kind == MouseEventKind::ScrollDown, Position::new(m.column, m.row));
+            return;
+        }
         // What is open over the tabs takes the keys alone: a click on the
         // tab behind a dialog must not change what the dialog acts on.
         if self.overlay.is_some() {
@@ -2960,7 +3012,7 @@ impl App {
             }
             if self.tab == Tab::Ncdu
                 && let Some((r, first)) = self.regions.list
-                && r.contains(ratatui::layout::Position::new(col, row))
+                && r.contains(Position::new(col, row))
             {
                 ncdu::click(self, first + usize::from(row - r.y), double);
             }
@@ -3185,5 +3237,7 @@ mod other_names;
 mod catch_up_tests;
 #[cfg(test)]
 mod feedback_tests;
+#[cfg(test)]
+mod reach_tests;
 #[cfg(test)]
 mod tests;

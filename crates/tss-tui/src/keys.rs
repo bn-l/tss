@@ -92,6 +92,9 @@ pub enum Action {
     /// The list of the delete or replace under way and those waiting.
     Queue,
     Info,
+    /// `[` and `]`: the info panel, half a page.
+    InfoUp,
+    InfoDown,
     /// Esc on any tab: closes the info panel when it's open, else clears
     /// every mark, which are the same on every tab.
     Dismiss,
@@ -315,6 +318,9 @@ pub static ROWS: &[Row] = &[
     row(Scope::All, &[(C('!'), A::Errors)], |w| w.keys.errors_open),
     row(Scope::All, &[(C('Q'), A::Queue)], |w| w.keys.queue_open),
     row(Scope::All, &[(C('i'), A::Info)], |w| w.keys.info),
+    row(Scope::All, &[(C('['), A::InfoUp), (C(']'), A::InfoDown)], |w| {
+        w.keys.info_scroll
+    }),
     row(Scope::All, &[(Code(K::Esc), A::Dismiss)], |w| w.keys.dismiss),
     row(Scope::All, &[(C('r'), A::Rescan)], |w| w.keys.rescan),
     row(Scope::All, &[(C('b'), A::Shell)], |w| w.keys.shell),
@@ -328,6 +334,7 @@ pub static ROWS: &[Row] = &[
     pointer(Scope::All, &[], |w| w.keys.click_tab, |w| w.keys.click_tab_does),
     pointer(Scope::All, &[], |w| w.keys.click_path, |w| w.keys.click_path_does),
     pointer(Scope::All, &[], |w| w.keys.click_unreadable, |w| w.keys.errors_open),
+    pointer(Scope::All, &[], |w| w.keys.wheel, |w| w.keys.wheel_does),
     // The ncdu list.
     row(Scope::Ncdu, ARROWS, |w| w.keys.navigate),
     row(Scope::Ncdu, PAGES, |w| w.keys.page),
@@ -432,6 +439,10 @@ pub static ROWS: &[Row] = &[
         &[(C('n'), A::Keep), (C('q'), A::Keep), (Code(K::Esc), A::Keep)],
         |w| w.keys.keep,
     ),
+    row(Scope::Dialog, ARROWS, |w| w.keys.scroll_line),
+    row(Scope::Dialog, PAGES, |w| w.keys.scroll_page),
+    row(Scope::Dialog, HALF_PAGES, |w| w.keys.scroll_half_page),
+    row(Scope::Dialog, ENDS, |w| w.keys.top_bottom),
     // Asked whether to quit while a delete or replace runs.
     row(
         Scope::Quitting,
@@ -446,6 +457,10 @@ pub static ROWS: &[Row] = &[
     row(Scope::Quitting, &[(C('n'), A::Keep), (Code(K::Esc), A::Keep)], |w| {
         w.keys.carry_on
     }),
+    row(Scope::Quitting, ARROWS, |w| w.keys.scroll_line),
+    row(Scope::Quitting, PAGES, |w| w.keys.scroll_page),
+    row(Scope::Quitting, HALF_PAGES, |w| w.keys.scroll_half_page),
+    row(Scope::Quitting, ENDS, |w| w.keys.top_bottom),
     // The options.
     row(Scope::Options, ARROWS, |w| w.keys.choose_setting),
     row(
@@ -491,6 +506,9 @@ pub static ROWS: &[Row] = &[
     ),
     // The errors.
     row(Scope::Errors, ARROWS, |w| w.keys.choose_problem),
+    row(Scope::Errors, PAGES, |w| w.keys.page),
+    row(Scope::Errors, HALF_PAGES, |w| w.keys.half_page),
+    row(Scope::Errors, ENDS, |w| w.keys.first_last),
     row(Scope::Errors, &[(C('r'), A::Retry)], |w| w.keys.retry),
     row(Scope::Errors, TABS, |w| w.keys.tabs_open),
     row(
@@ -500,6 +518,9 @@ pub static ROWS: &[Row] = &[
     ),
     // The delete or replace under way and those waiting.
     row(Scope::Queue, ARROWS, |w| w.keys.choose_waiting),
+    row(Scope::Queue, PAGES, |w| w.keys.page),
+    row(Scope::Queue, HALF_PAGES, |w| w.keys.half_page),
+    row(Scope::Queue, ENDS, |w| w.keys.first_last),
     row(Scope::Queue, &[(C('x'), A::CallOff)], |w| w.keys.call_off),
     row(Scope::Queue, TABS, |w| w.keys.tabs_open),
     row(
