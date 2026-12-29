@@ -242,8 +242,9 @@ fn push_unique(list: &mut Vec<(PathBuf, &'static str)>, path: PathBuf, why: &'st
 /// Resolves `path` to an absolute path safe to persist in a journal (immune to
 /// later working-directory changes and free of `.`/`..`), preserving clean
 /// absolute paths as the caller sees them while canonicalizing relative or
-/// dot-containing paths' parents.
-pub(crate) fn journal_path(path: &Path) -> PathBuf {
+/// dot-containing paths' parents: the file it names is the one
+/// [`Protect::refuses`] was asked about.
+pub fn journal_path(path: &Path) -> PathBuf {
     let stripped = strip_trailing_separators(path);
     let has_dots = stripped
         .components()
@@ -256,53 +257,31 @@ pub(crate) fn journal_path(path: &Path) -> PathBuf {
 }
 
 /// Resolves every existing folder above `path` (and `path` itself when
-/// `follow_leaf` is true or `path` ends in `..`/`.`), falling back to lexical
-/// normalization when folders don't exist yet.
+/// `follow_leaf` is true or `path` ends in `..`/`.`) as the system does,
+/// link by link: a `..` after a link leads out of the folder the link leads
+/// to, not back to the one it is in.
 pub(crate) fn resolve_path(path: &Path, follow_leaf: bool) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    let follow = follow_leaf || ends_with_dot_or_dotdot(&abs);
-    if follow {
-        if let Ok(canon) = fs::canonicalize(&abs) {
-            return canon;
-        }
-        return canonicalize_existing_prefix(&lexical_normalize(&abs));
+    if follow_leaf || ends_with_dot_or_dotdot(&abs) {
+        return canonicalize_existing_prefix(&abs);
     }
-
-    let cleaned = lexical_normalize(&abs);
-    match (cleaned.parent(), cleaned.file_name()) {
-        (Some(parent), Some(name)) => {
-            let parent = if let Ok(canon) = parent.canonicalize() {
-                canon
-            } else {
-                canonicalize_existing_prefix(parent)
-            };
-            parent.join(name)
-        }
-        _ => cleaned,
+    match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => canonicalize_existing_prefix(parent).join(name),
+        _ => abs,
     }
 }
 
-/// Walks up `path` until an existing ancestor can be canonicalized, then
-/// re-attaches the remaining non-existent tail.
+/// `path` with as much of it as exists canonicalized, and the rest, which
+/// leads through no link, resolved as it is written.
 fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
-    let mut tail = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(canon) = fs::canonicalize(cur) {
-            let mut out = canon;
-            for part in tail.into_iter().rev() {
-                out.push(part);
-            }
-            return out;
-        }
-        match (cur.parent(), cur.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name.to_os_string());
-                cur = parent;
-            }
-            _ => return path.to_owned(),
-        }
-    }
+    let parts: Vec<Component<'_>> = path.components().collect();
+    (1..=parts.len())
+        .rev()
+        .find_map(|n| {
+            let there = fs::canonicalize(parts[..n].iter().collect::<PathBuf>()).ok()?;
+            Some(parts[n..].iter().fold(there, |at, part| at.join(part)))
+        })
+        .map_or_else(|| lexical_normalize(path), |whole| lexical_normalize(&whole))
 }
 
 /// Lexically resolves `.` and `..` components without touching the filesystem.

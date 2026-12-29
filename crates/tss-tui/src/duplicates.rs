@@ -1218,8 +1218,8 @@ fn plan_all(d: &Dupes, tree: &Tree, picked: &[(usize, Vec<usize>)], how: How) ->
 
 /// What holds a copy's bytes besides: `files`, each of the copy's files
 /// by its path below it, with the file of its original holding the same
-/// bytes, as the search saw it.
-fn backing(files: impl IntoIterator<Item = (Vec<u8>, Candidate)>) -> tss_delete::Backing {
+/// bytes, as the search saw it; and `folder`, the original of a folder.
+fn backing(files: impl IntoIterator<Item = (Vec<u8>, Candidate)>, folder: Option<PathBuf>) -> tss_delete::Backing {
     let seen = |o: Candidate| {
         let expect = tss_delete::Expect::File {
             kind: tss_delete::Kind::File,
@@ -1233,6 +1233,7 @@ fn backing(files: impl IntoIterator<Item = (Vec<u8>, Candidate)>) -> tss_delete:
             .into_iter()
             .map(|(place, o)| (PathBuf::from(names::to_os(&place)), seen(o)))
             .collect(),
+        folder,
     }
 }
 
@@ -1598,7 +1599,7 @@ pub fn act(app: &mut App, action: Action) {
                 if !l.folder {
                     copies.push((
                         Item::file(copy.dir, &copy.name),
-                        backing([(Vec::new(), original.clone())]),
+                        backing([(Vec::new(), original.clone())], None),
                     ));
                     continue;
                 }
@@ -1626,7 +1627,7 @@ pub fn act(app: &mut App, action: Action) {
                         &[("folder", &folder), ("names", &names)],
                     ));
                 }
-                copies.push((Item::Dir(copy.dir), backing(files)));
+                copies.push((Item::Dir(copy.dir), backing(files, Some(original.path.clone()))));
             }
             let w = &app.words.duplicates;
             let going = app.words.queue.left_out;

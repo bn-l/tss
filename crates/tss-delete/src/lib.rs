@@ -34,11 +34,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tracing::{info, warn};
+use tss_os::identity::FileIdentity;
 use tss_os::snapshot::{Compared, Snapshot, holds_bytes, holds_fork, same_bytes, same_forks};
 use tss_strings::{STRINGS, fill};
 
 pub use journal::{Journal, Recovered, hex, unhex};
-pub use protect::Protect;
+pub use protect::{Protect, journal_path};
 
 /// What the scan recorded of an item, to compare with what is there now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +71,14 @@ pub struct Exact {
     pub ctime_ns: Option<i128>,
 }
 
+impl Exact {
+    /// Whether the file or folder now there, whose identity is `now`, is the
+    /// one captured: one whose identity can't be read may be another.
+    fn is(&self, now: Option<FileIdentity>) -> bool {
+        now.is_some_and(|id| (id.device, id.inode) == (self.device, self.inode))
+    }
+}
+
 /// An item to delete: where it is, and what the scan saw there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -90,6 +99,11 @@ pub struct Target {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Backing {
     pub files: Vec<(PathBuf, Target)>,
+    /// The folder a copied folder is a copy of. The search reads no resource
+    /// forks, so it pairs no file that holds nothing else, as a folder's own
+    /// icon on a Mac does: such a file is compared with the one at its place
+    /// in here.
+    pub folder: Option<PathBuf>,
 }
 
 impl Target {
@@ -530,11 +544,8 @@ fn check(t: &Target) -> Result<(), Refused> {
                 return Err(Refused::Changed(STRINGS.refused.not_a_folder));
             }
             // One whose identity can't be read may be another.
-            if inode != 0 && now_id.is_none_or(|id| fold_inode(id.inode) != inode) {
-                return Err(Refused::Changed(STRINGS.refused.another_folder));
-            }
-            if let (Some(ex), Some(id)) = (t.exact, now_id)
-                && (id.device != ex.device || id.inode != ex.inode)
+            if inode != 0 && now_id.is_none_or(|id| fold_inode(id.inode) != inode)
+                || t.exact.is_some_and(|ex| !ex.is(now_id))
             {
                 return Err(Refused::Changed(STRINGS.refused.another_folder));
             }
@@ -558,9 +569,7 @@ fn check(t: &Target) -> Result<(), Refused> {
                 return Err(Refused::Changed(STRINGS.refused.modified));
             }
             if let Some(ex) = t.exact {
-                if let Some(id) = now_id
-                    && (id.device != ex.device || id.inode != ex.inode)
-                {
+                if !ex.is(now_id) {
                     return Err(Refused::Changed(STRINGS.refused.another_file));
                 }
                 let now_mtime_ns = meta.modified().ok().map(tss_os::time::unix_nanos);
@@ -603,18 +612,7 @@ fn backed(t: &Target) -> Result<Vec<(PathBuf, Snapshot)>, Refused> {
                 Refused::Changed(_) => Refused::Unbacked(STRINGS.refused.original_changed),
                 other => other,
             })?;
-            // Reached through a link, as following links (-L) shows one
-            // folder twice, the original may be the copy itself or inside
-            // it, and go with it.
-            if let (Some(copy), Ok(real)) = (&copy, fs::canonicalize(&original.path))
-                && real.starts_with(copy)
-            {
-                return Err(Refused::Unbacked(if real == *copy {
-                    STRINGS.refused.own_original
-                } else {
-                    STRINGS.refused.original_inside
-                }));
-            }
+            outside(copy.as_deref(), &original.path)?;
             let held = snapshot(&original.path)?;
             // Reached through a folder shown in two places (a bind mount),
             // the two are one file, which would go from both.
@@ -631,6 +629,35 @@ fn backed(t: &Target) -> Result<Vec<(PathBuf, Snapshot)>, Refused> {
             Ok((original.path.clone(), held))
         })
         .collect()
+}
+
+/// `Ok` if `original` is neither `copy`, by its real path, nor inside it:
+/// reached through a link, as following links (-L) shows one folder twice,
+/// it may be, and go with it.
+fn outside(copy: Option<&Path>, original: &Path) -> Result<(), Refused> {
+    let (Some(copy), Ok(real)) = (copy, fs::canonicalize(original)) else {
+        return Ok(());
+    };
+    match real.strip_prefix(copy) {
+        Err(_) => Ok(()),
+        Ok(below) if below.as_os_str().is_empty() => Err(Refused::Unbacked(STRINGS.refused.own_original)),
+        Ok(_) => Err(Refused::Unbacked(STRINGS.refused.original_inside)),
+    }
+}
+
+/// The file at `place` in the folder `backing`'s copy is a copy of, as it is
+/// now, to compare one the search didn't pair with, as it holds no bytes but
+/// a resource fork's. None if there is none there without bytes too.
+fn beside(backing: &Backing, copy: &Path, place: &Path) -> Result<Option<(PathBuf, Snapshot)>, Refused> {
+    let Some(folder) = &backing.folder else {
+        return Ok(None);
+    };
+    let original = folder.join(place);
+    let Some(then) = Snapshot::at(&original).ok().flatten().filter(|s| s.len == 0) else {
+        return Ok(None);
+    };
+    outside(fs::canonicalize(copy).ok().as_deref(), &original)?;
+    Ok(Some((original, then)))
 }
 
 /// Whether `a` and `b`, one file, are one name of it, reached two ways, as
@@ -706,8 +733,14 @@ fn compare(t: &Target, mode: &Mode, held: &[(PathBuf, Snapshot)], stop: &AtomicB
             continue;
         }
         let place = at.strip_prefix(copy).expect("listed below the copy");
-        let Some((original, then)) = by_place.get(place) else {
-            return Err(Refused::Unbacked(STRINGS.refused.original_lacks));
+        let unpaired;
+        let (original, then) = match by_place.get(place) {
+            Some(paired) => *paired,
+            None if now.len == 0 => {
+                unpaired = beside(backing, copy, place)?.ok_or(Refused::Unbacked(STRINGS.refused.original_lacks))?;
+                &unpaired
+            }
+            None => return Err(Refused::Unbacked(STRINGS.refused.original_lacks)),
         };
         if now.identity == then.identity && one_name(&at, original).map_err(failed)? {
             return Err(Refused::Unbacked(STRINGS.refused.own_original));

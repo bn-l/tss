@@ -2777,6 +2777,39 @@ mod original_checked {
         assert!(after_y.contains("holds a file its original lacks"), "{after_y}");
         assert!(!root.join("z").exists(), "{}", said(&app));
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_copy_with_an_icon_like_its_original_s_goes_and_one_with_another_is_kept() {
+        // Arrange: x/, y/ and z/ alike, each with the file a folder's own
+        // icon is kept in, which holds nothing but a resource fork: z's
+        // another.
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (root, trash) = (dir.path().join("home"), dir.path().join("trash"));
+        three_folders(&root);
+        for (folder, icon) in [("x", "an icon"), ("y", "an icon"), ("z", "another")] {
+            let file = root.join(folder).join("Icon\r");
+            std::fs::write(&file, b"").expect("a file");
+            std::fs::write(file.join("..namedfork/rsrc"), icon).expect("a fork");
+        }
+        older(&root, &["x/Icon\r", "x"]);
+        let mut app = settled(&root, &trash);
+
+        // Act: D on y; then D on z.
+        press(&mut app, KeyCode::Enter);
+        choose(&mut app, copy_named("y"));
+        delete_chosen(&mut app);
+        let after_y = said(&app);
+        choose(&mut app, copy_named("z"));
+        delete_chosen(&mut app);
+
+        // Assert
+        assert!(!root.join("y").exists(), "{after_y}");
+        assert!(said(&app).contains("differs from its original"), "{}", said(&app));
+        let kept = std::fs::read(root.join("z/Icon\r/..namedfork/rsrc")).expect("z's icon");
+        assert_eq!(kept, b"another");
+        assert!(root.join("x/a.dat").exists());
+    }
 }
 
 /// Copies marked with Space, across groups.

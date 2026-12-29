@@ -396,6 +396,62 @@ fn protect_refuses_symlink_trailing_slash_dotdot_and_symlinked_protected_tree() 
 
 #[cfg(unix)]
 #[test]
+fn a_path_leading_out_of_the_folder_a_link_leads_to_is_told_by_where_the_system_finds_it() {
+    use std::os::unix::fs::symlink;
+
+    // Arrange: a folder in ~/.ssh with a link to it in the scanned folder:
+    // up from the link is ~/.ssh, not the scanned folder.
+    let s = Setup::new();
+    fs::create_dir_all(s.path("home/.ssh/keys")).expect("folders");
+    fs::write(s.path("home/.ssh/id_ed25519"), b"secret").expect("a key");
+    symlink(s.path("home/.ssh/keys"), s.path("scan/link")).expect("a link");
+    fs::write(s.path("scan/id_ed25519"), b"not one").expect("a file");
+    let protect = Protect::new(Some(&s.path("home")), &s.path("scan"), &[]);
+    let key = s.path("scan/link/../id_ed25519");
+    let gone = s.path("scan/link/../nothing/../id_ed25519");
+    let beside = s.path("scan/stuff/../id_ed25519");
+    assert_eq!(fs::read(&key).expect("the key"), b"secret");
+
+    // Act
+    let refused = [&key, &gone, &beside].map(|p| protect.refuses(p).is_some());
+    let deleted = s.deleter().delete(&seen_at(key.clone()));
+
+    // Assert: one through a folder that isn't there is taken as written
+    // from the last that is.
+    assert_eq!(refused, [true, true, false]);
+    assert!(matches!(deleted, Err(Refused::Protected(_))), "{deleted:?}");
+    assert_eq!(fs::read(&key).expect("still there"), b"secret");
+    assert_eq!(
+        journal_path(&key),
+        fs::canonicalize(&key).expect("its real path"),
+        "the journal names the file that was asked about"
+    );
+}
+
+#[test]
+fn an_item_whose_identity_cant_be_read_any_more_isnt_taken_for_the_one_captured() {
+    // Arrange
+    let s = Setup::new();
+    let target = s.seen("scan/doomed.txt").capture().expect("as seen");
+    let exact = target.exact.expect("captured");
+    let now = FileIdentity {
+        device: exact.device,
+        inode: exact.inode,
+    };
+    let other = FileIdentity {
+        inode: exact.inode + 1,
+        ..now
+    };
+
+    // Act
+    let taken = [Some(now), Some(other), None].map(|now| exact.is(now));
+
+    // Assert
+    assert_eq!(taken, [true, false, false]);
+}
+
+#[cfg(unix)]
+#[test]
 fn every_protected_folder_is_refused_however_its_path_is_spelt_and_an_ordinary_file_never_is() {
     // Arrange: a home with credentials and a keychain, the scanned folder,
     // a folder the config protects, and a sibling folder to step through.
@@ -1690,6 +1746,7 @@ fn each_backing_the_other(s: &Setup) -> (Target, Target) {
     let backed_by = |copy: &str, original: &str| Target {
         backing: Some(Backing {
             files: vec![(PathBuf::new(), s.seen(original))],
+            ..Backing::default()
         }),
         ..s.seen(copy)
     };
@@ -1747,12 +1804,14 @@ fn a_copy_whose_original_is_inside_it_reached_through_a_link_is_never_deleted_ei
             files: ["f1", "f2", "f3"]
                 .map(|f| (Path::new("er/A").join(f), s.seen(&format!("scan/a/{f}"))))
                 .into(),
+            ..Backing::default()
         }),
         ..s.seen("scan/deep")
     };
     let file = Target {
         backing: Some(Backing {
             files: vec![(PathBuf::new(), s.seen("scan/a/f1"))],
+            ..Backing::default()
         }),
         ..s.seen("scan/deep/er/A/f1")
     };
@@ -1793,6 +1852,7 @@ fn a_copy_that_is_its_original_mounted_elsewhere_too_or_holds_it_is_never_delete
     let backed_by_a = |place: &str, copy: &str| Target {
         backing: Some(Backing {
             files: vec![(PathBuf::from(place), s.seen("scan/a/f1"))],
+            ..Backing::default()
         }),
         ..s.seen(copy)
     };
@@ -2122,6 +2182,7 @@ fn a_copy_whose_resource_fork_its_original_lacks_is_never_deleted_either_way_and
         let target = Target {
             backing: Some(Backing {
                 files: vec![(place.into(), seen(&held_by))],
+                ..Backing::default()
             }),
             ..seen(&copy)
         };
@@ -2163,5 +2224,58 @@ fn a_copy_whose_resource_fork_its_original_lacks_is_never_deleted_either_way_and
 
         // Assert
         assert_eq!(result, Ok(()), "{} bytes, in a folder {in_folder}", bytes.len());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_copied_folder_with_an_icon_of_its_own_goes_only_where_the_original_s_is_the_same() {
+    // Arrange: folders alike, each with a file holding nothing but a
+    // resource fork, as a folder's own icon is kept: the same in both,
+    // another, missing, and the copy's own reached through a link.
+    for (case, goes) in [("same", true), ("other", false), ("missing", false), ("own", false)] {
+        for way in [Way::Trash, Way::ForGood] {
+            let s = Setup::new();
+            for (at, icon) in [("original", case), ("copy", "same")] {
+                fs::create_dir_all(s.path("scan").join(at)).expect("a folder");
+                fs::write(s.path("scan").join(at).join("photo"), b"the same bytes").expect("a file");
+                let file = s.path("scan").join(at).join("Icon\r");
+                match icon {
+                    "missing" => {}
+                    "own" => std::os::unix::fs::symlink("../copy", s.path("scan/original/copy")).expect("a link"),
+                    icon => {
+                        fs::write(&file, b"").expect("a file");
+                        fs::write(file.join("..namedfork/rsrc"), icon).expect("a fork");
+                    }
+                }
+            }
+            let original = match case {
+                "own" => s.path("scan/original/copy"),
+                _ => s.path("scan/original"),
+            };
+            let copy = Target {
+                backing: Some(Backing {
+                    files: vec![("photo".into(), s.seen("scan/original/photo"))],
+                    folder: Some(original),
+                }),
+                ..s.seen("scan/copy")
+            };
+
+            // Act
+            let result = s.deleter().delete_as(&copy, way);
+
+            // Assert
+            if goes {
+                assert_eq!(result, Ok(()), "{case}, {way:?}");
+                assert!(!s.path("scan/copy").exists(), "{case}, {way:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(Refused::Unbacked(_))),
+                    "{case}, {way:?}: {result:?}"
+                );
+                let fork = fs::read(s.path("scan/copy/Icon\r/..namedfork/rsrc"));
+                assert_eq!(fork.expect("still there"), b"same", "{case}, {way:?}");
+            }
+        }
     }
 }
