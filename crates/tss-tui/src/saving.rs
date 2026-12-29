@@ -39,7 +39,7 @@ impl Saver {
                 match job {
                     Job::Write(write) => {
                         if let Err(e) = write() {
-                            warn!("{e}");
+                            warn!("{}", e.logged());
                             let _ = fail.send(e.to_string());
                         }
                     }

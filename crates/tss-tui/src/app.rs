@@ -410,6 +410,9 @@ pub struct App {
     own_changes: std::collections::HashSet<PathBuf>,
     /// When the scan of everything under way began.
     whole_began: Option<f64>,
+    /// How long the fresh scan of everything took, once it has finished,
+    /// until it takes the tree's place.
+    fresh_took: Option<f64>,
     /// Until when nothing scans everything again by itself: an OS that goes
     /// on losing track of changes would have it scanned back to back.
     rest_until: f64,
@@ -606,6 +609,7 @@ impl App {
             gone_behind: HashMap::new(),
             own_changes: std::collections::HashSet::new(),
             whole_began: None,
+            fresh_took: None,
             rest_until: 0.0,
             adopting: None,
             catch_up: None,
@@ -903,10 +907,12 @@ impl App {
     /// of everything takes the tree's place, and whoever asked is told of
     /// the tree once a scan of everything, or catching up, has finished.
     pub fn scan_finished(&mut self) {
-        if let Some(began) = self.whole_began.take() {
-            self.rest_until = self.now + REST * (self.now - began);
+        let took = self.whole_began.take().map(|began| self.now - began);
+        if let Some(took) = took {
+            self.rest_until = self.now + REST * took;
         }
         if self.incoming.is_some() {
+            self.fresh_took = took.or(self.fresh_took);
             self.incoming_done = true;
             if self.acting() {
                 info!(
@@ -1653,6 +1659,7 @@ impl App {
         let Some(fresh) = self.incoming.take() else {
             return;
         };
+        self.fresh_took = None;
         let old = std::mem::replace(&mut self.engine, fresh);
         // Listings still out are of the old tree: the fresh scan read their
         // folders after they were asked for.
@@ -2051,7 +2058,7 @@ impl App {
             .as_ref()
             .is_some_and(|s| s.save(path.clone(), setting, value.clone()));
         if !sent && let Err(e) = tss_config::save(&path, setting, value) {
-            warn!("{e}");
+            warn!("{}", e.logged());
             self.say(e.to_string());
         }
     }
@@ -2146,14 +2153,18 @@ impl App {
 
     /// Entries a second the scan under way reads, `read` so far: since that
     /// scan began, not since tss did, and without those the tree held
-    /// before.
+    /// before. A fresh one of everything keeps the rate it ended at until it
+    /// takes the tree's place.
     pub fn scan_rate(&self, read: u64) -> f64 {
-        let (since, before) = match (&self.incoming, self.whole_began, self.scanning_since) {
-            (Some(_), Some(began), _) => (began, 0),
-            (_, _, Some(since)) => since,
-            _ => (0.0, 0),
+        let (took, before) = match (&self.incoming, self.whole_began, self.scanning_since) {
+            (Some(_), began, _) => {
+                let so_far = began.map_or(self.now, |began| self.now - began);
+                (self.fresh_took.unwrap_or(so_far), 0)
+            }
+            (None, _, Some((since, before))) => (self.now - since, before),
+            _ => (self.now, 0),
         };
-        read.saturating_sub(before) as f64 / (self.now - since).max(0.1)
+        read.saturating_sub(before) as f64 / took.max(0.1)
     }
 
     /// The item the info panel tells of: the one chosen on the tab shown,

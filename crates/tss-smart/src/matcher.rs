@@ -619,28 +619,35 @@ impl Ready {
 impl Found {
     /// The owning tool's command to clean this match, if its rule names
     /// one, as it is typed in a shell: `{name}` the match's name, and
-    /// `{name_stem}` that without its ending.
+    /// `{name_stem}` that without its ending. None either if a shell would
+    /// take the name for something else, however it is quoted.
     pub fn command(&self) -> Option<String> {
         let native = self.rule.native?;
         let name = self.path.file_name().unwrap_or_default().to_string_lossy();
         let stem = stem_of(&name, self.rule.matcher.names, false);
-        let filled = native
-            .command
-            .iter()
-            .map(|part| quoted(&part.replace("{name_stem}", stem).replace("{name}", &name)));
-        Some(filled.collect::<Vec<_>>().join(" "))
+        let filled = native.command.iter().map(|part| {
+            quoted(
+                &part.replace("{name_stem}", stem).replace("{name}", &name),
+                cfg!(windows),
+            )
+        });
+        Some(filled.collect::<Option<Vec<_>>>()?.join(" "))
     }
 }
 
-/// `word` as a shell takes it for one word.
-fn quoted(word: &str) -> String {
-    let plain = |c: char| c.is_alphanumeric() || "-_./:@%+=,".contains(c);
-    if !word.is_empty() && word.chars().all(plain) {
-        word.to_owned()
-    } else if cfg!(windows) {
-        format!("\"{word}\"")
+/// `word` as a shell takes it for one word: on `windows` both of its shells,
+/// as who types it may be in either. There cmd puts a variable's value for
+/// `%NAME%` and PowerShell for `$NAME`, in quotes or out, and PowerShell's
+/// own quotes are none to cmd: a word with any of those has no form for both.
+pub(crate) fn quoted(word: &str, windows: bool) -> Option<String> {
+    // Out of quotes `=` and `,` part words on Windows, and `@` begins a list.
+    let signs = if windows { "-_./:+" } else { "-_./:@%+=," };
+    if !word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || signs.contains(c)) {
+        Some(word.to_owned())
+    } else if windows {
+        (!word.contains(['%', '$', '`', '"'])).then(|| format!("\"{word}\""))
     } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
+        Some(format!("'{}'", word.replace('\'', r"'\''")))
     }
 }
 

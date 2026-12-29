@@ -345,19 +345,19 @@ impl Watch {
                     }));
                 }),
                 Err(e) => {
-                    warn!("a change event couldn't be read: {e}");
+                    warn!("a change event couldn't be read: {}", nameless(e));
                     return;
                 }
             }
             fire_wake(&waking);
         })
-        .map_err(io::Error::other)?;
+        .map_err(nameless)?;
 
         let reach = if cfg!(windows) { Reach::Whole } else { Reach::Followed };
         if reach == Reach::Whole {
             watcher
                 .watch(&canonical_root, RecursiveMode::Recursive)
-                .map_err(io::Error::other)?;
+                .map_err(nameless)?;
         }
         tracing::debug!(root = %root.display(), canonical = %canonical_root.display(), "watching");
         info!(?reach, "watching for changes");
@@ -439,7 +439,7 @@ impl Watch {
                         followed.insert(new);
                     }
                     Err(e) => {
-                        warn!("can't watch a folder: {e}");
+                        warn!("can't watch a folder: {}", nameless(e));
                         tracing::debug!(path = %new.display(), "can't watch a folder");
                     }
                 }
@@ -524,6 +524,14 @@ fn bump_cursor(slot: &mut Option<u64>, id: u64) {
 
 fn canonical_or_abs(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_owned()))
+}
+
+/// `e` without the folder it is about, which the log mustn't name: whoever
+/// asked for that one knows it.
+#[cfg(not(target_os = "macos"))]
+fn nameless(mut e: notify::Error) -> io::Error {
+    e.paths.clear();
+    io::Error::other(e)
 }
 
 #[cfg(not(target_os = "macos"))]

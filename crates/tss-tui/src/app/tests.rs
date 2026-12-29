@@ -2403,6 +2403,33 @@ fn while_everything_is_scanned_again_behind_the_tree_a_file_is_deleted_and_stays
     assert!(!app.scanning() && app.catch_up().is_none());
 }
 
+#[test]
+fn a_fresh_scan_that_waits_for_a_dialog_to_end_goes_on_showing_the_rate_it_read_at() {
+    // Arrange: everything scanned again behind the tree, a dialog open.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (app, feed, _, _sent) = watched_on_disk(dir.path());
+    let mut app = into_trash(app, dir.path());
+    told(&mut app, &feed, lost_track());
+    let began = app.whole_began.expect("everything being scanned again");
+    app.selected = Some(Item::file(DirId::ROOT, b"top.bin"));
+    press(&mut app, KeyCode::Char('d'));
+    until_asking(&mut app);
+
+    // Act: 4,000 entries read in four seconds; then a minute at the dialog.
+    app.now = began + 4.0;
+    let reading = app.scan_rate(4_000);
+    app.scan_finished();
+    app.now += 60.0;
+    app.tick();
+    let waiting = app.scan_rate(4_000);
+
+    // Assert
+    assert!(app.incoming.is_some(), "it waits for the dialog");
+    for rate in [reading, waiting] {
+        assert!((rate - 1_000.0).abs() < 1.0, "{reading}, then {waiting}");
+    }
+}
+
 /// What tells a watch nothing but that the OS lost track of changes.
 fn lost_track() -> tss_watch::Changes {
     tss_watch::Changes {

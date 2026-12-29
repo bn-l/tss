@@ -663,7 +663,8 @@ fn aside<E: std::fmt::Display>(
     let (notes, waker) = (app.notes(), app.waker());
     let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
         if let Err(e) = job() {
-            warn!("can't {what}: {e}");
+            warn!("can't {what}: {}", tss_delete::logged(&e.to_string()));
+            debug!("can't {what}: {e}");
             let said = tss_strings::fill(failed, &[("error", &e)]);
             if notes.send(said).is_ok()
                 && let Some(w) = waker
@@ -716,7 +717,8 @@ fn copiers(
 
 /// Whether a program named `program` is on the `PATH`.
 fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(program).is_file()))
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|d| tss_os::fs::may_run(&d.join(program))))
 }
 
 /// Runs `program` with `args`, `text` its input, to its end.
@@ -783,11 +785,22 @@ const SHELL_ENDS_IN: Duration = Duration::from_secs(3);
 
 /// The user's shell, as the environment `var` has it, else the system's.
 /// `SHELL` is set on Windows only in a shell brought there from Unix, such
-/// as Git's, whose user means it.
-fn shell_of(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> std::ffi::OsString {
+/// as Git's, whose user means it; but it may name a place only that shell
+/// knows, as `/usr/bin/bash`, so it is taken only if it is `there`, with its
+/// `.exe` or without, for Windows to run.
+fn shell_of(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    there: impl Fn(&std::path::Path) -> bool,
+) -> std::ffi::OsString {
     let set = |name: &str| var(name).filter(|v| !v.is_empty());
     if cfg!(windows) {
+        let runs = |shell: &std::ffi::OsString| {
+            let mut whole = shell.clone();
+            whole.push(".exe");
+            there(shell.as_ref()) || there(whole.as_ref())
+        };
         set("SHELL")
+            .filter(runs)
             .or_else(|| set("COMSPEC"))
             .unwrap_or_else(|| "cmd.exe".into())
     } else {
@@ -800,7 +813,7 @@ fn shell_of(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> std::ffi::OsStr
 /// runs in it is, another tss perhaps, and the terminal is tss's to give
 /// back.
 fn shell_in(dir: &std::path::Path, told: &AtomicBool) -> io::Result<Shell> {
-    let shell = shell_of(|name| std::env::var_os(name));
+    let shell = shell_of(|name| std::env::var_os(name), std::path::Path::is_file);
     info!("a shell opened");
     debug!(shell = %shell.to_string_lossy(), "a shell opened");
     let mut child = std::process::Command::new(&shell).current_dir(dir).spawn()?;

@@ -334,6 +334,71 @@ fn an_android_emulator_is_found_beside_its_ini_and_its_command_names_it() {
 }
 
 #[test]
+fn an_emulator_whose_ending_is_in_capitals_is_named_without_it_in_its_command() {
+    // Arrange: as a disk that ignores letter case matches it.
+    let avd = Found {
+        path: PathBuf::from("/h/.android/avd/MyPhone.AVD"),
+        ..found("android.avd", 0, 0)
+    };
+
+    // Act
+    let command = avd.command();
+
+    // Assert
+    assert_eq!(command.as_deref(), Some("avdmanager delete avd -n MyPhone"));
+}
+
+#[test]
+fn a_word_a_shell_would_take_for_something_else_is_quoted_or_where_nothing_holds_it_not_given() {
+    // Arrange
+    let words = [
+        "plain-1.0",
+        "two words",
+        "a=b",
+        "%PATH%",
+        "$HOME",
+        "`id`",
+        "it's",
+        "a&b",
+        "",
+    ];
+
+    // Act
+    let on = |windows| words.map(|w| crate::matcher::quoted(w, windows));
+
+    // Assert
+    let some = |w: &str| Some(w.to_owned());
+    assert_eq!(
+        on(false),
+        [
+            some("plain-1.0"),
+            some("'two words'"),
+            some("a=b"),
+            some("%PATH%"),
+            some("'$HOME'"),
+            some("'`id`'"),
+            some(r"'it'\''s'"),
+            some("'a&b'"),
+            some("''"),
+        ]
+    );
+    assert_eq!(
+        on(true),
+        [
+            some("plain-1.0"),
+            some(r#""two words""#),
+            some(r#""a=b""#),
+            None,
+            None,
+            None,
+            some(r#""it's""#),
+            some(r#""a&b""#),
+            some(r#""""#),
+        ]
+    );
+}
+
+#[test]
 fn no_rules_command_is_left_with_a_blank_to_fill_and_an_odd_name_in_one_is_quoted() {
     for rule in RULES.iter().filter(|r| r.native.is_some()) {
         for name in ["plain", "with space", "it's"] {

@@ -562,22 +562,41 @@ fn what_is_copied_goes_to_tmux_anywhere_and_to_the_desktop_only_where_the_user_s
 fn the_shell_opened_is_the_user_s_or_the_system_s_where_none_is_named() {
     // Arrange
     let shell = |set: &[(&str, &str)]| {
-        let found = shell_of(|name| set.iter().find(|(n, _)| *n == name).map(|(_, v)| v.into()));
+        let found = shell_of(
+            |name| set.iter().find(|(n, _)| *n == name).map(|(_, v)| v.into()),
+            |path| path == std::path::Path::new(r"C:\Git\bash.exe"),
+        );
         found.to_string_lossy().into_owned()
     };
+    let system = ("COMSPEC", r"C:\cmd.exe");
 
-    // Act
+    // Act: the third as a shell from Unix names itself, which means nothing
+    // to Windows.
     let got = [
-        shell(&[("SHELL", "/opt/fish"), ("COMSPEC", r"C:\cmd.exe")]),
-        shell(&[("SHELL", ""), ("COMSPEC", r"C:\cmd.exe")]),
+        shell(&[("SHELL", r"C:\Git\bash.exe"), system]),
+        shell(&[("SHELL", r"C:\Git\bash"), system]),
+        shell(&[("SHELL", "/usr/bin/bash"), system]),
+        shell(&[("SHELL", ""), system]),
         shell(&[]),
     ];
 
     // Assert
     let expected = if cfg!(windows) {
-        ["/opt/fish", r"C:\cmd.exe", "cmd.exe"]
+        [
+            r"C:\Git\bash.exe",
+            r"C:\Git\bash",
+            r"C:\cmd.exe",
+            r"C:\cmd.exe",
+            "cmd.exe",
+        ]
     } else {
-        ["/opt/fish", "/bin/sh", "/bin/sh"]
+        [
+            r"C:\Git\bash.exe",
+            r"C:\Git\bash",
+            "/usr/bin/bash",
+            "/bin/sh",
+            "/bin/sh",
+        ]
     };
     assert_eq!(got, expected);
 }
