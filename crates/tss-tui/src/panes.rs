@@ -85,6 +85,17 @@ impl Scroll {
     }
 }
 
+/// How far down a tab's list of `total` rows is scrolled, in `room` rows of
+/// the screen: as far as it was, `scroll`, or as little from there as it
+/// takes for row `cursor` to show and no row to be left empty while there
+/// are more above.
+pub fn list_scroll(scroll: usize, cursor: usize, total: usize, room: usize) -> usize {
+    scroll
+        .max((cursor + 1).saturating_sub(room))
+        .min(cursor)
+        .min(total.saturating_sub(room))
+}
+
 /// Where lines `shown` of `total` are, down column `x` beside them, `height`
 /// rows from `top`: a bar, its length the share that shows, and an arrow at
 /// each end past which there are more. Nothing when all of them show. The

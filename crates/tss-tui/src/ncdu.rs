@@ -638,14 +638,14 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     // totals.
     let (above, below) = (u16::from(r.height > 2), u16::from(r.height > 3));
     let view = app.filter.view(tree);
-    let (cur, chosen) = {
+    let (cur, chosen, count) = {
         let listed = app.list.listed(view, app.cwd, app.now);
         let cur = app
             .selected
             .and_then(|s| listed.items.iter().position(|&i| i == s))
             .unwrap_or(0)
             .min(listed.items.len().saturating_sub(1));
-        (cur, listed.items.get(cur).copied())
+        (cur, listed.items.get(cur).copied(), listed.items.len())
     };
     // The row the cursor shows is the one chosen, so the keys act on it;
     // with nothing showing, nothing is.
@@ -654,11 +654,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     app.selected = chosen;
     let body = usize::from(r.height - above - below);
     app.list.page = body;
-    if cur < app.list.scroll {
-        app.list.scroll = cur;
-    } else if cur >= app.list.scroll + body {
-        app.list.scroll = cur + 1 - body;
-    }
+    app.list.scroll = panes::list_scroll(app.list.scroll, cur, count, body);
     let scroll = app.list.scroll;
     let listed = app.list.listed(view, app.cwd, app.now);
     let rows = &listed.rows;

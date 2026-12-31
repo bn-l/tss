@@ -525,6 +525,39 @@ fn s_n_capital_c_and_capital_m_sort_the_groups_as_on_the_ncdu_tab_and_again_reve
 }
 
 #[test]
+fn as_the_chosen_group_goes_down_a_list_that_fits_the_list_stays_whole_on_screen() {
+    // Arrange: six groups, the second chosen.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let root = dir.path().join("home");
+    std::fs::create_dir_all(&root).expect("a folder");
+    let names: Vec<String> = (1..=6).map(|i| format!("group-{i}")).collect();
+    for (i, name) in names.iter().enumerate() {
+        for copy in ["", " copy"] {
+            let content = bytes(i as u8, 2_000_000 + 100_000 * i);
+            std::fs::write(root.join(format!("{name}{copy}.bin")), content).expect("a file");
+        }
+    }
+    let mut app = settled(&root, &dir.path().join("trash"));
+    rest(&mut app);
+    press(&mut app, KeyCode::Down);
+    let chosen = app.dupes.as_ref().and_then(Dupes::chosen_item);
+
+    // Act: sorted the other way, the second is the last but one.
+    press(&mut app, KeyCode::Char('s'));
+    let screen = rest(&mut app);
+
+    // Assert
+    let missing: Vec<&String> = names.iter().filter(|n| !screen.contains(n.as_str())).collect();
+    assert!(missing.is_empty(), "{missing:?} scrolled out of sight:\n{screen}");
+    assert!(!screen.contains('▲'), "{screen}");
+    assert_eq!(
+        app.dupes.as_ref().and_then(Dupes::chosen_item),
+        chosen,
+        "the cursor moved"
+    );
+}
+
+#[test]
 fn y_copies_every_copy_of_the_chosen_group_or_the_chosen_copy_and_capital_y_the_folders_holding_them() {
     // Arrange: a.bin, and its copy in sub/.
     let dir = tempfile::tempdir().expect("a temporary folder");

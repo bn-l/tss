@@ -573,6 +573,26 @@ fn s_n_capital_c_and_capital_m_sort_each_categorys_items_as_on_the_ncdu_tab_and_
 }
 
 #[test]
+fn at_the_lists_end_a_window_grown_to_hold_it_all_shows_it_from_its_top() {
+    // Arrange
+    let home = home();
+    let mut app = app(&home, Options::default());
+    let window = |app: &mut App, h: u16| screen_rows(&crate::testing::window(app, 100, h)).join("\n");
+    window(&mut app, 10);
+    crate::testing::key(&mut app, KeyCode::End);
+    let short = window(&mut app, 10);
+
+    // Act
+    let tall = window(&mut app, 40);
+
+    // Assert
+    let first = STRINGS.smart.safe_what;
+    assert!(!short.contains(first), "all of it fits already:\n{short}");
+    assert!(tall.contains(first), "{tall}");
+    assert!(!tall.contains('▲'), "{tall}");
+}
+
+#[test]
 fn space_ticks_the_chosen_item_and_moves_to_the_next_row() {
     // Arrange
     let home = home();

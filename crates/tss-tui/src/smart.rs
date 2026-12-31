@@ -1075,11 +1075,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     };
     let h = usize::from(body.height).max(1);
     s.page = h;
-    if cursor < s.scroll {
-        s.scroll = cursor;
-    } else if cursor >= s.scroll + h {
-        s.scroll = cursor + 1 - h;
-    }
+    s.scroll = panes::list_scroll(s.scroll, cursor, s.rows.len(), h);
     let s = &*s;
     let Some(m) = s.found.get() else {
         return;

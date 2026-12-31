@@ -1839,11 +1839,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     let h = usize::from(body.height);
     d.page = h;
     d.cursor = d.cursor.min(d.rows.len().saturating_sub(1));
-    if d.cursor < d.scroll {
-        d.scroll = d.cursor;
-    } else if d.cursor >= d.scroll + h {
-        d.scroll = d.cursor + 1 - h;
-    }
+    d.scroll = panes::list_scroll(d.scroll, d.cursor, d.rows.len(), h);
     if d.rows.is_empty() {
         let msg = match &d.search.unread {
             Some(Unread::OpenedFromFile) => w.opened_from_file.to_owned(),

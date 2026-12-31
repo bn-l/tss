@@ -48,6 +48,12 @@ fn wheel(app: &mut App, down: bool, column: u16, row: u16) {
     }));
 }
 
+/// Whether an arrow on screen says there is more above, and below.
+fn arrows(buf: &Buffer) -> (bool, bool) {
+    let screen = screen_rows(buf).concat();
+    (screen.contains('▲'), screen.contains('▼'))
+}
+
 /// Thirteen notes such as the Smart tab leaves items out with.
 fn left_out() -> Vec<String> {
     (0..13)
@@ -531,10 +537,6 @@ fn a_list_longer_than_the_window_says_so_and_even_the_smallest_window_shows_the_
     // Arrange
     let dir = tempfile::tempdir().expect("a temporary folder");
     let names: Vec<String> = (0..60).map(|i| format!("item-{i:02}.bin")).collect();
-    let arrows = |buf: &Buffer| {
-        let screen = screen_rows(buf).concat();
-        (screen.contains('▲'), screen.contains('▼'))
-    };
     for (w, h) in (6u16..=24).flat_map(|h| [(30, h), (80, h)]) {
         let mut app = over(&dir, &names);
 
@@ -559,6 +561,28 @@ fn a_list_longer_than_the_window_says_so_and_even_the_smallest_window_shows_the_
             shown.join("\n")
         );
     }
+}
+
+#[test]
+fn a_list_at_its_end_shows_all_of_itself_once_the_window_has_room_for_it() {
+    // Arrange: at the last of twenty files, in a window with room for a few.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let names: Vec<String> = (0..20).map(|i| format!("file-{i:02}.bin")).collect();
+    let mut app = over(&dir, &names);
+    window(&mut app, 100, 12);
+    key(&mut app, KeyCode::End);
+    let short = window(&mut app, 100, 12);
+    let chosen = app.selected;
+
+    // Act: the window made taller.
+    let tall = window(&mut app, 100, 40);
+
+    // Assert
+    assert_eq!((arrows(&short), arrows(&tall)), ((true, false), (false, false)));
+    let rows = screen_rows(&tall);
+    let missing: Vec<&String> = names.iter().filter(|n| !rows.iter().any(|r| r.contains(*n))).collect();
+    assert!(missing.is_empty(), "{missing:?} aren't on:\n{}", rows.join("\n"));
+    assert_eq!(app.selected, chosen, "the cursor moved");
 }
 
 proptest! {
