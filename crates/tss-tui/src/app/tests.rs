@@ -3720,6 +3720,53 @@ fn when_the_scan_ends_the_list_is_sorted_at_once_whenever_it_was_last() {
 }
 
 #[test]
+fn the_largest_files_asked_for_as_a_scan_runs_are_the_whole_trees_however_soon_it_ends() {
+    // Arrange: a scan of which nothing has come yet, or only part.
+    let sim = std::sync::Arc::new(tss_fakefs::generate(&tss_fakefs::Shape::new(8, 6_000)));
+    let largest = |come: usize| -> Vec<u64> {
+        let scan = tss_scan::Scan::new(
+            tss_fakefs::memfs::MemFs::new(std::sync::Arc::clone(&sim)),
+            std::path::PathBuf::from("/"),
+            tss_scan::ScanOptions::default(),
+        );
+        let mut messages = Vec::new();
+        tss_fakefs::run_scan(&scan, 2, 8, |m| messages.push(m));
+        let mut rest = messages.into_iter();
+        let mut app = App::new(
+            tss_ingest::Engine::new(b"home", tss_ingest::Keep::Tree),
+            Options::default(),
+        );
+        for m in rest.by_ref().take(come) {
+            app.engine.apply(m);
+        }
+
+        // Act: F, and the rest of the scan before the next pass of the loop.
+        app.list.largest = true;
+        frame(&mut app);
+        for m in rest {
+            app.engine.apply(m);
+        }
+        app.engine.wait_sorted();
+        for _ in 0..200 {
+            app.now += 0.05;
+            frame(&mut app);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        until(&mut app, |a| !a.list.working());
+        let view = app.view().expect("a tree");
+        let rows = app.list.rows(view, DirId::ROOT, app.now);
+        rows.iter().map(|r| r.entry(view).allocated).collect()
+    };
+
+    // Assert: what asking once it has all come gives.
+    let whole = largest(usize::MAX);
+    assert!(whole.len() > 100, "{} files", whole.len());
+    for come in [0, 1, 40, 200] {
+        assert_eq!(largest(come), whole, "with {come} messages come");
+    }
+}
+
+#[test]
 fn filtered_a_folded_folder_is_still_listed_its_size_unknown() {
     // Arrange: the biggest folder at the top folded, as the memory limit
     // folds one, and a filter on that keeps something elsewhere.

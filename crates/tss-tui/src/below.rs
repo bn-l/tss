@@ -25,6 +25,9 @@ pub struct Below<T> {
     running: Option<Running<T>>,
     /// Something below the folder changed since it was worked out.
     stale: bool,
+    /// The last begun was while the first scan of everything ran: it is of
+    /// part of the tree, and nothing says what came after it.
+    partial: bool,
     pace: Pace,
 }
 
@@ -35,6 +38,7 @@ impl<T> Default for Below<T> {
             value: None,
             running: None,
             stale: false,
+            partial: false,
             pace: Pace::default(),
         }
     }
@@ -61,9 +65,11 @@ impl<T: Send + 'static> Below<T> {
     /// Brings the figure for `of` up to date with the tree; none wanted,
     /// it is dropped. A new one is worked out by the job `work` makes: at
     /// once for a figure not yet worked out, else paced, and while a scan
-    /// runs, whose folders change unrecorded, as the pace allows. `mend` puts right, at once, what a change below the folder
-    /// may have left wrong, which the change's own frame shows. True when a
-    /// new figure came in, or the one there is no longer for its folder.
+    /// runs, whose folders change unrecorded, as the pace allows, and once
+    /// more when it has ended. `mend` puts right, at once, what a change
+    /// below the folder may have left wrong, which the change's own frame
+    /// shows. True when a new figure came in, or the one there is no longer
+    /// for its folder.
     pub fn refresh<J>(
         &mut self,
         pass: &mut Pass<'_>,
@@ -120,11 +126,14 @@ impl<T: Send + 'static> Below<T> {
                 }
             }
         }
-        self.stale |= pass.scanning;
+        self.stale |= pass.scanning || self.partial;
         if self.stale && self.running.is_none() && (self.value.is_none() || self.pace.due(pass.now)) {
-            self.stale = false;
             self.pace.started(pass.now);
             self.running = pass.start(name, work());
+            // Before the scan has opened its first folder there is no tree
+            // to start on: it is still to be worked out.
+            self.stale = self.running.is_none();
+            self.partial = pass.scanning;
         }
         changed
     }
