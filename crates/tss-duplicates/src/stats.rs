@@ -352,21 +352,19 @@ mod tests {
         let busy = |c: &Calls| c.stats(2, 0, 0, (0, 0)).busy;
 
         // Act: a job in hand for a while; then it ends.
+        let began = Instant::now();
         let job = calls.busy(1);
         std::thread::sleep(Duration::from_millis(30));
         let during = busy(&calls);
         drop(job);
-        let after = busy(&calls);
+        let (after, took) = (busy(&calls), began.elapsed());
         std::thread::sleep(Duration::from_millis(30));
         let later = busy(&calls);
 
         // Assert: counted while in hand, then the same once it ended, and
         // no more while no reader is busy.
         assert!(during >= Duration::from_millis(30), "{during:?}");
-        assert!(
-            after >= during && after < during + Duration::from_millis(20),
-            "{after:?}"
-        );
+        assert!(after >= during && after <= took, "{after:?} of {took:?}");
         assert_eq!(later, after);
     }
 
