@@ -5,7 +5,7 @@ tss shows you what’s taking up space on your disk. Browse folders by size, fin
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.svg">
-    <img alt="tss scans a home folder of a million items. Photos copied into Pictures show up as they arrive. Quit and opened again, tss shows the folder at once from its saved scan. The user moves caches and build output to the Trash, then replaces a duplicate video with a clone." src="assets/demo-light.svg" width="100%">
+    <img alt="tss scans a home folder of a million items. The user sorts Downloads by date added, filters for videos and lists the largest files. Photos being imported show up as they arrive. On the Smart tab, suggested caches and build output go to the Trash. On the Duplicates tab, a copied video is replaced with a clone. Quit and opened again, tss shows the folder at once from its saved scan. A caption explains each scene and shows the keys pressed." src="assets/demo-light.svg" width="100%">
   </picture>
 </p>
 
@@ -55,7 +55,7 @@ The lowest value in each column is in bold. The Linux and macOS runners don’t 
 
 The three tabs share the same marks. You can mark files in one tab and review them in another.
 
-- **ncdu** lists files and folders by size. Sort the list, open a folder or mark items to move to the Trash or delete permanently.
+- **ncdu** lists files and folders by size. Sort the list by name, item count or date, filter it, or list the largest files anywhere below. Mark items to move to the Trash or delete permanently. On macOS, you can also sort by the date each item was added.
 - **Smart** groups caches, build output, dependencies, old installers and large videos by how safe they are to remove. Each suggestion explains what you’d lose. Before deleting anything, tss checks again whether Git tracks it or the program that uses it is running.
 - **Duplicates** groups identical files and folders. It reads each file at most once and splits a group as soon as it finds a difference. You can move extra copies to the Trash or replace them with clones or hard links. tss leaves a copy alone if another program has it open for writing.
 
