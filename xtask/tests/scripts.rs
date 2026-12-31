@@ -157,8 +157,8 @@ fn ram_guard(args: &[&str]) -> Output {
 
 #[test]
 fn the_ram_guard_passes_the_commands_exit_status_through() {
-    // Act
-    let out = ram_guard(&["--", "sh", "-c", "exit 3"]);
+    // Act: with limits no machine is past, however short of memory it is.
+    let out = ram_guard(&["--floor", "0", "--swap", "999999999", "--", "sh", "-c", "exit 3"]);
 
     // Assert
     assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
