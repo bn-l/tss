@@ -1286,6 +1286,64 @@ fn told_to_end_by_a_signal_mid_delete_tss_stops_after_the_item_in_hand_gives_the
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn started_in_a_folder_and_sorted_by_date_added_tss_lists_the_last_arrival_first_as_it_comes_and_next_time_too() {
+    // Arrange: a small file moved into the folder after a big one was made
+    // there; its bytes are older.
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let dir = fs::canonicalize(dir.path()).expect("its real path");
+    let home = dir.join("downloads");
+    fs::create_dir(&home).expect("a folder");
+    let arrives = |name: &str| {
+        fs::write(dir.join(name), b"small").expect("a file");
+        fs::rename(dir.join(name), home.join(name)).expect("moved in");
+    };
+    fs::write(dir.join("small.txt"), b"small").expect("a file");
+    fs::write(home.join("big.bin"), vec![1u8; 500_000]).expect("a file");
+    fs::rename(dir.join("small.txt"), home.join("small.txt")).expect("moved in");
+    let config = dir.join("config.json").to_string_lossy().into_owned();
+    let env = [("TSS_CONFIG_PATH", config.as_str())];
+    // The names on screen, from the top.
+    let order = |s: &Session| -> Vec<String> {
+        let names = ["big.bin", "small.txt", "third.txt"];
+        let text = s.text();
+        text.lines()
+            .filter_map(|l| names.iter().find(|n| l.contains(*n)))
+            .map(|n| (*n).to_owned())
+            .collect()
+    };
+    let comes_to = |s: &Session, wanted: &[&str]| {
+        let start = Instant::now();
+        while order(s) != wanted {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "never {wanted:?}:\n{}",
+                s.text()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Act and assert: by size, then by date added, the first run's choice.
+    let mut s = Session::run_in(&home, NO_CACHE, &env);
+    comes_to(&s, &["big.bin", "small.txt"]);
+    s.press(b"A");
+    comes_to(&s, &["small.txt", "big.bin"]);
+    assert!(s.text().contains("date added, newest first"), "{}", s.text());
+    s.press(b"q");
+    assert_eq!(s.end(), 0, "{}", s.text());
+
+    // The next opens so, and a file moved in while it is open goes first.
+    let mut s = Session::run_in(&home, NO_CACHE, &env);
+    comes_to(&s, &["small.txt", "big.bin"]);
+    s.wait_for("live");
+    arrives("third.txt");
+    comes_to(&s, &["third.txt", "small.txt", "big.bin"]);
+    s.press(b"q");
+    assert_eq!(s.end(), 0, "{}", s.text());
+}
+
 /// Every folder's totals as `tss -n --format json -d 64` prints them, by
 /// path: a scan of `path`, or with `-f`, a saved one.
 #[cfg(target_os = "macos")]

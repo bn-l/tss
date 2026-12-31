@@ -2,8 +2,9 @@
 //! Duplicates tabs, the overlays, and the loop that applies the scan's
 //! results and draws.
 
+pub mod added;
 pub mod ansi;
-pub mod app;
+mod app;
 pub mod ascii;
 pub mod background;
 pub mod below;

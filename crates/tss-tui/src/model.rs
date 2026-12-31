@@ -33,7 +33,7 @@ impl Item {
     }
 }
 
-/// The order every tab's list is in, set by `s`, `n`, `C` and `M`.
+/// The order every tab's list is in, set by `s`, `n`, `C`, `M` and `A`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Order {
     pub by: tss_config::NcduSort,
@@ -46,18 +46,26 @@ pub struct Keyed<'a> {
     pub name: &'a [u8],
     pub items: u64,
     pub modified: i64,
+    /// When it was put in its folder, in nanoseconds since 1970: none where
+    /// the disk doesn't say, or while it is asked.
+    pub added: Option<i64>,
 }
 
 impl Order {
     /// `a` against `b`: the largest, the most items and the newest first,
-    /// names A to Z; the other way round reversed. Ties go by name.
+    /// names A to Z; the other way round reversed. Ties go by name. By date
+    /// added, what has none is last either way.
     pub fn cmp(self, a: &Keyed<'_>, b: &Keyed<'_>) -> std::cmp::Ordering {
         use tss_config::NcduSort;
+        if self.by == NcduSort::Added && a.added.is_some() != b.added.is_some() {
+            return b.added.cmp(&a.added);
+        }
         let o = match self.by {
             NcduSort::Size => b.size.cmp(&a.size),
             NcduSort::Name => a.name.cmp(b.name),
             NcduSort::Items => b.items.cmp(&a.items),
             NcduSort::Modified => b.modified.cmp(&a.modified),
+            NcduSort::Added => b.added.cmp(&a.added),
         };
         let o = if self.reverse { o.reverse() } else { o };
         o.then_with(|| a.name.cmp(b.name))
@@ -65,13 +73,15 @@ impl Order {
 }
 
 impl Entry<'_> {
-    /// What it is put in order by.
-    pub fn keyed(&self) -> Keyed<'_> {
+    /// What it is put in order by, `added` being when it was put in its
+    /// folder, which the tree doesn't know.
+    pub fn keyed(&self, added: Option<i64>) -> Keyed<'_> {
         Keyed {
             size: self.allocated,
             name: &self.name,
             items: self.items,
             modified: self.mtime,
+            added,
         }
     }
 }

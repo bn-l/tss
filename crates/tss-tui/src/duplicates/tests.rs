@@ -492,6 +492,14 @@ fn s_n_capital_c_and_capital_m_sort_the_groups_as_on_the_ncdu_tab_and_again_reve
         press(&mut app, KeyCode::Char(key));
         after.push((key, groups(&app)));
     }
+    // A copy of `big`, made first, moved out and back: the last put there.
+    let (big, out) = (root.join("big1.bin"), dir.path().join("out"));
+    std::fs::rename(&big, &out).expect("moved out");
+    std::fs::rename(&out, &big).expect("moved back");
+    let added = ['n', 'A', 'A'].map(|key| {
+        press(&mut app, KeyCode::Char(key));
+        groups(&app)
+    });
 
     // Assert
     assert_eq!(as_it_opens, ["big", "many", "mid"], "what each frees, the most first");
@@ -507,6 +515,13 @@ fn s_n_capital_c_and_capital_m_sort_the_groups_as_on_the_ncdu_tab_and_again_reve
         ]
         .map(|(k, v)| (k, v.into_iter().map(str::to_owned).collect::<Vec<_>>()))
     );
+    // Where the OS keeps no such date `A` is no key: they stay by name.
+    let by_added = if tss_os::added::KEPT {
+        [["big", "mid", "many"], ["many", "mid", "big"]]
+    } else {
+        [["big", "many", "mid"]; 2]
+    };
+    assert_eq!(added[1..], by_added, "the group with the copy last added first");
 }
 
 #[test]
@@ -1398,6 +1413,7 @@ fn a_group_left_with_one_copy_leaves_the_list_and_one_left_with_more_is_weighed_
         waste: tss_duplicates::waste(&copies),
         size: 4_096,
         clones: false,
+        added: None,
         copies,
     };
     let in_c = |name: &str| Candidate {

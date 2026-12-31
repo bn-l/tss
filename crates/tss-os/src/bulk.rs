@@ -5,7 +5,8 @@
 //! entry's name, type, sizes, times and flags, so no entry costs a call of
 //! its own. [`read`] makes the call on an open directory, and [`Directory`]
 //! opens one by path and reads it. [`records`] parses a filled buffer.
-//! [`clone_id`] asks the same of one open file, for its clone id.
+//! [`clone_id`] asks the same of one open file, for its clone id, and
+//! [`added`] and [`added_in`] ask when items were put in their folder.
 //! The records are packed, of varying length, and each holds only the
 //! attributes its returned-attributes mask lists, so the parser reads every
 //! field through bounds checks and returns an error, never a panic, for a
@@ -48,6 +49,9 @@ const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
     | libc::ATTR_CMN_MODTIME
     | libc::ATTR_CMN_FLAGS
     | libc::ATTR_CMN_FILEID;
+/// The common attributes a record may hold: the bulk read's, and
+/// [`added`]'s.
+const COMMON_ANY: u32 = COMMON | libc::ATTR_CMN_ADDEDTIME;
 /// A directory's own sizes aren't asked for: on APFS, asking for either
 /// made the large fixture's scan about 15% slower, though APFS always
 /// reports 0 blocks for a directory. The macOS backend stats directories.
@@ -82,6 +86,9 @@ pub struct Entry<'a> {
     pub file_id: Option<u64>,
     /// Seconds and nanoseconds since 1970.
     pub mtime: Option<(i64, i64)>,
+    /// When it was created in its directory or moved there, in seconds and
+    /// nanoseconds since 1970.
+    pub added: Option<(i64, i64)>,
     /// BSD flags, such as `UF_COMPRESSED`, `SF_DATALESS` and `SF_FIRMLINK`.
     pub flags: Option<u32>,
     /// A directory with another file system mounted on it.
@@ -215,7 +222,7 @@ fn record(buf: &[u8], at: usize) -> Result<(Entry<'_>, usize), Malformed> {
         f.u32("mask")?,
     ];
     let [common, vol, dir, file, extended] = mask;
-    if common & !COMMON != 0 || vol != 0 || dir & !DIR != 0 || file & !FILE != 0 || extended & !EXTENDED_ANY != 0 {
+    if common & !COMMON_ANY != 0 || vol != 0 || dir & !DIR != 0 || file & !FILE != 0 || extended & !EXTENDED_ANY != 0 {
         return Err(bad("an attribute that wasn't asked for"));
     }
     let has = |set: u32, bit: u32| set & bit != 0;
@@ -246,6 +253,9 @@ fn record(buf: &[u8], at: usize) -> Result<(Entry<'_>, usize), Malformed> {
     }
     if has(common, libc::ATTR_CMN_FILEID) {
         e.file_id = Some(u64::from_ne_bytes(f.bytes::<8>("file id")?));
+    }
+    if has(common, libc::ATTR_CMN_ADDEDTIME) {
+        e.added = Some((f.i64("added time")?, f.i64("added time")?));
     }
     if has(dir, libc::ATTR_DIR_MOUNTSTATUS) {
         let status = f.u32("mount status")?;
@@ -292,6 +302,25 @@ impl Request {
                 forkattr: if private_size { EXTENDED } else { 0 },
             },
             options: if private_size { FSOPT_ATTR_CMN_EXTENDED } else { 0 },
+        }
+    }
+
+    /// Each entry's name, and when it was put in the directory.
+    const fn added() -> Request {
+        Request {
+            attrs: libc::attrlist {
+                bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+                reserved: 0,
+                commonattr: libc::ATTR_CMN_RETURNED_ATTRS
+                    | libc::ATTR_CMN_NAME
+                    | ATTR_CMN_ERROR
+                    | libc::ATTR_CMN_ADDEDTIME,
+                volattr: 0,
+                dirattr: 0,
+                fileattr: 0,
+                forkattr: 0,
+            },
+            options: 0,
         }
     }
 }
@@ -374,7 +403,7 @@ pub fn clone_id(file: BorrowedFd<'_>) -> io::Result<Option<u64>> {
     if r != 0 {
         return Err(io::Error::last_os_error());
     }
-    let (entry, _) = record(&buf, 0).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m.what))?;
+    let (entry, _) = record(&buf, 0).map_err(invalid)?;
     Ok(entry.clone_id)
 }
 
@@ -399,10 +428,7 @@ pub struct Stored {
 ///
 /// If the call fails, or returns what can't be parsed.
 pub fn stored(path: &Path) -> io::Result<Stored> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL in it"))?;
-    let mut attrs = libc::attrlist {
+    let wanted = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
         commonattr: libc::ATTR_CMN_RETURNED_ATTRS
@@ -414,30 +440,98 @@ pub fn stored(path: &Path) -> io::Result<Stored> {
         fileattr: libc::ATTR_FILE_DATALENGTH,
         forkattr: libc::ATTR_CMNEXT_CLONEID,
     };
-    let mut buf = [0u8; 128];
-    // SAFETY: `path` is NUL-terminated and outlives the call; `attrs` is a
-    // filled-in attrlist; `buf` is valid for writes of exactly the length
-    // passed.
-    let r = unsafe {
-        libc::getattrlist(
-            path.as_ptr(),
-            (&raw mut attrs).cast(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            libc::FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED as u32,
-        )
-    };
-    if r != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let (e, _) = record(&buf, 0).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m.what))?;
-    Ok(Stored {
+    attributes(path, wanted, FSOPT_ATTR_CMN_EXTENDED as u32, |e| Stored {
         file_id: e.file_id,
         regular: e.kind == Some(Kind::File),
         compressed: e.flags.is_some_and(|f| f & libc::UF_COMPRESSED != 0),
         len: e.size,
         clone_id: e.clone_id,
     })
+}
+
+/// What `read` makes of the attributes `wanted` of the item at `path`,
+/// asked for in one call that neither opens it nor follows a symlink
+/// (`getattrlist(2)`). They must fit in 124 bytes.
+fn attributes<T>(
+    path: &Path,
+    mut wanted: libc::attrlist,
+    options: u32,
+    read: impl FnOnce(Entry<'_>) -> T,
+) -> io::Result<T> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL in it"))?;
+    let mut buf = [0u8; 128];
+    // SAFETY: `path` is NUL-terminated and outlives the call; `wanted` is a
+    // filled-in attrlist; `buf` is valid for writes of exactly the length
+    // passed.
+    let r = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&raw mut wanted).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::FSOPT_NOFOLLOW | options,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (entry, _) = record(&buf, 0).map_err(invalid)?;
+    Ok(read(entry))
+}
+
+/// A record that can't be parsed, as the error of the call that gave it.
+fn invalid(m: Malformed) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, m.what)
+}
+
+/// When the item at `path` was put in its folder, in seconds and
+/// nanoseconds since 1970, a symlink not followed; none if its file system
+/// doesn't say.
+///
+/// # Errors
+///
+/// If the call fails, or returns what can't be parsed.
+pub fn added(path: &Path) -> io::Result<Option<(i64, i64)>> {
+    let wanted = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_ADDEDTIME,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    attributes(path, wanted, 0, |e| e.added)
+}
+
+/// Bytes one call of [`added_in`] may fill: some hundreds of entries.
+const ADDED_BUFFER: usize = 64 << 10;
+
+/// Gives `each` the name of every entry of folder `dir`, and when it was
+/// put there; an entry whose file system doesn't say is left out.
+///
+/// # Errors
+///
+/// If `dir` isn't a folder that can be read, or a record can't be parsed.
+pub fn added_in(dir: &Path, mut each: impl FnMut(&[u8], (i64, i64))) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    // Only a folder: opening a pipe that took its place would wait for a
+    // writer.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let open = rustix::fs::open(dir, flags, Mode::empty())?;
+    let request = Request::added();
+    let mut buf = vec![0; ADDED_BUFFER];
+    while let Some(batch) = read(open.as_fd(), &request, &mut buf)? {
+        for entry in batch {
+            let e = entry.map_err(invalid)?;
+            if let Some(added) = e.added {
+                each(e.name, added);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A directory opened by path and read in batches, for measuring tools and

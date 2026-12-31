@@ -107,6 +107,22 @@ fn the_tab_keys_name_every_tab() {
 }
 
 #[test]
+fn a_key_for_what_macos_alone_has_is_in_the_list_of_keys_everywhere_and_said_to_be_its_alone() {
+    // Act
+    let md = markdown(&STRINGS);
+
+    // Assert: on each tab, and pressed it does something on macOS only.
+    let lines: Vec<&str> = md.lines().filter(|l| l.starts_with("| `A` |")).collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines.iter().all(|l| l.contains("macOS only.")), "{lines:?}");
+    assert_eq!(md.matches("macOS only.").count(), 4, "`a` alone besides");
+    for scope in [Scope::Ncdu, Scope::Smart, Scope::Duplicates] {
+        let does = action(scope, &KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert_eq!(does.is_some(), cfg!(target_os = "macos"), "{scope:?}: {does:?}");
+    }
+}
+
+#[test]
 fn the_list_of_keys_has_every_place_and_row() {
     // Act
     let md = markdown(&STRINGS);

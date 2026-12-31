@@ -4,6 +4,7 @@
 //! folders, so the list is ready with them.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use tss_duplicates::Candidate;
 use tss_scan::DirId;
@@ -79,6 +80,8 @@ impl Carry {
             files: results.files(),
             folders: results.folders(),
             view,
+            // Its folders have other ids there.
+            added: Arc::default(),
             ..self.input
         };
         Some(Carried {

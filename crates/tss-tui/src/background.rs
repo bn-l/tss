@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use tss_ingest::{Cursor, Engine};
 use tss_scan::queue::Waker;
 use tss_tree::Tree;
@@ -57,6 +57,16 @@ impl<T> Running<T> {
             Ok(out) => Polled::Done(out),
             Err(TryRecvError::Empty) => Polled::Running,
             Err(TryRecvError::Disconnected) => Polled::GaveUp,
+        }
+    }
+
+    /// The same, giving a job that takes only a moment up to `patience` to
+    /// end.
+    pub fn poll_within(&self, patience: Duration) -> Polled<T> {
+        match self.result.recv_timeout(patience) {
+            Ok(out) => Polled::Done(out),
+            Err(RecvTimeoutError::Timeout) => Polled::Running,
+            Err(RecvTimeoutError::Disconnected) => Polled::GaveUp,
         }
     }
 }

@@ -610,7 +610,8 @@ pub struct App {
 impl App {
     pub fn new(engine: Engine, options: Options) -> App {
         let terminal = options.terminal;
-        let list = ListState::new(options.list);
+        let dated = tss_os::added::KEPT && !options.demo && !options.view_only;
+        let list = ListState::new(options.list, dated);
         let mut app = App {
             engine,
             incoming: None,
@@ -2281,8 +2282,10 @@ impl App {
     }
 
     /// Brings the figures worked out from everything below a folder up to
-    /// date, while they show: the largest files, and the bytes by type.
+    /// date, while they show: the largest files, the bytes by type, and when
+    /// the open folder's items were added.
     fn refresh_below(&mut self) {
+        let undated = self.list.undated(self.cwd);
         let of = crate::info::by_type_of(self.info_item(), self.info).map(|d| (d, 0));
         let mut pass = Pass {
             scanning: self.engine.scanning_everything(),
@@ -2292,7 +2295,7 @@ impl App {
         };
         let on_screen = (self.tab == Tab::Ncdu).then_some(self.cwd);
         let filter = &self.filter;
-        let largest = self.list.refresh(
+        let listed = self.list.refresh(
             &mut pass,
             on_screen,
             || filter.filtered().map(|f| f.matcher().clone()),
@@ -2310,7 +2313,18 @@ impl App {
             },
             |_, _, _| {},
         );
-        self.dirty |= largest || types;
+        self.dirty |= listed || types;
+        // The dates of a folder just opened are in, and its rows in their
+        // order: the cursor is on the first, unless it was moved meanwhile.
+        if undated && !self.list.undated(self.cwd) {
+            if self.selected == self.list.unasked {
+                self.selected = None;
+            }
+            let holds_any = |t: &Tree| t.children(self.cwd).next().is_some() || t.file_count(self.cwd) > 0;
+            if self.list.none_added(self.cwd) && self.tree().is_some_and(holds_any) {
+                self.say(self.words.message.none_added);
+            }
+        }
     }
 
     /// Where a thread says something for the status bar.
@@ -2564,6 +2578,7 @@ impl App {
             (self.smart.wake_in(self.now), "the Smart tab"),
             (self.info_breakdown.wake_in(self.now), "the info panel"),
             (self.list.wake_in(self.now), "the largest files"),
+            (self.list.dates_wake_in(self.now), "the dates added"),
             (self.space.wake_in(self.now), "the room left"),
         ] {
             if let Some(wake) = wake {
@@ -3086,14 +3101,15 @@ impl App {
     /// Changes how every tab's list is sorted: again to reverse. Both are
     /// saved, and the status bar says how it is sorted now.
     pub fn sort_by(&mut self, by: NcduSort) {
-        if self.list.sort == by {
-            self.list.reverse = !self.list.reverse;
-        } else {
-            self.list.sort = by;
-            self.list.reverse = false;
-            self.save(&NCDU_SORT, &by);
+        if by == NcduSort::Added && !self.list.dated {
+            self.say(self.words.message.no_added);
+            return;
         }
-        let reverse = self.list.reverse;
+        let reverse = self.list.sort == by && !self.list.reverse;
+        (self.list.sort, self.list.reverse) = (by, reverse);
+        // Both each time: what was in force may not be what is saved, with
+        // a flag given or where nothing has a date added.
+        self.save(&NCDU_SORT, &by);
         self.save(&NCDU_REVERSE, &reverse);
         self.share_order();
         let m = &self.words.message;
@@ -3106,6 +3122,8 @@ impl App {
             (NcduSort::Items, true) => m.by_items_reverse,
             (NcduSort::Modified, false) => m.by_modified,
             (NcduSort::Modified, true) => m.by_modified_reverse,
+            (NcduSort::Added, false) => m.by_added,
+            (NcduSort::Added, true) => m.by_added_reverse,
         };
         self.say(tss_strings::fill(m.sorted, &[("how", &how)]));
     }
@@ -3233,6 +3251,8 @@ fn find_carried(tree: &Tree, c: &Carried, scanning: bool) -> Found {
 
 mod other_names;
 
+#[cfg(test)]
+mod added_tests;
 #[cfg(test)]
 mod catch_up_tests;
 #[cfg(test)]

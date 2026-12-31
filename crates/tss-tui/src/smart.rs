@@ -66,6 +66,8 @@ pub struct Match {
     pub found: Found,
     pub why: Why,
     pub protected: Option<Protected>,
+    /// When it was put in its folder, if its disk says.
+    added: Option<i64>,
     /// The sums it is counted in: those where it isn't inside another match
     /// counted there.
     counted: Counted,
@@ -369,6 +371,7 @@ fn work(
                 .or(checks.tracked.then_some(Protected::Tracked));
             let why = tss_smart::suggest(&f, &checks, now);
             items.push(Match {
+                added: crate::added::of(&f.path),
                 found: f,
                 why,
                 protected,
@@ -560,13 +563,17 @@ fn rows(m: &Matches, order: model::Order, open: impl Fn(Group) -> bool) -> Vec<R
     let mut each: Vec<usize> = (0..m.items.len()).collect();
     for category in each.chunk_by_mut(|&a, &b| m.items[a].groups() == m.items[b].groups()) {
         category.sort_by(|&a, &b| {
-            let (a, b) = (&m.items[a].found, &m.items[b].found);
-            let (pa, pb) = (names::to_bytes(a.path.as_os_str()), names::to_bytes(b.path.as_os_str()));
-            let keyed = |f: &tss_smart::Found, name| model::Keyed {
-                size: f.allocated,
+            let (a, b) = (&m.items[a], &m.items[b]);
+            let (pa, pb) = (
+                names::to_bytes(a.found.path.as_os_str()),
+                names::to_bytes(b.found.path.as_os_str()),
+            );
+            let keyed = |m: &Match, name| model::Keyed {
+                size: m.found.allocated,
                 name,
-                items: f.items,
-                modified: f.newest,
+                items: m.found.items,
+                modified: m.found.newest,
+                added: m.added,
             };
             order.cmp(&keyed(a, &pa), &keyed(b, &pb))
         });

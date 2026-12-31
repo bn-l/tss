@@ -426,18 +426,20 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
         );
         *unreadable = Some((start, x));
     }
-    let hints: Vec<(&str, &str)> = match app.tab {
+    let added = if tss_os::added::KEPT { " A" } else { "" };
+    let hints: Vec<(String, &str)> = match app.tab {
         Tab::Ncdu => words.hints.ncdu,
         Tab::Smart => words.hints.smart,
         Tab::Duplicates => words.hints.duplicates,
     }
     .iter()
     .filter_map(|h| tss_strings::key_line(h))
+    .map(|(k, v)| (tss_strings::fill(k, &[("added", &added)]), v))
     .collect();
     // As many as fit, most needed first.
     let room = usize::from(r.right()).saturating_sub(usize::from(x) + 4);
     let mut width = 0;
-    let shown: Vec<(&str, &str)> = hints
+    let shown: Vec<(String, &str)> = hints
         .into_iter()
         .take_while(|(k, v)| {
             width += text::width(k) + text::width(v) + 3;
@@ -448,7 +450,7 @@ fn status_bar_text(app: &App, buf: &mut Buffer, r: Rect, unreadable: &mut Option
     if !shown.is_empty() {
         let mut hx = r.right() - 1 - width as u16;
         for (k, v) in shown {
-            hx = ui::put(buf, hx, r.y, k, 9, Ink::new(th.dim, th.chrome));
+            hx = ui::put(buf, hx, r.y, &k, 9, Ink::new(th.dim, th.chrome));
             hx = ui::put(buf, hx, r.y, &format!(" {v}  "), 12, Ink::new(th.faint, th.chrome));
         }
     }

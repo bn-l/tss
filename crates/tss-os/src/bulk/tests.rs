@@ -12,6 +12,7 @@ struct Record {
     device: Option<i32>,
     kind: Option<u32>,
     mtime: Option<(i64, i64)>,
+    added: Option<(i64, i64)>,
     flags: Option<u32>,
     file_id: Option<u64>,
     mount_status: Option<u32>,
@@ -58,6 +59,15 @@ impl Record {
         }
         if let Some(id) = self.file_id {
             put(&mut fields, &mut mask, 0, libc::ATTR_CMN_FILEID, &id.to_ne_bytes());
+        }
+        if let Some((s, ns)) = self.added {
+            put(
+                &mut fields,
+                &mut mask,
+                0,
+                libc::ATTR_CMN_ADDEDTIME,
+                &[s.to_ne_bytes(), ns.to_ne_bytes()].concat(),
+            );
         }
         if let Some(m) = self.mount_status {
             put(&mut fields, &mut mask, 2, libc::ATTR_DIR_MOUNTSTATUS, &m.to_ne_bytes());
@@ -140,6 +150,7 @@ fn a_file_record_gives_back_every_attribute() {
             device: Some(16_777_230),
             file_id: Some(9_876_543_210),
             mtime: Some((1_796_000_000, 123_456_789)),
+            added: None,
             flags: Some(0x20),
             mount_point: false,
             links: Some(1),
@@ -259,6 +270,7 @@ mod properties {
             device in of(any::<i32>()),
             kind in of(0u32..8),
             mtime in of((any::<i64>(), 0i64..1_000_000_000)),
+            added in of((any::<i64>(), 0i64..1_000_000_000)),
             flags in of(any::<u32>()),
             file_id in of(any::<u64>()),
             mount_status in of(any::<u32>()),
@@ -268,7 +280,7 @@ mod properties {
             private_size in of(0..i64::MAX),
             clone_id in of(any::<u64>()),
         ) -> Record {
-            Record { error, name, device, kind, mtime, flags, file_id, mount_status, links, allocated, size, private_size, clone_id }
+            Record { error, name, device, kind, mtime, added, flags, file_id, mount_status, links, allocated, size, private_size, clone_id }
         }
     }
 
@@ -287,6 +299,7 @@ mod properties {
             device: r.device,
             file_id: r.file_id,
             mtime: r.mtime,
+            added: r.added,
             flags: r.flags,
             mount_point: r
                 .mount_status

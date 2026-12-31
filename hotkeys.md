@@ -44,9 +44,11 @@ Press `?` in tss to search these shortcuts. Unlisted keys have no effect.
 | `n` | Sort by name. Press again to reverse the order. |
 | `C` | Sort by item count. Press again to reverse the order. |
 | `M` | Sort by modification date. Press again to reverse the order. |
+| `A` | Sort by date added: when an item was created in its folder or moved there. Press again to reverse the order. macOS only. |
 | `t` | Toggle between listing folders first and mixing them with files. |
 | `c` | Show or hide item counts. |
 | `m` | Show or hide modification dates. |
+| `a` | Show or hide dates added. macOS only. |
 | `e` | Show or hide hidden files. |
 | `F` | List the largest files in this folder and its subfolders. Press again to return. |
 | `Space` | Mark or unmark the selected item, then move down one row. |
@@ -65,6 +67,7 @@ Press `?` in tss to search these shortcuts. Unlisted keys have no effect.
 | `n` | Sort by name. Press again to reverse the order. |
 | `C` | Sort by item count. Press again to reverse the order. |
 | `M` | Sort by modification date. Press again to reverse the order. |
+| `A` | Sort by date added: when an item was created in its folder or moved there. Press again to reverse the order. macOS only. |
 | `→`, `l` | Expand the selected group, or open the selected folder in ncdu. |
 | `←`, `h` | Collapse the selected group. From an item, move up to its group heading. |
 | `Enter` | Expand or collapse a group, open the selected folder in ncdu, or show the selected file there. |
@@ -87,6 +90,7 @@ Marks carry over to every tab. You can't mark protected items or items that requ
 | `n` | Sort by name. Press again to reverse the order. |
 | `C` | Sort by item count. Press again to reverse the order. |
 | `M` | Sort by modification date. Press again to reverse the order. |
+| `A` | Sort by date added: when an item was created in its folder or moved there. Press again to reverse the order. macOS only. |
 | `Enter` | Show or hide a group's copies. |
 | `Space` | Mark or unmark the selected copy or all eligible copies in the group, then move down one row. |
 | `→`, `l` | Expand the selected group, or show the selected copy in ncdu. |

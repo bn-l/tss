@@ -538,6 +538,8 @@ fn s_n_capital_c_and_capital_m_sort_each_categorys_items_as_on_the_ncdu_tab_and_
         press(&mut app, KeyCode::Char(key));
         after.push((key, shown(&mut app), app.message().map(str::to_owned)));
     }
+    press(&mut app, KeyCode::Char('A'));
+    let by_added = (shown(&mut app), app.message().map(str::to_owned));
 
     // Assert: as on the ncdu tab, and the item chosen stays chosen.
     let m = &STRINGS.message;
@@ -555,6 +557,14 @@ fn s_n_capital_c_and_capital_m_sort_each_categorys_items_as_on_the_ncdu_tab_and_
         ]
         .map(|(k, v, s)| (k, v.into_iter().map(str::to_owned).collect::<Vec<_>>(), s))
     );
+    // They were made in order of name, whatever their files say; and where
+    // the OS doesn't keep that, `A` is no key.
+    if tss_os::added::KEPT {
+        assert_eq!(by_added.0, ["c", "b", "a"], "the last added first");
+        assert_eq!(by_added.1, said(m.by_added));
+    } else {
+        assert_eq!(by_added.0, ["b", "c", "a"], "sorted by what isn't there");
+    }
     let chosen = app.smart.row();
     assert!(
         matches!(chosen, Some(Row::Item(i)) if app.smart.items()[i].found.path == home.root.join("b/node_modules")),
@@ -840,6 +850,7 @@ fn a_match(id: &str, path: &str, size: u64, suggested: bool) -> Match {
         },
         why: if suggested { Why::Suggested } else { Why::Recent(7) },
         protected: None,
+        added: None,
         counted: Counted::default(),
     }
 }

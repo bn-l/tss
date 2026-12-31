@@ -149,9 +149,10 @@ fn seconds(secs: u64) -> Result<Duration, String> {
 }
 
 /// Defines a setting whose value is one of a few words: the type, its words
-/// on the command line and in the config file, and its default.
+/// on the command line and in the config file, and its default. A word its
+/// placeholder leaves out is none this OS takes.
 macro_rules! choices {
-    ($(#[$doc:meta])* $name:ident ($placeholder:literal) {
+    ($(#[$doc:meta])* $name:ident ($placeholder:expr) {
         $($(#[$vdoc:meta])* $variant:ident = $word:literal),+ $(,)?
     } default $default:ident) => {
         $(#[$doc])*
@@ -185,7 +186,7 @@ macro_rules! choices {
                 $name::ALL
                     .iter()
                     .copied()
-                    .find(|c| c.word() == text)
+                    .find(|c| c.word() == text && $placeholder.split('|').any(|word| word == text))
                     .ok_or_else(|| tss_strings::fill(tss_strings::STRINGS.values.not_one_of, &[("value", &format!("{text:?}")), ("choices", &$placeholder.replace('|', ", "))]))
             }
 
@@ -256,9 +257,24 @@ choices! {
     NcduBars("classic|purple|type") { Classic = "classic", Purple = "purple", Type = "type" } default Purple
 }
 
+/// What the lists may be sorted by here: macOS alone keeps when an item was
+/// added to its folder.
+const SORTS: &str = if cfg!(target_os = "macos") {
+    "size|name|items|modified|added"
+} else {
+    "size|name|items|modified"
+};
+
 choices! {
     /// How the ncdu list is sorted.
-    NcduSort("size|name|items|modified") { Size = "size", Name = "name", Items = "items", Modified = "modified" } default Size
+    NcduSort(SORTS) {
+        Size = "size",
+        Name = "name",
+        Items = "items",
+        Modified = "modified",
+        /// When it was put in its folder: created there, or moved there.
+        Added = "added",
+    } default Size
 }
 
 /// Paths, from the config file, each with `~` standing for the home folder.

@@ -130,6 +130,7 @@ pub enum Action {
     FoldersFirst,
     ShowItems,
     ShowModified,
+    ShowAdded,
     ShowHidden,
     Largest,
     /// Opens or closes a group of copies.
@@ -228,6 +229,8 @@ pub struct Row {
     /// For a row of the pointer's: what it does it with.
     pub pointer: Option<fn(&Strings) -> &'static str>,
     pub what: fn(&Strings) -> &'static str,
+    /// For what macOS alone has: elsewhere the keys do nothing.
+    mac_only: bool,
 }
 
 impl Row {
@@ -268,7 +271,13 @@ const fn row(scope: Scope, keys: &'static [(Key, Action)], what: fn(&Strings) ->
         keys,
         pointer: None,
         what,
+        mac_only: false,
     }
+}
+
+/// `row`, on macOS alone.
+const fn mac_only(row: Row) -> Row {
+    Row { mac_only: true, ..row }
 }
 
 const fn pointer(
@@ -282,6 +291,7 @@ const fn pointer(
         keys,
         pointer: Some(pointer),
         what,
+        mac_only: false,
     }
 }
 
@@ -307,8 +317,15 @@ const BY_SIZE: &[(Key, Action)] = &[(C('s'), A::Sort(NcduSort::Size))];
 const BY_NAME: &[(Key, Action)] = &[(C('n'), A::Sort(NcduSort::Name))];
 const BY_ITEMS: &[(Key, Action)] = &[(C('C'), A::Sort(NcduSort::Items))];
 const BY_MODIFIED: &[(Key, Action)] = &[(C('M'), A::Sort(NcduSort::Modified))];
+const BY_ADDED: &[(Key, Action)] = &[(C('A'), A::Sort(NcduSort::Added))];
 
-/// Every key, by where it applies, in the help's order.
+/// The rows of the keys this OS has.
+pub fn rows() -> impl Iterator<Item = &'static Row> {
+    ROWS.iter().filter(|r| !r.mac_only || cfg!(target_os = "macos"))
+}
+
+/// Every key, by where it applies, in the help's order: those of one OS
+/// too, as `hotkeys.md` lists them all ([`rows`] has this one's).
 pub static ROWS: &[Row] = &[
     // Every tab.
     row(Scope::All, TABS, |w| w.keys.tabs),
@@ -361,9 +378,11 @@ pub static ROWS: &[Row] = &[
     row(Scope::Ncdu, BY_NAME, |w| w.keys.sort_name),
     row(Scope::Ncdu, BY_ITEMS, |w| w.keys.sort_items),
     row(Scope::Ncdu, BY_MODIFIED, |w| w.keys.sort_modified),
+    mac_only(row(Scope::Ncdu, BY_ADDED, |w| w.keys.sort_added)),
     row(Scope::Ncdu, &[(C('t'), A::FoldersFirst)], |w| w.keys.folders_first),
     row(Scope::Ncdu, &[(C('c'), A::ShowItems)], |w| w.keys.show_items),
     row(Scope::Ncdu, &[(C('m'), A::ShowModified)], |w| w.keys.show_modified),
+    mac_only(row(Scope::Ncdu, &[(C('a'), A::ShowAdded)], |w| w.keys.show_added)),
     row(Scope::Ncdu, &[(C('e'), A::ShowHidden)], |w| w.keys.show_hidden),
     row(Scope::Ncdu, &[(C('F'), A::Largest)], |w| w.keys.largest),
     row(Scope::Ncdu, &[(C(' '), A::Mark)], |w| w.keys.mark),
@@ -380,6 +399,7 @@ pub static ROWS: &[Row] = &[
     row(Scope::Smart, BY_NAME, |w| w.keys.sort_name),
     row(Scope::Smart, BY_ITEMS, |w| w.keys.sort_items),
     row(Scope::Smart, BY_MODIFIED, |w| w.keys.sort_modified),
+    mac_only(row(Scope::Smart, BY_ADDED, |w| w.keys.sort_added)),
     row(Scope::Smart, &[(Code(K::Right), A::Expand), (C('l'), A::Expand)], |w| {
         w.keys.open_group_or_folder
     }),
@@ -402,6 +422,7 @@ pub static ROWS: &[Row] = &[
     row(Scope::Duplicates, BY_NAME, |w| w.keys.sort_name),
     row(Scope::Duplicates, BY_ITEMS, |w| w.keys.sort_items),
     row(Scope::Duplicates, BY_MODIFIED, |w| w.keys.sort_modified),
+    mac_only(row(Scope::Duplicates, BY_ADDED, |w| w.keys.sort_added)),
     row(Scope::Duplicates, &[(Code(K::Enter), A::Open)], |w| w.keys.expand),
     row(Scope::Duplicates, &[(C(' '), A::Mark)], |w| w.keys.mark_copies),
     row(
@@ -585,7 +606,7 @@ pub fn typed(line: &mut String, k: &KeyEvent) -> bool {
 
 /// What `k` does in `scope`, if anything.
 pub fn action(scope: Scope, k: &KeyEvent) -> Option<Action> {
-    ROWS.iter()
+    rows()
         .filter(|r| r.scope == scope)
         .flat_map(|r| r.keys)
         .find(|(key, _)| key.matches(k))
@@ -603,7 +624,12 @@ pub fn markdown(w: &Strings) -> String {
             w.keys.does
         ));
         for r in ROWS.iter().filter(|r| r.scope == scope) {
-            out.push_str(&format!("| {} | {} |\n", r.label(w), (r.what)(w)));
+            let only = if r.mac_only {
+                format!(" {}", w.keys.mac_only)
+            } else {
+                String::new()
+            };
+            out.push_str(&format!("| {} | {}{only} |\n", r.label(w), (r.what)(w)));
         }
         let note = scope.note(w);
         if !note.is_empty() {

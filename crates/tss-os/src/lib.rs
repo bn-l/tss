@@ -17,8 +17,10 @@
 //! a moment, and comparing two files byte for byte. On Windows, [`changed`]:
 //! when an open file last changed, and [`moving`]: moving a file by one
 //! mover only, never over another. [`writers`]: who may still write to a
-//! file.
+//! file. [`added`]: when an item was put in its folder, which macOS alone
+//! keeps.
 
+pub mod added;
 pub mod alloc;
 #[cfg(target_os = "macos")]
 pub mod bulk;

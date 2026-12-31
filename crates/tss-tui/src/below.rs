@@ -1,10 +1,13 @@
 //! Figures worked out from everything below one folder, on a worker
 //! (PLAN_responsive-interface.md, 3.6): the ncdu tab's largest files and the
-//! info panel's bytes by type. Never inside a frame: a frame shows the last
+//! info panel's bytes by type; and when the open folder's items were added
+//! to it, which the disk says. Never inside a frame: a frame shows the last
 //! one worked out. Each is kept until the engine's feed says something below
 //! its folder changed, then worked out again, paced ([`Pace`]); what a
 //! change may have left wrong in it, such as rows naming files that moved
 //! or went, is put right at once.
+
+use std::time::Duration;
 
 use tss_ingest::{Change, Cursor};
 use tss_scan::DirId;
@@ -136,6 +139,30 @@ impl<T: Send + 'static> Below<T> {
             self.partial = pass.scanning;
         }
         changed
+    }
+}
+
+impl<T> Below<T> {
+    /// It is to be worked out again, what it is worked out from having
+    /// changed: the one there is stays until then.
+    pub fn redo(&mut self) {
+        self.stale = self.of.is_some();
+    }
+
+    /// Gives the first figure up to `patience` to come in, if it is being
+    /// worked out: one worked out in a moment is then in the frame about to
+    /// be drawn, not the one after. True if it came.
+    pub fn await_first(&mut self, now: f64, patience: Duration) -> bool {
+        let Some(job) = self.running.as_ref().filter(|_| self.value.is_none()) else {
+            return false;
+        };
+        let Polled::Done(v) = job.poll_within(patience) else {
+            return false;
+        };
+        self.value = Some((v, job.cursor));
+        self.running = None;
+        self.pace.ended(now);
+        true
     }
 }
 

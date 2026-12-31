@@ -7,16 +7,20 @@
 //! stays readable; the cursor follows its item, not its row.
 
 use std::cell::{Ref, RefCell};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use tss_config::settings::{NCDU_FOLDERS_FIRST, NCDU_HIDDEN, NCDU_SHOW_ITEMS, NCDU_SHOW_MODIFIED};
+use tss_config::settings::{NCDU_FOLDERS_FIRST, NCDU_HIDDEN, NCDU_SHOW_ADDED, NCDU_SHOW_ITEMS, NCDU_SHOW_MODIFIED};
 use tss_config::{Hidden, NcduSort};
 use tss_filter::Matcher;
 use tss_ingest::{Change, Cursor};
 use tss_scan::{DirId, names};
 use tss_tree::{DirFlags, Name, Tree};
 
+use crate::added::{self, Dates};
 use crate::app::App;
 use crate::background::{Cancel, Pass};
 use crate::below::Below;
@@ -35,6 +39,10 @@ pub struct ListState {
     pub dirs_first: bool,
     pub show_count: bool,
     pub show_mtime: bool,
+    pub show_added: bool,
+    /// Whether the disk can be asked when items were added: this OS keeps
+    /// it, and the folders listed are this machine's.
+    pub dated: bool,
     /// Names starting with a dot left out.
     pub hide_hidden: bool,
     /// The largest files anywhere below the folder, instead of its children.
@@ -43,7 +51,21 @@ pub struct ListState {
     /// The rows it showed as last drawn: a page.
     pub page: usize,
     rows: RefCell<Rows>,
+    /// When the open folder's items were added to it, while the list is
+    /// sorted by that or shows it.
+    dates: Below<Dates>,
+    /// How long a frame waits for a folder's dates: [`PATIENCE`].
+    pub(crate) patience: Duration,
+    /// The item the cursor is on only because it was the first of a folder
+    /// opened before its dates were in: with them the cursor is on
+    /// whichever is first then.
+    pub(crate) unasked: Option<Item>,
 }
+
+/// How long opening a folder waits for when its items were added, so its
+/// rows aren't first shown in another order: most are read in far less, and
+/// a frame has 8 ms ([`crate::jobs::BUDGET`]).
+const PATIENCE: Duration = Duration::from_millis(5);
 
 /// How the list starts.
 #[derive(Clone, Copy, Debug, Default)]
@@ -53,6 +75,7 @@ pub struct ListOptions {
     pub dirs_first: bool,
     pub show_count: bool,
     pub show_mtime: bool,
+    pub show_added: bool,
     pub hide_hidden: bool,
 }
 
@@ -97,6 +120,8 @@ struct RowsKey {
     reverse: bool,
     dirs_first: bool,
     hide_hidden: bool,
+    /// Sorted by them, the dates added known.
+    dates: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -118,6 +143,7 @@ static NOTHING: Listed = Listed {
     rows: Vec::new(),
     items: Vec::new(),
     largest: 0,
+    added: BTreeMap::new(),
 };
 
 /// A folder's rows that show, sorted, each with its item: worked out once
@@ -130,17 +156,29 @@ pub struct Listed {
     /// The most any row takes on disk: what the bars are drawn against,
     /// whatever the rows are sorted by.
     largest: u64,
+    /// When each of the largest files was put in its folder, while that
+    /// shows: a folder's own rows have [`ListState::dates`].
+    added: BTreeMap<Item, i64>,
 }
 
 impl ListState {
-    pub fn new(o: ListOptions) -> ListState {
+    /// As `o` says; not `dated` ([`ListState::dated`]), by size where that
+    /// is by date added.
+    pub fn new(o: ListOptions, dated: bool) -> ListState {
         ListState {
-            sort: o.sort,
+            sort: if o.sort == NcduSort::Added && !dated {
+                NcduSort::Size
+            } else {
+                o.sort
+            },
             reverse: o.reverse,
             dirs_first: o.dirs_first,
             show_count: o.show_count,
             show_mtime: o.show_mtime,
+            show_added: o.show_added && dated,
+            dated,
             hide_hidden: o.hide_hidden,
+            patience: PATIENCE,
             ..ListState::default()
         }
     }
@@ -165,7 +203,40 @@ impl ListState {
             reverse: self.reverse,
             dirs_first: self.dirs_first,
             hide_hidden: self.hide_hidden,
+            dates: self.dates_sorted_by(dir).map(|d| d.print),
         }
+    }
+
+    /// The dates folder `dir`'s rows are sorted by, if they are and those
+    /// are in.
+    fn dates_sorted_by(&self, dir: DirId) -> Option<&Dates> {
+        self.dates.get((dir, 0)).filter(|_| self.sort == NcduSort::Added)
+    }
+
+    /// Whether folder `dir`'s rows wait for the dates they are to be sorted
+    /// by: they are in order of name until then.
+    pub fn undated(&self, dir: DirId) -> bool {
+        self.sort == NcduSort::Added && !self.largest && self.dates.get((dir, 0)).is_none()
+    }
+
+    /// Whether folder `dir`'s rows were to be sorted by date added, and its
+    /// disk, asked, gives none of them one.
+    pub fn none_added(&self, dir: DirId) -> bool {
+        self.dates_sorted_by(dir).is_some_and(|d| d.read && d.is_empty())
+    }
+
+    /// When `e`, a row of `listed` in folder `dir`, was put in its folder.
+    fn added(&self, listed: &Listed, dir: DirId, e: &Entry<'_>) -> Option<i64> {
+        if self.largest {
+            listed.added.get(&e.item).copied()
+        } else {
+            self.dates.get((dir, 0))?.of(&e.name)
+        }
+    }
+
+    /// When the loop must look again to read the dates added anew.
+    pub fn dates_wake_in(&self, now: f64) -> Option<f64> {
+        self.dates.wake_in(now)
     }
 
     /// Whether the largest files are being worked out, or are to be.
@@ -208,6 +279,7 @@ impl ListState {
                     k.reverse,
                     k.dirs_first,
                     k.hide_hidden,
+                    k.dates,
                 ) == (
                     key.filter,
                     key.dir,
@@ -217,6 +289,7 @@ impl ListState {
                     key.reverse,
                     key.dirs_first,
                     key.hide_hidden,
+                    key.dates,
                 );
                 let rest = RESORT_SECS.max(cache.took * RESORT_REST);
                 let throttled = key.scanning && now - cache.at < rest;
@@ -239,24 +312,34 @@ impl ListState {
             .file_entries(dir)
             .into_iter()
             .map(|(place, e)| (Row::File { dir, place }, e));
-        let mut rows: Vec<(Row, Entry<'_>)> = view
+        let dates = self.dates_sorted_by(dir);
+        let mut rows: Vec<(Row, Entry<'_>, Option<i64>)> = view
             .children(dir)
             .map(|d| (Row::Dir(d), view.dir_entry(d)))
             .chain(files)
             .filter(|(_, e)| !(self.hide_hidden && e.name.starts_with(b".")))
+            .map(|(r, e)| {
+                let added = dates.and_then(|d| d.of(&e.name));
+                (r, e, added)
+            })
             .collect();
         let order = self.order();
-        rows.sort_by(|(_, a), (_, b)| {
-            let o = order.cmp(&a.keyed(), &b.keyed());
+        rows.sort_by(|(_, a, a_added), (_, b, b_added)| {
+            let o = order.cmp(&a.keyed(*a_added), &b.keyed(*b_added));
             if self.dirs_first {
                 b.is_dir().cmp(&a.is_dir()).then(o)
             } else {
                 o
             }
         });
-        let largest = rows.iter().map(|(_, e)| e.allocated).max().unwrap_or(0);
-        let (rows, items) = rows.into_iter().map(|(r, e)| (r, e.item)).unzip();
-        Listed { rows, items, largest }
+        let largest = rows.iter().map(|(_, e, _)| e.allocated).max().unwrap_or(0);
+        let (rows, items) = rows.into_iter().map(|(r, e, _)| (r, e.item)).unzip();
+        Listed {
+            rows,
+            items,
+            largest,
+            added: BTreeMap::new(),
+        }
     }
 }
 
@@ -268,8 +351,10 @@ impl ListState {
     /// or folders. The largest files below `on_screen`, while the list shows
     /// them, are worked out on a worker: a change below drops the rows it
     /// may have moved or taken at once, and they are worked out again,
-    /// paced. `matcher` is the filter's, and `stamp` changes with it. True
-    /// when what shows may have changed.
+    /// paced. When the folder's own items were added is read likewise, while
+    /// the list needs it, and waited for a moment as the folder is opened.
+    /// `matcher` is the filter's, and `stamp` changes with it. True when what
+    /// shows may have changed.
     pub fn refresh(
         &mut self,
         pass: &mut Pass<'_>,
@@ -293,12 +378,21 @@ impl ListState {
         }
         rows.seen = Some(engine.feed_now());
         let of = on_screen.filter(|_| self.largest).map(|d| (d, stamp));
+        let show_added = self.show_added;
         let work = || {
             let matcher = matcher();
             let dir = of.map_or(DirId::ROOT, |(d, _)| d);
-            move |tree: &Tree, cancel: &Cancel| largest(tree, matcher.as_ref(), dir, cancel)
+            move |tree: &Tree, cancel: &Cancel| largest(tree, matcher.as_ref(), dir, show_added, cancel)
         };
-        rows.largest.refresh(pass, "largest files", of, work, drop_moved)
+        let mut changed = rows.largest.refresh(pass, "largest files", of, work, drop_moved);
+        let wanted = self.dated && !self.largest && (self.sort == NcduSort::Added || self.show_added);
+        let of = on_screen.filter(|_| wanted).map(|d| (d, 0));
+        let work = || {
+            let dir = of.map_or(DirId::ROOT, |(d, _)| d);
+            move |tree: &Tree, _: &Cancel| Some(Dates::read(tree, dir))
+        };
+        changed |= self.dates.refresh(pass, "dates added", of, work, |_, _, _| {});
+        changed | self.dates.await_first(pass.now, self.patience)
     }
 }
 
@@ -306,8 +400,9 @@ impl ListState {
 /// folder's files are kept largest first, so this reads only the first few
 /// of each (section 7.5). Only folders whose listing has ended are read:
 /// their files stay where they are until a change the feed records, where a
-/// folder still being listed sorts them as it ends.
-fn largest(tree: &Tree, matcher: Option<&Matcher>, dir: DirId, cancel: &Cancel) -> Option<Listed> {
+/// folder still being listed sorts them as it ends. With `show_added`, the
+/// disk is asked when each was put in its folder.
+fn largest(tree: &Tree, matcher: Option<&Matcher>, dir: DirId, show_added: bool, cancel: &Cancel) -> Option<Listed> {
     let mut found: Vec<(u64, Row)> = Vec::new();
     let mut stack = vec![dir];
     while let Some(d) = stack.pop() {
@@ -340,14 +435,30 @@ fn largest(tree: &Tree, matcher: Option<&Matcher>, dir: DirId, cancel: &Cancel) 
     }
     let largest = found.first().map_or(0, |f| f.0);
     let rows: Vec<Row> = found.into_iter().map(|(_, r)| r).collect();
-    let items = rows
+    let items: Vec<Item> = rows
         .iter()
         .map(|&r| match r {
             Row::File { dir, place } => model::file_entry(dir, &tree.file(dir, place)).item,
             Row::Dir(d) => Item::Dir(d),
         })
         .collect();
-    Some(Listed { rows, items, largest })
+    let mut added = BTreeMap::new();
+    for (&row, &item) in rows.iter().zip(&items).filter(|_| show_added) {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if let Row::File { dir, place } = row {
+            let path = names::join([tree.path(dir).as_slice(), &tree.file(dir, place).name]);
+            let at = added::of(&PathBuf::from(names::to_os(&path)));
+            added.extend(at.map(|at| (item, at)));
+        }
+    }
+    Some(Listed {
+        rows,
+        items,
+        largest,
+        added,
+    })
 }
 
 /// Drops the rows `change` may have left naming files that moved or went:
@@ -451,6 +562,13 @@ pub fn act(app: &mut App, action: Action) {
             app.list.show_mtime = !app.list.show_mtime;
             app.save(&NCDU_SHOW_MODIFIED, &app.list.show_mtime.clone());
         }
+        Action::ShowAdded if !app.list.dated => app.say(app.words.message.no_added),
+        Action::ShowAdded => {
+            app.list.show_added = !app.list.show_added;
+            app.save(&NCDU_SHOW_ADDED, &app.list.show_added.clone());
+            // The largest files' are asked for as they are worked out.
+            app.list.rows.get_mut().largest.redo();
+        }
         Action::ShowHidden => {
             app.list.hide_hidden = !app.list.hide_hidden;
             let hidden = if app.list.hide_hidden {
@@ -531,6 +649,8 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
     };
     // The row the cursor shows is the one chosen, so the keys act on it;
     // with nothing showing, nothing is.
+    let unasked = app.selected.is_none() || app.selected == app.list.unasked;
+    app.list.unasked = chosen.filter(|_| unasked && app.list.undated(app.cwd));
     app.selected = chosen;
     let body = usize::from(r.height - above - below);
     app.list.page = body;
@@ -613,6 +733,13 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
                 Ink::new(look.dim, bg),
             ) + 1;
         }
+        if columns.added {
+            // Blank until it is known, and where the disk doesn't say.
+            let age = app.list.added(&listed, app.cwd, e).map_or(String::new(), |at| {
+                text::age(now_secs.saturating_sub(at.div_euclid(1_000_000_000)) / 86_400)
+            });
+            x = ui::put(buf, x, y, &format!("{age:>11}"), 11, Ink::new(look.dim, bg)) + 1;
+        }
         let (flag, colour) = flag(tree, e, &th);
         let colour = if look.inverted { look.text } else { colour };
         x = ui::put(buf, x, y, flag, 1, Ink::new(colour, bg)) + 1;
@@ -689,6 +816,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer, r: Rect) {
 struct Columns {
     count: bool,
     modified: bool,
+    added: bool,
     share: bool,
     graph: bool,
 }
@@ -708,6 +836,7 @@ impl Columns {
         Columns {
             count: fits(list.show_count, 10),
             modified: fits(list.show_mtime, 12),
+            added: fits(list.show_added, 12),
             share: fits(true, 7),
             graph: fits(true, BAR_W + 1),
         }
@@ -745,6 +874,10 @@ fn headings(app: &App, buf: &mut Buffer, r: Rect, columns: &Columns) {
     if columns.modified {
         let modified = heading(w.modified, NcduSort::Modified);
         x = ui::put(buf, x, r.y, &format!("{modified:>11}"), 11, head) + 1;
+    }
+    if columns.added {
+        let added = heading(w.added, NcduSort::Added);
+        x = ui::put(buf, x, r.y, &format!("{added:>11}"), 11, head) + 1;
     }
     let title = if list.largest {
         w.largest.to_owned()

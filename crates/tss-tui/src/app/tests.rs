@@ -4959,7 +4959,7 @@ fn the_help_shows_every_key_whole_close_beside_what_it_does_entries_told_apart()
 
         // Assert: each key of the table shown whole as an entry's keys.
         let shown: Vec<&str> = lines.iter().map(|l| l.0.as_str()).filter(|k| !k.is_empty()).collect();
-        for row in crate::keys::ROWS.iter() {
+        for row in crate::keys::rows() {
             let label = row.label(w).replace('`', "");
             assert!(
                 shown.contains(&label.as_str()),

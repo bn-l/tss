@@ -297,8 +297,7 @@ fn pressed(key: Key) -> Input {
 /// Every key tss knows, but quitting; with only the Duplicates tab, none
 /// that switch tabs.
 fn known(only_duplicates: bool) -> Vec<Input> {
-    keys::ROWS
-        .iter()
+    keys::rows()
         .flat_map(|r| r.keys.iter())
         .filter(|(_, a)| *a != Action::Quit && !(only_duplicates && matches!(a, Action::Tab(_))))
         .map(|&(k, _)| pressed(k))
@@ -306,10 +305,11 @@ fn known(only_duplicates: bool) -> Vec<Input> {
 }
 
 /// The keys that act, pressed most: marking, deleting, replacing,
-/// confirming, moving about, and the list of what waits its turn.
+/// confirming, moving about, the list of what waits its turn, and the
+/// order that is read off the disk as it changes.
 fn acting(only_duplicates: bool) -> Vec<Input> {
     let tabs: &[char] = if only_duplicates { &[] } else { &['1', '2', '3'] };
-    "dDyYcLK sQxjkGi[]"
+    "dDyYcLK sAQxjkGi[]"
         .chars()
         .chain(tabs.iter().copied())
         .map(|c| Input::Key(KeyCode::Char(c), KeyModifiers::NONE))

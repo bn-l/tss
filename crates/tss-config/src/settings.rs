@@ -289,6 +289,15 @@ pub static NCDU_SHOW_MODIFIED: Setting<bool> = Setting {
     default: false,
 };
 
+pub static NCDU_SHOW_ADDED: Setting<bool> = Setting {
+    group: Group::Ncdu,
+    key: "show-added",
+    long: "ncdu-show-added",
+    short: None,
+    help: STRINGS.flags.ncdu_show_added,
+    default: false,
+};
+
 pub static NCDU_HIDDEN: Setting<Hidden> = Setting {
     group: Group::Ncdu,
     key: "hidden",
@@ -441,6 +450,8 @@ pub static ALL: &[&dyn Defined] = &[
     &NCDU_FOLDERS_FIRST,
     &NCDU_SHOW_ITEMS,
     &NCDU_SHOW_MODIFIED,
+    #[cfg(target_os = "macos")]
+    &NCDU_SHOW_ADDED,
     &NCDU_HIDDEN,
     &DUPLICATES_MIN_SIZE,
     &DUPLICATES_PARANOID,

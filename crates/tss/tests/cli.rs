@@ -632,6 +632,38 @@ fn help_offers_only_the_switches_for_this_os_and_the_no_flag_of_one_on_by_defaul
 }
 
 #[test]
+fn sorting_by_date_added_is_offered_and_taken_only_where_the_os_keeps_it() {
+    // Arrange: asked for by flag, and in the config file.
+    let s = Sandbox::new();
+    let tree = s.tree();
+    let kept = cfg!(target_os = "macos");
+
+    // Act
+    let help = stdout(&s.tss(["--help"]));
+    let by_flag = s.tss([OsStr::new("--ncdu-sort"), OsStr::new("added"), tree.as_os_str()]);
+    fs::write(s.state("config.json"), r#"{ "ncdu": { "sort": "added" } }"#).expect("config");
+    let by_file = s.tss([tree.as_os_str()]);
+
+    // Assert: refused as a flag elsewhere; in the file, which machines may
+    // share, said and left at the default.
+    assert_eq!(help.contains("size|name|items|modified|added"), kept, "{help}");
+    assert_eq!(help.contains("--ncdu-show-added"), kept, "{help}");
+    assert_eq!(
+        by_flag.status.code(),
+        Some(if kept { 0 } else { 2 }),
+        "{}",
+        stderr(&by_flag)
+    );
+    assert!(by_file.status.success(), "{}", stderr(&by_file));
+    assert_eq!(
+        stderr(&by_file).contains(r#""sort" in "ncdu""#),
+        !kept,
+        "{}",
+        stderr(&by_file)
+    );
+}
+
+#[test]
 fn an_unknown_key_in_the_config_file_is_reported_with_the_nearest_one_and_ignored() {
     // Arrange
     let s = Sandbox::new();

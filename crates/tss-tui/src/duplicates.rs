@@ -44,6 +44,7 @@ mod search;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -64,6 +65,7 @@ use tss_ingest::{Change, Cursor};
 use tss_scan::{DirId, names};
 use tss_tree::Tree;
 
+use crate::added;
 use crate::app::App;
 use crate::background::{self, Polled, Running};
 use crate::keys::Action;
@@ -147,6 +149,9 @@ struct Listed {
     size: u64,
     /// Its copies already share their data: removing them frees nothing.
     clones: bool,
+    /// When the last of its copies to be put in its folder was, while the
+    /// list is sorted by that.
+    added: Option<i64>,
 }
 
 impl Listed {
@@ -156,14 +161,21 @@ impl Listed {
         (self.original, self.removable) = (chosen.original, chosen.removable);
     }
 
+    /// Each copy's identity, with its path.
+    fn items(&self) -> impl Iterator<Item = (Item, &Path)> {
+        (0..self.copies.len()).map(|c| (copy_item(self, c), self.copies[c].path.as_path()))
+    }
+
     /// What it is put in order by: what removing its copies frees, its
-    /// original's name, how many copies, and the newest of them.
+    /// original's name, how many copies, the newest of them, and the last
+    /// put where it is.
     fn keyed(&self) -> model::Keyed<'_> {
         model::Keyed {
             size: self.waste,
             name: &self.copies[self.original].name,
             items: self.copies.len() as u64,
             modified: self.copies.iter().map(|c| c.mtime).max().unwrap_or(0),
+            added: self.added,
         }
     }
 }
@@ -213,6 +225,8 @@ pub struct Dupes {
     page: usize,
     /// The order of the groups: every tab's list's.
     order: model::Order,
+    /// When the copies listed were put in their folders, as far as asked.
+    added: Arc<added::Asked>,
     open: HashSet<Key>,
     pub references: Vec<PathBuf>,
     pub first: First,
@@ -298,6 +312,7 @@ impl Dupes {
             scroll: 0,
             page: 0,
             order: model::Order::default(),
+            added: Arc::default(),
             open: HashSet::new(),
             references: settings.references.clone(),
             first: settings.first,
@@ -512,7 +527,13 @@ impl Dupes {
         }
         let lines = Lines::of(&list);
         let choosing = std::mem::take(&mut self.choosing);
-        self.put_list(Built { list, lines, choosing }, chosen);
+        let built = Built {
+            list,
+            lines,
+            choosing,
+            added: Arc::clone(&self.added),
+        };
+        self.put_list(built, chosen);
         self.relist();
     }
 
@@ -691,6 +712,7 @@ impl Dupes {
             view: self.view,
             filter: filter.cloned(),
             order: self.order,
+            added: Arc::clone(&self.added),
         }
     }
 
@@ -742,7 +764,9 @@ impl Dupes {
             mut list,
             lines,
             choosing,
+            added,
         } = built;
+        self.added = added;
         for taken in std::mem::take(&mut self.edits) {
             take_off(&mut list, &lines, &taken, &choosing);
         }
@@ -1014,6 +1038,9 @@ pub struct ListInput {
     view: DirId,
     /// The order of the groups: every tab's list's.
     order: model::Order,
+    /// When copies were put in their folders, as far as asked before, of
+    /// this tree.
+    added: Arc<added::Asked>,
     /// The filter in force: only the copies it keeps are listed (plan,
     /// section 8.4).
     filter: Option<Matcher>,
@@ -1025,6 +1052,7 @@ struct Built {
     list: Vec<Listed>,
     lines: Lines,
     choosing: Choosing,
+    added: Arc<added::Asked>,
 }
 
 /// Every group as listed, largest waste first, folders before files, each
@@ -1079,6 +1107,7 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
                 clones: tss_duplicates::clones(&copies),
                 copies,
                 size: g.allocated,
+                added: None,
             }
         })
         .collect();
@@ -1101,6 +1130,7 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
             clones: tss_duplicates::clones(&copies),
             copies,
             size: g.size,
+            added: None,
         };
         if l.waste > 0 || l.clones {
             files.push(l);
@@ -1109,6 +1139,14 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
     let choosing = Choosing::new(&input.references, input.first).keeping(input.kept.clone());
     for l in out.iter_mut().chain(&mut files) {
         l.choose(&choosing);
+    }
+    let mut added = Arc::clone(&input.added);
+    if input.order.by == tss_config::NcduSort::Added {
+        let copies = out.iter().chain(&files).flat_map(Listed::items);
+        added = Arc::new(added.about(tree, copies, cancel)?);
+        for l in out.iter_mut().chain(&mut files) {
+            l.added = l.items().filter_map(|(item, _)| added.of(item)).max();
+        }
     }
     // Folders, then files, each in the list's order; ties in a steady one,
     // so the list doesn't shuffle.
@@ -1125,6 +1163,7 @@ fn build(tree: &Tree, input: &ListInput, cancel: &background::Cancel) -> Option<
         lines: Lines::of(&out),
         list: out,
         choosing,
+        added,
     })
 }
 

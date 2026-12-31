@@ -49,7 +49,7 @@ pub fn lines(app: &App) -> Vec<(String, &'static str)> {
             out.push((String::new(), ""));
         }
         out.push((scope.title(w).to_owned(), ""));
-        for row in keys::ROWS.iter().filter(|r| r.scope == scope) {
+        for row in keys::rows().filter(|r| r.scope == scope) {
             out.push((row.label(w).replace('`', ""), (row.what)(w)));
         }
         let note = scope.note(w);

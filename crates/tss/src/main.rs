@@ -28,9 +28,9 @@ use tracing::{debug, error, info, warn};
 use tss_config::settings::{
     BACKGROUND, COLOR, COLOR_MODE, DUPLICATES_MIN_SIZE, DUPLICATES_ORIGINAL, DUPLICATES_PARANOID, DUPLICATES_REFERENCE,
     DUPLICATES_SAME_LAYOUT, EXCLUSIVE_SIZE, FOLLOW_SYMLINKS, GLYPHS, MEMORY_LIMIT, MOUSE, NCDU_BARS,
-    NCDU_FOLDERS_FIRST, NCDU_HIDDEN, NCDU_REVERSE, NCDU_SHOW_ITEMS, NCDU_SHOW_MODIFIED, NCDU_SORT, ONE_FILE_SYSTEM,
-    PROTECT, READ_ONLY, SCAN_EXCLUDE_FIRMLINKS, SCAN_EXCLUDE_KERNFS, SHOW_ONLY, SSH, STALL_TIMEOUT, TAB, THEME,
-    THREADS,
+    NCDU_FOLDERS_FIRST, NCDU_HIDDEN, NCDU_REVERSE, NCDU_SHOW_ADDED, NCDU_SHOW_ITEMS, NCDU_SHOW_MODIFIED, NCDU_SORT,
+    ONE_FILE_SYSTEM, PROTECT, READ_ONLY, SCAN_EXCLUDE_FIRMLINKS, SCAN_EXCLUDE_KERNFS, SHOW_ONLY, SSH, STALL_TIMEOUT,
+    TAB, THEME, THREADS,
 };
 use tss_config::{ConfigFile, Hidden, Locations, Settings, ShowOnly, StartTab, Threads};
 use tss_ingest::{Engine, Finished, Keep, ScanError};
@@ -444,6 +444,7 @@ fn interface_options(
             dirs_first: settings.get(&NCDU_FOLDERS_FIRST),
             show_count: settings.get(&NCDU_SHOW_ITEMS),
             show_mtime: settings.get(&NCDU_SHOW_MODIFIED),
+            show_added: settings.get(&NCDU_SHOW_ADDED),
             hide_hidden: settings.get(&NCDU_HIDDEN) == Hidden::Hide,
         },
         mouse: settings.get(&MOUSE),

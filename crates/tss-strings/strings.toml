@@ -80,6 +80,7 @@ done_mark = "✔"
 
 # The keys on the left of the status bar, for the tab shown, most needed
 # first: where the bar is too narrow for all, those at the end are left out.
+# {added} is ` A` on macOS, which alone keeps when items were added.
 [hints]
 ncdu = [
     "`↵` open",
@@ -89,7 +90,7 @@ ncdu = [
     "`?` help",
     "`←` up",
     "`y` copy",
-    "`s n C M` sort",
+    "`s n C M{added}` sort",
 ]
 smart = [
     "`Space` mark",
@@ -99,7 +100,7 @@ smart = [
     "`↵` open",
     "`?` help",
     "`y` copy",
-    "`s n C M` sort",
+    "`s n C M{added}` sort",
 ]
 duplicates = [
     "`Space` mark",
@@ -110,7 +111,7 @@ duplicates = [
     "`↵` expand",
     "`?` help",
     "`y` copy",
-    "`s n C M` sort",
+    "`s n C M{added}` sort",
 ]
 
 # Messages in the status bar, said after a key and gone after a few
@@ -170,7 +171,7 @@ no_filter = "no filter is set"
 one_tab = "only one tab shows: --show-only"
 # `o` in a terminal whose colours leave nothing to set.
 no_options = "nothing to set: this terminal shows too few colours"
-# The ncdu tab's s, n, C and M: how the list is sorted now.
+# s, n, C, M and A: how the lists are sorted now.
 sorted = "sorted by {how}"
 by_size = "size, largest first"
 by_size_reverse = "size, smallest first"
@@ -180,12 +181,18 @@ by_items = "item count, most first"
 by_items_reverse = "item count, fewest first"
 by_modified = "date modified, newest first"
 by_modified_reverse = "date modified, oldest first"
+by_added = "date added, newest first"
+by_added_reverse = "date added, oldest first"
+# `A` and `a` on a scan opened with -f, or in --demo; and once a folder is
+# listed whose disk gives none of its items such a date.
+no_added = "the disk says when items were added: not for a saved scan or in demo mode"
+none_added = "this disk doesn't say when items were added: listed by name"
 # `t` and `e`.
 folders_first = "folders listed first"
 folders_mixed = "folders and files listed together"
 hidden_shown = "hidden files shown"
 hidden_left_out = "hidden files left out"
-# s, n, C, M, t and e while `F` lists the largest files, always by size.
+# s, n, C, M, A, t and e while `F` lists the largest files, always by size.
 largest_by_size = "the largest files are listed by size: F lists the folder again"
 # What `showing` says it shows.
 largest = "largest files below here"
@@ -230,6 +237,8 @@ filter = "Filter"
 errors = "Errors and warnings"
 queue = "Deletes and replaces under way and waiting"
 help = "Help"
+# hotkeys.md only: after what a key does that is there on a Mac alone.
+mac_only = "macOS only."
 # Notes under a group's heading.
 dialogs_note = "If you start a permanent deletion with `D`, press `D` at each of the next two prompts. `y` and `Enter` won't work."
 options_note = "tss saves changes immediately. `Space` has no effect."
@@ -280,9 +289,11 @@ sort_size = "Sort by size. Press again to reverse the order."
 sort_name = "Sort by name. Press again to reverse the order."
 sort_items = "Sort by item count. Press again to reverse the order."
 sort_modified = "Sort by modification date. Press again to reverse the order."
+sort_added = "Sort by date added: when an item was created in its folder or moved there. Press again to reverse the order."
 folders_first = "Toggle between listing folders first and mixing them with files."
 show_items = "Show or hide item counts."
 show_modified = "Show or hide modification dates."
+show_added = "Show or hide dates added."
 show_hidden = "Show or hide hidden files."
 largest = "List the largest files in this folder and its subfolders. Press again to return."
 # The delete and replace dialogs.
@@ -344,6 +355,7 @@ size = "Size"
 graph = "Graph"
 items = "Items"
 modified = "Modified"
+added = "Added"
 name = "Name"
 # The Name heading while `F` lists the largest files.
 largest = "Largest files below here"
@@ -1034,6 +1046,7 @@ ncdu_reverse = "Reverse the sort"
 ncdu_folders_first = "Folders before files"
 ncdu_show_items = "Show the Items column"
 ncdu_show_modified = "Show the Modified column"
+ncdu_show_added = "Show the Added column: when each item was created in its folder or moved there"
 ncdu_hidden = "Hidden files [default: show]"
 read_only = "Disable deleting and every other change"
 duplicates_min_size = "Smallest file considered [default: 1M]"
