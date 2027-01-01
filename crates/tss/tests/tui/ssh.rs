@@ -57,6 +57,7 @@ impl Far {
         ));
         cmd.env("TERM", "xterm-ghostty");
         cmd.env("COLORTERM", "truecolor");
+        let answers = if answers { PLAIN } else { &[] };
         Session::in_terminal(cmd, tempfile::tempdir().expect("a temporary folder"), None, answers)
     }
 

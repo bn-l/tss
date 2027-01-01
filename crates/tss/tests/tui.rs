@@ -36,6 +36,29 @@ const OWN_COLOURS: &[u8] = b"\x1b]10;rgb:3030/3030/3030\x1b\\\x1b]11;rgb:fafa/f4
 /// at once rather than leaving tss to wait.
 const DEVICE: &[u8] = b"\x1b[?62;22c";
 
+/// What a pseudo-terminal is asked, and what it answers.
+type Answers = &'static [(&'static [u8], &'static [u8])];
+
+/// As every terminal answers: where the cursor is, asked before the screen
+/// is cleared, and its device attributes.
+const PLAIN: Answers = &[(b"\x1b[6n", b"\x1b[1;1R"), (b"\x1b[c", DEVICE)];
+
+/// The same, in one with the kitty keyboard protocol: its flags first, none
+/// of which are set.
+const WITH_KITTY: Answers = &[
+    (b"\x1b[6n", b"\x1b[1;1R"),
+    (b"\x1b[?u", b"\x1b[?0u"),
+    (b"\x1b[c", DEVICE),
+];
+
+/// Runs tss, `$0`, as a shell runs a program, a job of its own, its id kept
+/// in `$PID_FILE`; then reads a line from the terminal it left, as a
+/// shell's prompt does.
+const AS_A_SHELL: &str = r#"set -m
+sh -c 'echo $$ > "$PID_FILE"; exec "$0" "$@"' "$0" "$@"
+read -r line
+echo "the shell read $line""#;
+
 /// tss running in a pseudo-terminal, and what it has drawn.
 struct Session {
     screen: Arc<Mutex<vt100::Parser>>,
@@ -57,6 +80,25 @@ impl Session {
     /// colours are `colours` when asked (OSC 10 and 11 answers).
     fn start_with(args: &[&str], env: &[(&str, &str)], colours: Option<&'static [u8]>) -> Session {
         let dir = tempfile::tempdir().expect("a temporary folder");
+        let tree = Session::small_tree(&dir);
+        let args: Vec<&str> = std::iter::once(tree.as_str()).chain(args.iter().copied()).collect();
+        Session::run_saying(dir, &args, env, colours)
+    }
+
+    /// Starts tss on a small tree from a shell, with `env` set, so the
+    /// terminal, one with the kitty keyboard protocol, outlives it.
+    fn in_a_shell(env: &[(&str, &str)]) -> Session {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let tree = Session::small_tree(&dir);
+        let mut cmd = Session::command(&dir, &[&tree], env);
+        cmd.env("PID_FILE", dir.path().join("pid"));
+        cmd.get_argv_mut()
+            .splice(0..0, ["sh", "-c", AS_A_SHELL].map(Into::into));
+        Session::in_terminal(cmd, dir, None, WITH_KITTY)
+    }
+
+    /// A small tree made in `dir`; its path.
+    fn small_tree(dir: &tempfile::TempDir) -> String {
         let tree = dir.path().join("tree");
         for d in ["music/live", "music/studio", "video", "docs"] {
             fs::create_dir_all(tree.join(d)).expect("a folder");
@@ -67,9 +109,7 @@ impl Session {
         {
             fs::write(tree.join(f), vec![7u8; 40_000 * (i + 1)]).expect("a file");
         }
-        let tree = tree.to_string_lossy().into_owned();
-        let args: Vec<&str> = std::iter::once(tree.as_str()).chain(args.iter().copied()).collect();
-        Session::run_saying(dir, &args, env, colours)
+        tree.to_string_lossy().into_owned()
     }
 
     /// Starts tss in demo mode, with `args` after `--demo`.
@@ -110,7 +150,7 @@ impl Session {
         answers: bool,
     ) -> Session {
         let cmd = Session::command(&dir, args, env);
-        Session::in_terminal(cmd, dir, colours, answers)
+        Session::in_terminal(cmd, dir, colours, if answers { PLAIN } else { &[] })
     }
 
     /// Starts tss in folder `from`, as [`Session::run`] does.
@@ -118,7 +158,7 @@ impl Session {
         let dir = tempfile::tempdir().expect("state");
         let mut cmd = Session::command(&dir, args, env);
         cmd.cwd(from);
-        Session::in_terminal(cmd, dir, None, true)
+        Session::in_terminal(cmd, dir, None, PLAIN)
     }
 
     /// tss with `args` and `env`, its own files in `dir`.
@@ -143,13 +183,14 @@ impl Session {
         cmd
     }
 
-    /// `cmd` in a pseudo-terminal that answers as [`Session::run_answering`]
-    /// says, keeping `dir` for as long as it is looked at.
+    /// `cmd` in a pseudo-terminal that says its colours are `colours`, and
+    /// answers what else it is asked as `answers` has it, keeping `dir` for
+    /// as long as it is looked at.
     fn in_terminal(
         cmd: CommandBuilder,
         dir: tempfile::TempDir,
         colours: Option<&'static [u8]>,
-        answers: bool,
+        answers: Answers,
     ) -> Session {
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -175,7 +216,7 @@ impl Session {
         std::thread::spawn(move || {
             let _master = pair.master;
             let mut buf = [0u8; 65_536];
-            let (mut answered, mut said_colours) = (0, false);
+            let (mut answered, mut said_colours) = (vec![0; answers.len()], false);
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 || closed.load(Ordering::Relaxed) {
                     break;
@@ -190,15 +231,13 @@ impl Session {
                     }
                     said_colours = true;
                 }
-                let asked = if answers {
-                    raw.windows(3).filter(|w| *w == b"\x1b[c").count()
-                } else {
-                    0
-                };
-                for _ in answered..asked {
-                    let _ = keys2.lock().expect("the keyboard").write_all(DEVICE);
+                for ((query, answer), answered) in answers.iter().zip(&mut answered) {
+                    let asked = raw.windows(query.len()).filter(|w| w == query).count();
+                    for _ in *answered..asked {
+                        let _ = keys2.lock().expect("the keyboard").write_all(answer);
+                    }
+                    *answered = asked;
                 }
-                answered = asked;
             }
         });
         Session {
@@ -280,6 +319,39 @@ impl Session {
         // the terminal closing behind it.
         self.press(b"?");
         *self.keys.lock().expect("the keyboard") = Box::new(std::io::sink());
+    }
+
+    /// Kills the tss that [`Session::in_a_shell`] started, which has no say
+    /// in it: alone, as Force Quit does, or its `whole_job`, as `kill -9 %1`
+    /// at the prompt does.
+    fn force_quit(&self, whole_job: bool) {
+        let pid = fs::read_to_string(self._dir.path().join("pid")).expect("its id");
+        let group = if whole_job { "-" } else { "" };
+        let killed = std::process::Command::new("sh")
+            .args(["-c", &format!("kill -9 {group}{}", pid.trim())])
+            .status()
+            .expect("sh runs");
+        assert!(killed.success(), "tss wasn't killed");
+    }
+
+    /// How many times the terminal was told to leave the alternate screen.
+    fn times_left(&self) -> usize {
+        self.raw().matches("\x1b[?1049l").count()
+    }
+
+    /// Waits up to 5 s for the terminal to be on the main screen, if `main`,
+    /// or else on the alternate one.
+    fn wait_for_screen(&self, main: bool) {
+        let start = Instant::now();
+        while self.screen.lock().expect("the screen").screen().alternate_screen() == main {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "never on the {} screen:\n{}",
+                if main { "main" } else { "alternate" },
+                self.text()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Waits up to 5 s for tss to end; its exit code.
@@ -2098,5 +2170,144 @@ fn told_to_end_while_a_shell_it_opened_runs_tss_has_the_shell_end_and_ends_itsel
     let raw = s.raw();
     let (left, entered) = (raw.rfind("\x1b[?1049l"), raw.rfind("\x1b[?1049h"));
     assert!(left > entered, "tss took the screen again");
+    s.assert_given_back();
+}
+
+/// A shell for `b`, in a folder of its own: it says it is up, by a file,
+/// then runs `then`.
+fn a_shell(then: &str) -> (tempfile::TempDir, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let shell = dir.path().join("shell");
+    fs::write(&shell, format!("#!/bin/sh\necho up > \"$0.up\"\n{then}\n")).expect("a shell");
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).expect("made to run");
+    let path = shell.to_string_lossy().into_owned();
+    (dir, path)
+}
+
+/// Waits up to 10 s for the shell [`a_shell`] made to be up.
+fn wait_until_up(shell: &str) {
+    let start = Instant::now();
+    while !Path::new(&format!("{shell}.up")).exists() {
+        assert!(start.elapsed() < Duration::from_secs(10), "the shell never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn killed_outright_tss_leaves_the_terminal_as_it_was_and_the_shell_reads_what_is_typed() {
+    // Killed on its first screen, alone and with its whole job; and once a
+    // shell opened from it has ended, tss having taken the terminal a second
+    // time.
+    for (after_a_shell, whole_job) in [(false, false), (false, true), (true, false)] {
+        // Arrange
+        let (_shells, shell) = a_shell("exit 0");
+        let s = Session::in_a_shell(&[("SHELL", &shell)]);
+        s.wait_for("music");
+        if after_a_shell {
+            s.press(b"b");
+            wait_until_up(&shell);
+            s.wait_for_screen(false);
+            s.wait_for("music");
+        }
+        let before = s.raw().len();
+
+        // Act
+        s.force_quit(whole_job);
+
+        // Assert: everything tss took is given back, what the emulator
+        // doesn't keep track of too, and the shell has the terminal.
+        s.wait_for_screen(true);
+        s.assert_given_back();
+        let since = s.raw().split_off(before);
+        for (given_back, what) in [
+            ("\x1b[?2004l", "pastes are still marked"),
+            ("\x1b[<1u", "keys still come as the kitty protocol has them"),
+            ("\x1b[0m", "text still comes in tss's colours"),
+        ] {
+            assert!(
+                since.contains(given_back),
+                "after a shell, {after_a_shell}, the whole job, {whole_job}: {what}: {since:?}"
+            );
+        }
+        s.press(b"hello\n");
+        s.wait_for("the shell read hello");
+    }
+}
+
+#[test]
+fn killed_outright_while_a_shell_it_opened_runs_tss_leaves_that_shells_screen_alone() {
+    // Arrange: the terminal is the shell's, given back to it already.
+    let (_shells, shell) =
+        a_shell("i=0; while [ ! -e \"$0.end\" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done");
+    let s = Session::in_a_shell(&[("SHELL", &shell)]);
+    s.wait_for("music");
+    s.press(b"b");
+    wait_until_up(&shell);
+    let before = s.times_left();
+
+    // Act
+    s.force_quit(false);
+    std::thread::sleep(Duration::from_millis(500));
+
+    // Assert
+    let after = s.times_left();
+    fs::write(format!("{shell}.end"), "").expect("the shell told to end");
+    assert_eq!((before, after), (1, 1), "the shell's screen was changed under it");
+    s.assert_given_back();
+}
+
+#[test]
+fn quit_as_usual_tss_gives_the_terminal_back_once_and_writes_nothing_over_the_shell_after() {
+    // Arrange
+    let s = Session::in_a_shell(&[]);
+    s.wait_for("music");
+
+    // Act
+    s.press(b"q");
+    s.wait_for_screen(true);
+    s.press(b"hello\n");
+    s.wait_for("the shell read hello");
+
+    // Assert
+    assert_eq!(s.times_left(), 1, "{:?}", s.raw());
+    s.assert_given_back();
+}
+
+#[test]
+fn the_terminal_tells_tss_of_clicks_and_the_wheel_but_not_of_every_move_of_the_mouse() {
+    // Arrange
+    let (_shells, shell) = a_shell("exit 0");
+    let mut s = Session::start(&[("SHELL", &shell)]);
+    s.wait_for("music");
+    let told_of = |s: &Session| {
+        let parser = s.screen.lock().expect("the screen");
+        let screen = parser.screen();
+        (screen.mouse_protocol_mode(), screen.mouse_protocol_encoding())
+    };
+    let at_first = told_of(&s);
+
+    // Act: a shell opened and ended, tss takes the mouse again; then a click
+    // on the Smart tab.
+    s.press(b"b");
+    wait_until_up(&shell);
+    s.wait_for_screen(false);
+    s.wait_for("music");
+    let after_a_shell = told_of(&s);
+    let tabs = s.text().lines().next().expect("the tabs").to_owned();
+    let at = tabs.find("Smart").expect("the Smart tab");
+    let column = tabs[..at].chars().count() + 1;
+    s.press(format!("\x1b[<0;{column};1M\x1b[<0;{column};1m").as_bytes());
+    s.wait_for("Nothing found to clean up");
+    s.press(b"q");
+    let code = s.end();
+
+    // Assert
+    let clicks = (
+        vt100::MouseProtocolMode::PressRelease,
+        vt100::MouseProtocolEncoding::Sgr,
+    );
+    assert_eq!((at_first, after_a_shell), (clicks, clicks));
+    assert_eq!(code, 0, "{}", s.log());
     s.assert_given_back();
 }

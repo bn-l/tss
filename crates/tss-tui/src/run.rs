@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{self, BeginSynchronizedUpdate, EndSynchronizedUpdate};
@@ -918,8 +918,8 @@ fn terminal_colours(over_ssh: bool) -> (Option<Colours>, bool) {
 }
 
 /// The terminal while the interface owns it: raw, on the alternate
-/// screen, pastes marked, with the mouse reported. It is given back as it was when this is
-/// dropped, and on a panic.
+/// screen, pastes marked, with clicks reported. It is given back as it was
+/// when this is dropped, on a panic, and should tss be killed.
 struct Screen {
     /// Never dropped: it would show the cursor again, as [`Screen`]'s own
     /// drop does, and panic if the terminal has gone.
@@ -928,6 +928,9 @@ struct Screen {
     mouse: bool,
     /// Given back for a while, to a shell: not to be given back again.
     suspended: bool,
+    /// Gives it back should tss be killed, for as long as tss has it.
+    #[cfg(unix)]
+    minder: Option<minder::Minder>,
 }
 
 impl Screen {
@@ -948,7 +951,7 @@ impl Screen {
         execute!(stdout(), EnableBracketedPaste)?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
         if mouse {
-            execute!(stdout(), EnableMouseCapture)?;
+            execute!(stdout(), ReportClicks)?;
             taken.mouse = true;
         }
         // The kitty keyboard protocol, where the terminal has it, is how
@@ -969,7 +972,7 @@ impl Screen {
         let earlier = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if std::thread::current().name() == Some("main") {
-                give_back(kitty_keys, mouse);
+                give_back(&mut stdout(), kitty_keys, mouse);
                 restore();
             }
             earlier(info);
@@ -986,6 +989,8 @@ impl Screen {
             kitty_keys,
             mouse,
             suspended: false,
+            #[cfg(unix)]
+            minder: minded(kitty_keys, mouse),
         })
     }
 
@@ -995,8 +1000,10 @@ impl Screen {
         // Hidden with each frame drawn; nothing else shows it again, and a
         // shell would be typed in without one.
         let _ = self.terminal.show_cursor();
-        give_back(self.kitty_keys, self.mouse);
+        give_back(&mut stdout(), self.kitty_keys, self.mouse);
         restore();
+        #[cfg(unix)]
+        drop(self.minder.take());
     }
 
     /// Takes the terminal again after `suspend`, and redraws all of it.
@@ -1005,13 +1012,17 @@ impl Screen {
         terminal::enable_raw_mode()?;
         execute!(stdout(), terminal::EnterAlternateScreen, EnableBracketedPaste)?;
         if self.mouse {
-            execute!(stdout(), EnableMouseCapture)?;
+            execute!(stdout(), ReportClicks)?;
         }
         if self.kitty_keys {
             execute!(
                 stdout(),
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )?;
+        }
+        #[cfg(unix)]
+        {
+            self.minder = minded(self.kitty_keys, self.mouse);
         }
         self.terminal.clear()
     }
@@ -1041,7 +1052,7 @@ struct Taken {
 impl Drop for Taken {
     fn drop(&mut self) {
         if self.armed {
-            give_back(self.kitty_keys, self.mouse);
+            give_back(&mut stdout(), self.kitty_keys, self.mouse);
             restore();
         }
     }
@@ -1053,7 +1064,7 @@ impl Drop for Screen {
             return;
         }
         let _ = self.terminal.show_cursor();
-        give_back(self.kitty_keys, self.mouse);
+        give_back(&mut stdout(), self.kitty_keys, self.mouse);
         restore();
     }
 }
@@ -1070,15 +1081,62 @@ fn restore() {
 
 /// Turns off what `Screen::open` turned on, so the shell gets back the
 /// terminal it had: a frame cut off part way is ended too.
-fn give_back(kitty_keys: bool, mouse: bool) {
-    let _ = execute!(stdout(), EndSynchronizedUpdate, DisableBracketedPaste);
+fn give_back(out: &mut impl Write, kitty_keys: bool, mouse: bool) {
+    let _ = execute!(out, EndSynchronizedUpdate, DisableBracketedPaste);
     if kitty_keys {
-        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
     if mouse {
-        let _ = execute!(stdout(), DisableMouseCapture);
+        let _ = execute!(out, DisableMouseCapture);
     }
 }
+
+/// Has the terminal given back should tss be killed outright: all that
+/// [`give_back`] and [`restore`] send it, and its own text colours, a frame
+/// cut off part way having left tss's. Only raw mode stays, which a shell
+/// ends itself after a program that was killed. Where it can't be had, tss
+/// runs without.
+#[cfg(unix)]
+fn minded(kitty_keys: bool, mouse: bool) -> Option<minder::Minder> {
+    let mut gives_back = Vec::new();
+    give_back(&mut gives_back, kitty_keys, mouse);
+    let _ = execute!(
+        gives_back,
+        crossterm::style::ResetColor,
+        terminal::LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
+    minder::Minder::start(&gives_back)
+        .inspect_err(|e| warn!("nothing will give the terminal back should tss be killed: {e}"))
+        .ok()
+}
+
+/// Asks the terminal to report clicks and the wheel, all that tss uses.
+/// crossterm's `EnableMouseCapture` asks for every move of the mouse too,
+/// each of which would wake the loop for nothing.
+struct ReportClicks;
+
+impl crossterm::Command for ReportClicks {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        // Presses and releases, the wheel's among them; then how each is
+        // put, as crossterm has it: SGR, or else rxvt's.
+        f.write_str("\x1b[?1000h\x1b[?1015h\x1b[?1006h")
+    }
+
+    // A console there reports the mouse whole or not at all.
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        event::EnableMouseCapture.execute_winapi()
+    }
+
+    #[cfg(windows)]
+    fn is_ansi_code_supported(&self) -> bool {
+        event::EnableMouseCapture.is_ansi_code_supported()
+    }
+}
+
+#[cfg(unix)]
+mod minder;
 
 #[cfg(test)]
 mod tests;
